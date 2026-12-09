@@ -26,7 +26,7 @@ Each call allocates a state of eight elements, a schedule of 64 elements and a f
 
 ## Arithmetic evidence
 
-The algorithm follows the SHA-256 definitions in [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) and will publish its Tier 2–4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt` + `.NET` NIST ACVP KATs) under [Issue #2](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/2).
+The algorithm follows the SHA-256 definitions in [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) and will publish its Tier 2-4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt` + `.NET` NIST ACVP KATs) under [Issue #2](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/2).
 
 The next proof work has concrete premises:
 
@@ -43,7 +43,7 @@ The next proof work has concrete premises:
 
 Clef must establish its own correspondence to an admitted FIPS 180-4 specification in managed Rocq and carry the applicable premises into the program hypergraph (see [Clef Proof Plan and Substantiation Dossiers](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)).
 
-## Focused checks (historical scaffold — `.NET` migration tracked in `#1`)
+## Focused checks (historical scaffold -- `.NET` migration tracked in `#1`)
 
 The temporary Python host-adapter script (`examples/hash/validate_arithmetic.py`, retired under [Issue #1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1)) passed 37 digest cases, three validation-error cases, and one shared-array case on 2026-09-18 under exact-integer semantics (`bigint`). Replacement typed F# / `.NET` KAT harnesses under Bozzetto leases are tracked in `#1` and `#2`.
 

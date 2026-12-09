@@ -1,8 +1,8 @@
 # Fidelity.Cryptography
 
-First-party, **Pure-NTU Clef** cryptography for the Fidelity Framework — targeting freestanding MCUs (including single-precision-only Cortex-M33), unikernels, desktop/server, and edge/WASM through [Fidelity.Platform](https://forge.spkez.dev/FidelityFramework/Fidelity.Platform).
+First-party, **Pure-NTU Clef** cryptography for the Fidelity Framework -- targeting freestanding MCUs (including single-precision-only Cortex-M33), unikernels, desktop/server, and edge/WASM through [Fidelity.Platform](https://forge.spkez.dev/FidelityFramework/Fidelity.Platform).
 
-This is a **full native Clef port**, not a C/C++ binding exercise (`CRYPTO-ADL-16`). Algorithms are written in Pure-NTU Clef with explicit mathematical moduli (`int`), explicit working regions, and `Result` error returns — zero exceptions, zero fixed-width source coercions, and zero third-party C/WASM runtimes. Every admitted primitive pairs typed F# / `.NET` NIST ACVP & Wycheproof Known-Answer Tests (KATs) with a mechanically generated Tier 1–4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt`).
+This is a **full native Clef port**, not a C/C++ binding exercise (`CRYPTO-ADL-16`). Algorithms are written in Pure-NTU Clef with explicit mathematical moduli (`int`), explicit working regions, and `Result` error returns -- zero exceptions, zero fixed-width source coercions, and zero third-party C/WASM runtimes. Every admitted primitive pairs typed F# / `.NET` NIST ACVP & Wycheproof Known-Answer Tests (KATs) with a mechanically generated Tier 1-4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt`).
 
 ## Porting Plan: Paul Miller's Noble Suite to Pure-NTU Clef
 
@@ -20,7 +20,7 @@ We adapt and port our core portfolio using **Paul Miller's audited, zero-depende
 ## Beyond Noble: Fixed-Point Falcon / FN-DSA & First-Party BFV (`HelloFHE`)
 
 - **Falcon / FN-DSA (FIPS 206 track):** We do **not** port `@noble/post-quantum`'s IEEE-754 FP64 Round-3 Falcon signer. Verification (`FN-DSA.Verify`) is pure integer NTT (`q = 12289`) + SHAKE256, linking verify-only on constrained MCUs (EK-RA6M5 Cortex-M33). Key generation and signing follow fixed-point integer arithmetic (`ePrint 2026/1531`, [Fixing on Falcon](https://clef-lang.com/blog/fixing-on-falcon/)) aligned with NIST's late-2026 FIPS 206 fixed-point strategy (`32.32` keygen, `64.64` / KAT-equivalent `32.64` signing, progressing to Type 2 per-variable `FxR`/`FxC` scaling).
-- **First-Party BFV (`HelloFHE`):** Reusable scalar modular arithmetic, worked fixed-point Barrett limbs, negacyclic polynomial multiplication, NTT/RNS, and BFV operations live here (`src/Lattice/`, `src/Fhe/`), sharing the same Tier 1–4 proof slice with ML-KEM/ML-DSA and feeding [HelloFHE](https://forge.spkez.dev/FidelityFramework/HelloFHE).
+- **First-Party BFV (`HelloFHE`):** Reusable scalar modular arithmetic, worked fixed-point Barrett limbs, negacyclic polynomial multiplication, NTT/RNS, and BFV operations live here (`src/Lattice/`, `src/Fhe/`), sharing the same Tier 1-4 proof slice with ML-KEM/ML-DSA and feeding [HelloFHE](https://forge.spkez.dev/FidelityFramework/HelloFHE).
 - **Protocols & Custody:** `SP 800-90A` DRBGs, MBS 5-step AES-256-GCM record sealing, `Fidelity.Cryptography.Merkle` (`PLANTS` MTC & KeyStation offline delegation logs), WireGuard hybrid PSKs, and native `Fidelity.Platform` hardware provider contracts (EK-RA6M5 SCE9).
 
 ## Authoritative Governance & Planning (Forgejo Wiki & Issues)

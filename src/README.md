@@ -1,6 +1,6 @@
 # Clef source scaffold
 
-The first source modules establish a scalar hash implementation and candidate-provider policy. A native hash smoke passed, with range findings still open. Complete native validation, composable package splitting (`#5`), and Tier 1–4 Substantiation Dossiers (`#2`) are tracked on the [Implementation Roadmap](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Implementation-Roadmap). None of these modules is an accepted cryptographic provider.
+The first source modules establish a scalar hash implementation and candidate-provider policy. A native hash smoke passed, with range findings still open. Complete native validation, composable package splitting (`#5`), and Tier 1-4 Substantiation Dossiers (`#2`) are tracked on the [Implementation Roadmap](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Implementation-Roadmap). None of these modules is an accepted cryptographic provider.
 
 | Source | Purpose |
 | --- | --- |
