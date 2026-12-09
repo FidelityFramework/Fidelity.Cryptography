@@ -1,6 +1,6 @@
 # Clef source scaffold
 
-The first source modules establish a scalar hash implementation and candidate-provider policy. A native hash smoke passed, with range findings still open. Complete native validation and cryptographic proof admission are tracked separately in the [HACL implementation roadmap](../docs/hacl-implementation-roadmap.md). None of these modules is an accepted cryptographic provider.
+The first source modules establish a scalar hash implementation and candidate-provider policy. A native hash smoke passed, with range findings still open. Complete native validation, composable package splitting (`#5`), and Tier 1–4 Substantiation Dossiers (`#2`) are tracked on the [Implementation Roadmap](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Implementation-Roadmap). None of these modules is an accepted cryptographic provider.
 
 | Source | Purpose |
 | --- | --- |
@@ -16,15 +16,18 @@ The following directory divisions are reserved in the roadmap, with code added a
 
 ```text
 src/
-  Core/             operation identities, custody and errors
-  Hash/             SHA-2, Keccak/SHA-3/SHAKE
+  Core/             operation identities, custody, RandomSource, and errors
+  Hash/             SHA-2, Keccak/SHA-3/SHAKE, BLAKE2s
+  Lattice/          shared Pure-NTU modular arithmetic, Barrett/Montgomery limbs
   Mac/              HMAC and Poly1305
   Kdf/              HKDF profiles
-  Random/           DRBG state, entropy-source interface
-  Symmetric/        AES/GHASH/GCM and ChaCha20-Poly1305
-  Kem/              ML-KEM and subsequent admitted suites
-  Signature/        classical interoperability, ML-DSA, SLH-DSA, Falcon
-  Providers/        admitted software, ISA, peripheral and C adapters
+  Random/           SP 800-90A DRBG state, entropy-source interface
+  Symmetric/        AES-256-GCM (MBS) and ChaCha20-Poly1305 (WireGuard)
+  Kem/              ML-KEM (FIPS 203), X25519, X-Wing hybrid KEM
+  Signature/        ML-DSA (FIPS 204), SLH-DSA (FIPS 205), FN-DSA (verify & fixed-point sign), classical Ed25519/P-256
+  Merkle/           PLANTS MTC and KeyStation offline delegation proofs
+  Fhe/              first-party BFV kernels for HelloFHE
+  Providers/        admitted software, ISA, and native Fidelity.Platform peripheral adapters
 ```
 
 `Mac` is a separate division because HMAC and Poly1305 are reused by several constructions. Hardware drivers remain in Fidelity.Platform. The Cryptography adapter owns the cryptographic operation contract.

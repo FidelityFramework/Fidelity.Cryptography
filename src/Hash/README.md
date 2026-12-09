@@ -26,7 +26,7 @@ Each call allocates a state of eight elements, a schedule of 64 elements and a f
 
 ## Arithmetic evidence
 
-The algorithm follows the SHA-256 definitions in [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4). The HACL* organization informed the separation of algorithm, memory contract and eventual provider evidence; no HACL* proof has been translated or imported.
+The algorithm follows the SHA-256 definitions in [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) and will publish its Tier 2–4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt` + `.NET` NIST ACVP KATs) under [Issue #2](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/2).
 
 The next proof work has concrete premises:
 
@@ -41,19 +41,11 @@ The next proof work has concrete premises:
 | Mutable arrays | Index bounds, distinct workspaces and state invariants survive every update |
 | Target lowering | Shifts, signedness and each explicit modulus preserve the established arithmetic |
 
-HACL*'s pure counterpart is [Spec.SHA2.fst](../../../hacl-star/specs/Spec.SHA2.fst); its implementation and spec are separate proof participants. Clef must establish its own correspondence to an admitted specification and carry the applicable premises into the program hypergraph.
+Clef must establish its own correspondence to an admitted FIPS 180-4 specification in managed Rocq and carry the applicable premises into the program hypergraph (see [Clef Proof Plan and Substantiation Dossiers](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)).
 
-## Focused checks
+## Focused checks (historical scaffold — `.NET` migration tracked in `#1`)
 
-Run from the repository root:
-
-```sh
-python3 examples/hash/validate_arithmetic.py
-```
-
-On 2026-09-18 this passed 37 digest cases against Python `hashlib`, three validation-error cases and one shared-array case. Cases cover empty input, `abc`, a published multi-block message, padding boundaries, larger inputs and deterministic random messages. Successful cases also check that an independent input array remains unchanged.
-
-The check executes the single algorithm source through F# Interactive with a mechanical host adapter: `int` means `bigint`, integer literals receive the host's required suffix, and array indexes and shift counts cross small host bridges. It does not maintain a second SHA-256 implementation. This checks the source arithmetic under exact-integer semantics; it does **not** test Composer parsing, inferred widths, memory lowering, native output, side channels or formal correctness. The huge-input rejection bound is reviewed in source, not exercised by allocating such an array.
+The temporary Python host-adapter script (`examples/hash/validate_arithmetic.py`, retired under [Issue #1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1)) passed 37 digest cases, three validation-error cases, and one shared-array case on 2026-09-18 under exact-integer semantics (`bigint`). Replacement typed F# / `.NET` KAT harnesses under Bozzetto leases are tracked in `#1` and `#2`.
 
 ## Native smoke result
 

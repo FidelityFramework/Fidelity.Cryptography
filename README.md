@@ -1,48 +1,42 @@
 # Fidelity.Cryptography
 
-First-party Clef cryptography for the Fidelity Framework, with software implementations and hardware providers selected through [Fidelity.Platform](../Fidelity.Platform/README.md). The intended targets range from freestanding MCUs and unikernels to hosted desktop, server, mobile and browser applications.
+First-party, **Pure-NTU Clef** cryptography for the Fidelity Framework — targeting freestanding MCUs (including single-precision-only Cortex-M33), unikernels, desktop/server, and edge/WASM through [Fidelity.Platform](https://forge.spkez.dev/FidelityFramework/Fidelity.Platform).
 
-This repository contains the architecture, an initial Clef source scaffold and executable reference tooling. A scalar SHA-256 implementation, provider-selection examples and a HACL hash binding pilot are present. The hash's native `abc` smoke passed with open range findings. Complete native validation and cryptographic proof admission remain pending. It contains no accepted cryptographic provider yet.
+This is a **full native Clef port**, not a C/C++ binding exercise (`CRYPTO-ADL-16`). Algorithms are written in Pure-NTU Clef with explicit mathematical moduli (`int`), explicit working regions, and `Result` error returns — zero exceptions, zero fixed-width source coercions, and zero third-party C/WASM runtimes. Every admitted primitive pairs typed F# / `.NET` NIST ACVP & Wycheproof Known-Answer Tests (KATs) with a mechanically generated Tier 1–4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt`).
 
-The implementation direction is native Clef. Farscape bindings provide access to vendor libraries and independent reference implementations. Applications use the same operation contracts with either provider, subject to the selected key-custody policy. Hardware availability never silently changes an algorithm, credential encoding or protocol.
+## Porting Plan: Paul Miller's Noble Suite to Pure-NTU Clef
 
-## Scope
+We adapt and port our core portfolio using **Paul Miller's audited, zero-dependency Noble Cryptography Suite** (MIT) as the clean algorithmic reference and differential oracle (`CRYPTO-ADL-02`), while gating final conformance strictly on official NIST / IETF / Wycheproof test vectors:
 
-- AES-256 authenticated encryption for MBS records, with hardware acceleration where an admitted provider supports the required operation and key custody.
-- ML-KEM (Kyber), ML-DSA (Dilithium) and SLH-DSA, with their standardized parameter sets and encodings.
-- Falcon/FN-DSA, including the fixed-point implementation work described in [Fixing on Falcon](../clef-lang-site/hugo/content/blog/fixing-on-falcon.md). The evolving FN-DSA specification has a separate compatibility track.
-- Hashes, KDFs and random generation required by those algorithms and the protocol integrations.
-- WireGuard PSK provisioning and hybrid key establishment, preserving WireGuard interoperability.
-- Merkle Tree Certificate verification and issuance primitives, including the needs of disconnected credential devices.
-- Verification evidence covering algorithm conformance, arithmetic, secret handling, compiler lowering and each hardware provider's trust boundary.
+| Noble Reference (`paulmillr`) | Target `Fidelity.Cryptography` Package | Scope & Proof Focus |
+| --- | --- | --- |
+| [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) | `Hash`, `Mac`, `Kdf` | SHA-2 (`Sha256.clef`), FIPS 202 `Keccak` / `SHA-3` / `SHAKE128` / `SHAKE256` (distinct snapshot vs. advancing XOF cursor), `BLAKE2s`, `HMAC`, `HKDF` |
+| [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum) (`>= 0.7.x`, QuantaKrypto Aug 2026 audit) | `Kem`, `Signature` | **ML-KEM** 512/768/1024 (FIPS 203, constant-time implicit rejection), **ML-DSA** 44/65/87 (FIPS 204, separate `q=8380417` ring), **SLH-DSA** SHA2/SHAKE (FIPS 205), and **X-Wing** (`X25519 + ML-KEM-768`) hybrid KEM |
+| [`@noble/curves`](https://github.com/paulmillr/noble-curves) | `Kem`, `Signature` | Classical interoperability (`X25519`, `Ed25519`, `P-256`) for WireGuard, X-Wing hybrids, and `Fidelity.Fido` WebAuthn/CTAP |
+| [`@noble/ciphers`](https://github.com/paulmillr/noble-ciphers) | `Symmetric` | Software `AES-256-GCM` (MBS storage baseline, authentication-before-release) and `ChaCha20-Poly1305` (WireGuard / portable AEAD) |
 
-## Design documents
+**Why port rather than transpile TypeScript?** `Farscape.Jsir` is a JavaScript host-interop binding generator (`[<JsExtern>]`), not a TS-to-Clef transpiler. Rewriting cleanly in Pure-NTU Clef eliminates JS typed-array coercions and exceptions, enforces deterministic secret-buffer scrubbing on every `Result` path and zero in-place sampler mutation (lessons from QuantaKrypto's August 2026 audit of `@noble/post-quantum`), and unlocks direct Tier 2 `cvc5` range discharge and Tier 4 Rocq `cRHL`/`pRHL` proofs.
 
-| Document | Contract or decision |
-| --- | --- |
-| [Architecture](docs/architecture.md) | Package boundaries, deployment profiles and cold execution |
-| [Algorithm portfolio](docs/algorithms.md) | Standards, parameter sets, Falcon development and admission of further algorithms |
-| [Operation contracts](docs/operation-contracts.md) | Typed keys, buffers, randomness, errors and provider substitution |
-| [Platform providers](docs/platform-providers.md) | Native drivers, ISA acceleration, hosted services and Farscape bindings |
-| [Key custody and entropy](docs/key-custody-and-entropy.md) | HUKs, key derivation, entropy sources, DRBGs and lifecycle |
-| [MBS sealing](docs/mbs-sealing.md) | AES-256, authentication, nonce allocation and durable commits |
-| [WireGuard and hybrid keys](docs/wireguard-hybrid.md) | Out-of-band PSKs, optional PQ establishment and rotation |
-| [Merkle Tree Certificates](docs/merkle-tree-certificates.md) | PLANTS draft integration, trust policy and offline updates |
-| [FIDO integration](docs/fido.md) | Proposed Fidelity.Fido peer, WebAuthn/CTAP and PQ interoperability boundaries |
-| [Verification](docs/verification.md) | Required evidence and the meaning of an implementation claim |
-| [Verified prior art](docs/verified-prior-art.md) | F*, libcrux, EasyCrypt/Jasmin, Cryptol/SAW and Falcon research |
-| [Clef proof plan](docs/clef-proof-plan.md) | Proof quotations, four tiers, checked theorem reuse and compiler preservation |
-| [Numeric selection and Falcon](docs/numeric-selection-and-falcon.md) | Posit/quire accumulation, braid joins, branch analysis and sampling bounds |
-| [Reference revisions](docs/reference-revisions.md) | Pinned upstream sources and inspection scope |
-| [Implementation plan](docs/implementation-plan.md) | Deliverables and acceptance criteria |
-| [HACL implementation roadmap](docs/hacl-implementation-roadmap.md) | Source scaffold, worked examples, C reference tests and binding experiment |
-| [Sources](docs/sources.md) | Standards baseline, first-party references and project context |
+## Beyond Noble: Fixed-Point Falcon / FN-DSA & First-Party BFV (`HelloFHE`)
 
-Cross-repository links assume sibling checkouts. Standards and external implementation status were checked on 2026-09-18. The [source policy](docs/sources.md#revision-policy) requires immutable revisions when code or test material is imported.
+- **Falcon / FN-DSA (FIPS 206 track):** We do **not** port `@noble/post-quantum`'s IEEE-754 FP64 Round-3 Falcon signer. Verification (`FN-DSA.Verify`) is pure integer NTT (`q = 12289`) + SHAKE256, linking verify-only on constrained MCUs (EK-RA6M5 Cortex-M33). Key generation and signing follow fixed-point integer arithmetic (`ePrint 2026/1531`, [Fixing on Falcon](https://clef-lang.com/blog/fixing-on-falcon/)) aligned with NIST's late-2026 FIPS 206 fixed-point strategy (`32.32` keygen, `64.64` / KAT-equivalent `32.64` signing, progressing to Type 2 per-variable `FxR`/`FxC` scaling).
+- **First-Party BFV (`HelloFHE`):** Reusable scalar modular arithmetic, worked fixed-point Barrett limbs, negacyclic polynomial multiplication, NTT/RNS, and BFV operations live here (`src/Lattice/`, `src/Fhe/`), sharing the same Tier 1–4 proof slice with ML-KEM/ML-DSA and feeding [HelloFHE](https://forge.spkez.dev/FidelityFramework/HelloFHE).
+- **Protocols & Custody:** `SP 800-90A` DRBGs, MBS 5-step AES-256-GCM record sealing, `Fidelity.Cryptography.Merkle` (`PLANTS` MTC & KeyStation offline delegation logs), WireGuard hybrid PSKs, and native `Fidelity.Platform` hardware provider contracts (EK-RA6M5 SCE9).
 
-## Working scaffold
+## Authoritative Governance & Planning (Forgejo Wiki & Issues)
 
-- [Clef source](src/README.md) and [SHA-256 example](examples/hash/Main.clef).
-- [HACL C reference harness](research/hacl-reference/README.md), with pinned inputs and 775 selected checks.
-- [Farscape hash pilot](research/farscape/README.md), with proposed buffer contracts.
-- [Provider-selection example](examples/provider-selection/README.md) and [joint proof obligations](proofs/README.md).
+All architecture, standards, proof plans, and open decisions live on the Forgejo wiki (`docs/` is retired):
+
+- **[Wiki Home](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Home)**
+- **[Architectural Decision Ledger](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Architectural-Decision-Ledger)** (`CRYPTO-ADL-01`..`16`, including Open rulings and Superseded history)
+- **[Algorithm Portfolio & Noble Port Plan](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Algorithm-Portfolio-and-Standards-Baseline)**
+- **[Clef Proof Plan & Substantiation Dossiers](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)**
+- **[Numeric Selection & Fixed-Point Falcon](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Numeric-Selection-and-Fixed-Point-Falcon)**
+- **[Implementation Roadmap](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Implementation-Roadmap)** & **[Forgejo Issues / Milestones](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues)**
+
+## Current Repository Status (`main`)
+
+No cryptographic provider is accepted yet. Present today:
+- [Clef source scaffold](src/README.md): scalar `Sha256.clef`, `Core/Contracts.clef`, `Providers/Admission.clef`, and [SHA-256 example](examples/hash/Main.clef).
+- [Provider-selection policy example](examples/provider-selection/README.md) and [SHA-256 obligation inventory](proofs/README.md).
+- Legacy Python runners and early HACL*/Farscape research pilots (`tests/*.py`, `examples/hash/*.py`, `research/`) are scheduled for retirement under [#1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1) (`CRYPTO-ADL-16`).
