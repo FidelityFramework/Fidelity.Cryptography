@@ -1,0 +1,18 @@
+[package]
+name = "Fidelity.Cryptography.Hash"
+version = "0.2.0"
+description = "Pure-NTU Clef, signature-sealed, gradeZero BLAKE3 and non-cryptographic R2 ETag MD5 hash primitives (RFC 0008)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[build]
+output = "fidelity_cryptography_hash"
+output_kind = "library"
+sources = [
+    "Blake3.clef",
+    "Md5.clef"
+]

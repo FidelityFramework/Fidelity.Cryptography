@@ -1,0 +1,357 @@
+///{ Pure-NTU Clef streaming RFC 1321 MD5 message-digest primitive.
+     SECURITY NOTICE: NON-CRYPTOGRAPHIC USE ONLY.
+     Implemented strictly for Cloudflare R2 single-part S3 ETag content-comparison parity
+     (Fidelity.Cryptography #32). NEVER use MD5 for authentication, digital signatures,
+     password hashing, or collision-resistant integrity verification.
+     Signature-sealed, gradeZero, zero width-named surface types, zero .NET/BCL, zero exceptions.
+}///
+module Fidelity.Cryptography.Hash.Md5
+
+let literal MD5_WORD_MASK = 4294967295
+let literal MD5_BLOCK_LEN = 64
+let literal MD5_DIGEST_LEN = 16
+let literal MD5_BYTE_MOD_MASK = 2305843009213693951 // 2^61 - 1 (exact RFC 1321 §3.2 bit-length mod 2^64 mask)
+
+let literal MD5_IV_A = 1732584193 // 0x67452301
+let literal MD5_IV_B = 4023233417 // 0xEFCDAB89
+let literal MD5_IV_C = 2562383102 // 0x98BADCFE
+let literal MD5_IV_D = 271733878  // 0x10325476
+
+type Md5Status =
+    | Ok = 0
+    | InvalidDigestLength = 1
+    | InvalidSlice = 2
+    | InvalidOctet = 3
+
+type Md5Error =
+    | Md5InvalidDigestLength
+    | Md5InvalidSlice
+    | Md5InvalidOctet of int
+
+signature
+    type Md5State
+    val create () : Md5State
+    val reset (st: Md5State) : unit
+    val advanceByteCountMod61 (totalBytesMod: int) (addLen: int) : int
+    val encodeBitLengthMod64At (totalBytesMod: int) (dst: int array) (off: int) : Md5Status
+    val lastInvalidOctetIndex (st: Md5State) : int
+    val updateSlice (st: Md5State) (input: int array) (off: int) (len: int) : Md5Status
+    val update (st: Md5State) (input: int array) : Md5Status
+    val finalizeInto (st: Md5State) (digest: int array) : Md5Status
+    val hashSliceInto (st: Md5State) (input: int array) (off: int) (len: int) (digest: int array) : Md5Status
+    val hashInto (st: Md5State) (input: int array) (digest: int array) : Md5Status
+    val toLowerHexInto (bytes: int array) (outHexBytes: int array) : Md5Status
+    val toLowerHex (bytes: int array) : Result<string, Md5Error>
+    val hashSliceHex (input: int array) (off: int) (len: int) : Result<string, Md5Error>
+    val hashHex (input: int array) : Result<string, Md5Error>
+end
+module Md5 : gradeZero =
+    /// Non-cryptographic MD5 streaming state (R2 single-part S3 ETag parity only; opaque to callers).
+    type Md5State = {
+        mutable A: int
+        mutable B: int
+        mutable C: int
+        mutable D: int
+        Block: int array
+        mutable BlockLen: int
+        mutable TotalBytesMod: int
+        mutable LastInvalidOctet: int
+        Words: int array
+        AbcdBuf: int array
+        PadBuf: int array
+    }
+    let kTable : int array =
+        [ 3614090360; 3905402710; 606105819; 3250441966
+          4118548399; 1200080426; 2821735955; 4249261313
+          1770035416; 2336552879; 4294925233; 2304563134
+          1804603682; 4254626195; 2792965006; 1236535329
+          4129170786; 3225465664; 643717713; 3921069994
+          3593408605; 38016083; 3634488961; 3889429448
+          568446438; 3275163606; 4107603335; 1163531501
+          2850285829; 4243563512; 1735328473; 2368359562
+          4294588738; 2272392833; 1839030562; 4259657740
+          2763975236; 1272893353; 4139469664; 3200236656
+          681279174; 3936430074; 3572445317; 76029189
+          3654602809; 3873151461; 530742520; 3299628645
+          4096336452; 1126891415; 2878612391; 4237533241
+          1700485571; 2399980690; 4293915773; 2240044497
+          1873313359; 4264355552; 2734768916; 1309151649
+          4149444226; 3174756917; 718787259; 3951481745 ]
+
+    let sTable : int array =
+        [ 7; 12; 17; 22; 7; 12; 17; 22; 7; 12; 17; 22; 7; 12; 17; 22
+          5;  9; 14; 20; 5;  9; 14; 20; 5;  9; 14; 20; 5;  9; 14; 20
+          4; 11; 16; 23; 4; 11; 16; 23; 4; 11; 16; 23; 4; 11; 16; 23
+          6; 10; 15; 21; 6; 10; 15; 21; 6; 10; 15; 21; 6; 10; 15; 21 ]
+
+    let hexDigits : int array =
+        [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+
+    let rotl32 (x: int) (s: int) : int =
+        let u = x &&& MD5_WORD_MASK
+        (((u <<< s) &&& MD5_WORD_MASK) ||| (u >>> (32 - s))) &&& MD5_WORD_MASK
+
+    let readLe32 (buf: int array) (off: int) : int =
+        (buf.[off] &&& 255)
+        ||| ((buf.[off + 1] &&& 255) <<< 8)
+        ||| ((buf.[off + 2] &&& 255) <<< 16)
+        ||| ((buf.[off + 3] &&& 255) <<< 24)
+
+    let writeLe32 (outBuf: int array) (off: int) (w: int) : unit =
+        outBuf.[off] <- w &&& 255
+        outBuf.[off + 1] <- (w >>> 8) &&& 255
+        outBuf.[off + 2] <- (w >>> 16) &&& 255
+        outBuf.[off + 3] <- (w >>> 24) &&& 255
+
+    let compressBlock (abcd: int array) (words: int array) (block: int array) (off: int) : unit =
+        let mutable i = 0
+        while i < 16 do
+            words.[i] <- readLe32 block (off + i * 4)
+            i <- i + 1
+
+        let mutable a = abcd.[0]
+        let mutable b = abcd.[1]
+        let mutable c = abcd.[2]
+        let mutable d = abcd.[3]
+
+        i <- 0
+        while i < 64 do
+            let mutable f = 0
+            let mutable g = 0
+            if i < 16 then
+                f <- ((b &&& c) ||| ((MD5_WORD_MASK ^^^ b) &&& d)) &&& MD5_WORD_MASK
+                g <- i
+            elif i < 32 then
+                f <- ((d &&& b) ||| ((MD5_WORD_MASK ^^^ d) &&& c)) &&& MD5_WORD_MASK
+                g <- (5 * i + 1) % 16
+            elif i < 48 then
+                f <- (b ^^^ c ^^^ d) &&& MD5_WORD_MASK
+                g <- (3 * i + 5) % 16
+            else
+                f <- (c ^^^ (b ||| (MD5_WORD_MASK ^^^ d))) &&& MD5_WORD_MASK
+                g <- (7 * i) % 16
+            let sum = (a + f + kTable.[i] + words.[g]) &&& MD5_WORD_MASK
+            let nextB = (b + rotl32 sum sTable.[i]) &&& MD5_WORD_MASK
+            a <- d
+            d <- c
+            c <- b
+            b <- nextB
+            i <- i + 1
+
+        abcd.[0] <- (abcd.[0] + a) &&& MD5_WORD_MASK
+        abcd.[1] <- (abcd.[1] + b) &&& MD5_WORD_MASK
+        abcd.[2] <- (abcd.[2] + c) &&& MD5_WORD_MASK
+        abcd.[3] <- (abcd.[3] + d) &&& MD5_WORD_MASK
+
+    /// RFC 1321 §3.2 exact modulo-2^64 bit-length counter (2^61 bytes == 2^64 bits), overflow-free in signed 64-bit arithmetic.
+    let advanceByteCountMod61 (totalBytesMod: int) (addLen: int) : int =
+        ((totalBytesMod &&& MD5_BYTE_MOD_MASK) + (addLen &&& MD5_BYTE_MOD_MASK)) &&& MD5_BYTE_MOD_MASK
+
+    /// Encode (totalBytesMod * 8) mod 2^64 as 8 little-endian octets at `dst.[off .. off+7]` per RFC 1321 §3.2.
+    /// Fails closed with `Md5Status.InvalidSlice` (leaving `dst` untouched) if `off < 0 || off + 8 > dst.Length`.
+    let encodeBitLengthMod64At (totalBytesMod: int) (dst: int array) (off: int) : Md5Status =
+        if off < 0 || off > dst.Length - 8 then
+            Md5Status.InvalidSlice
+        else
+            let m = totalBytesMod &&& MD5_BYTE_MOD_MASK
+            let bitLenLo = ((m &&& 536870911) * 8) &&& MD5_WORD_MASK
+            let bitLenHi = (m >>> 29) &&& MD5_WORD_MASK
+            writeLe32 dst off bitLenLo
+            writeLe32 dst (off + 4) bitLenHi
+            Md5Status.Ok
+
+    let reset (st: Md5State) : unit =
+        st.A <- MD5_IV_A
+        st.B <- MD5_IV_B
+        st.C <- MD5_IV_C
+        st.D <- MD5_IV_D
+        st.BlockLen <- 0
+        st.TotalBytesMod <- 0
+        st.LastInvalidOctet <- -1
+
+    let create () : Md5State =
+        {
+            A = MD5_IV_A
+            B = MD5_IV_B
+            C = MD5_IV_C
+            D = MD5_IV_D
+            Block = Array.zeroCreate MD5_BLOCK_LEN
+            BlockLen = 0
+            TotalBytesMod = 0
+            LastInvalidOctet = -1
+            Words = Array.zeroCreate 16
+            AbcdBuf = Array.zeroCreate 4
+            PadBuf = Array.zeroCreate MD5_BLOCK_LEN
+        }
+
+    // Returns -1 when valid, -2 for invalid slice bounds, or >= 0 for the first invalid octet index (zero heap allocation).
+    let validateSliceCode (input: int array) (off: int) (len: int) : int =
+        if off < 0 || len < 0 || off > input.Length || len > input.Length - off then
+            -2
+        else
+            let mutable i = 0
+            let mutable badIdx = -1
+            while i < len && badIdx < 0 do
+                let b = input.[off + i]
+                if b < 0 || b > 255 then badIdx <- off + i
+                i <- i + 1
+            badIdx
+
+    let updateValidated (st: Md5State) (input: int array) (off: int) (len: int) : unit =
+        let abcd = st.AbcdBuf
+        abcd.[0] <- st.A
+        abcd.[1] <- st.B
+        abcd.[2] <- st.C
+        abcd.[3] <- st.D
+        let mutable pos = off
+        let endPos = off + len
+        while pos < endPos do
+            if st.BlockLen = 0 && endPos - pos >= MD5_BLOCK_LEN then
+                compressBlock abcd st.Words input pos
+                pos <- pos + MD5_BLOCK_LEN
+            else
+                let remIn = endPos - pos
+                let remBlock = MD5_BLOCK_LEN - st.BlockLen
+                let take = if remIn < remBlock then remIn else remBlock
+                let mutable k = 0
+                while k < take do
+                    st.Block.[st.BlockLen + k] <- input.[pos + k]
+                    k <- k + 1
+                st.BlockLen <- st.BlockLen + take
+                pos <- pos + take
+                if st.BlockLen = MD5_BLOCK_LEN then
+                    compressBlock abcd st.Words st.Block 0
+                    st.BlockLen <- 0
+        st.A <- abcd.[0]
+        st.B <- abcd.[1]
+        st.C <- abcd.[2]
+        st.D <- abcd.[3]
+        st.TotalBytesMod <- advanceByteCountMod61 st.TotalBytesMod len
+
+    let lastInvalidOctetIndex (st: Md5State) : int =
+        st.LastInvalidOctet
+
+    let updateSlice (st: Md5State) (input: int array) (off: int) (len: int) : Md5Status =
+        st.LastInvalidOctet <- -1
+        let vc = validateSliceCode input off len
+        if vc = -2 then Md5Status.InvalidSlice
+        elif vc >= 0 then
+            st.LastInvalidOctet <- vc
+            Md5Status.InvalidOctet
+        else
+            updateValidated st input off len
+            Md5Status.Ok
+
+    let update (st: Md5State) (input: int array) : Md5Status =
+        updateSlice st input 0 input.Length
+
+    let finalizeInto (st: Md5State) (digest: int array) : Md5Status =
+        if digest.Length <> MD5_DIGEST_LEN then
+            Md5Status.InvalidDigestLength
+        else
+            let abcd = st.AbcdBuf
+            abcd.[0] <- st.A
+            abcd.[1] <- st.B
+            abcd.[2] <- st.C
+            abcd.[3] <- st.D
+            let pad = st.PadBuf
+            let mutable i = 0
+            while i < MD5_BLOCK_LEN do
+                pad.[i] <- 0
+                i <- i + 1
+            i <- 0
+            while i < st.BlockLen do
+                pad.[i] <- st.Block.[i]
+                i <- i + 1
+            pad.[st.BlockLen] <- 128
+            if st.BlockLen >= 56 then
+                compressBlock abcd st.Words pad 0
+                i <- 0
+                while i < MD5_BLOCK_LEN do
+                    pad.[i] <- 0
+                    i <- i + 1
+            // Exact RFC 1321 §3.2 64-bit bit-length modulo 2^64 via single shared checked encoder
+            let encRes = encodeBitLengthMod64At st.TotalBytesMod pad 56
+            if encRes <> Md5Status.Ok then
+                encRes
+            else
+                compressBlock abcd st.Words pad 0
+                writeLe32 digest 0 abcd.[0]
+                writeLe32 digest 4 abcd.[1]
+                writeLe32 digest 8 abcd.[2]
+                writeLe32 digest 12 abcd.[3]
+                Md5Status.Ok
+
+    /// Zero-allocation one-shot slice hash using caller-owned reusable `st`.
+    /// Validates `digest` and `input` BEFORE resetting `st` or writing `digest`.
+    let hashSliceInto (st: Md5State) (input: int array) (off: int) (len: int) (digest: int array) : Md5Status =
+        if digest.Length <> MD5_DIGEST_LEN then
+            Md5Status.InvalidDigestLength
+        else
+            let vc = validateSliceCode input off len
+            if vc = -2 then Md5Status.InvalidSlice
+            elif vc >= 0 then
+                st.LastInvalidOctet <- vc
+                Md5Status.InvalidOctet
+            else
+                reset st
+                updateValidated st input off len
+                finalizeInto st digest
+
+    /// Zero-allocation one-shot full-array hash using caller-owned reusable `st`.
+    let hashInto (st: Md5State) (input: int array) (digest: int array) : Md5Status =
+        hashSliceInto st input 0 input.Length digest
+
+    /// Zero-allocation lowercase hex encoding into caller-owned `outHexBytes` (requires length >= bytes.Length * 2).
+    /// Iterates backwards for in-place alias safety.
+    let toLowerHexInto (bytes: int array) (outHexBytes: int array) : Md5Status =
+        let n = bytes.Length
+        if outHexBytes.Length < n * 2 then
+            Md5Status.InvalidSlice
+        else
+            let mutable vi = 0
+            let mutable badIdx = -1
+            while vi < n && badIdx < 0 do
+                let b = bytes.[vi]
+                if b < 0 || b > 255 then badIdx <- vi
+                vi <- vi + 1
+            if badIdx >= 0 then
+                Md5Status.InvalidOctet
+            else
+                let mutable i = n - 1
+                while i >= 0 do
+                    let b = bytes.[i]
+                    outHexBytes.[i * 2 + 1] <- hexDigits.[b &&& 15]
+                    outHexBytes.[i * 2] <- hexDigits.[(b >>> 4) &&& 15]
+                    i <- i - 1
+                Md5Status.Ok
+
+    /// Convenience hex string wrapper (allocates the returned `string` once per call).
+    let toLowerHex (bytes: int array) : Result<string, Md5Error> =
+        let n = bytes.Length
+        let mutable vi = 0
+        let mutable badIdx = -1
+        while vi < n && badIdx < 0 do
+            let b = bytes.[vi]
+            if b < 0 || b > 255 then badIdx <- vi
+            vi <- vi + 1
+        if badIdx >= 0 then
+            Error (Md5InvalidOctet badIdx)
+        else
+            let hexBuf : int array = Array.zeroCreate (n * 2)
+            let _ = toLowerHexInto bytes hexBuf
+            Ok (String.fromBytes hexBuf)
+
+    let hashSliceHex (input: int array) (off: int) (len: int) : Result<string, Md5Error> =
+        let vc = validateSliceCode input off len
+        if vc = -2 then Error Md5InvalidSlice
+        elif vc >= 0 then Error (Md5InvalidOctet vc)
+        else
+            let st = create ()
+            updateValidated st input off len
+            let digest : int array = Array.zeroCreate MD5_DIGEST_LEN
+            if finalizeInto st digest <> Md5Status.Ok then Error Md5InvalidDigestLength
+            else toLowerHex digest
+
+    let hashHex (input: int array) : Result<string, Md5Error> =
+        hashSliceHex input 0 input.Length

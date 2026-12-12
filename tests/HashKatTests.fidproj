@@ -1,0 +1,20 @@
+[package]
+name = "Fidelity.Cryptography.HashKatTests"
+version = "0.2.0"
+description = "Official KAT and fail-closed negative test harness for pure-NTU BLAKE3 and MD5 primitives (#32)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+
+[build]
+output = "HashKatTests"
+output_kind = "executable"
+sources = [
+    "HashKatTests.clef"
+]

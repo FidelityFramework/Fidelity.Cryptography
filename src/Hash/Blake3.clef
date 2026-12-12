@@ -1,0 +1,561 @@
+///{ Pure-NTU Clef streaming BLAKE3 (256-bit) cryptographic hash primitive
+     implementing the official BLAKE3 specification (64-byte blocks, 1024-byte chunks,
+     54-entry Merkle CV stack supporting arbitrary multi-chunk and multi-subtree inputs),
+     plus Wrangler-compatible case-preserving Cloudflare Pages Direct Upload asset hashing.
+     Signature-sealed, gradeZero, zero width-named surface types, zero .NET/BCL, zero exceptions.
+}///
+module Fidelity.Cryptography.Hash.Blake3
+
+let literal B3_WORD_MASK = 4294967295
+let literal B3_CHUNK_START = 1
+let literal B3_CHUNK_END = 2
+let literal B3_PARENT = 4
+let literal B3_ROOT = 8
+let literal B3_BLOCK_LEN = 64
+let literal B3_CHUNK_LEN = 1024
+let literal B3_DIGEST_LEN = 32
+let literal B3_MAX_CV_STACK = 54
+let literal B3_MAX_CHUNKS = 18014398509481984 // 2^54 chunks -> exact BLAKE3 spec ceiling 2^64 - 1 bytes
+
+let literal B3_IV0 = 1779033703 // 0x6A09E667
+let literal B3_IV1 = 3144134277 // 0xBB67AE85
+let literal B3_IV2 = 1013904242 // 0x3C6EF372
+let literal B3_IV3 = 2773480762 // 0xA54FF53A
+let literal B3_IV4 = 1359893119 // 0x510E527F
+let literal B3_IV5 = 2600822924 // 0x9B05688C
+let literal B3_IV6 = 528734635  // 0x1F83D9AB
+let literal B3_IV7 = 1541459225 // 0x5BE0CD19
+
+type Blake3Status =
+    | Ok = 0
+    | InvalidDigestLength = 1
+    | InvalidSlice = 2
+    | InvalidOctet = 3
+    | InvalidExtension = 4
+    | InputTooLong = 5
+
+type Blake3Error =
+    | B3InvalidDigestLength
+    | B3InvalidSlice
+    | B3InvalidOctet of int
+    | B3InvalidExtension
+    | B3InputTooLong
+
+signature
+    type Blake3State
+    val create () : Blake3State
+    val reset (st: Blake3State) : unit
+    val withinMaxLength (completedChunks: int) (currentChunkBytes: int) (addLen: int) : bool
+    val lastInvalidOctetIndex (st: Blake3State) : int
+    val updateSlice (st: Blake3State) (input: int array) (off: int) (len: int) : Blake3Status
+    val update (st: Blake3State) (input: int array) : Blake3Status
+    val finalizeInto (st: Blake3State) (digest: int array) : Blake3Status
+    val hashSliceInto (st: Blake3State) (input: int array) (off: int) (len: int) (digest: int array) : Blake3Status
+    val hashInto (st: Blake3State) (input: int array) (digest: int array) : Blake3Status
+    val toLowerHexInto (bytes: int array) (count: int) (outHexBytes: int array) : Blake3Status
+    val pagesAssetHashBytesInto (st: Blake3State) (content: int array) (off: int) (len: int) (extBytes: int array) (extOff: int) (extLen: int) (outHex32: int array) : Blake3Status
+    val toLowerHex (bytes: int array) (count: int) : Result<string, Blake3Error>
+    val hashSliceHex (input: int array) (off: int) (len: int) : Result<string, Blake3Error>
+    val hashHex (input: int array) : Result<string, Blake3Error>
+    val pagesAssetHashHex (content: int array) (off: int) (len: int) (extWithoutDot: string) : Result<string, Blake3Error>
+end
+module Blake3 : gradeZero =
+    type Blake3State = {
+        Cv: int array
+        Block: int array
+        mutable BlockLen: int
+        mutable BlocksCompressed: int
+        mutable ChunkCounter: int
+        CvStack: int array
+        mutable CvStackLen: int
+        mutable LastInvalidOctet: int
+        StateBuf: int array
+        MsgBuf: int array
+        PermBuf: int array
+        TmpCv: int array
+        ParentWords: int array
+        BlockWords: int array
+        OutWords: int array
+        CurCv: int array
+        B64Chunk: int array
+        PagesDigest: int array
+    }
+    let ivWords : int array =
+        [ B3_IV0; B3_IV1; B3_IV2; B3_IV3; B3_IV4; B3_IV5; B3_IV6; B3_IV7 ]
+
+    let msgPerm : int array =
+        [ 2; 6; 3; 10; 7; 0; 4; 13; 1; 11; 12; 5; 9; 14; 15; 8 ]
+
+    let b64Alphabet : int array =
+        [ 65; 66; 67; 68; 69; 70; 71; 72; 73; 74; 75; 76; 77; 78; 79; 80
+          81; 82; 83; 84; 85; 86; 87; 88; 89; 90; 97; 98; 99; 100; 101; 102
+          103; 104; 105; 106; 107; 108; 109; 110; 111; 112; 113; 114; 115; 116
+          117; 118; 119; 120; 121; 122; 48; 49; 50; 51; 52; 53; 54; 55; 56; 57
+          43; 47 ]
+
+    let hexDigits : int array =
+        [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+
+    let rotr32 (x: int) (n: int) : int =
+        let u = x &&& B3_WORD_MASK
+        ((u >>> n) ||| ((u <<< (32 - n)) &&& B3_WORD_MASK)) &&& B3_WORD_MASK
+
+    let quarterRound (v: int array) (a: int) (b: int) (c: int) (d: int) (mx: int) (my: int) : unit =
+        let va1 = (v.[a] + v.[b] + mx) &&& B3_WORD_MASK
+        let vd1 = rotr32 (v.[d] ^^^ va1) 16
+        let vc1 = (v.[c] + vd1) &&& B3_WORD_MASK
+        let vb1 = rotr32 (v.[b] ^^^ vc1) 12
+        let va2 = (va1 + vb1 + my) &&& B3_WORD_MASK
+        let vd2 = rotr32 (vd1 ^^^ va2) 8
+        let vc2 = (vc1 + vd2) &&& B3_WORD_MASK
+        let vb2 = rotr32 (vb1 ^^^ vc2) 7
+        v.[a] <- va2
+        v.[b] <- vb2
+        v.[c] <- vc2
+        v.[d] <- vd2
+
+    let writeLe32 (outBuf: int array) (off: int) (w: int) : unit =
+        outBuf.[off] <- w &&& 255
+        outBuf.[off + 1] <- (w >>> 8) &&& 255
+        outBuf.[off + 2] <- (w >>> 16) &&& 255
+        outBuf.[off + 3] <- (w >>> 24) &&& 255
+
+    let loadBlockWords (block: int array) (blockLen: int) (msgWords: int array) : unit =
+        let mutable i = 0
+        while i < 16 do
+            let o = i * 4
+            let b0 = if o < blockLen then block.[o] &&& 255 else 0
+            let b1 = if o + 1 < blockLen then block.[o + 1] &&& 255 else 0
+            let b2 = if o + 2 < blockLen then block.[o + 2] &&& 255 else 0
+            let b3 = if o + 3 < blockLen then block.[o + 3] &&& 255 else 0
+            msgWords.[i] <- b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+            i <- i + 1
+
+    let compressWords
+        (st: Blake3State)
+        (cvIn: int array) (cvOff: int)
+        (msgWords: int array)
+        (counter: int)
+        (blockLen: int)
+        (flags: int)
+        (outWords: int array) (outOff: int) : unit =
+        let v = st.StateBuf
+        let m = st.MsgBuf
+        let p = st.PermBuf
+        let mutable i = 0
+        while i < 8 do
+            v.[i] <- cvIn.[cvOff + i] &&& B3_WORD_MASK
+            i <- i + 1
+        v.[8] <- B3_IV0
+        v.[9] <- B3_IV1
+        v.[10] <- B3_IV2
+        v.[11] <- B3_IV3
+        v.[12] <- counter &&& B3_WORD_MASK
+        v.[13] <- (counter >>> 32) &&& B3_WORD_MASK
+        v.[14] <- blockLen &&& B3_WORD_MASK
+        v.[15] <- flags &&& B3_WORD_MASK
+        i <- 0
+        while i < 16 do
+            m.[i] <- msgWords.[i] &&& B3_WORD_MASK
+            i <- i + 1
+
+        let mutable r = 0
+        while r < 7 do
+            quarterRound v 0 4 8 12 m.[0] m.[1]
+            quarterRound v 1 5 9 13 m.[2] m.[3]
+            quarterRound v 2 6 10 14 m.[4] m.[5]
+            quarterRound v 3 7 11 15 m.[6] m.[7]
+            quarterRound v 0 5 10 15 m.[8] m.[9]
+            quarterRound v 1 6 11 12 m.[10] m.[11]
+            quarterRound v 2 7 8 13 m.[12] m.[13]
+            quarterRound v 3 4 9 14 m.[14] m.[15]
+            if r < 6 then
+                let mutable k = 0
+                while k < 16 do
+                    p.[k] <- m.[msgPerm.[k]]
+                    k <- k + 1
+                k <- 0
+                while k < 16 do
+                    m.[k] <- p.[k]
+                    k <- k + 1
+            r <- r + 1
+
+        i <- 0
+        while i < 8 do
+            outWords.[outOff + i] <- (v.[i] ^^^ v.[i + 8]) &&& B3_WORD_MASK
+            i <- i + 1
+
+    let compressParent
+        (st: Blake3State)
+        (leftCv: int array) (leftOff: int)
+        (rightCv: int array) (rightOff: int)
+        (flags: int)
+        (outWords: int array) (outOff: int) : unit =
+        let pw = st.ParentWords
+        let mutable i = 0
+        while i < 8 do
+            pw.[i] <- leftCv.[leftOff + i] &&& B3_WORD_MASK
+            pw.[8 + i] <- rightCv.[rightOff + i] &&& B3_WORD_MASK
+            i <- i + 1
+        compressWords st ivWords 0 pw 0 B3_BLOCK_LEN flags outWords outOff
+
+    let resetChunk (st: Blake3State) (nextCounter: int) : unit =
+        st.Cv.[0] <- B3_IV0
+        st.Cv.[1] <- B3_IV1
+        st.Cv.[2] <- B3_IV2
+        st.Cv.[3] <- B3_IV3
+        st.Cv.[4] <- B3_IV4
+        st.Cv.[5] <- B3_IV5
+        st.Cv.[6] <- B3_IV6
+        st.Cv.[7] <- B3_IV7
+        st.BlockLen <- 0
+        st.BlocksCompressed <- 0
+        st.ChunkCounter <- nextCounter
+
+    let withinMaxLength (completedChunks: int) (currentChunkBytes: int) (addLen: int) : bool =
+        if completedChunks < 0 || completedChunks >= B3_MAX_CHUNKS
+           || currentChunkBytes < 0 || currentChunkBytes > B3_CHUNK_LEN
+           || addLen < 0 then
+            false
+        else
+            let addChunks = addLen / B3_CHUNK_LEN
+            let addRem = addLen % B3_CHUNK_LEN
+            let totRem = currentChunkBytes + addRem
+            let carryChunks = totRem / B3_CHUNK_LEN
+            let newChunks = completedChunks + addChunks + carryChunks
+            newChunks < B3_MAX_CHUNKS
+
+    let reset (st: Blake3State) : unit =
+        resetChunk st 0
+        st.CvStackLen <- 0
+        st.LastInvalidOctet <- -1
+
+    let pushCompletedChunkCode (st: Blake3State) : int =
+        if st.ChunkCounter + 1 >= B3_MAX_CHUNKS then
+            5
+        else
+            let nextCounter = st.ChunkCounter + 1
+            let mutable pops = 0
+            let mutable tc = nextCounter
+            while (tc &&& 1) = 0 && pops < st.CvStackLen do
+                pops <- pops + 1
+                tc <- tc >>> 1
+            if st.CvStackLen - pops >= B3_MAX_CV_STACK then
+                5
+            else
+                let flags = if st.BlocksCompressed = 0 then (B3_CHUNK_START ||| B3_CHUNK_END) else B3_CHUNK_END
+                loadBlockWords st.Block st.BlockLen st.BlockWords
+                compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen flags st.TmpCv 0
+                let mutable remPops = pops
+                while remPops > 0 do
+                    st.CvStackLen <- st.CvStackLen - 1
+                    let leftOff = st.CvStackLen * 8
+                    compressParent st st.CvStack leftOff st.TmpCv 0 B3_PARENT st.TmpCv 0
+                    remPops <- remPops - 1
+                let dstOff = st.CvStackLen * 8
+                let mutable i = 0
+                while i < 8 do
+                    st.CvStack.[dstOff + i] <- st.TmpCv.[i]
+                    i <- i + 1
+                st.CvStackLen <- st.CvStackLen + 1
+                resetChunk st nextCounter
+                0
+
+    let create () : Blake3State =
+        let cv : int array = Array.zeroCreate 8
+        cv.[0] <- B3_IV0
+        cv.[1] <- B3_IV1
+        cv.[2] <- B3_IV2
+        cv.[3] <- B3_IV3
+        cv.[4] <- B3_IV4
+        cv.[5] <- B3_IV5
+        cv.[6] <- B3_IV6
+        cv.[7] <- B3_IV7
+        {
+            Cv = cv
+            Block = Array.zeroCreate B3_BLOCK_LEN
+            BlockLen = 0
+            BlocksCompressed = 0
+            ChunkCounter = 0
+            CvStack = Array.zeroCreate (B3_MAX_CV_STACK * 8)
+            CvStackLen = 0
+            LastInvalidOctet = -1
+            StateBuf = Array.zeroCreate 16
+            MsgBuf = Array.zeroCreate 16
+            PermBuf = Array.zeroCreate 16
+            TmpCv = Array.zeroCreate 8
+            ParentWords = Array.zeroCreate 16
+            BlockWords = Array.zeroCreate 16
+            OutWords = Array.zeroCreate 8
+            CurCv = Array.zeroCreate 8
+            B64Chunk = Array.zeroCreate 64
+            PagesDigest = Array.zeroCreate B3_DIGEST_LEN
+        }
+
+    // Returns -1 when valid, -2 for invalid slice bounds, or >= 0 for the first invalid octet index (zero heap allocation).
+    let validateSliceCode (input: int array) (off: int) (len: int) : int =
+        if off < 0 || len < 0 || off > input.Length || len > input.Length - off then
+            -2
+        else
+            let mutable i = 0
+            let mutable badIdx = -1
+            while i < len && badIdx < 0 do
+                let b = input.[off + i]
+                if b < 0 || b > 255 then badIdx <- off + i
+                i <- i + 1
+            badIdx
+
+    let updateValidated (st: Blake3State) (input: int array) (off: int) (len: int) : int =
+        let curChunkBytes = st.BlocksCompressed * B3_BLOCK_LEN + st.BlockLen
+        if not (withinMaxLength st.ChunkCounter curChunkBytes len) then
+            4
+        else
+            let mutable pos = off
+            let endPos = off + len
+            let mutable errCode = 0
+            while pos < endPos && errCode = 0 do
+                if st.BlocksCompressed * B3_BLOCK_LEN + st.BlockLen = B3_CHUNK_LEN then
+                    errCode <- pushCompletedChunkCode st
+                elif st.BlockLen = B3_BLOCK_LEN then
+                    let flags = if st.BlocksCompressed = 0 then B3_CHUNK_START else 0
+                    loadBlockWords st.Block B3_BLOCK_LEN st.BlockWords
+                    compressWords st st.Cv 0 st.BlockWords st.ChunkCounter B3_BLOCK_LEN flags st.Cv 0
+                    st.BlocksCompressed <- st.BlocksCompressed + 1
+                    st.BlockLen <- 0
+
+                if errCode = 0 then
+                    let remIn = endPos - pos
+                    let remBlock = B3_BLOCK_LEN - st.BlockLen
+                    let take = if remIn < remBlock then remIn else remBlock
+                    let mutable k = 0
+                    while k < take do
+                        st.Block.[st.BlockLen + k] <- input.[pos + k]
+                        k <- k + 1
+                    st.BlockLen <- st.BlockLen + take
+                    pos <- pos + take
+            errCode
+
+    let lastInvalidOctetIndex (st: Blake3State) : int =
+        st.LastInvalidOctet
+
+    let updateSlice (st: Blake3State) (input: int array) (off: int) (len: int) : Blake3Status =
+        st.LastInvalidOctet <- -1
+        let vc = validateSliceCode input off len
+        if vc = -2 then Blake3Status.InvalidSlice
+        elif vc >= 0 then
+            st.LastInvalidOctet <- vc
+            Blake3Status.InvalidOctet
+        elif updateValidated st input off len = 0 then Blake3Status.Ok
+        else Blake3Status.InputTooLong
+
+    let update (st: Blake3State) (input: int array) : Blake3Status =
+        updateSlice st input 0 input.Length
+
+    let finalizeInto (st: Blake3State) (digest: int array) : Blake3Status =
+        if digest.Length <> B3_DIGEST_LEN then
+            Blake3Status.InvalidDigestLength
+        else
+            loadBlockWords st.Block st.BlockLen st.BlockWords
+            let baseFlags = if st.BlocksCompressed = 0 then (B3_CHUNK_START ||| B3_CHUNK_END) else B3_CHUNK_END
+            if st.CvStackLen = 0 then
+                compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen (baseFlags ||| B3_ROOT) st.OutWords 0
+            else
+                compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen baseFlags st.CurCv 0
+                let mutable idx = st.CvStackLen - 1
+                while idx > 0 do
+                    compressParent st st.CvStack (idx * 8) st.CurCv 0 B3_PARENT st.CurCv 0
+                    idx <- idx - 1
+                compressParent st st.CvStack 0 st.CurCv 0 (B3_PARENT ||| B3_ROOT) st.OutWords 0
+            let mutable i = 0
+            while i < 8 do
+                writeLe32 digest (i * 4) st.OutWords.[i]
+                i <- i + 1
+            Blake3Status.Ok
+
+    /// Zero-allocation one-shot slice hash using caller-owned reusable `st`.
+    /// Validates `digest` and `input` BEFORE resetting `st` or writing `digest`.
+    let hashSliceInto (st: Blake3State) (input: int array) (off: int) (len: int) (digest: int array) : Blake3Status =
+        if digest.Length <> B3_DIGEST_LEN then
+            Blake3Status.InvalidDigestLength
+        else
+            let vc = validateSliceCode input off len
+            if vc = -2 then Blake3Status.InvalidSlice
+            elif vc >= 0 then
+                st.LastInvalidOctet <- vc
+                Blake3Status.InvalidOctet
+            else
+                reset st
+                if updateValidated st input off len <> 0 then Blake3Status.InputTooLong
+                else finalizeInto st digest
+
+    /// Zero-allocation one-shot full-array hash using caller-owned reusable `st`.
+    let hashInto (st: Blake3State) (input: int array) (digest: int array) : Blake3Status =
+        hashSliceInto st input 0 input.Length digest
+
+    /// Zero-allocation lowercase hex encoding into caller-owned `outHexBytes` (requires length >= count * 2).
+    /// Iterates backwards so in-place aliasing (`bytes === outHexBytes`) is sound with zero allocation.
+    let toLowerHexInto (bytes: int array) (count: int) (outHexBytes: int array) : Blake3Status =
+        if count < 0 || count > bytes.Length || outHexBytes.Length < count * 2 then
+            Blake3Status.InvalidSlice
+        else
+            let mutable vi = 0
+            let mutable badIdx = -1
+            while vi < count && badIdx < 0 do
+                let b = bytes.[vi]
+                if b < 0 || b > 255 then badIdx <- vi
+                vi <- vi + 1
+            if badIdx >= 0 then
+                Blake3Status.InvalidOctet
+            else
+                let mutable i = count - 1
+                while i >= 0 do
+                    let b = bytes.[i]
+                    outHexBytes.[i * 2 + 1] <- hexDigits.[b &&& 15]
+                    outHexBytes.[i * 2] <- hexDigits.[(b >>> 4) &&& 15]
+                    i <- i - 1
+                Blake3Status.Ok
+
+    /// Convenience hex string wrapper (allocates the returned `string` once per call).
+    let toLowerHex (bytes: int array) (count: int) : Result<string, Blake3Error> =
+        if count < 0 || count > bytes.Length then
+            Error B3InvalidSlice
+        else
+            let mutable vi = 0
+            let mutable badIdx = -1
+            while vi < count && badIdx < 0 do
+                let b = bytes.[vi]
+                if b < 0 || b > 255 then badIdx <- vi
+                vi <- vi + 1
+            if badIdx >= 0 then
+                Error (B3InvalidOctet badIdx)
+            else
+                let hexBuf : int array = Array.zeroCreate (count * 2)
+                let _ = toLowerHexInto bytes count hexBuf
+                Ok (String.fromBytes hexBuf)
+
+    /// Convenience one-shot hex string wrapper (allocates temporary state + returned `string`).
+    let hashSliceHex (input: int array) (off: int) (len: int) : Result<string, Blake3Error> =
+        let vc = validateSliceCode input off len
+        if vc = -2 then Error B3InvalidSlice
+        elif vc >= 0 then Error (B3InvalidOctet vc)
+        else
+            let st = create ()
+            if updateValidated st input off len <> 0 then Error B3InputTooLong
+            else
+                let digest : int array = Array.zeroCreate B3_DIGEST_LEN
+                if finalizeInto st digest <> Blake3Status.Ok then Error B3InvalidDigestLength
+                else toLowerHex digest B3_DIGEST_LEN
+
+    let hashHex (input: int array) : Result<string, Blake3Error> =
+        hashSliceHex input 0 input.Length
+
+    /// Zero-allocation Wrangler-compatible Cloudflare Pages asset hash into caller-owned `outHex32` (32 ASCII hex bytes).
+    /// Reuses caller-owned `st` (including `st.B64Chunk` and `st.PagesDigest`), checks ALL slice bounds BEFORE
+    /// reading any payload byte, and supports arbitrary dot-free extension lengths with zero heap allocation.
+    let pagesAssetHashBytesInto
+        (st: Blake3State)
+        (content: int array) (off: int) (len: int)
+        (extBytes: int array) (extOff: int) (extLen: int)
+        (outHex32: int array) : Blake3Status =
+        if outHex32.Length <> 32 then
+            Blake3Status.InvalidDigestLength
+        elif off < 0 || len < 0 || off > content.Length || len > content.Length - off
+             || extOff < 0 || extLen < 0 || extOff > extBytes.Length || extLen > extBytes.Length - extOff then
+            Blake3Status.InvalidSlice
+        else
+            let evc = validateSliceCode extBytes extOff extLen
+            if evc >= 0 then
+                st.LastInvalidOctet <- evc
+                Blake3Status.InvalidOctet
+            else
+                let mutable hasDot = false
+                let mutable ei = 0
+                while ei < extLen && not hasDot do
+                    if extBytes.[extOff + ei] = 46 then hasDot <- true
+                    ei <- ei + 1
+                if hasDot then
+                    Blake3Status.InvalidExtension
+                else
+                    let vc = validateSliceCode content off len
+                    if vc >= 0 then
+                        st.LastInvalidOctet <- vc
+                        Blake3Status.InvalidOctet
+                    else
+                        reset st
+                        let b64Chunk = st.B64Chunk
+                        let mutable pos = off
+                        let endPos = off + len
+                        let mutable errCode = 0
+                        while pos + 48 <= endPos && errCode = 0 do
+                            let mutable o = 0
+                            let mutable k = 0
+                            while k < 48 do
+                                let a = content.[pos + k]
+                                let b = content.[pos + k + 1]
+                                let c = content.[pos + k + 2]
+                                b64Chunk.[o] <- b64Alphabet.[(a >>> 2) &&& 63]
+                                b64Chunk.[o + 1] <- b64Alphabet.[((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)]
+                                b64Chunk.[o + 2] <- b64Alphabet.[((b &&& 15) <<< 2) ||| ((c >>> 6) &&& 3)]
+                                b64Chunk.[o + 3] <- b64Alphabet.[c &&& 63]
+                                o <- o + 4
+                                k <- k + 3
+                            errCode <- updateValidated st b64Chunk 0 64
+                            pos <- pos + 48
+                        if errCode <> 0 then
+                            Blake3Status.InputTooLong
+                        else
+                            let mutable tailPos = 0
+                            while pos + 3 <= endPos do
+                                let a = content.[pos]
+                                let b = content.[pos + 1]
+                                let c = content.[pos + 2]
+                                b64Chunk.[tailPos] <- b64Alphabet.[(a >>> 2) &&& 63]
+                                b64Chunk.[tailPos + 1] <- b64Alphabet.[((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)]
+                                b64Chunk.[tailPos + 2] <- b64Alphabet.[((b &&& 15) <<< 2) ||| ((c >>> 6) &&& 3)]
+                                b64Chunk.[tailPos + 3] <- b64Alphabet.[c &&& 63]
+                                tailPos <- tailPos + 4
+                                pos <- pos + 3
+                            let rem = endPos - pos
+                            if rem = 1 then
+                                let a = content.[pos]
+                                b64Chunk.[tailPos] <- b64Alphabet.[(a >>> 2) &&& 63]
+                                b64Chunk.[tailPos + 1] <- b64Alphabet.[(a &&& 3) <<< 4]
+                                b64Chunk.[tailPos + 2] <- 61
+                                b64Chunk.[tailPos + 3] <- 61
+                                tailPos <- tailPos + 4
+                            elif rem = 2 then
+                                let a = content.[pos]
+                                let b = content.[pos + 1]
+                                b64Chunk.[tailPos] <- b64Alphabet.[(a >>> 2) &&& 63]
+                                b64Chunk.[tailPos + 1] <- b64Alphabet.[((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)]
+                                b64Chunk.[tailPos + 2] <- b64Alphabet.[(b &&& 15) <<< 2]
+                                b64Chunk.[tailPos + 3] <- 61
+                                tailPos <- tailPos + 4
+                            let c1 = if tailPos > 0 then updateValidated st b64Chunk 0 tailPos else 0
+                            if c1 <> 0 then
+                                Blake3Status.InputTooLong
+                            else
+                                let c2 = if extLen > 0 then updateValidated st extBytes extOff extLen else 0
+                                if c2 <> 0 then
+                                    Blake3Status.InputTooLong
+                                else
+                                    let fRes = finalizeInto st st.PagesDigest
+                                    if fRes <> Blake3Status.Ok then fRes
+                                    else toLowerHexInto st.PagesDigest 16 outHex32
+
+    /// Convenience Wrangler-compatible Pages asset hash returning a newly allocated `string`.
+    /// Callers hashing many assets in a loop should reuse `Blake3.create ()` with `pagesAssetHashBytesInto`.
+    let pagesAssetHashHex (content: int array) (off: int) (len: int) (extWithoutDot: string) : Result<string, Blake3Error> =
+        if off < 0 || len < 0 || off > content.Length || len > content.Length - off then
+            Error B3InvalidSlice
+        else
+            let extBytes = String.toBytes extWithoutDot
+            let st = create ()
+            let outHex : int array = Array.zeroCreate 32
+            let status = pagesAssetHashBytesInto st content off len extBytes 0 extBytes.Length outHex
+            if status = Blake3Status.Ok then Ok (String.fromBytes outHex)
+            elif status = Blake3Status.InvalidExtension then Error B3InvalidExtension
+            elif status = Blake3Status.InvalidSlice then Error B3InvalidSlice
+            elif status = Blake3Status.InvalidOctet then Error (B3InvalidOctet (lastInvalidOctetIndex st))
+            elif status = Blake3Status.InputTooLong then Error B3InputTooLong
+            else Error B3InvalidDigestLength

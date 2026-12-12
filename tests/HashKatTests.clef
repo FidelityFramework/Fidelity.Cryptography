@@ -1,0 +1,362 @@
+module Fidelity.Cryptography.Tests.HashKatTests
+
+open Fidelity.Cryptography.Hash.Blake3
+open Fidelity.Cryptography.Hash.Md5
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let allEqual (arr: int array) (v: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> v then ok <- false
+        i <- i + 1
+    ok
+
+let makePattern (len: int) : int array =
+    let a : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        a.[i] <- i % 251
+        i <- i + 1
+    a
+
+let b3ErrTag (e: Blake3Error) : int =
+    match e with
+    | B3InvalidDigestLength -> 1
+    | B3InvalidSlice -> 2
+    | B3InvalidOctet idx -> 100 + idx
+    | B3InvalidExtension -> 3
+    | B3InputTooLong -> 4
+
+let md5ErrTag (e: Md5Error) : int =
+    match e with
+    | Md5InvalidDigestLength -> 1
+    | Md5InvalidSlice -> 2
+    | Md5InvalidOctet idx -> 100 + idx
+
+let testBlake3Kat (st: int array) (len: int) (expectedHex: string) : unit =
+    let data = makePattern len
+    match Blake3.hashHex data with
+    | Ok got -> checkTest st (got = expectedHex) $"BLAKE3 one-shot len={len}"
+    | Error _ -> checkTest st false $"BLAKE3 one-shot len={len} returned Error"
+
+    let steps : int array = [ 1; 7; 13; 63; 64; 65; 257; 1023; 1024; 1025 ]
+    let h = Blake3.create ()
+    let mutable pos = 0
+    let mutable si = 0
+    let mutable ok = true
+    while pos < len && ok do
+        let step = steps.[si % steps.Length]
+        let rem = len - pos
+        let take = if step < rem then step else rem
+        if Blake3.updateSlice h data pos take <> Blake3Status.Ok then ok <- false
+        pos <- pos + take
+        si <- si + 1
+    let d1 : int array = Array.zeroCreate 32
+    let d2 : int array = Array.zeroCreate 32
+    if Blake3.finalizeInto h d1 = Blake3Status.Ok && Blake3.finalizeInto h d2 = Blake3Status.Ok then
+        match Blake3.toLowerHex d1 32, Blake3.toLowerHex d2 32 with
+        | Ok h1, Ok h2 -> checkTest st (ok && h1 = expectedHex && h2 = expectedHex) $"BLAKE3 streaming+idempotent finalize len={len}"
+        | _, _ -> checkTest st false $"BLAKE3 toLowerHex len={len} returned Error"
+    else
+        checkTest st false $"BLAKE3 streaming finalize len={len} returned non-Ok status"
+
+let testMd5Kat (st: int array) (label: string) (data: int array) (expectedHex: string) : unit =
+    match Md5.hashHex data with
+    | Ok got -> checkTest st (got = expectedHex) $"MD5 one-shot {label}"
+    | Error _ -> checkTest st false $"MD5 one-shot {label} returned Error"
+
+    let steps : int array = [ 1; 3; 7; 17; 55; 64; 65 ]
+    let h = Md5.create ()
+    let mutable pos = 0
+    let mutable si = 0
+    let mutable ok = true
+    while pos < data.Length && ok do
+        let step = steps.[si % steps.Length]
+        let rem = data.Length - pos
+        let take = if step < rem then step else rem
+        if Md5.updateSlice h data pos take <> Md5Status.Ok then ok <- false
+        pos <- pos + take
+        si <- si + 1
+    let d1 : int array = Array.zeroCreate 16
+    let d2 : int array = Array.zeroCreate 16
+    if Md5.finalizeInto h d1 = Md5Status.Ok && Md5.finalizeInto h d2 = Md5Status.Ok then
+        match Md5.toLowerHex d1, Md5.toLowerHex d2 with
+        | Ok h1, Ok h2 -> checkTest st (ok && h1 = expectedHex && h2 = expectedHex) $"MD5 streaming+idempotent finalize {label}"
+        | _, _ -> checkTest st false $"MD5 toLowerHex {label} returned Error"
+    else
+        checkTest st false $"MD5 streaming finalize {label} returned non-Ok status"
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. ALL 35 official BLAKE3 test_vectors.json unkeyed cases (pattern i % 251) + 3 supplemental tree boundaries
+    testBlake3Kat st 0      "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    testBlake3Kat st 1      "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+    testBlake3Kat st 2      "7b7015bb92cf0b318037702a6cdd81dee41224f734684c2c122cd6359cb1ee63"
+    testBlake3Kat st 3      "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"
+    testBlake3Kat st 4      "f30f5ab28fe047904037f77b6da4fea1e27241c5d132638d8bedce9d40494f32"
+    testBlake3Kat st 5      "b40b44dfd97e7a84a996a91af8b85188c66c126940ba7aad2e7ae6b385402aa2"
+    testBlake3Kat st 6      "06c4e8ffb6872fad96f9aaca5eee1553eb62aed0ad7198cef42e87f6a616c844"
+    testBlake3Kat st 7      "3f8770f387faad08faa9d8414e9f449ac68e6ff0417f673f602a646a891419fe"
+    testBlake3Kat st 8      "2351207d04fc16ade43ccab08600939c7c1fa70a5c0aaca76063d04c3228eaeb"
+    testBlake3Kat st 63     "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"
+    testBlake3Kat st 64     "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+    testBlake3Kat st 65     "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
+    testBlake3Kat st 127    "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d"
+    testBlake3Kat st 128    "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"
+    testBlake3Kat st 129    "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12"
+    testBlake3Kat st 1023   "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"
+    testBlake3Kat st 1024   "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    testBlake3Kat st 1025   "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+    testBlake3Kat st 2048   "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+    testBlake3Kat st 2049   "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+    testBlake3Kat st 3072   "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+    testBlake3Kat st 3073   "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"
+    testBlake3Kat st 4096   "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+    testBlake3Kat st 4097   "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"
+    testBlake3Kat st 5120   "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"
+    testBlake3Kat st 5121   "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff"
+    testBlake3Kat st 6144   "3e2e5b74e048f3add6d21faab3f83aa44d3b2278afb83b80b3c35164ebeca205"
+    testBlake3Kat st 6145   "f1323a8631446cc50536a9f705ee5cb619424d46887f3c376c695b70e0f0507f"
+    testBlake3Kat st 7168   "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"
+    testBlake3Kat st 7169   "a003fc7a51754a9b3c7fae0367ab3d782dccf28855a03d435f8cfe74605e7817"
+    testBlake3Kat st 8192   "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"
+    testBlake3Kat st 8193   "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"
+    testBlake3Kat st 16384  "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"
+    testBlake3Kat st 31744  "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"
+    testBlake3Kat st 32768  "162183d1f9184474f5a5c9e6224e66720cdb6523f822e52d9b1efa30893f48f9"
+    testBlake3Kat st 65536  "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe"
+    testBlake3Kat st 65537  "7c99f9840a73dfcb6e5bfe4ff6d1558acab7e015640790c26411818bdbe17eca"
+    testBlake3Kat st 102400 "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"
+
+    // 2. Wrangler Pages Direct Upload hash fixtures (case-preserving extension: .SVG != .svg)
+    let svgBytes = String.toBytes "<svg xmlns='http://www.w3.org/2000/svg'/>"
+    match Blake3.pagesAssetHashHex svgBytes 0 svgBytes.Length "SVG", Blake3.pagesAssetHashHex svgBytes 0 svgBytes.Length "svg" with
+    | Ok hUpper, Ok hLower ->
+        checkTest st (hUpper = "e1694e8db751a1231dd652b44032d426") "Pages hash .SVG (uppercase preserved)"
+        checkTest st (hLower = "2762a95d00488bb87813d464ec6f2922") "Pages hash .svg (lowercase preserved)"
+        checkTest st (hUpper <> hLower) "Pages hash distinguishes .SVG from .svg"
+    | _, _ -> checkTest st false "Pages hash .SVG/.svg returned Error"
+
+    let helloBytes = String.toBytes "hello"
+    match Blake3.pagesAssetHashHex helloBytes 0 helloBytes.Length "" with
+    | Ok h -> checkTest st (h = "324ea05bea4d7f75b8d9ed695e65b2ca") "Pages hash extensionless file"
+    | Error _ -> checkTest st false "Pages hash extensionless returned Error"
+
+    let emptyBytes : int array = Array.zeroCreate 0
+    match Blake3.pagesAssetHashHex emptyBytes 0 0 "html" with
+    | Ok h -> checkTest st (h = "bc88d1b19523ba52d6a2959dd93cf9c8") "Pages hash empty .html"
+    | Error _ -> checkTest st false "Pages hash empty .html returned Error"
+
+    let b1 = String.toBytes "A"
+    let b2 = String.toBytes "AB"
+    let b3 = String.toBytes "ABC"
+    match Blake3.pagesAssetHashHex b1 0 1 "txt" with
+    | Ok h -> checkTest st (h = "42f8fed80a10e56fb584724a8ea0e156") "Pages hash Base64 rem=1"
+    | Error _ -> checkTest st false "Pages hash rem=1 returned Error"
+    match Blake3.pagesAssetHashHex b2 0 2 "js" with
+    | Ok h -> checkTest st (h = "732858b35bc4f05f8a86296bae3b847f") "Pages hash Base64 rem=2"
+    | Error _ -> checkTest st false "Pages hash rem=2 returned Error"
+    match Blake3.pagesAssetHashHex b3 0 3 "css" with
+    | Ok h -> checkTest st (h = "9f4189696823727f35d30e5acaf3ea35") "Pages hash Base64 rem=0"
+    | Error _ -> checkTest st false "Pages hash rem=0 returned Error"
+
+    let bigSvg = makePattern 2500
+    match Blake3.pagesAssetHashHex bigSvg 0 2500 "SVG", Blake3.pagesAssetHashHex bigSvg 0 2500 "svg" with
+    | Ok hU, Ok hL ->
+        checkTest st (hU = "4b689925820af266cd61e9717e1a7b2b" && hL = "3e45fa70da63aba14c0dae5d23468886") "Pages hash multi-chunk 2500B .SVG/.svg"
+    | _, _ -> checkTest st false "Pages hash 2500B returned Error"
+
+    // 3. Official RFC 1321 MD5 KAT vectors + multi-block padding boundaries
+    testMd5Kat st "rfc1321-empty"  (String.toBytes "")                                                                                 "d41d8cd98f00b204e9800998ecf8427e"
+    testMd5Kat st "rfc1321-a"      (String.toBytes "a")                                                                                "0cc175b9c0f1b6a831c399e269772661"
+    testMd5Kat st "rfc1321-abc"    (String.toBytes "abc")                                                                              "900150983cd24fb0d6963f7d28e17f72"
+    testMd5Kat st "rfc1321-msgdig" (String.toBytes "message digest")                                                                   "f96b697d7cb7938d525a2f31aaf161d0"
+    testMd5Kat st "rfc1321-alpha"  (String.toBytes "abcdefghijklmnopqrstuvwxyz")                                                       "c3fcd3d76192e4007dfb496cca67e13b"
+    testMd5Kat st "rfc1321-alnum"  (String.toBytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")                   "d174ab98d277d9f5a5611c2c9f419d9f"
+    testMd5Kat st "rfc1321-digits" (String.toBytes "12345678901234567890123456789012345678901234567890123456789012345678901234567890") "57edf4a22be3c955ac49da2e2107b67a"
+
+    testMd5Kat st "pad-55"   (makePattern 55)   "6912ee65fff2d9f9ce2508cddf8bcda0"
+    testMd5Kat st "pad-56"   (makePattern 56)   "51fdd1acda72405dfdfa03fcb85896d7"
+    testMd5Kat st "pad-63"   (makePattern 63)   "48a6295221902e8e0938f773a7185e72"
+    testMd5Kat st "pad-64"   (makePattern 64)   "b2d3f56bc197fd985d5965079b5e7148"
+    testMd5Kat st "pad-65"   (makePattern 65)   "8bd7053801c768420faf816fadba971c"
+    testMd5Kat st "pad-119"  (makePattern 119)  "1c772251899a7ff007400b888d6b2042"
+    testMd5Kat st "pad-120"  (makePattern 120)  "b7ba1efc6022e9ed272f00b8831e26e6"
+    testMd5Kat st "pad-128"  (makePattern 128)  "37eff01866ba3f538421b30b7cbefcac"
+    testMd5Kat st "pad-4096" (makePattern 4096) "a0c16616c91907bd14e999986cf822d5"
+
+    // 4. Positive subslice isolation (checks BOTH BLAKE3 and MD5 exact "abc" digests)
+    let sample : int array = [ 97; 98; 99 ]
+    let expectedB3Abc = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    let guarded : int array = [ 999; 97; 98; 99; -5 ]
+    match Blake3.hashSliceHex guarded 1 3, Md5.hashSliceHex guarded 1 3 with
+    | Ok bHex, Ok mHex -> checkTest st (bHex = expectedB3Abc && mHex = "900150983cd24fb0d6963f7d28e17f72") "Subslice [1..3] ignores out-of-slice sentinels and matches exact BLAKE3 + MD5 'abc'"
+    | _, _ -> checkTest st false "Subslice [1..3] returned Error"
+
+    // 5. Update-after-finalize non-destructive snapshot test (BOTH BLAKE3 and MD5)
+    let abBytes : int array = [ 97; 98 ]
+    let cBytes : int array = [ 99 ]
+    let b3Uaf = Blake3.create ()
+    let _ = Blake3.update b3Uaf abBytes
+    let b3Snap : int array = Array.zeroCreate 32
+    let _ = Blake3.finalizeInto b3Uaf b3Snap
+    match Blake3.toLowerHex b3Snap 32 with
+    | Ok h -> checkTest st (h = "2dc99999a6aaef3f20349d2ed4057a2b54419545dabb809e6381de1bad8337e2") "BLAKE3 mid-stream finalize matches exact 'ab'"
+    | Error _ -> checkTest st false "BLAKE3 mid-stream toLowerHex error"
+    let _ = Blake3.update b3Uaf cBytes
+    let b3Full : int array = Array.zeroCreate 32
+    let _ = Blake3.finalizeInto b3Uaf b3Full
+    match Blake3.toLowerHex b3Full 32 with
+    | Ok h -> checkTest st (h = expectedB3Abc) "BLAKE3 update-after-finalize continues stream cleanly to exact 'abc'"
+    | Error _ -> checkTest st false "BLAKE3 update-after-finalize toLowerHex error"
+
+    let md5Uaf = Md5.create ()
+    let _ = Md5.update md5Uaf abBytes
+    let md5Snap : int array = Array.zeroCreate 16
+    let _ = Md5.finalizeInto md5Uaf md5Snap
+    match Md5.toLowerHex md5Snap with
+    | Ok h -> checkTest st (h = "187ef4436122d1cc2f40dc2b92f0eba0") "MD5 mid-stream finalize matches exact 'ab'"
+    | Error _ -> checkTest st false "MD5 mid-stream toLowerHex error"
+    let _ = Md5.update md5Uaf cBytes
+    let md5Full : int array = Array.zeroCreate 16
+    let _ = Md5.finalizeInto md5Uaf md5Full
+    match Md5.toLowerHex md5Full with
+    | Ok h -> checkTest st (h = "900150983cd24fb0d6963f7d28e17f72") "MD5 update-after-finalize continues stream cleanly to exact 'abc'"
+    | Error _ -> checkTest st false "MD5 update-after-finalize toLowerHex error"
+
+    // 6. Independent spec-literal length controls (NOT referencing B3_MAX_CHUNKS) & RFC 1321 §3.2 checked encoder
+    // BLAKE3 official spec ceiling: 2^64 - 1 bytes = (2^54 - 1) * 1024 + 1023, where 2^54 - 1 = 18014398509481983
+    checkTest st (Blake3.withinMaxLength 18014398509481983 1022 1) "BLAKE3 withinMaxLength accepts independent spec ceiling 2^64 - 1"
+    checkTest st (not (Blake3.withinMaxLength 18014398509481983 1022 2)) "BLAKE3 withinMaxLength rejects independent spec ceiling + 1 (2^64)"
+    checkTest st (Blake3.withinMaxLength 18014398509481982 1024 1023) "BLAKE3 withinMaxLength accepts chunk-carry exact 2^64 - 1"
+    checkTest st (not (Blake3.withinMaxLength 18014398509481982 1024 1024)) "BLAKE3 withinMaxLength rejects chunk-carry 2^64"
+    checkTest st (not (Blake3.withinMaxLength (-1) 0 1) && not (Blake3.withinMaxLength 0 0 (-1))) "BLAKE3 withinMaxLength rejects negative inputs"
+    // Independent spec literal 2^61 - 1 = 2305843009213693951 (2^64 - 8 bits)
+    let md5Wrap0 = Md5.advanceByteCountMod61 2305843009213693951 1
+    let md5Wrap1 = Md5.advanceByteCountMod61 2305843009213693951 2
+    let lenBuf0 : int array = Array.create 8 99
+    let lenBuf1 : int array = Array.create 8 99
+    let enc0 = Md5.encodeBitLengthMod64At md5Wrap0 lenBuf0 0
+    let enc1 = Md5.encodeBitLengthMod64At md5Wrap1 lenBuf1 0
+    checkTest st (enc0 = Md5Status.Ok && md5Wrap0 = 0 && allEqual lenBuf0 0) "MD5 RFC 1321 §3.2 shared encoder wraps 2^61 bytes (2^64 bits) to eight zero octets"
+    checkTest st (enc1 = Md5Status.Ok && md5Wrap1 = 1 && lenBuf1.[0] = 8 && lenBuf1.[1] = 0 && lenBuf1.[2] = 0 && lenBuf1.[3] = 0 && lenBuf1.[4] = 0 && lenBuf1.[5] = 0 && lenBuf1.[6] = 0 && lenBuf1.[7] = 0) "MD5 RFC 1321 §3.2 shared encoder wraps 2^61+1 bytes to 8 bits little-endian"
+    let lenBufMax : int array = Array.create 8 0
+    let encMax = Md5.encodeBitLengthMod64At 2305843009213693951 lenBufMax 0
+    checkTest st (encMax = Md5Status.Ok && lenBufMax.[0] = 248 && lenBufMax.[1] = 255 && lenBufMax.[2] = 255 && lenBufMax.[3] = 255 && lenBufMax.[4] = 255 && lenBufMax.[5] = 255 && lenBufMax.[6] = 255 && lenBufMax.[7] = 255) "MD5 RFC 1321 §3.2 shared encoder encodes 2^61-1 bytes as 0xFFFFFFFFFFFFFFF8"
+    let lenBufShort7 : int array = Array.create 7 55
+    checkTest st (Md5.encodeBitLengthMod64At 42 lenBufShort7 0 = Md5Status.InvalidSlice && allEqual lenBufShort7 55) "MD5 encodeBitLengthMod64At rejects 7-byte buffer fail-closed with buffer untouched"
+
+    // 7. Zero-allocation reusable-state Pages & negative controls (BLAKE3) — full-array untouched check
+    let b3Reuse = Blake3.create ()
+    let pagesOut32 : int array = Array.zeroCreate 32
+    let svgExtUpper = String.toBytes "SVG"
+    let svgExtLower = String.toBytes "svg"
+    let pResU = Blake3.pagesAssetHashBytesInto b3Reuse svgBytes 0 svgBytes.Length svgExtUpper 0 svgExtUpper.Length pagesOut32
+    let pStrU = String.fromBytes pagesOut32
+    let pResL = Blake3.pagesAssetHashBytesInto b3Reuse svgBytes 0 svgBytes.Length svgExtLower 0 svgExtLower.Length pagesOut32
+    let pStrL = String.fromBytes pagesOut32
+    checkTest st (pResU = Blake3Status.Ok && pResL = Blake3Status.Ok && pStrU = "e1694e8db751a1231dd652b44032d426" && pStrL = "2762a95d00488bb87813d464ec6f2922" && pStrU <> pStrL) "BLAKE3 zero-alloc pagesAssetHashBytesInto matches .SVG/.svg with reusable state"
+    let pagesShort31 : int array = Array.create 31 66
+    checkTest st (Blake3.pagesAssetHashBytesInto b3Reuse svgBytes 0 svgBytes.Length svgExtLower 0 svgExtLower.Length pagesShort31 = Blake3Status.InvalidDigestLength && allEqual pagesShort31 66) "BLAKE3 pagesAssetHashBytesInto rejects 31-byte out buffer untouched"
+
+    let badDig31 : int array = Array.create 31 42
+    let badDig33 : int array = Array.create 33 42
+    checkTest st (Blake3.hashInto b3Reuse sample badDig31 = Blake3Status.InvalidDigestLength && allEqual badDig31 42) "BLAKE3 hashInto rejects digest len=31 with entire buffer untouched"
+    checkTest st (Blake3.hashInto b3Reuse sample badDig33 = Blake3Status.InvalidDigestLength && allEqual badDig33 42) "BLAKE3 hashInto rejects digest len=33 with entire buffer untouched"
+    checkTest st (Blake3.finalizeInto b3Reuse badDig31 = Blake3Status.InvalidDigestLength && allEqual badDig31 42) "BLAKE3 direct finalizeInto rejects digest len=31 with entire buffer untouched"
+    checkTest st (Blake3.finalizeInto b3Reuse badDig33 = Blake3Status.InvalidDigestLength && allEqual badDig33 42) "BLAKE3 direct finalizeInto rejects digest len=33 with entire buffer untouched"
+
+    let dig32 : int array = Array.create 32 77
+    checkTest st (Blake3.hashSliceInto b3Reuse sample (-1) 2 dig32 = Blake3Status.InvalidSlice && allEqual dig32 77) "BLAKE3 rejects off=-1 with entire digest untouched"
+    checkTest st (Blake3.hashSliceInto b3Reuse sample 0 (-1) dig32 = Blake3Status.InvalidSlice && allEqual dig32 77) "BLAKE3 rejects len=-1 with entire digest untouched"
+    checkTest st (Blake3.hashSliceInto b3Reuse sample 2 2 dig32 = Blake3Status.InvalidSlice && allEqual dig32 77) "BLAKE3 rejects off+len > Length with entire digest untouched"
+    checkTest st (Blake3.hashSliceInto b3Reuse sample 4 0 dig32 = Blake3Status.InvalidSlice && allEqual dig32 77) "BLAKE3 rejects off > Length with entire digest untouched"
+
+    // Atomic state preservation on invalid octet in streaming updateSlice
+    let badOct : int array = [ 10; 20; 256; 30 ]
+    let b3St = Blake3.create ()
+    let _ = Blake3.update b3St sample
+    let b3BadRes = Blake3.updateSlice b3St badOct 0 4
+    let b3BadIdx = Blake3.lastInvalidOctetIndex b3St
+    let checkDigB3 : int array = Array.zeroCreate 32
+    let _ = Blake3.finalizeInto b3St checkDigB3
+    match Blake3.toLowerHex checkDigB3 32 with
+    | Ok h -> checkTest st (b3BadRes = Blake3Status.InvalidOctet && b3BadIdx = 2 && h = expectedB3Abc) "BLAKE3 invalid octet (256) at idx 2 leaves streaming state unchanged"
+    | Error _ -> checkTest st false "BLAKE3 invalid octet follow-up finalize error"
+
+    // BLAKE3 toLowerHex / toLowerHexInto & Pages extension/slice negative controls
+    let badHexIn : int array = [ 256 ]
+    match Blake3.toLowerHex badHexIn 1 with
+    | Error e -> checkTest st (b3ErrTag e = 100) "BLAKE3 toLowerHex rejects invalid octet 256"
+    | Ok _ -> checkTest st false "BLAKE3 toLowerHex should reject octet 256"
+    match Blake3.toLowerHex sample 4 with
+    | Error e -> checkTest st (b3ErrTag e = 2) "BLAKE3 toLowerHex rejects count > Length"
+    | Ok _ -> checkTest st false "BLAKE3 toLowerHex should reject count > Length"
+    let shortHexBuf : int array = Array.create 5 33
+    checkTest st (Blake3.toLowerHexInto sample 3 shortHexBuf = Blake3Status.InvalidSlice && allEqual shortHexBuf 33) "BLAKE3 toLowerHexInto rejects short buffer untouched"
+    let inPlaceHex : int array = Array.zeroCreate 4 // 0x12, 0x34 -> "1234" in-place
+    inPlaceHex.[0] <- 18
+    inPlaceHex.[1] <- 52
+    let ipRes = Blake3.toLowerHexInto inPlaceHex 2 inPlaceHex
+    checkTest st (ipRes = Blake3Status.Ok && String.fromBytes inPlaceHex = "1234") "BLAKE3 toLowerHexInto handles in-place aliasing ([0x12;0x34;0;0] -> '1234')"
+
+    let longExt65 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let longExt65Bytes = String.toBytes longExt65
+    let longOut32 : int array = Array.zeroCreate 32
+    let longResB = Blake3.pagesAssetHashBytesInto b3Reuse sample 0 3 longExt65Bytes 0 longExt65Bytes.Length longOut32
+    match Blake3.pagesAssetHashHex sample 0 3 longExt65 with
+    | Ok h -> checkTest st (h = "7e476ba4eb4c5814546295ba3ee94b6c" && longResB = Blake3Status.Ok && String.fromBytes longOut32 = "7e476ba4eb4c5814546295ba3ee94b6c") "BLAKE3 Pages hash accepts valid 65-char dot-free extension via both APIs"
+    | Error _ -> checkTest st false "BLAKE3 Pages hash should accept valid 65-char dot-free extension"
+    match Blake3.pagesAssetHashHex sample 0 3 ".svg", Blake3.pagesAssetHashHex sample 0 3 "tar.gz" with
+    | Error e1, Error e2 -> checkTest st (b3ErrTag e1 = 3 && b3ErrTag e2 = 3) "BLAKE3 pagesAssetHashHex rejects leading dot and internal dot"
+    | _, _ -> checkTest st false "BLAKE3 pagesAssetHashHex should reject dots in extension"
+    match Blake3.pagesAssetHashHex sample 2 5 "svg" with
+    | Error e -> checkTest st (b3ErrTag e = 2) "BLAKE3 pagesAssetHashHex rejects out-of-bounds slice"
+    | Ok _ -> checkTest st false "BLAKE3 pagesAssetHashHex should reject out-of-bounds slice"
+    let emptyContent : int array = Array.zeroCreate 0
+    let oobOut32 : int array = Array.create 32 91
+    checkTest st (Blake3.pagesAssetHashBytesInto b3Reuse emptyContent 1 0 svgExtLower 0 svgExtLower.Length oobOut32 = Blake3Status.InvalidSlice && allEqual oobOut32 91) "BLAKE3 pagesAssetHashBytesInto rejects out-of-bounds content slice before payload scan"
+
+    // 8. Exact-reason fail-closed negative controls (MD5) — full-array untouched check
+    let md5Reuse = Md5.create ()
+    let badDig15 : int array = Array.create 15 42
+    let badDig17 : int array = Array.create 17 42
+    checkTest st (Md5.hashInto md5Reuse sample badDig15 = Md5Status.InvalidDigestLength && allEqual badDig15 42) "MD5 hashInto rejects digest len=15 with entire buffer untouched"
+    checkTest st (Md5.hashInto md5Reuse sample badDig17 = Md5Status.InvalidDigestLength && allEqual badDig17 42) "MD5 hashInto rejects digest len=17 with entire buffer untouched"
+    checkTest st (Md5.finalizeInto md5Reuse badDig15 = Md5Status.InvalidDigestLength && allEqual badDig15 42) "MD5 direct finalizeInto rejects digest len=15 with entire buffer untouched"
+    checkTest st (Md5.finalizeInto md5Reuse badDig17 = Md5Status.InvalidDigestLength && allEqual badDig17 42) "MD5 direct finalizeInto rejects digest len=17 with entire buffer untouched"
+
+    let dig16 : int array = Array.create 16 88
+    checkTest st (Md5.hashSliceInto md5Reuse sample (-1) 2 dig16 = Md5Status.InvalidSlice && allEqual dig16 88) "MD5 rejects off=-1 with entire digest untouched"
+    checkTest st (Md5.hashSliceInto md5Reuse sample 0 (-1) dig16 = Md5Status.InvalidSlice && allEqual dig16 88) "MD5 rejects len=-1 with entire digest untouched"
+    checkTest st (Md5.hashSliceInto md5Reuse sample 2 2 dig16 = Md5Status.InvalidSlice && allEqual dig16 88) "MD5 rejects off+len > Length with entire digest untouched"
+    checkTest st (Md5.hashSliceInto md5Reuse sample 4 0 dig16 = Md5Status.InvalidSlice && allEqual dig16 88) "MD5 rejects off > Length with entire digest untouched"
+
+    let badOctNeg : int array = [ 10; -1; 20 ]
+    let md5St = Md5.create ()
+    let _ = Md5.update md5St sample
+    let md5BadRes = Md5.updateSlice md5St badOctNeg 0 3
+    let md5BadIdx = Md5.lastInvalidOctetIndex md5St
+    let checkDigMd5 : int array = Array.zeroCreate 16
+    let _ = Md5.finalizeInto md5St checkDigMd5
+    match Md5.toLowerHex checkDigMd5 with
+    | Ok h -> checkTest st (md5BadRes = Md5Status.InvalidOctet && md5BadIdx = 1 && h = "900150983cd24fb0d6963f7d28e17f72") "MD5 invalid octet (-1) at idx 1 leaves streaming state unchanged"
+    | Error _ -> checkTest st false "MD5 invalid octet follow-up finalize error"
+
+    // MD5 toLowerHex / toLowerHexInto invalid controls
+    match Md5.toLowerHex badHexIn with
+    | Error e -> checkTest st (md5ErrTag e = 100) "MD5 toLowerHex rejects invalid octet 256"
+    | Ok _ -> checkTest st false "MD5 toLowerHex should reject octet 256"
+    checkTest st (Md5.toLowerHexInto sample shortHexBuf = Md5Status.InvalidSlice && allEqual shortHexBuf 33) "MD5 toLowerHexInto rejects short buffer untouched"
+
+    Console.writeln $"HashKatTests: passed={st.[0]}, failed={st.[1]}"
+    if st.[1] = 0 then 0 else 1
