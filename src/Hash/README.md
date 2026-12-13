@@ -43,9 +43,9 @@ The next proof work has concrete premises:
 
 Clef must establish its own correspondence to an admitted FIPS 180-4 specification in managed Rocq and carry the applicable premises into the program hypergraph (see [Clef Proof Plan and Substantiation Dossiers](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)).
 
-## Focused checks (historical scaffold -- `.NET` migration tracked in `#1`)
+## Focused checks (typed F# / `.NET` validation harness — `#1`)
 
-The temporary Python host-adapter script (`examples/hash/validate_arithmetic.py`, retired under [Issue #1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1)) passed 37 digest cases, three validation-error cases, and one shared-array case on 2026-09-18 under exact-integer semantics (`bigint`). Replacement typed F# / `.NET` KAT harnesses under Bozzetto leases are tracked in `#1` and `#2`.
+The typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`, run via `dotnet run --project tests/Fidelity.Cryptography.Validation -- --sha256` under a Bozzetto lease) replaces the retired Python script (`#1`) and verifies official FIPS 180-4 SHA-256 KATs, boundary lengths, seeded differential inputs against `.NET` SHA-256, exact-reason rejection cases, an aliased destination case, and fault-injection negative controls under exact-integer semantics (`bigint`). Full NIST ACVP / Substantiation Dossier coverage is tracked in `#2` and `#4`.
 
 ## Native smoke result
 

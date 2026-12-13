@@ -37,6 +37,6 @@ All architecture, standards, proof plans, and open decisions live on the Forgejo
 ## Current Repository Status (`main`)
 
 No cryptographic provider is accepted yet. Present today:
-- [Clef source scaffold](src/README.md): scalar `Sha256.clef`, `Core/Contracts.clef`, `Providers/Admission.clef`, and [SHA-256 example](examples/hash/Main.clef).
+- [Clef source scaffold](src/README.md): scalar `Sha256.clef`, Pure-NTU `Blake3.clef` + `Md5.clef` (`Fidelity.Cryptography.Hash.fidproj`, `#32`), `Core/Contracts.clef`, `Providers/Admission.clef`, and [SHA-256 example](examples/hash/Main.clef).
 - [Provider-selection policy example](examples/provider-selection/README.md) and [SHA-256 obligation inventory](proofs/README.md).
-- Legacy Python runners and early HACL*/Farscape research pilots (`tests/*.py`, `examples/hash/*.py`, `research/`) are scheduled for retirement under [#1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1) (`CRYPTO-ADL-16`).
+- Typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`) and native Clef KAT harness (`tests/HashKatTests.fidproj`); legacy Python runners and HACL*/Farscape C pilots are retired under [#1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1) (`CRYPTO-ADL-16`).

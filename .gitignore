@@ -1,7 +1,9 @@
+.clef/
 artifacts/
+bin/
+build/
+obj/
 target/
 targets/
-__pycache__/
-*.pyc
 .DS_Store
 *.swp
