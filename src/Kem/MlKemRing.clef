@@ -1,0 +1,445 @@
+///{ Pure-NTU Clef ML-KEM polynomial ring kernel (q = 3329, n = 256, FIPS 203 Algorithms 5-12; #10).
+     Implements forward/inverse NTT, 128-point base-case multiplication, exact integer Compress_d / Decompress_d,
+     ByteEncode_d / ByteDecode_d (with strict d=12 < q check), SampleNTT over advancing SHAKE128 XOF cursor,
+     and SamplePolyCBD_eta over SHAKE256.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Kem.MlKemRing
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Lattice.Contracts
+open Fidelity.Cryptography.Lattice.Modular
+open Fidelity.Cryptography.Kem.Contracts
+
+signature
+    val nttForward (poly: int array) (off: int) : unit
+    val nttInverse (poly: int array) (off: int) : unit
+    val multiplyNtts (fHat: int array) (fOff: int) (gHat: int array) (gOff: int) (outHat: int array) (outOff: int) : unit
+    val polyAddAcc (acc: int array) (accOff: int) (rhs: int array) (rhsOff: int) : unit
+    val polySubInto (lhs: int array) (lhsOff: int) (rhs: int array) (rhsOff: int) (dst: int array) (dstOff: int) : unit
+    val compress (d: int) (x: int) : int
+    val decompress (d: int) (y: int) : int
+    val byteEncode (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, KemError>
+    val byteDecode (d: int) (inBytes: ReadOnlyView<int>) (poly: int array) (polyOff: int) (strictModulus: bool) : Result<unit, KemError>
+    val compressAndEncode (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, KemError>
+    val decodeAndDecompress (d: int) (inBytes: ReadOnlyView<int>) (poly: int array) (polyOff: int) : Result<unit, KemError>
+    val sampleNtt (rho32: ReadOnlyView<int>) (iByte: int) (jByte: int) (outPoly: int array) (outOff: int) : Result<unit, KemError>
+    val samplePolyCbd (eta: int) (sigma32: ReadOnlyView<int>) (nonce: int) (outPoly: int array) (outOff: int) : Result<unit, KemError>
+end
+module MlKemRing : gradeZero =
+    let literal Q = 3329
+    let literal Q_HALF = 1664
+    let literal N = 256
+    let literal F_INV128 = 3303 // 128^(-1) mod 3329
+    // Constant-time Barrett reciprocal for exact Compress_d division by 3329 (KyberSlash-free):
+    // ceil(2^36 / 3329) = 20642679; for all num <= (3328 <<< 11) + 1664 = 6,817,408,
+    // (num * 20642679) >>> 36 equals floor(num / 3329) exactly with zero idiv instructions.
+    let literal COMPRESS_BARRETT_MUL = 20642679
+    let literal COMPRESS_BARRETT_SHIFT = 36
+
+    // Exact FIPS 203 zeta^(BitRev7(i)) mod 3329 for i in [0..127] (zeta = 17).
+    let zetas : int array =
+        [ 1; 1729; 2580; 3289; 2642; 630; 1897; 848
+          1062; 1919; 193; 797; 2786; 3260; 569; 1746
+          296; 2447; 1339; 1476; 3046; 56; 2240; 1333
+          1426; 2094; 535; 2882; 2393; 2879; 1974; 821
+          289; 331; 3253; 1756; 1197; 2304; 2277; 2055
+          650; 1977; 2513; 632; 2865; 33; 1320; 1915
+          2319; 1435; 807; 452; 1438; 2868; 1534; 2402
+          2647; 2617; 1481; 648; 2474; 3110; 1227; 910
+          17; 2761; 583; 2649; 1637; 723; 2288; 1100
+          1409; 2662; 3281; 233; 756; 2156; 3015; 3050
+          1703; 1651; 2789; 1789; 1847; 952; 1461; 2687
+          939; 2308; 2437; 2388; 733; 2337; 268; 641
+          1584; 2298; 2037; 3220; 375; 2549; 2090; 1645
+          1063; 319; 2773; 757; 2099; 561; 2466; 2594
+          2804; 1092; 403; 1026; 1143; 2150; 2775; 886
+          1722; 1212; 1874; 1029; 2110; 2935; 885; 2154 ]
+
+    // Exact FIPS 203 gamma_i = 17^(2 * BitRev7(i) + 1) mod 3329 for base-case multiply (i in [0..127]).
+    let gammas : int array =
+        [ 17; 3312; 2761; 568; 583; 2746; 2649; 680
+          1637; 1692; 723; 2606; 2288; 1041; 1100; 2229
+          1409; 1920; 2662; 667; 3281; 48; 233; 3096
+          756; 2573; 2156; 1173; 3015; 314; 3050; 279
+          1703; 1626; 1651; 1678; 2789; 540; 1789; 1540
+          1847; 1482; 952; 2377; 1461; 1868; 2687; 642
+          939; 2390; 2308; 1021; 2437; 892; 2388; 941
+          733; 2596; 2337; 992; 268; 3061; 641; 2688
+          1584; 1745; 2298; 1031; 2037; 1292; 3220; 109
+          375; 2954; 2549; 780; 2090; 1239; 1645; 1684
+          1063; 2266; 319; 3010; 2773; 556; 757; 2572
+          2099; 1230; 561; 2768; 2466; 863; 2594; 735
+          2804; 525; 1092; 2237; 403; 2926; 1026; 2303
+          1143; 2186; 2150; 1179; 2775; 554; 886; 2443
+          1722; 1607; 1212; 2117; 1874; 1455; 1029; 2300
+          2110; 1219; 2935; 394; 885; 2444; 2154; 1175 ]
+
+    // FIPS 203 Algorithm 9: NTT (in-place over poly.[off .. off + 255], canonical [0, 3328]).
+    let nttForward (poly: int array) (off: int) : unit =
+        let bc = Modular.mlKemBarrett ()
+        let mutable k = 1
+        let mutable len = 128
+        while len >= 2 do
+            let mutable start = 0
+            while start < N do
+                let zeta = zetas.[k]
+                k <- k + 1
+                let mutable j = start
+                while j < start + len do
+                    let a = poly.[off + j]
+                    let b = poly.[off + j + len]
+                    let t = Modular.barrettMulRaw bc zeta b
+                    poly.[off + j] <- Modular.modAdd Q a t
+                    poly.[off + j + len] <- Modular.modSub Q a t
+                    j <- j + 1
+                start <- start + (2 * len)
+            len <- len >>> 1
+
+    // FIPS 203 Algorithm 10: NTT^-1 (in-place over poly.[off .. off + 255], canonical [0, 3328]).
+    let nttInverse (poly: int array) (off: int) : unit =
+        let bc = Modular.mlKemBarrett ()
+        let mutable k = 127
+        let mutable len = 2
+        while len <= 128 do
+            let mutable start = 0
+            while start < N do
+                let zeta = zetas.[k]
+                k <- k - 1
+                let mutable j = start
+                while j < start + len do
+                    let t = poly.[off + j]
+                    let u = poly.[off + j + len]
+                    poly.[off + j] <- Modular.modAdd Q t u
+                    let diff = Modular.modSub Q u t
+                    poly.[off + j + len] <- Modular.barrettMulRaw bc zeta diff
+                    j <- j + 1
+                start <- start + (2 * len)
+            len <- len * 2
+        let mutable i = 0
+        while i < N do
+            poly.[off + i] <- Modular.barrettMulRaw bc poly.[off + i] F_INV128
+            i <- i + 1
+
+    // FIPS 203 Algorithms 11 & 12: MultiplyNTTs (128 quadratic factors).
+    let multiplyNtts
+        (fHat: int array)
+        (fOff: int)
+        (gHat: int array)
+        (gOff: int)
+        (outHat: int array)
+        (outOff: int) : unit =
+        let bc = Modular.mlKemBarrett ()
+        let mutable i = 0
+        while i < 128 do
+            let i2 = i * 2
+            let a0 = fHat.[fOff + i2]
+            let a1 = fHat.[fOff + i2 + 1]
+            let b0 = gHat.[gOff + i2]
+            let b1 = gHat.[gOff + i2 + 1]
+            let gamma = gammas.[i]
+            let a0b0 = Modular.barrettMulRaw bc a0 b0
+            let a1b1 = Modular.barrettMulRaw bc a1 b1
+            let a1b1g = Modular.barrettMulRaw bc a1b1 gamma
+            let c0 = Modular.modAdd Q a0b0 a1b1g
+            let a0b1 = Modular.barrettMulRaw bc a0 b1
+            let a1b0 = Modular.barrettMulRaw bc a1 b0
+            let c1 = Modular.modAdd Q a0b1 a1b0
+            outHat.[outOff + i2] <- c0
+            outHat.[outOff + i2 + 1] <- c1
+            i <- i + 1
+
+    let polyAddAcc (acc: int array) (accOff: int) (rhs: int array) (rhsOff: int) : unit =
+        let mutable i = 0
+        while i < N do
+            acc.[accOff + i] <- Modular.modAdd Q acc.[accOff + i] rhs.[rhsOff + i]
+            i <- i + 1
+
+    let polySubInto (lhs: int array) (lhsOff: int) (rhs: int array) (rhsOff: int) (dst: int array) (dstOff: int) : unit =
+        let mutable i = 0
+        while i < N do
+            dst.[dstOff + i] <- Modular.modSub Q lhs.[lhsOff + i] rhs.[rhsOff + i]
+            i <- i + 1
+
+    // FIPS 203 Eq. (4.7): Compress_d(x) = round((2^d / q) * x) mod 2^d using constant-time
+    // multiply-shift Barrett division (zero hardware division instructions, KyberSlash-free).
+    let compress (d: int) (x: int) : int =
+        let mask = (1 <<< d) - 1
+        let num = (x <<< d) + Q_HALF
+        ((num * COMPRESS_BARRETT_MUL) >>> COMPRESS_BARRETT_SHIFT) &&& mask
+
+    // FIPS 203 Eq. (4.8): Decompress_d(y) = round((q / 2^d) * y) using exact integer arithmetic.
+    let decompress (d: int) (y: int) : int =
+        let half = 1 <<< (d - 1)
+        ((y * Q) + half) >>> d
+
+    let isValidWidth (d: int) : bool =
+        d = 1 || d = 4 || d = 5 || d = 10 || d = 11 || d = 12
+
+    // Constant-time inner packing loop isolated for machine-code branch verification:
+    // contains only the two public loop-bound jumps (i < N, j < d), zero secret-bit branches.
+    let byteEncodeLoop (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable bitPos = 0
+        let mutable i = 0
+        while i < N do
+            let mutable a = poly.[polyOff + i]
+            let mutable j = 0
+            while j < d do
+                let bit = a &&& 1
+                let byteIdx = bitPos >>> 3
+                let bitInByte = bitPos &&& 7
+                outBytes.[byteIdx] <- outBytes.[byteIdx] ||| (bit <<< bitInByte)
+                a <- a >>> 1
+                bitPos <- bitPos + 1
+                j <- j + 1
+            i <- i + 1
+
+    // Constant-time inner unpacking loop isolated for machine-code branch verification:
+    // contains only the two public loop-bound jumps (i < N, j < d), zero secret-bit branches.
+    let byteDecodeBitsLoop (d: int) (inBytes: ReadOnlyView<int>) (tmp: int array) : unit =
+        let mutable bitPos = 0
+        let mutable i = 0
+        while i < N do
+            let mutable acc = 0
+            let mutable j = 0
+            while j < d do
+                let byteIdx = bitPos >>> 3
+                let bitInByte = bitPos &&& 7
+                let bit = (inBytes.[byteIdx] >>> bitInByte) &&& 1
+                acc <- acc ||| (bit <<< j)
+                bitPos <- bitPos + 1
+                j <- j + 1
+            tmp.[i] <- acc
+            i <- i + 1
+
+    // Constant-time branchless reduction of 12-bit decoded coefficients [0, 4095] mod 3329 (zero idiv, 1 loop jump).
+    let reducePoly12Branchless (tmp: int array) : unit =
+        let mutable i = 0
+        while i < N do
+            let acc = tmp.[i]
+            let diff = acc - Q
+            let mask = diff >>> 63
+            tmp.[i] <- diff + (Q &&& mask)
+            i <- i + 1
+
+    // Branchless canonical modulus check for strict ByteDecode_12 (returns non-zero iff any coeff >= Q, 1 loop jump).
+    let checkPoly12ModulusMask (tmp: int array) : int =
+        let mutable modFailMask = 0
+        let mutable i = 0
+        while i < N do
+            modFailMask <- modFailMask ||| ((Q - 1 - tmp.[i]) >>> 63)
+            i <- i + 1
+        modFailMask
+
+    // FIPS 203 Algorithm 5: ByteEncode_d (exact little-endian bit packing for d in {1,4,5,10,11,12}).
+    let byteEncode (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, KemError> =
+        if not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+            Error KemUnavailable
+        elif View.length outBytes <> 32 * d then
+            Error InvalidCiphertextLength
+        else
+            let maxVal = if d = 12 then Q else (1 <<< d)
+            // Branchless range scan across all N coefficients (zero secret-dependent branches).
+            let mutable badMask = 0
+            let mutable idx = 0
+            while idx < N do
+                let v = poly.[polyOff + idx]
+                let outOfRange = (v >>> 63) ||| ((maxVal - 1 - v) >>> 63)
+                badMask <- badMask ||| outOfRange
+                idx <- idx + 1
+            if badMask <> 0 then
+                let mutable firstBad = 0
+                while firstBad < N && poly.[polyOff + firstBad] >= 0 && poly.[polyOff + firstBad] < maxVal do
+                    firstBad <- firstBad + 1
+                Error (InvalidOctetInput firstBad)
+            else
+                let outLen = 32 * d
+                let mutable i = 0
+                while i < outLen do
+                    outBytes.[i] <- 0
+                    i <- i + 1
+                byteEncodeLoop d poly polyOff outBytes
+                Ok ()
+
+    // FIPS 203 Algorithm 6: ByteDecode_d (with strict d=12 < q check when strictModulus = true).
+    let byteDecode (d: int) (inBytes: ReadOnlyView<int>) (poly: int array) (polyOff: int) (strictModulus: bool) : Result<unit, KemError> =
+        if not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+            Error KemUnavailable
+        elif View.length inBytes <> 32 * d then
+            Error InvalidEncapsulationKeyLength
+        else
+            let badOct = Octets.findInvalidOctet inBytes
+            if badOct <> -1 then
+                Error (InvalidOctetInput badOct)
+            else
+                let tmp : int array = Array.zeroCreate N
+                byteDecodeBitsLoop d inBytes tmp
+                let modFailMask =
+                    if d = 12 then
+                        if strictModulus then
+                            checkPoly12ModulusMask tmp
+                        else
+                            reducePoly12Branchless tmp
+                            0
+                    else
+                        0
+                if modFailMask <> 0 then
+                    Octets.zeroize (View.ofArray tmp)
+                    Error EncapsulationKeyModulusCheckFailed
+                else
+                    let mutable i = 0
+                    while i < N do
+                        poly.[polyOff + i] <- tmp.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmp)
+                    Ok ()
+
+    let compressAndEncode (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, KemError> =
+        if d < 1 || d > 11 || not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+            Error KemUnavailable
+        elif View.length outBytes <> 32 * d then
+            Error InvalidCiphertextLength
+        else
+            let comp : int array = Array.zeroCreate N
+            let mutable i = 0
+            while i < N do
+                comp.[i] <- compress d poly.[polyOff + i]
+                i <- i + 1
+            let res = byteEncode d comp 0 outBytes
+            Octets.zeroize (View.ofArray comp)
+            res
+
+    let decodeAndDecompress (d: int) (inBytes: ReadOnlyView<int>) (poly: int array) (polyOff: int) : Result<unit, KemError> =
+        if d < 1 || d > 11 || not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+            Error KemUnavailable
+        elif View.length inBytes <> 32 * d then
+            Error InvalidCiphertextLength
+        else
+            match byteDecode d inBytes poly polyOff false with
+            | Error e -> Error e
+            | Ok _ ->
+                let mutable i = 0
+                while i < N do
+                    poly.[polyOff + i] <- decompress d poly.[polyOff + i]
+                    i <- i + 1
+                Ok ()
+
+    // FIPS 203 Algorithm 7: SampleNTT(rho || iByte || jByte) over advancing SHAKE128 XOF cursor.
+    let sampleNtt
+        (rho32: ReadOnlyView<int>)
+        (iByte: int)
+        (jByte: int)
+        (outPoly: int array)
+        (outOff: int) : Result<unit, KemError> =
+        if View.length rho32 <> 32 then
+            Error InvalidSeedLength
+        elif iByte < 0 || iByte > 255 || jByte < 0 || jByte > 255 then
+            Error (InvalidOctetInput 32)
+        elif outOff < 0 || outOff + N > outPoly.Length then
+            Error KemUnavailable
+        else
+            let badOct = Octets.findInvalidOctet rho32
+            if badOct <> -1 then
+                Error (InvalidOctetInput badOct)
+            else
+                let xof = Shake.openShake128 ()
+                let suffix : int array = [ iByte; jByte ]
+                let r1 = Shake.absorbXof xof rho32
+                let r2 =
+                    match r1 with
+                    | Ok _ -> Shake.absorbXof xof (View.asReadOnly (View.ofArray suffix))
+                    | Error e -> Error e
+                match r2 with
+                | Error _ ->
+                    Shake.closeXof xof
+                    Error KemUnavailable
+                | Ok _ ->
+                    // Stage coefficients into a local scratch buffer so outPoly is never partially
+                    // mutated across the rejection loop (CRYPTO-ADL-02).
+                    let tmp : int array = Array.zeroCreate N
+                    let triple : int array = Array.zeroCreate 3
+                    let tripleView = View.ofArray triple
+                    let mutable j = 0
+                    let mutable ok = true
+                    while j < N && ok do
+                        match Shake.squeezeXofInto xof tripleView with
+                        | Error _ -> ok <- false
+                        | Ok _ ->
+                            let b0 = triple.[0]
+                            let b1 = triple.[1]
+                            let b2 = triple.[2]
+                            let d1 = b0 + ((b1 &&& 15) * 256)
+                            let d2 = (b1 >>> 4) + (b2 * 16)
+                            if d1 < Q then
+                                tmp.[j] <- d1
+                                j <- j + 1
+                            if d2 < Q && j < N then
+                                tmp.[j] <- d2
+                                j <- j + 1
+                    if ok then
+                        let mutable k = 0
+                        while k < N do
+                            outPoly.[outOff + k] <- tmp.[k]
+                            k <- k + 1
+                    Octets.zeroize (View.ofArray tmp)
+                    Octets.zeroize tripleView
+                    Shake.closeXof xof
+                    if ok then Ok () else Error KemUnavailable
+
+    // FIPS 203 Algorithm 8: SamplePolyCBD_eta(PRF_eta(sigma, nonce)) over SHAKE256.
+    // Outputs canonical coefficients in [0, 3328].
+    let samplePolyCbd
+        (eta: int)
+        (sigma32: ReadOnlyView<int>)
+        (nonce: int)
+        (outPoly: int array)
+        (outOff: int) : Result<unit, KemError> =
+        if (eta <> 2 && eta <> 3) || outOff < 0 || outOff + N > outPoly.Length then
+            Error KemUnavailable
+        elif View.length sigma32 <> 32 then
+            Error InvalidSeedLength
+        elif nonce < 0 || nonce > 255 then
+            Error (InvalidOctetInput 32)
+        else
+            let badOct = Octets.findInvalidOctet sigma32
+            if badOct <> -1 then
+                Error (InvalidOctetInput badOct)
+            else
+                let prfLen = 64 * eta
+                let prfBuf : int array = Array.zeroCreate prfLen
+                let prfView = View.ofArray prfBuf
+                let xof = Shake.openShake256 ()
+                let nonceArr : int array = [ nonce ]
+                let r1 = Shake.absorbXof xof sigma32
+                let r2 =
+                    match r1 with
+                    | Ok _ -> Shake.absorbXof xof (View.asReadOnly (View.ofArray nonceArr))
+                    | Error e -> Error e
+                let r3 =
+                    match r2 with
+                    | Ok _ -> Shake.squeezeXofInto xof prfView
+                    | Error e -> Error e
+                Shake.closeXof xof
+                match r3 with
+                | Error _ ->
+                    Octets.zeroize prfView
+                    Error KemUnavailable
+                | Ok _ ->
+                    let mutable i = 0
+                    while i < N do
+                        let baseBit = 2 * i * eta
+                        let mutable xSum = 0
+                        let mutable ySum = 0
+                        let mutable j = 0
+                        while j < eta do
+                            let bx = baseBit + j
+                            let by = baseBit + eta + j
+                            xSum <- xSum + ((prfBuf.[bx >>> 3] >>> (bx &&& 7)) &&& 1)
+                            ySum <- ySum + ((prfBuf.[by >>> 3] >>> (by &&& 7)) &&& 1)
+                            j <- j + 1
+                        outPoly.[outOff + i] <- Modular.modSub Q xSum ySum
+                        i <- i + 1
+                    Octets.zeroize prfView
+                    Ok ()

@@ -17,6 +17,7 @@
     <Compile Include="ManifestVerifierSuite.fs" />
     <Compile Include="Fips202DifferentialSuite.fs" />
     <Compile Include="LatticeModularSuite.fs" />
+    <Compile Include="MlKemAcvpSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

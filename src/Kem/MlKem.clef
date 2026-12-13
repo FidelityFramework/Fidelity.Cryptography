@@ -1,0 +1,575 @@
+///{ Pure-NTU Clef ML-KEM-512, ML-KEM-768, and ML-KEM-1024 (FIPS 203 Algorithms 13-21; #11).
+     Separates deterministic *Internal cores (for FIPS 203 ACVP KATs and proofs, CRYPTO-ADL-04)
+     from RandomSource-checked public entrypoints.
+     Enforces strict encapsulation-key modulus validation (ByteDecode_12 < q),
+     decapsulation-key H(ek) hash validation, branchless constant-time implicit rejection
+     K_bar = J(z || c), and deterministic zeroization of all secret/intermediate buffers on every path.
+     Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int> (CRYPTO-ADL-02, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Kem.MlKem
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKemRing
+
+signature
+    val checkEncapsulationKey (param: MlKemParameterSet) (ek: ReadOnlyView<int>) : Result<unit, KemError>
+    val checkDecapsulationKey (param: MlKemParameterSet) (dk: ReadOnlyView<int>) : Result<unit, KemError>
+    val keygenInternal (param: MlKemParameterSet) (dSeed32: ReadOnlyView<int>) (zSeed32: ReadOnlyView<int>) (ekOut: View<int>) (dkOut: View<int>) : Result<unit, KemError>
+    val encapsInternal (param: MlKemParameterSet) (ek: ReadOnlyView<int>) (mSeed32: ReadOnlyView<int>) (ctOut: View<int>) (ssOut: View<int>) : Result<unit, KemError>
+    val decapsInternal (param: MlKemParameterSet) (dk: ReadOnlyView<int>) (ct: ReadOnlyView<int>) (ssOut: View<int>) : Result<unit, KemError>
+    val keygenWithRandom (param: MlKemParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (entropy64: View<int>) (ekOut: View<int>) (dkOut: View<int>) : Result<unit, KemError>
+    val encapsWithRandom (param: MlKemParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (ek: ReadOnlyView<int>) (entropy32: View<int>) (ctOut: View<int>) (ssOut: View<int>) : Result<unit, KemError>
+end
+module MlKem : gradeZero =
+    let literal N = 256
+
+    type KemParams = {
+        K: int
+        Eta1: int
+        Eta2: int
+        Du: int
+        Dv: int
+        EkBytes: int
+        DkBytes: int
+        CtBytes: int
+    }
+
+    let paramsOf (p: MlKemParameterSet) : KemParams =
+        match p with
+        | MlKem512Param -> { K = 2; Eta1 = 3; Eta2 = 2; Du = 10; Dv = 4; EkBytes = 800; DkBytes = 1632; CtBytes = 768 }
+        | MlKem768Param -> { K = 3; Eta1 = 2; Eta2 = 2; Du = 10; Dv = 4; EkBytes = 1184; DkBytes = 2400; CtBytes = 1088 }
+        | MlKem1024Param -> { K = 4; Eta1 = 2; Eta2 = 2; Du = 11; Dv = 5; EkBytes = 1568; DkBytes = 3168; CtBytes = 1568 }
+
+    let isNoErr (opt: Option<KemError>) : bool =
+        match opt with
+        | None -> true
+        | Some _ -> false
+
+    // Hash H(x) = SHA3-256(x) -> 32 bytes.
+    let hashH (input: ReadOnlyView<int>) (out32: View<int>) : bool =
+        match Shake.sha3_256Into input out32 with
+        | Ok _ -> true
+        | Error _ -> false
+
+    // Hash G(a || b) = SHA3-512(a || b) -> 64 bytes (zeroizes sponge on return).
+    let hashG2 (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (out64: View<int>) : bool =
+        let st = Keccak.createSha3_512 ()
+        let r1 = Keccak.absorb st a
+        let r2 =
+            match r1 with
+            | Ok _ -> Keccak.absorb st b
+            | Error e -> Error e
+        let r3 =
+            match r2 with
+            | Ok _ -> Keccak.snapshotDigestInto st out64
+            | Error e -> Error e
+        Keccak.zeroize st
+        match r3 with
+        | Ok _ -> true
+        | Error _ -> false
+
+    // Hash J(z || c) = SHAKE256(z || c, 32) -> 32 bytes (zeroizes sponge on return).
+    let hashJ2 (z: ReadOnlyView<int>) (c: ReadOnlyView<int>) (out32: View<int>) : bool =
+        let st = Shake.openShake256 ()
+        let r1 = Shake.absorbXof st z
+        let r2 =
+            match r1 with
+            | Ok _ -> Shake.absorbXof st c
+            | Error e -> Error e
+        let r3 =
+            match r2 with
+            | Ok _ -> Shake.squeezeXofInto st out32
+            | Error e -> Error e
+        Shake.closeXof st
+        match r3 with
+        | Ok _ -> true
+        | Error _ -> false
+
+    // FIPS 203 Section 7.2: Encapsulation key type and modulus check.
+    let checkEncapsulationKey (param: MlKemParameterSet) (ek: ReadOnlyView<int>) : Result<unit, KemError> =
+        let kp = paramsOf param
+        if View.length ek <> kp.EkBytes then
+            Error InvalidEncapsulationKeyLength
+        else
+            let badOct = Octets.findInvalidOctet ek
+            if badOct <> -1 then
+                Error (InvalidOctetInput badOct)
+            else
+                let poly : int array = Array.zeroCreate N
+                let mutable i = 0
+                let mutable res : Result<unit, KemError> = Ok ()
+                while i < kp.K do
+                    match res with
+                    | Error _ -> i <- kp.K
+                    | Ok _ ->
+                        let startIdx = i * 384
+                        let slice = View.slice startIdx (startIdx + 383) ek
+                        res <- MlKemRing.byteDecode 12 slice poly 0 true
+                        i <- i + 1
+                Octets.zeroize (View.ofArray poly)
+                res
+
+    // FIPS 203 Section 7.3: Decapsulation key length, octet, and H(ek) hash check.
+    let checkDecapsulationKey (param: MlKemParameterSet) (dk: ReadOnlyView<int>) : Result<unit, KemError> =
+        let kp = paramsOf param
+        if View.length dk <> kp.DkBytes then
+            Error InvalidDecapsulationKeyLength
+        else
+            let badOct = Octets.findInvalidOctet dk
+            if badOct <> -1 then
+                Error (InvalidOctetInput badOct)
+            else
+                let dkPkeLen = 384 * kp.K
+                let ekSlice = View.slice dkPkeLen (dkPkeLen + kp.EkBytes - 1) dk
+                let storedHash = View.slice (dkPkeLen + kp.EkBytes) (dkPkeLen + kp.EkBytes + 31) dk
+                let computedHash : int array = Array.zeroCreate 32
+                let hashOk = hashH ekSlice (View.ofArray computedHash)
+                let eq = hashOk && Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedHash)) storedHash
+                Octets.zeroize (View.ofArray computedHash)
+                if not eq then
+                    Error DecapsulationKeyHashMismatch
+                else
+                    // Also enforce embedded ek modulus validity (FIPS 203 Section 7.2/7.3).
+                    checkEncapsulationKey param ekSlice
+
+    // FIPS 203 Algorithm 14: K-PKE.Encrypt(ekPKE, m, r) -> ctOut.
+    // Precondition: ek has already passed checkEncapsulationKey, m is 32 valid octets, r is 32 valid octets.
+    let kpkeEncrypt
+        (kp: KemParams)
+        (ek: ReadOnlyView<int>)
+        (m32: ReadOnlyView<int>)
+        (r32: ReadOnlyView<int>)
+        (ctOut: View<int>) : Result<unit, KemError> =
+        let k = kp.K
+        let duBytes = 32 * kp.Du
+        let dvBytes = 32 * kp.Dv
+        let tHat : int array = Array.zeroCreate (k * N)
+        let rHat : int array = Array.zeroCreate (k * N)
+        let polyA : int array = Array.zeroCreate N
+        let polyE : int array = Array.zeroCreate N
+        let polyProd : int array = Array.zeroCreate N
+        let polyAcc : int array = Array.zeroCreate N
+        let msgPoly : int array = Array.zeroCreate N
+
+        let mutable err : Option<KemError> = None
+        let mutable i = 0
+        // Decode tHat from ek[0 .. 384*k - 1]
+        while i < k && isNoErr err do
+            let s = View.slice (i * 384) (i * 384 + 383) ek
+            match MlKemRing.byteDecode 12 s tHat (i * N) true with
+            | Ok _ -> ()
+            | Error e -> err <- Some e
+            i <- i + 1
+
+        let rho = View.slice (384 * k) (384 * k + 31) ek
+
+        // Sample rHat = NTT(SamplePolyCBD_eta1(r, 0..k-1))
+        i <- 0
+        while i < k && isNoErr err do
+            match MlKemRing.samplePolyCbd kp.Eta1 r32 i rHat (i * N) with
+            | Ok _ -> MlKemRing.nttForward rHat (i * N)
+            | Error e -> err <- Some e
+            i <- i + 1
+
+        // Compute u[i] = INTT(sum_j A^T[i,j] * rHat[j]) + e1[i] and pack into ctOut
+        i <- 0
+        while i < k && isNoErr err do
+            Octets.zeroize (View.ofArray polyAcc)
+            let mutable j = 0
+            while j < k && isNoErr err do
+                match MlKemRing.sampleNtt rho i j polyA 0 with
+                | Ok _ ->
+                    MlKemRing.multiplyNtts polyA 0 rHat (j * N) polyProd 0
+                    MlKemRing.polyAddAcc polyAcc 0 polyProd 0
+                | Error e -> err <- Some e
+                j <- j + 1
+            if isNoErr err then
+                MlKemRing.nttInverse polyAcc 0
+                match MlKemRing.samplePolyCbd kp.Eta2 r32 (k + i) polyE 0 with
+                | Ok _ ->
+                    MlKemRing.polyAddAcc polyAcc 0 polyE 0
+                    let uOut = View.slice (i * duBytes) (i * duBytes + duBytes - 1) ctOut
+                    match MlKemRing.compressAndEncode kp.Du polyAcc 0 uOut with
+                    | Ok _ -> ()
+                    | Error e -> err <- Some e
+                | Error e -> err <- Some e
+            i <- i + 1
+
+        // Compute v = INTT(tHat^T * rHat) + e2 + Decompress_1(m) and pack into ctOut
+        if isNoErr err then
+            Octets.zeroize (View.ofArray polyAcc)
+            let mutable j = 0
+            while j < k do
+                MlKemRing.multiplyNtts tHat (j * N) rHat (j * N) polyProd 0
+                MlKemRing.polyAddAcc polyAcc 0 polyProd 0
+                j <- j + 1
+            MlKemRing.nttInverse polyAcc 0
+            match MlKemRing.samplePolyCbd kp.Eta2 r32 (2 * k) polyE 0 with
+            | Error e -> err <- Some e
+            | Ok _ ->
+                MlKemRing.polyAddAcc polyAcc 0 polyE 0
+                match MlKemRing.decodeAndDecompress 1 m32 msgPoly 0 with
+                | Error e -> err <- Some e
+                | Ok _ ->
+                    MlKemRing.polyAddAcc polyAcc 0 msgPoly 0
+                    let vOut = View.slice (k * duBytes) (k * duBytes + dvBytes - 1) ctOut
+                    match MlKemRing.compressAndEncode kp.Dv polyAcc 0 vOut with
+                    | Ok _ -> ()
+                    | Error e -> err <- Some e
+
+        Octets.zeroize (View.ofArray tHat)
+        Octets.zeroize (View.ofArray rHat)
+        Octets.zeroize (View.ofArray polyA)
+        Octets.zeroize (View.ofArray polyE)
+        Octets.zeroize (View.ofArray polyProd)
+        Octets.zeroize (View.ofArray polyAcc)
+        Octets.zeroize (View.ofArray msgPoly)
+
+        match err with
+        | Some e -> Error e
+        | None -> Ok ()
+
+    // FIPS 203 Algorithm 15: K-PKE.Decrypt(dkPKE, c) -> mOut32.
+    let kpkeDecrypt
+        (kp: KemParams)
+        (dkPke: ReadOnlyView<int>)
+        (ct: ReadOnlyView<int>)
+        (mOut32: View<int>) : Result<unit, KemError> =
+        let k = kp.K
+        let duBytes = 32 * kp.Du
+        let dvBytes = 32 * kp.Dv
+        let polyU : int array = Array.zeroCreate N
+        let polyS : int array = Array.zeroCreate N
+        let polyProd : int array = Array.zeroCreate N
+        let polyAcc : int array = Array.zeroCreate N
+        let polyV : int array = Array.zeroCreate N
+        let polyW : int array = Array.zeroCreate N
+
+        let mutable err : Option<KemError> = None
+        let mutable i = 0
+        while i < k && isNoErr err do
+            let uSlice = View.slice (i * duBytes) (i * duBytes + duBytes - 1) ct
+            let sSlice = View.slice (i * 384) (i * 384 + 383) dkPke
+            match MlKemRing.decodeAndDecompress kp.Du uSlice polyU 0 with
+            | Error e -> err <- Some e
+            | Ok _ ->
+                MlKemRing.nttForward polyU 0
+                match MlKemRing.byteDecode 12 sSlice polyS 0 false with
+                | Error e -> err <- Some e
+                | Ok _ ->
+                    MlKemRing.multiplyNtts polyS 0 polyU 0 polyProd 0
+                    MlKemRing.polyAddAcc polyAcc 0 polyProd 0
+            i <- i + 1
+
+        if isNoErr err then
+            MlKemRing.nttInverse polyAcc 0
+            let vSlice = View.slice (k * duBytes) (k * duBytes + dvBytes - 1) ct
+            match MlKemRing.decodeAndDecompress kp.Dv vSlice polyV 0 with
+            | Error e -> err <- Some e
+            | Ok _ ->
+                MlKemRing.polySubInto polyV 0 polyAcc 0 polyW 0
+                match MlKemRing.compressAndEncode 1 polyW 0 mOut32 with
+                | Ok _ -> ()
+                | Error e -> err <- Some e
+
+        Octets.zeroize (View.ofArray polyU)
+        Octets.zeroize (View.ofArray polyS)
+        Octets.zeroize (View.ofArray polyProd)
+        Octets.zeroize (View.ofArray polyAcc)
+        Octets.zeroize (View.ofArray polyV)
+        Octets.zeroize (View.ofArray polyW)
+
+        match err with
+        | Some e -> Error e
+        | None -> Ok ()
+
+    // FIPS 203 Algorithm 16: ML-KEM.KeyGen_internal(d, z) -> (ekOut, dkOut).
+    let keygenInternal
+        (param: MlKemParameterSet)
+        (dSeed32: ReadOnlyView<int>)
+        (zSeed32: ReadOnlyView<int>)
+        (ekOut: View<int>)
+        (dkOut: View<int>) : Result<unit, KemError> =
+        let kp = paramsOf param
+        if View.length dSeed32 <> 32 || View.length zSeed32 <> 32 then
+            Error InvalidSeedLength
+        elif View.length ekOut <> kp.EkBytes then
+            Error InvalidEncapsulationKeyLength
+        elif View.length dkOut <> kp.DkBytes then
+            Error InvalidDecapsulationKeyLength
+        else
+            let badD = Octets.findInvalidOctet dSeed32
+            let badZ = Octets.findInvalidOctet zSeed32
+            if badD <> -1 then
+                Error (InvalidOctetInput badD)
+            elif badZ <> -1 then
+                Error (InvalidOctetInput (32 + badZ))
+            else
+                let k = kp.K
+                let dkPkeLen = 384 * k
+                let kByte : int array = [ k ]
+                let rhoSigma : int array = Array.zeroCreate 64
+                let sHat : int array = Array.zeroCreate (k * N)
+                let polyE : int array = Array.zeroCreate N
+                let polyA : int array = Array.zeroCreate N
+                let polyProd : int array = Array.zeroCreate N
+                let polyAcc : int array = Array.zeroCreate N
+                let ekTmp : int array = Array.zeroCreate kp.EkBytes
+                let dkPkeTmp : int array = Array.zeroCreate dkPkeLen
+                let ekHash : int array = Array.zeroCreate 32
+
+                let mutable err : Option<KemError> = None
+                // FIPS 203 Algorithm 13: (rho, sigma) = G(d || k)
+                if not (hashG2 dSeed32 (View.asReadOnly (View.ofArray kByte)) (View.ofArray rhoSigma)) then
+                    err <- Some KemUnavailable
+
+                let rhoView = View.slice 0 31 (View.asReadOnly (View.ofArray rhoSigma))
+                let sigmaView = View.slice 32 63 (View.asReadOnly (View.ofArray rhoSigma))
+
+                // Sample secret vector sHat = NTT(CBD_eta1(sigma, 0..k-1)) and encode dkPKE
+                let mutable i = 0
+                while i < k && isNoErr err do
+                    match MlKemRing.samplePolyCbd kp.Eta1 sigmaView i sHat (i * N) with
+                    | Error e -> err <- Some e
+                    | Ok _ ->
+                        MlKemRing.nttForward sHat (i * N)
+                        let sOut = View.slice (i * 384) (i * 384 + 383) (View.ofArray dkPkeTmp)
+                        match MlKemRing.byteEncode 12 sHat (i * N) sOut with
+                        | Ok _ -> ()
+                        | Error e -> err <- Some e
+                    i <- i + 1
+
+                // Compute tHat[i] = sum_j A_hat[i,j] * sHat[j] + eHat[i] (A_hat[i,j] = SampleNTT(rho, j, i))
+                i <- 0
+                while i < k && isNoErr err do
+                    match MlKemRing.samplePolyCbd kp.Eta1 sigmaView (k + i) polyE 0 with
+                    | Error e -> err <- Some e
+                    | Ok _ ->
+                        MlKemRing.nttForward polyE 0
+                        Octets.zeroize (View.ofArray polyAcc)
+                        let mutable j = 0
+                        while j < k && isNoErr err do
+                            match MlKemRing.sampleNtt rhoView j i polyA 0 with
+                            | Error e -> err <- Some e
+                            | Ok _ ->
+                                MlKemRing.multiplyNtts polyA 0 sHat (j * N) polyProd 0
+                                MlKemRing.polyAddAcc polyAcc 0 polyProd 0
+                            j <- j + 1
+                        if isNoErr err then
+                            MlKemRing.polyAddAcc polyAcc 0 polyE 0
+                            let tOut = View.slice (i * 384) (i * 384 + 383) (View.ofArray ekTmp)
+                            match MlKemRing.byteEncode 12 polyAcc 0 tOut with
+                            | Ok _ -> ()
+                            | Error e -> err <- Some e
+                    i <- i + 1
+
+                if isNoErr err then
+                    // ek = tHat_encoded || rho
+                    i <- 0
+                    while i < 32 do
+                        ekTmp.[dkPkeLen + i] <- rhoSigma.[i]
+                        i <- i + 1
+                    if not (hashH (View.asReadOnly (View.ofArray ekTmp)) (View.ofArray ekHash)) then
+                        err <- Some KemUnavailable
+
+                if isNoErr err then
+                    // Write outputs atomically after all computations succeed:
+                    // ekOut = ekTmp
+                    // dkOut = dkPKE || ek || H(ek) || z
+                    i <- 0
+                    while i < kp.EkBytes do
+                        ekOut.[i] <- ekTmp.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < dkPkeLen do
+                        dkOut.[i] <- dkPkeTmp.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < kp.EkBytes do
+                        dkOut.[dkPkeLen + i] <- ekTmp.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < 32 do
+                        dkOut.[dkPkeLen + kp.EkBytes + i] <- ekHash.[i]
+                        dkOut.[dkPkeLen + kp.EkBytes + 32 + i] <- zSeed32.[i]
+                        i <- i + 1
+
+                Octets.zeroize (View.ofArray rhoSigma)
+                Octets.zeroize (View.ofArray sHat)
+                Octets.zeroize (View.ofArray polyE)
+                Octets.zeroize (View.ofArray polyA)
+                Octets.zeroize (View.ofArray polyProd)
+                Octets.zeroize (View.ofArray polyAcc)
+                Octets.zeroize (View.ofArray ekTmp)
+                Octets.zeroize (View.ofArray dkPkeTmp)
+                Octets.zeroize (View.ofArray ekHash)
+
+                match err with
+                | Some e -> Error e
+                | None -> Ok ()
+
+    // FIPS 203 Algorithm 17: ML-KEM.Encaps_internal(ek, m) -> (ctOut, ssOut).
+    let encapsInternal
+        (param: MlKemParameterSet)
+        (ek: ReadOnlyView<int>)
+        (mSeed32: ReadOnlyView<int>)
+        (ctOut: View<int>)
+        (ssOut: View<int>) : Result<unit, KemError> =
+        let kp = paramsOf param
+        if View.length mSeed32 <> 32 then
+            Error InvalidSeedLength
+        elif View.length ctOut <> kp.CtBytes then
+            Error InvalidCiphertextLength
+        elif View.length ssOut <> 32 then
+            Error InvalidSharedSecretLength
+        else
+            let badM = Octets.findInvalidOctet mSeed32
+            if badM <> -1 then
+                Error (InvalidOctetInput badM)
+            else
+                match checkEncapsulationKey param ek with
+                | Error e -> Error e
+                | Ok _ ->
+                    let ekHash : int array = Array.zeroCreate 32
+                    let kr : int array = Array.zeroCreate 64
+                    let ctTmp : int array = Array.zeroCreate kp.CtBytes
+                    let mutable err : Option<KemError> = None
+                    if not (hashH ek (View.ofArray ekHash)) then
+                        err <- Some KemUnavailable
+                    elif not (hashG2 mSeed32 (View.asReadOnly (View.ofArray ekHash)) (View.ofArray kr)) then
+                        err <- Some KemUnavailable
+                    else
+                        let rView = View.slice 32 63 (View.asReadOnly (View.ofArray kr))
+                        match kpkeEncrypt kp ek mSeed32 rView (View.ofArray ctTmp) with
+                        | Error e -> err <- Some e
+                        | Ok _ ->
+                            let mutable i = 0
+                            while i < kp.CtBytes do
+                                ctOut.[i] <- ctTmp.[i]
+                                i <- i + 1
+                            i <- 0
+                            while i < 32 do
+                                ssOut.[i] <- kr.[i]
+                                i <- i + 1
+                    Octets.zeroize (View.ofArray ekHash)
+                    Octets.zeroize (View.ofArray kr)
+                    Octets.zeroize (View.ofArray ctTmp)
+                    match err with
+                    | Some e -> Error e
+                    | None -> Ok ()
+
+    // FIPS 203 Algorithm 18: ML-KEM.Decaps_internal(dk, c) -> ssOut.
+    // Performs constant-time branchless implicit rejection: K = select(c == c', K', J(z || c)).
+    let decapsInternal
+        (param: MlKemParameterSet)
+        (dk: ReadOnlyView<int>)
+        (ct: ReadOnlyView<int>)
+        (ssOut: View<int>) : Result<unit, KemError> =
+        let kp = paramsOf param
+        if View.length ct <> kp.CtBytes then
+            Error InvalidCiphertextLength
+        elif View.length ssOut <> 32 then
+            Error InvalidSharedSecretLength
+        else
+            let badCt = Octets.findInvalidOctet ct
+            if badCt <> -1 then
+                Error (InvalidOctetInput badCt)
+            else
+                match checkDecapsulationKey param dk with
+                | Error e -> Error e
+                | Ok _ ->
+                    let dkPkeLen = 384 * kp.K
+                    let dkPke = View.slice 0 (dkPkeLen - 1) dk
+                    let ek = View.slice dkPkeLen (dkPkeLen + kp.EkBytes - 1) dk
+                    let storedHash = View.slice (dkPkeLen + kp.EkBytes) (dkPkeLen + kp.EkBytes + 31) dk
+                    let z = View.slice (kp.DkBytes - 32) (kp.DkBytes - 1) dk
+
+                    let mPrime : int array = Array.zeroCreate 32
+                    let krPrime : int array = Array.zeroCreate 64
+                    let ctPrime : int array = Array.zeroCreate kp.CtBytes
+                    let kBar : int array = Array.zeroCreate 32
+                    let mutable err : Option<KemError> = None
+
+                    match kpkeDecrypt kp dkPke ct (View.ofArray mPrime) with
+                    | Error e -> err <- Some e
+                    | Ok _ ->
+                        let mPrimeRo = View.asReadOnly (View.ofArray mPrime)
+                        if not (hashG2 mPrimeRo storedHash (View.ofArray krPrime)) then
+                            err <- Some KemUnavailable
+                        elif not (hashJ2 z ct (View.ofArray kBar)) then
+                            err <- Some KemUnavailable
+                        else
+                            let rPrimeRo = View.slice 32 63 (View.asReadOnly (View.ofArray krPrime))
+                            match kpkeEncrypt kp ek mPrimeRo rPrimeRo (View.ofArray ctPrime) with
+                            | Error e -> err <- Some e
+                            | Ok _ ->
+                                // Branchless constant-time implicit rejection selection:
+                                // diff = 0 -> (diff - 1) >>> 63 = -1 -> mask = 255 -> select krPrime[0..31]
+                                // diff > 0 -> (diff - 1) >>> 63 = 0  -> mask = 0   -> select kBar[0..31]
+                                let mutable diff = 0
+                                let mutable i = 0
+                                while i < kp.CtBytes do
+                                    diff <- diff ||| (ct.[i] ^^^ ctPrime.[i])
+                                    i <- i + 1
+                                let mask = ((diff - 1) >>> 63) &&& 255
+                                i <- 0
+                                while i < 32 do
+                                    let kHatByte = krPrime.[i]
+                                    let kBarByte = kBar.[i]
+                                    ssOut.[i] <- kBarByte ^^^ (mask &&& (kHatByte ^^^ kBarByte))
+                                    i <- i + 1
+
+                    Octets.zeroize (View.ofArray mPrime)
+                    Octets.zeroize (View.ofArray krPrime)
+                    Octets.zeroize (View.ofArray ctPrime)
+                    Octets.zeroize (View.ofArray kBar)
+
+                    match err with
+                    | Some e -> Error e
+                    | None -> Ok ()
+
+    // Public RandomSource-validated entrypoints (CRYPTO-ADL-04):
+    // Enforces RandomSourceDescriptor exhaustion & prediction-resistance checks before keygen/encaps,
+    // and deterministically zeroizes caller randomness buffer on every Result return path.
+    let keygenWithRandom
+        (param: MlKemParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy64: View<int>)
+        (ekOut: View<int>)
+        (dkOut: View<int>) : Result<unit, KemError> =
+        let req = { ByteCount = 64; RequirePredictionResistance = false }
+        let res : Result<unit, KemError> =
+            match validateRandomRequest rngDesc requestsIssued req with
+            | Error _ -> Error KemUnavailable
+            | Ok _ ->
+                if View.length entropy64 <> 64 then
+                    Error InvalidSeedLength
+                else
+                    let ro = View.asReadOnly entropy64
+                    let dView = View.slice 0 31 ro
+                    let zView = View.slice 32 63 ro
+                    keygenInternal param dView zView ekOut dkOut
+        Octets.zeroize entropy64
+        res
+
+    let encapsWithRandom
+        (param: MlKemParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (ek: ReadOnlyView<int>)
+        (entropy32: View<int>)
+        (ctOut: View<int>)
+        (ssOut: View<int>) : Result<unit, KemError> =
+        let req = { ByteCount = 32; RequirePredictionResistance = false }
+        let res : Result<unit, KemError> =
+            match validateRandomRequest rngDesc requestsIssued req with
+            | Error _ -> Error KemUnavailable
+            | Ok _ ->
+                encapsInternal param ek (View.asReadOnly entropy32) ctOut ssOut
+        Octets.zeroize entropy32
+        res

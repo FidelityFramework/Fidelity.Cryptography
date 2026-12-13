@@ -1,0 +1,23 @@
+[package]
+name = "Fidelity.Cryptography.MlKemTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef ML-KEM ring, NTT/INTT, codec, sampler, and ML-KEM-512/768/1024 FIPS 203 verification harness (#10, #11)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Kem = { path = "../src/Kem/Fidelity.Cryptography.Kem.fidproj" }
+
+[build]
+output = "MlKemTests"
+output_kind = "executable"
+sources = [
+    "MlKemTests.clef"
+]

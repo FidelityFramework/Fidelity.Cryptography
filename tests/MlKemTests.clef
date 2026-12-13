@@ -1,0 +1,562 @@
+module Fidelity.Cryptography.Tests.MlKemTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKemRing
+open Fidelity.Cryptography.Kem.MlKem
+
+let literal Q = 3329
+let literal N = 256
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let isOkUnit (r: Result<unit, KemError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isErrModulus (r: Result<unit, KemError>) : bool =
+    match r with
+    | Error EncapsulationKeyModulusCheckFailed -> true
+    | _ -> false
+
+let isErrHashMismatch (r: Result<unit, KemError>) : bool =
+    match r with
+    | Error DecapsulationKeyHashMismatch -> true
+    | _ -> false
+
+let isErrEkLen (r: Result<unit, KemError>) : bool =
+    match r with
+    | Error InvalidEncapsulationKeyLength -> true
+    | _ -> false
+
+let isErrDkLen (r: Result<unit, KemError>) : bool =
+    match r with
+    | Error InvalidDecapsulationKeyLength -> true
+    | _ -> false
+
+let isErrUnavailable (r: Result<unit, KemError>) : bool =
+    match r with
+    | Error KemUnavailable -> true
+    | _ -> false
+
+let allZero (arr: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let len = (endExclusive - startIdx) / 2
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[startIdx + i * 2]
+        let lo = hexNibble raw.[startIdx + i * 2 + 1]
+        out.[i] <- (hi * 16) + lo
+        i <- i + 1
+    out
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i * 2] <- digits.[(b >>> 4) &&& 15]
+        out.[i * 2 + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let polyToU16LeHex (poly: int array) : string =
+    let buf : int array = Array.zeroCreate (N * 2)
+    let mutable i = 0
+    while i < N do
+        let v = poly.[i]
+        buf.[i * 2] <- v &&& 255
+        buf.[i * 2 + 1] <- (v >>> 8) &&& 255
+        i <- i + 1
+    bytesToHex buf
+
+let u16LeHexToPoly (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let bytes = hexSliceToBytes raw startIdx endExclusive
+    let poly : int array = Array.zeroCreate N
+    let mutable i = 0
+    while i < N do
+        poly.[i] <- bytes.[i * 2] ||| (bytes.[i * 2 + 1] <<< 8)
+        i <- i + 1
+    poly
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let parseParam (code: int) : MlKemParameterSet =
+    if code = 512 then MlKem512Param
+    elif code = 768 then MlKem768Param
+    else MlKem1024Param
+
+let ekLenOf (p: MlKemParameterSet) : int =
+    match p with
+    | MlKem512Param -> 800
+    | MlKem768Param -> 1184
+    | MlKem1024Param -> 1568
+
+let dkLenOf (p: MlKemParameterSet) : int =
+    match p with
+    | MlKem512Param -> 1632
+    | MlKem768Param -> 2400
+    | MlKem1024Param -> 3168
+
+let ctLenOf (p: MlKemParameterSet) : int =
+    match p with
+    | MlKem512Param -> 768
+    | MlKem768Param -> 1088
+    | MlKem1024Param -> 1568
+
+// Naive O(N^2) negacyclic polynomial multiplication mod (X^256 + 1, 3329) for algebraic oracle control.
+let schoolbookNegacyclicMul (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate N
+    let mutable i = 0
+    while i < N do
+        let mutable j = 0
+        while j < N do
+            let prod = (a.[i] * b.[j]) % Q
+            let idx = i + j
+            if idx < N then
+                out.[idx] <- (out.[idx] + prod) % Q
+            else
+                let wrap = idx - N
+                out.[wrap] <- (out.[wrap] + Q - prod) % Q
+            j <- j + 1
+        i <- i + 1
+    out
+
+let makeSeedBytes (seed: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable s = seed
+    let mutable i = 0
+    while i < len do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        out.[i] <- (s >>> 16) &&& 255
+        i <- i + 1
+    out
+
+let makeTestPoly (seed: int) : int array =
+    let p : int array = Array.zeroCreate N
+    let mutable s = seed
+    let mutable i = 0
+    while i < N do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        p.[i] <- (s >>> 8) % Q
+        i <- i + 1
+    p
+
+// Batch evaluator for .NET NIST ACVP FIPS 203 & Noble differential harnesses.
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let colons : int array = Array.zeroCreate 6
+    let mutable nCol = 0
+    let mutable i = 0
+    while i < bytes.Length do
+        if bytes.[i] = 58 && nCol < 6 then
+            colons.[nCol] <- i
+            nCol <- nCol + 1
+        i <- i + 1
+
+    if nCol < 1 then
+        Console.ewriteln "ERR:malformed-spec"
+        1
+    else
+        let c0 = colons.[0]
+        if sliceEqualsAscii bytes 0 c0 "kg" && nCol = 3 then
+            let p = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let d = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let z = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
+            let ek : int array = Array.zeroCreate (ekLenOf p)
+            let dk : int array = Array.zeroCreate (dkLenOf p)
+            match MlKem.keygenInternal p (View.asReadOnly (View.ofArray d)) (View.asReadOnly (View.ofArray z)) (View.ofArray ek) (View.ofArray dk) with
+            | Ok _ ->
+                let ekHex = bytesToHex ek
+                let dkHex = bytesToHex dk
+                Console.writeln $"{ekHex}:{dkHex}"
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "enc" && nCol = 3 then
+            let p = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let ek = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let m = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
+            let ct : int array = Array.zeroCreate (ctLenOf p)
+            let ss : int array = Array.zeroCreate 32
+            match MlKem.encapsInternal p (View.asReadOnly (View.ofArray ek)) (View.asReadOnly (View.ofArray m)) (View.ofArray ct) (View.ofArray ss) with
+            | Ok _ ->
+                let ctHex = bytesToHex ct
+                let ssHex = bytesToHex ss
+                Console.writeln $"{ctHex}:{ssHex}"
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "dec" && nCol = 3 then
+            let p = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let dk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let ct = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
+            let ss : int array = Array.zeroCreate 32
+            match MlKem.decapsInternal p (View.asReadOnly (View.ofArray dk)) (View.asReadOnly (View.ofArray ct)) (View.ofArray ss) with
+            | Ok _ ->
+                Console.writeln (bytesToHex ss)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "ekchk" && nCol = 2 then
+            let p = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let ek = hexSliceToBytes bytes (colons.[1] + 1) bytes.Length
+            match MlKem.checkEncapsulationKey p (View.asReadOnly (View.ofArray ek)) with
+            | Ok _ -> Console.writeln "1"; 0
+            | Error _ -> Console.writeln "0"; 0
+        elif sliceEqualsAscii bytes 0 c0 "dkchk" && nCol = 2 then
+            let p = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let dk = hexSliceToBytes bytes (colons.[1] + 1) bytes.Length
+            match MlKem.checkDecapsulationKey p (View.asReadOnly (View.ofArray dk)) with
+            | Ok _ -> Console.writeln "1"; 0
+            | Error _ -> Console.writeln "0"; 0
+        elif sliceEqualsAscii bytes 0 c0 "ring-ntt" && nCol = 1 then
+            let p = u16LeHexToPoly bytes (c0 + 1) bytes.Length
+            MlKemRing.nttForward p 0
+            Console.writeln (polyToU16LeHex p)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-intt" && nCol = 1 then
+            let p = u16LeHexToPoly bytes (c0 + 1) bytes.Length
+            MlKemRing.nttInverse p 0
+            Console.writeln (polyToU16LeHex p)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-mul" && nCol = 2 then
+            let a = u16LeHexToPoly bytes (c0 + 1) colons.[1]
+            let b = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let out : int array = Array.zeroCreate N
+            MlKemRing.multiplyNtts a 0 b 0 out 0
+            Console.writeln (polyToU16LeHex out)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-comp" && nCol = 2 then
+            let d = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let out : int array = Array.zeroCreate N
+            let mutable k = 0
+            while k < N do
+                out.[k] <- MlKemRing.compress d p.[k]
+                k <- k + 1
+            Console.writeln (polyToU16LeHex out)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-decomp" && nCol = 2 then
+            let d = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let out : int array = Array.zeroCreate N
+            let mutable k = 0
+            while k < N do
+                out.[k] <- MlKemRing.decompress d p.[k]
+                k <- k + 1
+            Console.writeln (polyToU16LeHex out)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-enc" && nCol = 2 then
+            let d = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let out : int array = Array.zeroCreate (32 * d)
+            match MlKemRing.byteEncode d p 0 (View.ofArray out) with
+            | Ok _ -> Console.writeln (bytesToHex out); 0
+            | Error _ -> Console.writeln "ERR"; 0
+        elif sliceEqualsAscii bytes 0 c0 "ring-dec" && nCol = 3 then
+            let d = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let strict = parseIntDecimal bytes (colons.[1] + 1) colons.[2] <> 0
+            let enc = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
+            let out : int array = Array.zeroCreate N
+            match MlKemRing.byteDecode d (View.asReadOnly (View.ofArray enc)) out 0 strict with
+            | Ok _ -> Console.writeln (polyToU16LeHex out); 0
+            | Error _ -> Console.writeln "ERR"; 0
+        elif sliceEqualsAscii bytes 0 c0 "ring-sntt" && nCol = 3 then
+            let rho = hexSliceToBytes bytes (c0 + 1) colons.[1]
+            let ib = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let jb = parseIntDecimal bytes (colons.[2] + 1) bytes.Length
+            let out : int array = Array.zeroCreate N
+            match MlKemRing.sampleNtt (View.asReadOnly (View.ofArray rho)) ib jb out 0 with
+            | Ok _ -> Console.writeln (polyToU16LeHex out); 0
+            | Error _ -> Console.writeln "ERR"; 0
+        elif sliceEqualsAscii bytes 0 c0 "ring-cbd" && nCol = 3 then
+            let eta = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let sigma = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let nByte = parseIntDecimal bytes (colons.[2] + 1) bytes.Length
+            let out : int array = Array.zeroCreate N
+            match MlKemRing.samplePolyCbd eta (View.asReadOnly (View.ofArray sigma)) nByte out 0 with
+            | Ok _ -> Console.writeln (polyToU16LeHex out); 0
+            | Error _ -> Console.writeln "ERR"; 0
+        else
+            Console.ewriteln $"ERR:unknown-spec:{spec}"
+            1
+
+let runKemRoundTrip (st: int array) (param: MlKemParameterSet) (label: string) (seedBase: int) : unit =
+    let ekLen = ekLenOf param
+    let dkLen = dkLenOf param
+    let ctLen = ctLenOf param
+
+    let dSeed = makeSeedBytes (seedBase + 1) 32
+    let zSeed = makeSeedBytes (seedBase + 2) 32
+    let mSeed = makeSeedBytes (seedBase + 3) 32
+
+    let ek : int array = Array.zeroCreate ekLen
+    let dk : int array = Array.zeroCreate dkLen
+    let ct : int array = Array.zeroCreate ctLen
+    let ssEnc : int array = Array.zeroCreate 32
+    let ssDec : int array = Array.zeroCreate 32
+
+    let rKg = MlKem.keygenInternal param (View.asReadOnly (View.ofArray dSeed)) (View.asReadOnly (View.ofArray zSeed)) (View.ofArray ek) (View.ofArray dk)
+    checkTest st (isOkUnit rKg) $"{label}: keygenInternal succeeds"
+    checkTest st (isOkUnit (MlKem.checkEncapsulationKey param (View.asReadOnly (View.ofArray ek)))) $"{label}: generated ek passes checkEncapsulationKey"
+    checkTest st (isOkUnit (MlKem.checkDecapsulationKey param (View.asReadOnly (View.ofArray dk)))) $"{label}: generated dk passes checkDecapsulationKey"
+
+    let rEnc = MlKem.encapsInternal param (View.asReadOnly (View.ofArray ek)) (View.asReadOnly (View.ofArray mSeed)) (View.ofArray ct) (View.ofArray ssEnc)
+    checkTest st (isOkUnit rEnc) $"{label}: encapsInternal succeeds"
+
+    let rDec = MlKem.decapsInternal param (View.asReadOnly (View.ofArray dk)) (View.asReadOnly (View.ofArray ct)) (View.ofArray ssDec)
+    checkTest st (isOkUnit rDec) $"{label}: decapsInternal succeeds"
+    checkTest st (arraysEqual ssEnc ssDec) $"{label}: decaps shared secret matches encaps"
+
+    // Tampered ciphertext -> implicit rejection returns Ok () with K_bar = SHAKE256(z || ct_bad, 32) != ssEnc
+    let ctBad : int array = Array.zeroCreate ctLen
+    let mutable i = 0
+    while i < ctLen do
+        ctBad.[i] <- ct.[i]
+        i <- i + 1
+    ctBad.[ctLen / 2] <- ctBad.[ctLen / 2] ^^^ 1
+    let ssRej : int array = Array.zeroCreate 32
+    let rRej = MlKem.decapsInternal param (View.asReadOnly (View.ofArray dk)) (View.asReadOnly (View.ofArray ctBad)) (View.ofArray ssRej)
+    checkTest st (isOkUnit rRej) $"{label}: tampered ciphertext decaps returns Ok (implicit rejection)"
+    checkTest st (not (arraysEqual ssEnc ssRej)) $"{label}: tampered ciphertext produces distinct rejected secret"
+
+    // Explicitly verify K_bar == SHAKE256(z || ctBad, 32)
+    let expectedKBar : int array = Array.zeroCreate 32
+    let xof = Shake.openShake256 ()
+    let _ = Shake.absorbXof xof (View.asReadOnly (View.ofArray zSeed))
+    let _ = Shake.absorbXof xof (View.asReadOnly (View.ofArray ctBad))
+    let _ = Shake.squeezeXofInto xof (View.ofArray expectedKBar)
+    Shake.closeXof xof
+    checkTest st (arraysEqual ssRej expectedKBar) $"{label}: implicit rejection secret equals SHAKE256(z || ct_bad, 32)"
+
+    // Malformed ek: inject 12-bit coefficient 3329 (= 0xD01) into first 2 bytes of ek
+    let ekBadMod : int array = Array.zeroCreate ekLen
+    i <- 0
+    while i < ekLen do
+        ekBadMod.[i] <- ek.[i]
+        i <- i + 1
+    ekBadMod.[0] <- 3329 &&& 255
+    ekBadMod.[1] <- (ekBadMod.[1] &&& 240) ||| ((3329 >>> 8) &&& 15)
+    checkTest st (isErrModulus (MlKem.checkEncapsulationKey param (View.asReadOnly (View.ofArray ekBadMod)))) $"{label}: ek with coeff 3329 rejected by modulus check"
+    checkTest st (isErrModulus (MlKem.encapsInternal param (View.asReadOnly (View.ofArray ekBadMod)) (View.asReadOnly (View.ofArray mSeed)) (View.ofArray ct) (View.ofArray ssEnc))) $"{label}: encapsInternal rejects ek with coeff 3329"
+
+    // Malformed dk: flip 1 bit in stored H(ek) hash
+    let dkBadHash : int array = Array.zeroCreate dkLen
+    i <- 0
+    while i < dkLen do
+        dkBadHash.[i] <- dk.[i]
+        i <- i + 1
+    dkBadHash.[dkLen - 40] <- dkBadHash.[dkLen - 40] ^^^ 1
+    checkTest st (isErrHashMismatch (MlKem.checkDecapsulationKey param (View.asReadOnly (View.ofArray dkBadHash)))) $"{label}: dk with corrupted H(ek) rejected"
+    checkTest st (isErrHashMismatch (MlKem.decapsInternal param (View.asReadOnly (View.ofArray dkBadHash)) (View.asReadOnly (View.ofArray ct)) (View.ofArray ssDec))) $"{label}: decapsInternal rejects dk with corrupted H(ek)"
+
+    // Wrong length negative controls
+    let shortBuf : int array = Array.zeroCreate 16
+    checkTest st (isErrEkLen (MlKem.checkEncapsulationKey param (View.asReadOnly (View.ofArray shortBuf)))) $"{label}: short ek rejected"
+    checkTest st (isErrDkLen (MlKem.checkDecapsulationKey param (View.asReadOnly (View.ofArray shortBuf)))) $"{label}: short dk rejected"
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Ring NTT / INTT round-trip & algebraic schoolbook multiplication equivalence (#10)
+    let pA = makeTestPoly 101
+    let pB = makeTestPoly 202
+    let pExpected = schoolbookNegacyclicMul pA pB
+
+    let pAWork : int array = Array.zeroCreate N
+    let pBWork : int array = Array.zeroCreate N
+    let pProdNtt : int array = Array.zeroCreate N
+    let mutable i = 0
+    while i < N do
+        pAWork.[i] <- pA.[i]
+        pBWork.[i] <- pB.[i]
+        i <- i + 1
+
+    MlKemRing.nttForward pAWork 0
+    let pARoundTrip : int array = Array.zeroCreate N
+    i <- 0
+    while i < N do
+        pARoundTrip.[i] <- pAWork.[i]
+        i <- i + 1
+    MlKemRing.nttInverse pARoundTrip 0
+    checkTest st (arraysEqual pA pARoundTrip) "ring: INTT(NTT(a)) == a"
+
+    MlKemRing.nttForward pBWork 0
+    MlKemRing.multiplyNtts pAWork 0 pBWork 0 pProdNtt 0
+    MlKemRing.nttInverse pProdNtt 0
+    checkTest st (arraysEqual pExpected pProdNtt) "ring: INTT(MultiplyNTTs(NTT(a), NTT(b))) == schoolbook negacyclic a*b mod (X^256+1, 3329)"
+
+    // Edge coefficients for NTT/INTT (all 0 and all q-1 = 3328)
+    let pZero : int array = Array.zeroCreate N
+    let pMax : int array = Array.zeroCreate N
+    let pMaxOrig : int array = Array.zeroCreate N
+    i <- 0
+    while i < N do
+        pMax.[i] <- Q - 1
+        pMaxOrig.[i] <- Q - 1
+        i <- i + 1
+    MlKemRing.nttForward pZero 0
+    MlKemRing.nttInverse pZero 0
+    checkTest st (allZero pZero) "ring: INTT(NTT(0)) == 0"
+    MlKemRing.nttForward pMax 0
+    MlKemRing.nttInverse pMax 0
+    checkTest st (arraysEqual pMaxOrig pMax) "ring: INTT(NTT(q-1)) == q-1"
+
+    // 2. Compress / Decompress exact boundaries across d in {1, 4, 5, 10, 11}
+    checkTest st (MlKemRing.compress 1 0 = 0 && MlKemRing.compress 1 832 = 0 && MlKemRing.compress 1 833 = 1 && MlKemRing.compress 1 1664 = 1 && MlKemRing.compress 1 2496 = 1 && MlKemRing.compress 1 2497 = 0 && MlKemRing.compress 1 3328 = 0) "ring: Compress_1 exact threshold boundaries"
+    checkTest st (MlKemRing.decompress 1 0 = 0 && MlKemRing.decompress 1 1 = 1665) "ring: Decompress_1 exact values"
+    checkTest st (MlKemRing.compress 11 0 = 0 && MlKemRing.compress 11 3328 = 2047 && MlKemRing.compress 10 3328 = 0 && MlKemRing.compress 10 1664 = 512) "ring: Compress_10/11 boundary values"
+
+    // 3. ByteEncode / ByteDecode round-trip across d in {1, 4, 5, 10, 11, 12} + strict d=12 rejection
+    let widths : int array = [ 1; 4; 5; 10; 11; 12 ]
+    let mutable wIdx = 0
+    while wIdx < widths.Length do
+        let d = widths.[wIdx]
+        let limit = if d = 12 then Q else (1 <<< d)
+        let polyIn : int array = Array.zeroCreate N
+        let polyOut : int array = Array.zeroCreate N
+        i <- 0
+        while i < N do
+            polyIn.[i] <- (i * 197 + 13) % limit
+            i <- i + 1
+        let encoded : int array = Array.zeroCreate (32 * d)
+        let rE = MlKemRing.byteEncode d polyIn 0 (View.ofArray encoded)
+        let rD = MlKemRing.byteDecode d (View.asReadOnly (View.ofArray encoded)) polyOut 0 (d = 12)
+        checkTest st (isOkUnit rE && isOkUnit rD && arraysEqual polyIn polyOut) $"ring: ByteEncode_{d}/ByteDecode_{d} round-trip"
+        wIdx <- wIdx + 1
+
+    // Strict d=12 rejects 3329 (0xD01) and 4095 (0xFFF)
+    let badEnc12 : int array = Array.zeroCreate 384
+    badEnc12.[0] <- 3329 &&& 255
+    badEnc12.[1] <- (3329 >>> 8) &&& 15
+    let decOut : int array = Array.zeroCreate N
+    checkTest st (isErrModulus (MlKemRing.byteDecode 12 (View.asReadOnly (View.ofArray badEnc12)) decOut 0 true)) "ring: strict ByteDecode_12 rejects coefficient 3329"
+
+    // 4. SampleNTT and SamplePolyCBD canonical range checks
+    let rho32 = makeSeedBytes 777 32
+    let snttOut : int array = Array.zeroCreate N
+    let rSntt = MlKemRing.sampleNtt (View.asReadOnly (View.ofArray rho32)) 1 2 snttOut 0
+    let mutable snttCanon = isOkUnit rSntt
+    i <- 0
+    while i < N && snttCanon do
+        if snttOut.[i] < 0 || snttOut.[i] >= Q then snttCanon <- false
+        i <- i + 1
+    checkTest st snttCanon "ring: SampleNTT produces 256 canonical coefficients in [0, 3328]"
+
+    let cbd2Out : int array = Array.zeroCreate N
+    let cbd3Out : int array = Array.zeroCreate N
+    let rCbd2 = MlKemRing.samplePolyCbd 2 (View.asReadOnly (View.ofArray rho32)) 0 cbd2Out 0
+    let rCbd3 = MlKemRing.samplePolyCbd 3 (View.asReadOnly (View.ofArray rho32)) 1 cbd3Out 0
+    let mutable cbdOk = isOkUnit rCbd2 && isOkUnit rCbd3
+    i <- 0
+    while i < N && cbdOk do
+        let v2 = cbd2Out.[i]
+        let v3 = cbd3Out.[i]
+        if not ((v2 >= 0 && v2 <= 2) || (v2 >= Q - 2 && v2 < Q)) then cbdOk <- false
+        if not ((v3 >= 0 && v3 <= 3) || (v3 >= Q - 3 && v3 < Q)) then cbdOk <- false
+        i <- i + 1
+    checkTest st cbdOk "ring: SamplePolyCBD_2 and SamplePolyCBD_3 stay within [-eta, eta] mod q"
+
+    // 5. Full ML-KEM-512, ML-KEM-768, ML-KEM-1024 round-trips + implicit rejection + key checks (#11)
+    runKemRoundTrip st MlKem512Param "ML-KEM-512" 1000
+    runKemRoundTrip st MlKem768Param "ML-KEM-768" 2000
+    runKemRoundTrip st MlKem1024Param "ML-KEM-1024" 3000
+
+    // 6. RandomSource public entrypoints + deterministic randomness zeroization on BOTH Ok and Error paths
+    let rngOk : RandomSourceDescriptor = {
+        Kind = OsCsprng
+        MaxBytesPerRequest = 1024
+        MaxRequestsBeforeReseed = 10
+        SupportsPredictionResistance = true
+    }
+    let ent64 = makeSeedBytes 4001 64
+    let ek768 : int array = Array.zeroCreate 1184
+    let dk768 : int array = Array.zeroCreate 2400
+    let rKgRng = MlKem.keygenWithRandom MlKem768Param rngOk 0 (View.ofArray ent64) (View.ofArray ek768) (View.ofArray dk768)
+    checkTest st (isOkUnit rKgRng && allZero ent64) "RandomSource: keygenWithRandom succeeds and zeroizes entropy64"
+
+    let ent32 = makeSeedBytes 4002 32
+    let ct768 : int array = Array.zeroCreate 1088
+    let ss768 : int array = Array.zeroCreate 32
+    let rEncRng = MlKem.encapsWithRandom MlKem768Param rngOk 1 (View.asReadOnly (View.ofArray ek768)) (View.ofArray ent32) (View.ofArray ct768) (View.ofArray ss768)
+    checkTest st (isOkUnit rEncRng && allZero ent32) "RandomSource: encapsWithRandom succeeds and zeroizes entropy32"
+
+    // Exhausted RNG must fail AND still deterministically zeroize caller randomness buffer
+    let ent64Exhausted = makeSeedBytes 4003 64
+    let rKgExh = MlKem.keygenWithRandom MlKem768Param rngOk 10 (View.ofArray ent64Exhausted) (View.ofArray ek768) (View.ofArray dk768)
+    checkTest st (isErrUnavailable rKgExh && allZero ent64Exhausted) "RandomSource: exhausted keygenWithRandom fails AND still zeroizes entropy64"
+
+    let ent32Exhausted = makeSeedBytes 4004 32
+    let rEncExh = MlKem.encapsWithRandom MlKem768Param rngOk 10 (View.asReadOnly (View.ofArray ek768)) (View.ofArray ent32Exhausted) (View.ofArray ct768) (View.ofArray ss768)
+    checkTest st (isErrUnavailable rEncExh && allZero ent32Exhausted) "RandomSource: exhausted encapsWithRandom fails AND still zeroizes entropy32"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"MlKemTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()

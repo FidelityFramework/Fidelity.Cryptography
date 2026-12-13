@@ -7,7 +7,7 @@
 | [Core/Fidelity.Cryptography.Core.fidproj](Core/Fidelity.Cryptography.Core.fidproj) | `Contracts.clef`, `RandomSource.clef`, `Octets.clef` | Active (`CRYPTO-ADL-11`, `CRYPTO-ADL-12`) |
 | [Hash/Fidelity.Cryptography.Hash.fidproj](Hash/Fidelity.Cryptography.Hash.fidproj) | `Sha256.clef`, `Blake3.clef`, `Md5.clef`, `Keccak.clef`, `Shake.clef`, `HashViews.clef` | Active (`#32`, `#5`, `#6`: FIPS 180-4, BLAKE3, MD5, FIPS 202 SHA-3/SHAKE) |
 | [Lattice/Fidelity.Cryptography.Lattice.fidproj](Lattice/Fidelity.Cryptography.Lattice.fidproj) | `Contracts.clef`, `Modular.clef` | Active (`#34`, `#8`: ring descriptors, branchless `ModAdd`/`ModSub`, worked Barrett & Montgomery limbs) |
-| [Kem/Fidelity.Cryptography.Kem.fidproj](Kem/Fidelity.Cryptography.Kem.fidproj) | `Contracts.clef` | FIPS 203 size/error contracts only (ML-KEM in M3 `#10`-`#12`) |
+| [Kem/Fidelity.Cryptography.Kem.fidproj](Kem/Fidelity.Cryptography.Kem.fidproj) | `Contracts.clef`, `MlKemRing.clef`, `MlKem.clef` | Active (`#10`, `#11`: FIPS 203 ML-KEM ring/NTT/codec/samplers + ML-KEM-512/768/1024 with implicit rejection) |
 | [Signature/Fidelity.Cryptography.Signature.Verify.fidproj](Signature/Fidelity.Cryptography.Signature.Verify.fidproj) | `VerifyContracts.clef` | Verify-only contracts for constrained targets (M4/M5) |
 | [Signature/Fidelity.Cryptography.Signature.fidproj](Signature/Fidelity.Cryptography.Signature.fidproj) | `SignContracts.clef` | Full signature/custody contracts (M4/M5) |
 | [Fhe/Fidelity.Cryptography.Fhe.fidproj](Fhe/Fidelity.Cryptography.Fhe.fidproj) | `Contracts.clef` | BFV evaluator contracts for `HelloFHE` (M6 `#24`-`#25`) |
