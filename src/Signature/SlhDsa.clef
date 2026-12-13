@@ -1,0 +1,624 @@
+///{ Pure-NTU Clef SLH-DSA (FIPS 205, Algorithms 18-25; #16) across all 12 SHA2 and SHAKE 128/192/256 s/f sets.
+     Implements WOTS+, XMSS, hypertree, FORS, ADRS/ADRS^c domain separation, pure + HashSLH-DSA framing,
+     deterministic internal + RandomSource-backed hedged signing (CRYPTO-ADL-04), deterministic zeroization
+     of all secret/intermediate scratch buffers on every path, and the KeyStation standing root
+     cross-endorsement cosigning contract (CRYPTO-ADL-08).
+     Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Signature.SlhDsa
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.MlDsaVerify
+open Fidelity.Cryptography.Signature.SlhDsaCore
+open Fidelity.Cryptography.Signature.SlhDsaVerify
+
+signature
+    val scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate
+    val keygenInternal (param: SlhDsaParameterSet) (skSeedN: ReadOnlyView<int>) (skPrfN: ReadOnlyView<int>) (pkSeedN: ReadOnlyView<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
+    val getPublicKey (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (pkOut: View<int>) : Result<unit, SignError>
+    val signInternal (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPureInternal (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPreHashDigestInternal (param: SlhDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (sk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPreHashInternal (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val keygenWithRandom (param: SlhDsaParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (entropy3N: View<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
+    val signPureWithRandom (param: SlhDsaParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (entropyN: View<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPreHashWithRandom (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (entropyN: View<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val cosignKeyStationEndorsementInternal (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (hdr: KeyStationEndorsementHeader) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val cosignKeyStationEndorsementWithRandom (param: SlhDsaParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (sk: ReadOnlyView<int>) (hdr: KeyStationEndorsementHeader) (entropyN: View<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val verifyInternal (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPure (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPreHashDigest (param: SlhDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (pk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPreHash (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyKeyStationEndorsement (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (hdr: KeyStationEndorsementHeader) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+end
+module SlhDsa : gradeZero =
+    let literal MASK32 = 4294967295
+    let literal ADRS_WOTS = 0
+    let literal ADRS_WOTSPK = 1
+    let literal ADRS_HASHTREE = 2
+    let literal ADRS_FORSTREE = 3
+    let literal ADRS_FORSPK = 4
+    let literal ADRS_FORSPRF = 6
+
+    let isRandOk (r: Result<unit, RandomError>) : bool =
+        match r with
+        | Ok _ -> true
+        | Error _ -> false
+
+    let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate =
+        SlhDsaCore.scratchEstimateOf param
+
+    // Iterative FORS treehash (height = A): writes auth path into sigOut[authOff..] and root into rootOut[rootOff..].
+    let forsTreehash
+        (p: SlhDsaParams)
+        (ctx: SlhContext)
+        (leafIdx: int)
+        (idxOffset: int)
+        (treeAdrs: int array)
+        (leafAdrs: int array)
+        (stack: int array)
+        (current: int array)
+        (sigOut: View<int>)
+        (authOff: int)
+        (rootOut: int array)
+        (rootOff: int) : unit =
+        let n = p.N
+        let a = p.A
+        let numLeaves = 1 <<< a
+        let maxIdx = numLeaves - 1
+        let mutable idx = 0
+        while idx < numLeaves do
+            SlhDsaCore.setIndex p leafAdrs (idx + idxOffset)
+            SlhDsaCore.forsLeafInto ctx leafAdrs current n
+            let mutable h = 0
+            let mutable i = idx
+            let mutable o = idxOffset
+            let mutable l = leafIdx
+            let mutable climbing = true
+            while climbing do
+                if h = a then
+                    SlhDsaCore.copySlice rootOut rootOff current n n
+                    climbing <- false
+                else
+                    if (i ^^^ l) = 1 then
+                        copyArrToView sigOut (authOff + h * n) current n n
+                    if (i &&& 1) = 0 && idx < maxIdx then
+                        SlhDsaCore.copySlice stack (h * n) current n n
+                        climbing <- false
+                    else
+                        SlhDsaCore.setTreeHeight p treeAdrs (h + 1)
+                        SlhDsaCore.setIndex p treeAdrs ((i >>> 1) + (o >>> 1))
+                        SlhDsaCore.copySlice current 0 stack (h * n) n
+                        SlhDsaCore.thash2Into ctx treeAdrs current current n
+                        h <- h + 1
+                        i <- i >>> 1
+                        l <- l >>> 1
+                        o <- o >>> 1
+            idx <- idx + 1
+
+    // Fused xmss_node / xmss_sign for hypertree layer (height = TreeHeight).
+    // When writeSig = false (keygen), computes top root without touching sigOut.
+    let merkleSign
+        (p: SlhDsaParams)
+        (ctx: SlhContext)
+        (wotsAdrs: int array)
+        (treeAdrs: int array)
+        (leafIdx: int)
+        (writeSig: bool)
+        (wotsSteps: int array)
+        (wotsPk: int array)
+        (stack: int array)
+        (current: int array)
+        (leafAdrs: int array)
+        (pkAdrs: int array)
+        (sigOut: View<int>)
+        (sigWotsOff: int)
+        (authOff: int)
+        (rootOut: int array)
+        (rootOff: int) : unit =
+        let n = p.N
+        let th = p.TreeHeight
+        let numLeaves = 1 <<< th
+        let maxIdx = numLeaves - 1
+        SlhDsaCore.setType p treeAdrs ADRS_HASHTREE
+        SlhDsaCore.clearAdrs leafAdrs
+        SlhDsaCore.copySubtree p leafAdrs wotsAdrs
+        SlhDsaCore.clearAdrs pkAdrs
+        SlhDsaCore.copySubtree p pkAdrs wotsAdrs
+        SlhDsaCore.setType p pkAdrs ADRS_WOTSPK
+
+        let mutable idx = 0
+        while idx < numLeaves do
+            let isTarget = writeSig && idx = leafIdx
+            SlhDsaCore.setKeypair p leafAdrs idx
+            SlhDsaCore.setKeypair p pkAdrs idx
+            let mutable j = 0
+            while j < p.WotsLen do
+                SlhDsaCore.setChain p leafAdrs j
+                let step = if isTarget then wotsSteps.[j] else -1
+                SlhDsaCore.wotsChainGen ctx leafAdrs wotsPk (j * n) isTarget sigOut (sigWotsOff + j * n) step
+                j <- j + 1
+            SlhDsaCore.thashNInto ctx pkAdrs p.WotsLen wotsPk current n
+            let mutable h = 0
+            let mutable i = idx
+            let mutable l = leafIdx
+            let mutable climbing = true
+            while climbing do
+                if h = th then
+                    SlhDsaCore.copySlice rootOut rootOff current n n
+                    climbing <- false
+                else
+                    if writeSig && (i ^^^ l) = 1 then
+                        copyArrToView sigOut (authOff + h * n) current n n
+                    if (i &&& 1) = 0 && idx < maxIdx then
+                        SlhDsaCore.copySlice stack (h * n) current n n
+                        climbing <- false
+                    else
+                        SlhDsaCore.setTreeHeight p treeAdrs (h + 1)
+                        SlhDsaCore.setIndex p treeAdrs (i >>> 1)
+                        SlhDsaCore.copySlice current 0 stack (h * n) n
+                        SlhDsaCore.thash2Into ctx treeAdrs current current n
+                        h <- h + 1
+                        i <- i >>> 1
+                        l <- l >>> 1
+            idx <- idx + 1
+
+    // FIPS 205 Algorithm 18 (slh_keygen_internal): deterministic keygen from (SK.seed, SK.prf, PK.seed).
+    let keygenInternal
+        (param: SlhDsaParameterSet)
+        (skSeedN: ReadOnlyView<int>)
+        (skPrfN: ReadOnlyView<int>)
+        (pkSeedN: ReadOnlyView<int>)
+        (pkOut: View<int>)
+        (skOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if View.length skSeedN <> n || View.length skPrfN <> n || View.length pkSeedN <> n then
+            Error InvalidSeedLength
+        elif View.length pkOut <> p.PublicKeyBytes then
+            Error InvalidPublicKeyOutputLength
+        elif View.length skOut <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        else
+            let b1 = Octets.findInvalidOctet skSeedN
+            let b2 = Octets.findInvalidOctet skPrfN
+            let b3 = Octets.findInvalidOctet pkSeedN
+            if b1 <> -1 then Error (InvalidSignOctet b1)
+            elif b2 <> -1 then Error (InvalidSignOctet b2)
+            elif b3 <> -1 then Error (InvalidSignOctet b3)
+            else
+                let ctx = SlhDsaCore.createContext p pkSeedN true skSeedN
+                let adrsLen = SlhDsaCore.adrsBytesOf p
+                let topTreeAdrs : int array = Array.zeroCreate adrsLen
+                let wotsAdrs : int array = Array.zeroCreate adrsLen
+                let leafAdrs : int array = Array.zeroCreate adrsLen
+                let pkAdrs : int array = Array.zeroCreate adrsLen
+                let wotsPk : int array = Array.zeroCreate p.WotsBytes
+                let stack : int array = Array.zeroCreate p.AuthBytes
+                let current : int array = Array.zeroCreate (2 * n)
+                let dummySteps : int array = Array.zeroCreate p.WotsLen
+                let rootOut : int array = Array.zeroCreate n
+                let dummySigArr : int array = Array.zeroCreate 1
+
+                SlhDsaCore.setLayer p topTreeAdrs (p.D - 1)
+                SlhDsaCore.setLayer p wotsAdrs (p.D - 1)
+                merkleSign p ctx wotsAdrs topTreeAdrs (-1) false dummySteps wotsPk stack current leafAdrs pkAdrs (View.ofArray dummySigArr) 0 0 rootOut 0
+
+                let mutable i = 0
+                while i < n do
+                    pkOut.[i] <- pkSeedN.[i]
+                    pkOut.[n + i] <- rootOut.[i]
+                    skOut.[i] <- skSeedN.[i]
+                    skOut.[n + i] <- skPrfN.[i]
+                    skOut.[2 * n + i] <- pkSeedN.[i]
+                    skOut.[3 * n + i] <- rootOut.[i]
+                    i <- i + 1
+
+                SlhDsaCore.cleanContext ctx
+                Octets.zeroize (View.ofArray topTreeAdrs)
+                Octets.zeroize (View.ofArray wotsAdrs)
+                Octets.zeroize (View.ofArray leafAdrs)
+                Octets.zeroize (View.ofArray pkAdrs)
+                Octets.zeroize (View.ofArray wotsPk)
+                Octets.zeroize (View.ofArray stack)
+                Octets.zeroize (View.ofArray current)
+                Octets.zeroize (View.ofArray rootOut)
+                Ok ()
+
+    // Extract embedded FIPS 205 public key (PK.seed || PK.root) from validated 4N-byte secret key.
+    let getPublicKey
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (pkOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if View.length sk <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        elif View.length pkOut <> p.PublicKeyBytes then
+            Error InvalidPublicKeyOutputLength
+        else
+            let bad = Octets.findInvalidOctet sk
+            if bad <> -1 then
+                Error (InvalidSignOctet bad)
+            else
+                let mutable i = 0
+                while i < 2 * n do
+                    pkOut.[i] <- sk.[2 * n + i]
+                    i <- i + 1
+                Ok ()
+
+    // FIPS 205 Algorithm 19 (slh_sign_internal).
+    // optRandOpt = None -> deterministic mode (opt_rand = PK.seed); Some r -> hedged mode (r must be N bytes).
+    let signInternal
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (mPrime: ReadOnlyView<int>)
+        (optRandOpt: Option<ReadOnlyView<int>>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if View.length sk <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        elif View.length sigOut <> p.SignatureBytes then
+            Error InvalidSignatureOutputLength
+        else
+            let badSk = Octets.findInvalidOctet sk
+            let badMsg = Octets.findInvalidOctet mPrime
+            if badSk <> -1 then Error (InvalidSignOctet badSk)
+            elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            else
+                let pkSeed = View.slice (2 * n) (3 * n - 1) sk
+                let optRandCheck : Result<ReadOnlyView<int>, SignError> =
+                    match optRandOpt with
+                    | None -> Ok pkSeed
+                    | Some rView ->
+                        if View.length rView <> n then Error InvalidSeedLength
+                        else
+                            let badR = Octets.findInvalidOctet rView
+                            if badR <> -1 then Error (InvalidSignOctet badR)
+                            else Ok rView
+                match optRandCheck with
+                | Error e -> Error e
+                | Ok optRand ->
+                    let skSeed = View.slice 0 (n - 1) sk
+                    let skPrf = View.slice n (2 * n - 1) sk
+                    let pk = View.slice (2 * n) (4 * n - 1) sk
+                    let ctx = SlhDsaCore.createContext p pkSeed true skSeed
+                    let adrsLen = SlhDsaCore.adrsBytesOf p
+                    let wotsAdrs : int array = Array.zeroCreate adrsLen
+                    let forsLeaf : int array = Array.zeroCreate adrsLen
+                    let forsTreeAdrs : int array = Array.zeroCreate adrsLen
+                    let forsPkAdrs : int array = Array.zeroCreate adrsLen
+                    let treeAdrs : int array = Array.zeroCreate adrsLen
+                    let leafAdrs : int array = Array.zeroCreate adrsLen
+                    let pkAdrs : int array = Array.zeroCreate adrsLen
+                    let forsRoots : int array = Array.zeroCreate (p.K * n)
+                    let forsStack : int array = Array.zeroCreate (p.A * n)
+                    let htStack : int array = Array.zeroCreate p.AuthBytes
+                    let current : int array = Array.zeroCreate (2 * n)
+                    let wotsPk : int array = Array.zeroCreate p.WotsBytes
+                    let wotsSteps : int array = Array.zeroCreate p.WotsLen
+                    let root : int array = Array.zeroCreate n
+                    let rBuf : int array = Array.zeroCreate n
+                    let md : int array = Array.zeroCreate p.MdBytes
+                    let treeHiLo : int array = Array.zeroCreate 3
+                    let indices : int array = Array.zeroCreate p.K
+
+                    let res : Result<unit, SignError> =
+                        if not (SlhDsaCore.prfMsgInto ctx skPrf optRand mPrime rBuf) then
+                            Error SignUnavailable
+                        else
+                            copyArrToView sigOut 0 rBuf 0 n
+                            if not (SlhDsaCore.hashMessageInto ctx (View.asReadOnly (View.ofArray rBuf)) pk mPrime md treeHiLo) then
+                                Error SignUnavailable
+                            else
+                                let mutable treeHi = treeHiLo.[0]
+                                let mutable treeLo = treeHiLo.[1]
+                                let mutable leafIdx = treeHiLo.[2]
+
+                                SlhDsaCore.setType p wotsAdrs ADRS_WOTS
+                                SlhDsaCore.setTree p wotsAdrs treeHi treeLo
+                                SlhDsaCore.setKeypair p wotsAdrs leafIdx
+                                SlhDsaCore.copyKeypairAddr p forsLeaf wotsAdrs
+                                SlhDsaCore.copyKeypairAddr p forsTreeAdrs wotsAdrs
+                                SlhDsaCore.base2bInto md p.K p.A indices
+
+                                // FORS signatures directly into sigOut[n..]
+                                let mutable sigOff = n
+                                let mutable fi = 0
+                                while fi < p.K do
+                                    let idxOffset = fi <<< p.A
+                                    SlhDsaCore.setType p forsTreeAdrs ADRS_FORSPRF
+                                    SlhDsaCore.setTreeHeight p forsTreeAdrs 0
+                                    SlhDsaCore.setIndex p forsTreeAdrs (indices.[fi] + idxOffset)
+                                    SlhDsaCore.prfInto ctx forsTreeAdrs current 0
+                                    copyArrToView sigOut sigOff current 0 n
+                                    sigOff <- sigOff + n
+                                    SlhDsaCore.setType p forsTreeAdrs ADRS_FORSTREE
+                                    forsTreehash p ctx indices.[fi] idxOffset forsTreeAdrs forsLeaf forsStack current sigOut sigOff forsRoots (fi * n)
+                                    sigOff <- sigOff + p.A * n
+                                    fi <- fi + 1
+
+                                SlhDsaCore.copyKeypairAddr p forsPkAdrs wotsAdrs
+                                SlhDsaCore.setType p forsPkAdrs ADRS_FORSPK
+                                SlhDsaCore.thashNInto ctx forsPkAdrs p.K forsRoots root 0
+
+                                // Hypertree WOTS+ signatures directly into sigOut
+                                SlhDsaCore.setType p treeAdrs ADRS_HASHTREE
+                                let leafMask = (1 <<< p.TreeHeight) - 1
+                                let shift = p.TreeHeight
+                                let invShift = 32 - shift
+                                let mutable layer = 0
+                                while layer < p.D do
+                                    SlhDsaCore.setLayer p treeAdrs layer
+                                    SlhDsaCore.setTree p treeAdrs treeHi treeLo
+                                    SlhDsaCore.copySubtree p wotsAdrs treeAdrs
+                                    SlhDsaCore.setKeypair p wotsAdrs leafIdx
+                                    SlhDsaCore.chainLengthsInto n root wotsSteps
+                                    merkleSign p ctx wotsAdrs treeAdrs leafIdx true wotsSteps wotsPk htStack current leafAdrs pkAdrs sigOut sigOff (sigOff + p.WotsBytes) root 0
+                                    sigOff <- sigOff + p.HtLayerBytes
+                                    leafIdx <- treeLo &&& leafMask
+                                    let newLo = ((treeLo >>> shift) ||| (treeHi <<< invShift)) &&& MASK32
+                                    treeHi <- treeHi >>> shift
+                                    treeLo <- newLo
+                                    layer <- layer + 1
+                                Ok ()
+
+                    SlhDsaCore.cleanContext ctx
+                    Octets.zeroize (View.ofArray wotsAdrs)
+                    Octets.zeroize (View.ofArray forsLeaf)
+                    Octets.zeroize (View.ofArray forsTreeAdrs)
+                    Octets.zeroize (View.ofArray forsPkAdrs)
+                    Octets.zeroize (View.ofArray treeAdrs)
+                    Octets.zeroize (View.ofArray leafAdrs)
+                    Octets.zeroize (View.ofArray pkAdrs)
+                    Octets.zeroize (View.ofArray forsRoots)
+                    Octets.zeroize (View.ofArray forsStack)
+                    Octets.zeroize (View.ofArray htStack)
+                    Octets.zeroize (View.ofArray current)
+                    Octets.zeroize (View.ofArray wotsPk)
+                    Octets.zeroize (View.ofArray wotsSteps)
+                    Octets.zeroize (View.ofArray root)
+                    Octets.zeroize (View.ofArray rBuf)
+                    Octets.zeroize (View.ofArray md)
+                    Octets.zeroize (View.ofArray treeHiLo)
+                    Octets.zeroize (View.ofArray indices)
+                    res
+
+    // FIPS 205 Algorithm 22 (slh_sign): M' = 0x00 || len(ctx) || ctx || M.
+    let signPureInternal
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (optRandOpt: Option<ReadOnlyView<int>>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let ctxLen = View.length ctx
+        if ctxLen > 255 then
+            Error InvalidSignContextLength
+        else
+            let badCtx = Octets.findInvalidOctet ctx
+            let badMsg = Octets.findInvalidOctet msg
+            if badCtx <> -1 then Error (InvalidSignOctet badCtx)
+            elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            else
+                let msgLen = View.length msg
+                let mPrime : int array = Array.zeroCreate (2 + ctxLen + msgLen)
+                mPrime.[0] <- 0
+                mPrime.[1] <- ctxLen
+                let mutable i = 0
+                while i < ctxLen do
+                    mPrime.[2 + i] <- ctx.[i]
+                    i <- i + 1
+                i <- 0
+                while i < msgLen do
+                    mPrime.[2 + ctxLen + i] <- msg.[i]
+                    i <- i + 1
+                let res = signInternal param sk (View.asReadOnly (View.ofArray mPrime)) optRandOpt sigOut
+                Octets.zeroize (View.ofArray mPrime)
+                res
+
+    // FIPS 205 Algorithm 23 (hash_slh_sign) over explicit NIST DER OID + pre-computed digest.
+    let signPreHashDigestInternal
+        (param: SlhDsaParameterSet)
+        (oid11: ReadOnlyView<int>)
+        (digest: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (optRandOpt: Option<ReadOnlyView<int>>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let ctxLen = View.length ctx
+        let digLen = View.length digest
+        if ctxLen > 255 then
+            Error InvalidSignContextLength
+        else
+            let badCtx = Octets.findInvalidOctet ctx
+            let badOid = Octets.findInvalidOctet oid11
+            let badDig = Octets.findInvalidOctet digest
+            if badCtx <> -1 then Error (InvalidSignOctet badCtx)
+            elif badOid <> -1 then Error (InvalidSignOctet badOid)
+            elif badDig <> -1 then Error (InvalidSignOctet badDig)
+            elif not (MlDsaVerify.validateNistPreHashOid oid11 digLen) then
+                Error InvalidPreHashAlgorithm
+            else
+                let mPrime : int array = Array.zeroCreate (2 + ctxLen + 11 + digLen)
+                mPrime.[0] <- 1
+                mPrime.[1] <- ctxLen
+                let mutable i = 0
+                while i < ctxLen do
+                    mPrime.[2 + i] <- ctx.[i]
+                    i <- i + 1
+                i <- 0
+                while i < 11 do
+                    mPrime.[2 + ctxLen + i] <- oid11.[i]
+                    i <- i + 1
+                i <- 0
+                while i < digLen do
+                    mPrime.[2 + ctxLen + 11 + i] <- digest.[i]
+                    i <- i + 1
+                let res = signInternal param sk (View.asReadOnly (View.ofArray mPrime)) optRandOpt sigOut
+                Octets.zeroize (View.ofArray mPrime)
+                res
+
+    // FIPS 205 Algorithm 23 (hash_slh_sign) using native Fidelity.Cryptography.Hash algorithms
+    // with FIPS 205 §10.2 security-level floor enforcement.
+    let signPreHashInternal
+        (param: SlhDsaParameterSet)
+        (hashAlg: HashAlgorithm)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (optRandOpt: Option<ReadOnlyView<int>>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        if View.length ctx > 255 then
+            Error InvalidSignContextLength
+        elif not (SlhDsaVerify.checkSlhNativePreHashStrength param hashAlg) then
+            Error InvalidPreHashAlgorithm
+        else
+            let badMsg = Octets.findInvalidOctet msg
+            if badMsg <> -1 then
+                Error (InvalidSignOctet badMsg)
+            else
+                let oidBuf : int array = Array.zeroCreate 11
+                let digestBuf : int array = Array.zeroCreate 64
+                let res : Result<unit, SignError> =
+                    match SlhDsaVerify.writeSlhNativePreHashOid hashAlg (View.ofArray oidBuf) with
+                    | None -> Error InvalidPreHashAlgorithm
+                    | Some expectedLen ->
+                        match SlhDsaVerify.computeSlhNativePreHashInto hashAlg msg (View.ofArray digestBuf) with
+                        | None -> Error SignUnavailable
+                        | Some actualLen ->
+                            if actualLen <> expectedLen then
+                                Error SignUnavailable
+                            else
+                                let digView = View.slice 0 (actualLen - 1) (View.asReadOnly (View.ofArray digestBuf))
+                                signPreHashDigestInternal param (View.asReadOnly (View.ofArray oidBuf)) digView sk ctx optRandOpt sigOut
+                Octets.zeroize (View.ofArray oidBuf)
+                Octets.zeroize (View.ofArray digestBuf)
+                res
+
+    // Public RandomSource-backed entrypoints (CRYPTO-ADL-04):
+    // Validate RandomSource before touching key material and deterministically zeroize caller entropy on every path.
+
+    let keygenWithRandom
+        (param: SlhDsaParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy3N: View<int>)
+        (pkOut: View<int>)
+        (skOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        let req = { ByteCount = 3 * n; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            elif View.length entropy3N <> 3 * n then
+                Error InvalidSeedLength
+            else
+                let ro = View.asReadOnly entropy3N
+                let skSeed = View.slice 0 (n - 1) ro
+                let skPrf = View.slice n (2 * n - 1) ro
+                let pkSeed = View.slice (2 * n) (3 * n - 1) ro
+                keygenInternal param skSeed skPrf pkSeed pkOut skOut
+        Octets.zeroize entropy3N
+        res
+
+    let signPureWithRandom
+        (param: SlhDsaParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (entropyN: View<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let req = { ByteCount = p.N; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            else
+                signPureInternal param sk msg ctx (Some (View.asReadOnly entropyN)) sigOut
+        Octets.zeroize entropyN
+        res
+
+    let signPreHashWithRandom
+        (param: SlhDsaParameterSet)
+        (hashAlg: HashAlgorithm)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (entropyN: View<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let req = { ByteCount = p.N; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            else
+                signPreHashInternal param hashAlg sk msg ctx (Some (View.asReadOnly entropyN)) sigOut
+        Octets.zeroize entropyN
+        res
+
+    // KeyStation standing root cross-endorsement cosigner hooks (CRYPTO-ADL-08, #16).
+    let cosignKeyStationEndorsementInternal
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (hdr: KeyStationEndorsementHeader)
+        (optRandOpt: Option<ReadOnlyView<int>>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let payload80 : int array = Array.zeroCreate 80
+        let res : Result<unit, SignError> =
+            if not (SlhDsaCore.encodeKeyStationPayload hdr payload80) then
+                Error SignUnavailable
+            else
+                let domainCtx = keyStationEndorsementContextBytes ()
+                signPureInternal param sk (View.asReadOnly (View.ofArray payload80)) (View.asReadOnly (View.ofArray domainCtx)) optRandOpt sigOut
+        Octets.zeroize (View.ofArray payload80)
+        res
+
+    let cosignKeyStationEndorsementWithRandom
+        (param: SlhDsaParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (sk: ReadOnlyView<int>)
+        (hdr: KeyStationEndorsementHeader)
+        (entropyN: View<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let req = { ByteCount = p.N; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            else
+                cosignKeyStationEndorsementInternal param sk hdr (Some (View.asReadOnly entropyN)) sigOut
+        Octets.zeroize entropyN
+        res
+
+    let verifyInternal (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        SlhDsaVerify.verifyInternal param pk mPrime sigBytes
+
+    let verifyPure (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        SlhDsaVerify.verifyPure param pk msg ctx sigBytes
+
+    let verifyPreHashDigest (param: SlhDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (pk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        SlhDsaVerify.verifyPreHashDigest param oid11 digest pk ctx sigBytes
+
+    let verifyPreHash (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        SlhDsaVerify.verifyPreHash param hashAlg pk msg ctx sigBytes
+
+    let verifyKeyStationEndorsement (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (hdr: KeyStationEndorsementHeader) (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        SlhDsaVerify.verifyKeyStationEndorsement param pk hdr sigBytes

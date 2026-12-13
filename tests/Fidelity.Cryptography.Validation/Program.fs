@@ -11,6 +11,7 @@ type private CliOptions = {
     RunLattice: bool
     RunMlKem: bool
     RunMlDsa: bool
+    RunSlhDsa: bool
     ExplicitSelection: bool
     RepoRoot: string option
 }
@@ -36,17 +37,18 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunLattice = false
         RunMlKem = false
         RunMlDsa = false
+        RunSlhDsa = false
         ExplicitSelection = false
         RepoRoot = None
     }
     let rec loop idx opts =
         if idx >= argv.Length then
             if opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true }
+            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; ExplicitSelection = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true }
             | "--sha256" ->
@@ -61,13 +63,15 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 loop (idx + 1) { opts with RunMlKem = true; ExplicitSelection = true }
             | "--mldsa" ->
                 loop (idx + 1) { opts with RunMlDsa = true; ExplicitSelection = true }
+            | "--slhdsa" ->
+                loop (idx + 1) { opts with RunSlhDsa = true; ExplicitSelection = true }
             | "--root" ->
                 if idx + 1 >= argv.Length then
                     Error "Missing path argument for --root."
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --mlkem, --mldsa, --root <path>."
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --mlkem, --mldsa, --slhdsa, --root <path>."
     loop 0 initial
 
 let private reportSuite (name: string) (passed: int) (failed: int) (notes: string list) : bool =
@@ -137,6 +141,11 @@ let main (argv: string array) : int =
 
             if opts.RunMlDsa then
                 match MlDsaAcvpSuite.run repoRoot with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunSlhDsa then
+                match SlhDsaAcvpSuite.run repoRoot with
                 | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
                 | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 

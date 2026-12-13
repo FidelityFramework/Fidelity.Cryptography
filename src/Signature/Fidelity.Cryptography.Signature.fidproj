@@ -20,5 +20,6 @@ output = "fidelity_cryptography_signature"
 output_kind = "library"
 sources = [
     "SignContracts.clef",
-    "MlDsa.clef"
+    "MlDsa.clef",
+    "SlhDsa.clef"
 ]

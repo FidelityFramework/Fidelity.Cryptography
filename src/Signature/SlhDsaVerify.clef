@@ -1,0 +1,312 @@
+///{ Pure-NTU Clef SLH-DSA verification core (FIPS 205 Algorithms 20, 24, 25; #16).
+     Lives in Fidelity.Cryptography.Signature.Verify (CRYPTO-ADL-11, CRYPTO-ADL-15) so constrained
+     verification targets link Core + Hash + Lattice + Signature.Verify without keygen or signing.
+     Supports all 12 SHA2 and SHAKE 128/192/256 s/f parameter sets, pure SLH-DSA
+     (M' = 0x00 || len(ctx) || ctx || M), HashSLH-DSA pre-hash framing
+     (M' = 0x01 || len(ctx) || ctx || OID || PH(M)), deterministic internal verification,
+     and KeyStation standing root cross-endorsement verification (CRYPTO-ADL-08).
+     Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Signature.SlhDsaVerify
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.HashViews
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsaVerify
+open Fidelity.Cryptography.Signature.SlhDsaCore
+
+signature
+    val checkSlhNativePreHashStrength (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) : bool
+    val writeSlhNativePreHashOid (hashAlg: HashAlgorithm) (oidOut11: View<int>) : Option<int>
+    val computeSlhNativePreHashInto (hashAlg: HashAlgorithm) (msg: ReadOnlyView<int>) (digestOut: View<int>) : Option<int>
+    val verifyInternal (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPure (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPreHashDigest (param: SlhDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (pk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPreHash (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+    val verifyKeyStationEndorsement (param: SlhDsaParameterSet) (pk: ReadOnlyView<int>) (hdr: KeyStationEndorsementHeader) (sigBytes: ReadOnlyView<int>) : VerifyOutcome
+end
+module SlhDsaVerify : gradeZero =
+    let literal MASK32 = 4294967295
+    let literal ADRS_WOTS = 0
+    let literal ADRS_WOTSPK = 1
+    let literal ADRS_HASHTREE = 2
+    let literal ADRS_FORSTREE = 3
+    let literal ADRS_FORSPK = 4
+
+    // DER prefix for NIST hash OID arc 2.16.840.1.101.3.4.2.*
+    let nistOidPrefix : int array = [ 6; 9; 96; 134; 72; 1; 101; 3; 4; 2 ]
+
+    let checkSlhNativePreHashStrength (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) : bool =
+        let p = slhDsaParamsOf param
+        let strengthBits =
+            match hashAlg with
+            | Sha256 -> 128
+            | Sha512 -> 256
+            | Sha3_256 -> 128
+            | Sha3_512 -> 256
+            | Shake128 -> 128
+            | Shake256 -> 256
+            | _ -> 0
+        strengthBits >= p.SecurityLevelBits
+
+    let writeSlhNativePreHashOid (hashAlg: HashAlgorithm) (oidOut11: View<int>) : Option<int> =
+        if View.length oidOut11 <> 11 then
+            None
+        else
+            match hashAlg with
+            | Sha512 ->
+                let mutable i = 0
+                while i < 10 do
+                    oidOut11.[i] <- nistOidPrefix.[i]
+                    i <- i + 1
+                oidOut11.[10] <- 3
+                Some 64
+            | _ ->
+                MlDsaVerify.writeNativePreHashOid hashAlg oidOut11
+
+    let computeSlhNativePreHashInto (hashAlg: HashAlgorithm) (msg: ReadOnlyView<int>) (digestOut: View<int>) : Option<int> =
+        match hashAlg with
+        | Sha512 ->
+            if View.length digestOut < 64 then None
+            else
+                match Sha512.sha512Into msg (View.slice 0 63 digestOut) with
+                | Ok _ -> Some 64
+                | Error _ -> None
+        | _ ->
+            MlDsaVerify.computeNativePreHashInto hashAlg msg digestOut
+
+    // FIPS 205 Algorithm 20 (slh_verify_internal).
+    let verifyInternal
+        (param: SlhDsaParameterSet)
+        (pk: ReadOnlyView<int>)
+        (mPrime: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if View.length pk <> p.PublicKeyBytes || not (Octets.allOctetsValid pk) then
+            MalformedPublicKey
+        elif View.length sigBytes <> p.SignatureBytes || not (Octets.allOctetsValid sigBytes) then
+            MalformedSignature
+        elif not (Octets.allOctetsValid mPrime) then
+            SignatureInvalid
+        else
+            let pkSeed = View.slice 0 (n - 1) pk
+            let pubRoot = View.slice n (2 * n - 1) pk
+            let emptySk : int array = Array.zeroCreate 0
+            let ctx = SlhDsaCore.createContext p pkSeed false (View.asReadOnly (View.ofArray emptySk))
+            let adrsLen = SlhDsaCore.adrsBytesOf p
+            let wotsAdrs : int array = Array.zeroCreate adrsLen
+            let forsTreeAdrs : int array = Array.zeroCreate adrsLen
+            let forsPkAdrs : int array = Array.zeroCreate adrsLen
+            let treeAdrs : int array = Array.zeroCreate adrsLen
+            let wotsPkAdrs : int array = Array.zeroCreate adrsLen
+            let forsRoots : int array = Array.zeroCreate (p.K * n)
+            let wotsPk : int array = Array.zeroCreate p.WotsBytes
+            let wotsSteps : int array = Array.zeroCreate p.WotsLen
+            let buf2N : int array = Array.zeroCreate (2 * n)
+            let leafBuf : int array = Array.zeroCreate n
+            let root : int array = Array.zeroCreate n
+            let md : int array = Array.zeroCreate p.MdBytes
+            let treeHiLo : int array = Array.zeroCreate 3
+            let indices : int array = Array.zeroCreate p.K
+
+            let outcome : VerifyOutcome =
+                let rN = View.slice 0 (n - 1) sigBytes
+                if not (SlhDsaCore.hashMessageInto ctx rN pk mPrime md treeHiLo) then
+                    VerifyUnavailable
+                else
+                    let mutable treeHi = treeHiLo.[0]
+                    let mutable treeLo = treeHiLo.[1]
+                    let mutable leafIdx = treeHiLo.[2]
+
+                    SlhDsaCore.setType p wotsAdrs ADRS_WOTS
+                    SlhDsaCore.setTree p wotsAdrs treeHi treeLo
+                    SlhDsaCore.setKeypair p wotsAdrs leafIdx
+
+                    // FORS verification
+                    SlhDsaCore.copyKeypairAddr p forsTreeAdrs wotsAdrs
+                    SlhDsaCore.setType p forsTreeAdrs ADRS_FORSTREE
+                    SlhDsaCore.base2bInto md p.K p.A indices
+                    let mutable sigOff = n
+                    let mutable fi = 0
+                    while fi < p.K do
+                        let idxOffset = fi <<< p.A
+                        SlhDsaCore.setTreeHeight p forsTreeAdrs 0
+                        SlhDsaCore.setIndex p forsTreeAdrs (indices.[fi] + idxOffset)
+                        // Copy N bytes from sigBytes[sigOff..] into leafBuf, then F/T_1
+                        let mutable bi = 0
+                        while bi < n do
+                            leafBuf.[bi] <- sigBytes.[sigOff + bi]
+                            bi <- bi + 1
+                        SlhDsaCore.thash1Into ctx forsTreeAdrs leafBuf 0 leafBuf 0
+                        sigOff <- sigOff + n
+                        SlhDsaCore.computeRootInto ctx leafBuf 0 indices.[fi] idxOffset sigBytes sigOff p.A forsTreeAdrs buf2N forsRoots (fi * n)
+                        sigOff <- sigOff + p.A * n
+                        fi <- fi + 1
+
+                    SlhDsaCore.copyKeypairAddr p forsPkAdrs wotsAdrs
+                    SlhDsaCore.setType p forsPkAdrs ADRS_FORSPK
+                    SlhDsaCore.thashNInto ctx forsPkAdrs p.K forsRoots root 0
+
+                    // Hypertree WOTS+ verification across D layers
+                    SlhDsaCore.setType p treeAdrs ADRS_HASHTREE
+                    SlhDsaCore.setType p wotsPkAdrs ADRS_WOTSPK
+                    let leafMask = (1 <<< p.TreeHeight) - 1
+                    let shift = p.TreeHeight
+                    let invShift = 32 - shift
+                    let mutable layer = 0
+                    while layer < p.D do
+                        SlhDsaCore.setLayer p treeAdrs layer
+                        SlhDsaCore.setTree p treeAdrs treeHi treeLo
+                        SlhDsaCore.copySubtree p wotsAdrs treeAdrs
+                        SlhDsaCore.setKeypair p wotsAdrs leafIdx
+                        SlhDsaCore.copyKeypairAddr p wotsPkAdrs wotsAdrs
+                        SlhDsaCore.chainLengthsInto n root wotsSteps
+                        let mutable j = 0
+                        while j < p.WotsLen do
+                            SlhDsaCore.setChain p wotsAdrs j
+                            SlhDsaCore.wotsChainVer ctx wotsAdrs sigBytes (sigOff + j * n) wotsSteps.[j] wotsPk (j * n)
+                            j <- j + 1
+                        sigOff <- sigOff + p.WotsBytes
+                        SlhDsaCore.thashNInto ctx wotsPkAdrs p.WotsLen wotsPk leafBuf 0
+                        SlhDsaCore.computeRootInto ctx leafBuf 0 leafIdx 0 sigBytes sigOff p.TreeHeight treeAdrs buf2N root 0
+                        sigOff <- sigOff + p.AuthBytes
+                        leafIdx <- treeLo &&& leafMask
+                        let newLo = ((treeLo >>> shift) ||| (treeHi <<< invShift)) &&& MASK32
+                        treeHi <- treeHi >>> shift
+                        treeLo <- newLo
+                        layer <- layer + 1
+
+                    if Octets.constantTimeEqual (View.asReadOnly (View.ofArray root)) pubRoot then
+                        SignatureValid
+                    else
+                        SignatureInvalid
+
+            SlhDsaCore.cleanContext ctx
+            Octets.zeroize (View.ofArray forsRoots)
+            Octets.zeroize (View.ofArray wotsPk)
+            Octets.zeroize (View.ofArray wotsSteps)
+            Octets.zeroize (View.ofArray buf2N)
+            Octets.zeroize (View.ofArray leafBuf)
+            Octets.zeroize (View.ofArray root)
+            Octets.zeroize (View.ofArray md)
+            Octets.zeroize (View.ofArray indices)
+            outcome
+
+    // FIPS 205 Algorithm 24 (slh_verify): M' = 0x00 || len(ctx) || ctx || M.
+    let verifyPure
+        (param: SlhDsaParameterSet)
+        (pk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        let ctxLen = View.length ctx
+        if ctxLen > 255 || not (Octets.allOctetsValid ctx) then
+            InvalidContextLength
+        elif not (Octets.allOctetsValid msg) then
+            SignatureInvalid
+        else
+            let msgLen = View.length msg
+            let mPrime : int array = Array.zeroCreate (2 + ctxLen + msgLen)
+            mPrime.[0] <- 0
+            mPrime.[1] <- ctxLen
+            let mutable i = 0
+            while i < ctxLen do
+                mPrime.[2 + i] <- ctx.[i]
+                i <- i + 1
+            i <- 0
+            while i < msgLen do
+                mPrime.[2 + ctxLen + i] <- msg.[i]
+                i <- i + 1
+            let res = verifyInternal param pk (View.asReadOnly (View.ofArray mPrime)) sigBytes
+            Octets.zeroize (View.ofArray mPrime)
+            res
+
+    // FIPS 205 Algorithm 25 (hash_slh_verify) over explicit NIST DER OID + pre-computed digest.
+    let verifyPreHashDigest
+        (param: SlhDsaParameterSet)
+        (oid11: ReadOnlyView<int>)
+        (digest: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        let ctxLen = View.length ctx
+        let digLen = View.length digest
+        if ctxLen > 255 || not (Octets.allOctetsValid ctx) then
+            InvalidContextLength
+        elif not (Octets.allOctetsValid oid11) || not (MlDsaVerify.validateNistPreHashOid oid11 digLen) then
+            VerifyUnavailable
+        elif not (Octets.allOctetsValid digest) then
+            SignatureInvalid
+        else
+            let mPrime : int array = Array.zeroCreate (2 + ctxLen + 11 + digLen)
+            mPrime.[0] <- 1
+            mPrime.[1] <- ctxLen
+            let mutable i = 0
+            while i < ctxLen do
+                mPrime.[2 + i] <- ctx.[i]
+                i <- i + 1
+            i <- 0
+            while i < 11 do
+                mPrime.[2 + ctxLen + i] <- oid11.[i]
+                i <- i + 1
+            i <- 0
+            while i < digLen do
+                mPrime.[2 + ctxLen + 11 + i] <- digest.[i]
+                i <- i + 1
+            let res = verifyInternal param pk (View.asReadOnly (View.ofArray mPrime)) sigBytes
+            Octets.zeroize (View.ofArray mPrime)
+            res
+
+    // FIPS 205 Algorithm 25 (hash_slh_verify) using native Fidelity.Cryptography.Hash algorithms
+    // with FIPS 205 §10.2 security-level floor enforcement.
+    let verifyPreHash
+        (param: SlhDsaParameterSet)
+        (hashAlg: HashAlgorithm)
+        (pk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        let ctxLen = View.length ctx
+        if ctxLen > 255 || not (Octets.allOctetsValid ctx) then
+            InvalidContextLength
+        elif not (checkSlhNativePreHashStrength param hashAlg) then
+            VerifyUnavailable
+        elif not (Octets.allOctetsValid msg) then
+            SignatureInvalid
+        else
+            let oidBuf : int array = Array.zeroCreate 11
+            let digestBuf : int array = Array.zeroCreate 64
+            let res : VerifyOutcome =
+                match writeSlhNativePreHashOid hashAlg (View.ofArray oidBuf) with
+                | None -> VerifyUnavailable
+                | Some expectedLen ->
+                    match computeSlhNativePreHashInto hashAlg msg (View.ofArray digestBuf) with
+                    | None -> VerifyUnavailable
+                    | Some actualLen ->
+                        if actualLen <> expectedLen then
+                            VerifyUnavailable
+                        else
+                            let digView = View.slice 0 (actualLen - 1) (View.asReadOnly (View.ofArray digestBuf))
+                            verifyPreHashDigest param (View.asReadOnly (View.ofArray oidBuf)) digView pk ctx sigBytes
+            Octets.zeroize (View.ofArray oidBuf)
+            Octets.zeroize (View.ofArray digestBuf)
+            res
+
+    // Verify a KeyStation standing root cross-endorsement over a delegation-log checkpoint (CRYPTO-ADL-08).
+    let verifyKeyStationEndorsement
+        (param: SlhDsaParameterSet)
+        (pk: ReadOnlyView<int>)
+        (hdr: KeyStationEndorsementHeader)
+        (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
+        let payload80 : int array = Array.zeroCreate 80
+        if not (SlhDsaCore.encodeKeyStationPayload hdr payload80) then
+            SignatureInvalid
+        else
+            let domainCtx = keyStationEndorsementContextBytes ()
+            let res = verifyPure param pk (View.asReadOnly (View.ofArray payload80)) (View.asReadOnly (View.ofArray domainCtx)) sigBytes
+            Octets.zeroize (View.ofArray payload80)
+            res

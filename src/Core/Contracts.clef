@@ -6,6 +6,7 @@ module Fidelity.Cryptography.Core.Contracts
 
 type HashAlgorithm =
     | Sha256
+    | Sha512
     | Sha3_256
     | Sha3_512
     | Shake128

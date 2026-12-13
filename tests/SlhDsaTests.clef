@@ -1,0 +1,484 @@
+module Fidelity.Cryptography.Tests.SlhDsaTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.SlhDsaCore
+open Fidelity.Cryptography.Signature.SlhDsaVerify
+open Fidelity.Cryptography.Signature.SlhDsa
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let isSignOk (r: Result<unit, SignError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isHashOk (r: Result<unit, HashError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isErrBadCtx (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error InvalidSignContextLength -> true
+    | _ -> false
+
+let isErrBadPreHash (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error InvalidPreHashAlgorithm -> true
+    | _ -> false
+
+let isErrEntropy (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error EntropyFailure -> true
+    | _ -> false
+
+let isVerifyValid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureValid -> true
+    | _ -> false
+
+let isVerifyInvalid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureInvalid -> true
+    | _ -> false
+
+let isVerifyMalformedPk (o: VerifyOutcome) : bool =
+    match o with
+    | MalformedPublicKey -> true
+    | _ -> false
+
+let isVerifyMalformedSig (o: VerifyOutcome) : bool =
+    match o with
+    | MalformedSignature -> true
+    | _ -> false
+
+let isVerifyBadCtx (o: VerifyOutcome) : bool =
+    match o with
+    | InvalidContextLength -> true
+    | _ -> false
+
+let isVerifyUnavail (o: VerifyOutcome) : bool =
+    match o with
+    | VerifyUnavailable -> true
+    | _ -> false
+
+let outcomeToTag (o: VerifyOutcome) : string =
+    match o with
+    | SignatureValid -> "valid"
+    | SignatureInvalid -> "invalid"
+    | MalformedPublicKey -> "malformed-pk"
+    | MalformedSignature -> "malformed-sig"
+    | InvalidContextLength -> "bad-ctx"
+    | VerifyUnavailable -> "unavail"
+
+let allZero (arr: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexToBytes (hex: string) : int array =
+    let raw = String.toBytes hex
+    let len = raw.Length / 2
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[i * 2]
+        let lo = hexNibble raw.[i * 2 + 1]
+        out.[i] <- (hi * 16) + lo
+        i <- i + 1
+    out
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i * 2] <- digits.[(b >>> 4) &&& 15]
+        out.[i * 2 + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let makeSeedBytes (seed: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable s = seed
+    let mutable i = 0
+    while i < len do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        out.[i] <- (s >>> 16) &&& 255
+        i <- i + 1
+    out
+
+let parseParamName (name: string) : Option<SlhDsaParameterSet> =
+    if name = "sha2-128s" then Some SlhDsaSha2_128s
+    elif name = "sha2-128f" then Some SlhDsaSha2_128f
+    elif name = "sha2-192s" then Some SlhDsaSha2_192s
+    elif name = "sha2-192f" then Some SlhDsaSha2_192f
+    elif name = "sha2-256s" then Some SlhDsaSha2_256s
+    elif name = "sha2-256f" then Some SlhDsaSha2_256f
+    elif name = "shake-128s" then Some SlhDsaShake_128s
+    elif name = "shake-128f" then Some SlhDsaShake_128f
+    elif name = "shake-192s" then Some SlhDsaShake_192s
+    elif name = "shake-192f" then Some SlhDsaShake_192f
+    elif name = "shake-256s" then Some SlhDsaShake_256s
+    elif name = "shake-256f" then Some SlhDsaShake_256f
+    else None
+
+let parseHashAlg (name: string) : Option<HashAlgorithm> =
+    if name = "sha256" then Some Sha256
+    elif name = "sha512" then Some Sha512
+    elif name = "sha3-256" then Some Sha3_256
+    elif name = "sha3-512" then Some Sha3_512
+    elif name = "shake128" then Some Shake128
+    elif name = "shake256" then Some Shake256
+    else None
+
+let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
+    let count = endExclusive - startIdx
+    if count < 2 then
+        Console.ewriteln "ERR:malformed-cmd"
+        1
+    else
+        let op = argv.[startIdx]
+        if op = "kg" && count = 5 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let p = slhDsaParamsOf param
+                let skSeed = hexToBytes argv.[startIdx + 2]
+                let skPrf = hexToBytes argv.[startIdx + 3]
+                let pkSeed = hexToBytes argv.[startIdx + 4]
+                let pk : int array = Array.zeroCreate p.PublicKeyBytes
+                let sk : int array = Array.zeroCreate p.SecretKeyBytes
+                match SlhDsa.keygenInternal param (View.asReadOnly (View.ofArray skSeed)) (View.asReadOnly (View.ofArray skPrf)) (View.asReadOnly (View.ofArray pkSeed)) (View.ofArray pk) (View.ofArray sk) with
+                | Ok _ ->
+                    let pkHex = bytesToHex pk
+                    let skHex = bytesToHex sk
+                    Console.writeln $"{pkHex}:{skHex}"
+                    0
+                | Error _ -> Console.writeln "ERR"; 0
+        elif op = "scratch" && count = 2 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let est = SlhDsa.scratchEstimateOf param
+                Console.writeln $"{est.KeyGenScratchBytes}:{est.SignScratchBytes}:{est.VerifyScratchBytes}"
+                0
+        elif op = "sign-int" && count = 5 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let p = slhDsaParamsOf param
+                let sk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let rndStr = argv.[startIdx + 4]
+                let rndArr = hexToBytes rndStr
+                let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                match SlhDsa.signInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) optRand (View.ofArray sigOut) with
+                | Ok _ -> Console.writeln (bytesToHex sigOut); 0
+                | Error _ -> Console.writeln "ERR"; 0
+        elif op = "sign-pure" && count = 6 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let p = slhDsaParamsOf param
+                let sk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let ctx = hexToBytes argv.[startIdx + 4]
+                let rndStr = argv.[startIdx + 5]
+                let rndArr = hexToBytes rndStr
+                let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                match SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) optRand (View.ofArray sigOut) with
+                | Ok _ -> Console.writeln (bytesToHex sigOut); 0
+                | Error _ -> Console.writeln "ERR"; 0
+        elif op = "sign-ph-dig" && count = 7 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let p = slhDsaParamsOf param
+                let oid = hexToBytes argv.[startIdx + 2]
+                let dig = hexToBytes argv.[startIdx + 3]
+                let sk = hexToBytes argv.[startIdx + 4]
+                let ctx = hexToBytes argv.[startIdx + 5]
+                let rndStr = argv.[startIdx + 6]
+                let rndArr = hexToBytes rndStr
+                let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                match SlhDsa.signPreHashDigestInternal param (View.asReadOnly (View.ofArray oid)) (View.asReadOnly (View.ofArray dig)) (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray ctx)) optRand (View.ofArray sigOut) with
+                | Ok _ -> Console.writeln (bytesToHex sigOut); 0
+                | Error _ -> Console.writeln "ERR"; 0
+        elif op = "sign-ph-native" && count = 7 then
+            match parseParamName argv.[startIdx + 1], parseHashAlg argv.[startIdx + 2] with
+            | Some param, Some hAlg ->
+                let p = slhDsaParamsOf param
+                let sk = hexToBytes argv.[startIdx + 3]
+                let msg = hexToBytes argv.[startIdx + 4]
+                let ctx = hexToBytes argv.[startIdx + 5]
+                let rndStr = argv.[startIdx + 6]
+                let rndArr = hexToBytes rndStr
+                let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                match SlhDsa.signPreHashInternal param hAlg (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) optRand (View.ofArray sigOut) with
+                | Ok _ -> Console.writeln (bytesToHex sigOut); 0
+                | Error _ -> Console.writeln "ERR"; 0
+            | _ -> Console.writeln "ERR"; 0
+        elif op = "ver-int" && count = 5 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "0"; 0
+            | Some param ->
+                let pk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let sigB = hexToBytes argv.[startIdx + 4]
+                let o = SlhDsa.verifyInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigB))
+                Console.writeln (if isVerifyValid o then "1" else "0")
+                0
+        elif op = "ver-pure" && count = 6 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "0"; 0
+            | Some param ->
+                let pk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let ctx = hexToBytes argv.[startIdx + 4]
+                let sigB = hexToBytes argv.[startIdx + 5]
+                let o = SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
+                Console.writeln (if isVerifyValid o then "1" else "0")
+                0
+        elif op = "ver-pure-tag" && count = 6 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "unavail"; 0
+            | Some param ->
+                let pk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let ctx = hexToBytes argv.[startIdx + 4]
+                let sigB = hexToBytes argv.[startIdx + 5]
+                let o = SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
+                Console.writeln (outcomeToTag o)
+                0
+        elif op = "ver-ph-dig" && count = 7 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "0"; 0
+            | Some param ->
+                let oid = hexToBytes argv.[startIdx + 2]
+                let dig = hexToBytes argv.[startIdx + 3]
+                let pk = hexToBytes argv.[startIdx + 4]
+                let ctx = hexToBytes argv.[startIdx + 5]
+                let sigB = hexToBytes argv.[startIdx + 6]
+                let o = SlhDsa.verifyPreHashDigest param (View.asReadOnly (View.ofArray oid)) (View.asReadOnly (View.ofArray dig)) (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
+                Console.writeln (if isVerifyValid o then "1" else "0")
+                0
+        elif op = "ver-ph-native" && count = 7 then
+            match parseParamName argv.[startIdx + 1], parseHashAlg argv.[startIdx + 2] with
+            | Some param, Some hAlg ->
+                let pk = hexToBytes argv.[startIdx + 3]
+                let msg = hexToBytes argv.[startIdx + 4]
+                let ctx = hexToBytes argv.[startIdx + 5]
+                let sigB = hexToBytes argv.[startIdx + 6]
+                let o = SlhDsa.verifyPreHash param hAlg (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
+                Console.writeln (if isVerifyValid o then "1" else "0")
+                0
+            | _ -> Console.writeln "0"; 0
+        else
+            Console.ewriteln $"ERR:unknown-op:{op}"
+            1
+
+let runSlhRoundTrip (st: int array) (param: SlhDsaParameterSet) (label: string) (seedBase: int) : unit =
+    let p = slhDsaParamsOf param
+    let skSeed = makeSeedBytes seedBase p.N
+    let skPrf = makeSeedBytes (seedBase + 1) p.N
+    let pkSeed = makeSeedBytes (seedBase + 2) p.N
+    let pk : int array = Array.zeroCreate p.PublicKeyBytes
+    let sk : int array = Array.zeroCreate p.SecretKeyBytes
+    let rKg = SlhDsa.keygenInternal param (View.asReadOnly (View.ofArray skSeed)) (View.asReadOnly (View.ofArray skPrf)) (View.asReadOnly (View.ofArray pkSeed)) (View.ofArray pk) (View.ofArray sk)
+    checkTest st (isSignOk rKg) $"{label}: keygenInternal succeeds"
+
+    let pkDer : int array = Array.zeroCreate p.PublicKeyBytes
+    let rDer = SlhDsa.getPublicKey param (View.asReadOnly (View.ofArray sk)) (View.ofArray pkDer)
+    checkTest st (isSignOk rDer && arraysEqual pk pkDer) $"{label}: getPublicKey matches keygen pk"
+
+    let msg = makeSeedBytes (seedBase + 10) 53
+    let emptyCtx : int array = Array.zeroCreate 0
+    let ctx13 = makeSeedBytes (seedBase + 20) 13
+    let ctx256 = makeSeedBytes (seedBase + 30) 256
+    let optRand = makeSeedBytes (seedBase + 40) p.N
+
+    let sigDet : int array = Array.zeroCreate p.SignatureBytes
+    let rS1 = SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) None (View.ofArray sigDet)
+    checkTest st (isSignOk rS1 && isVerifyValid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigDet)))) $"{label}: deterministic pure sign+verify round-trip"
+
+    let sigHed : int array = Array.zeroCreate p.SignatureBytes
+    let rS2 = SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx13)) (Some (View.asReadOnly (View.ofArray optRand))) (View.ofArray sigHed)
+    checkTest st (isSignOk rS2 && isVerifyValid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx13)) (View.asReadOnly (View.ofArray sigHed)))) $"{label}: hedged pure sign+verify with 13B ctx"
+    checkTest st (isVerifyInvalid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigHed)))) $"{label}: wrong context rejected"
+
+    // Flipped signature byte rejected
+    let sigBad : int array = Array.zeroCreate p.SignatureBytes
+    let mutable i = 0
+    while i < p.SignatureBytes do
+        sigBad.[i] <- sigDet.[i]
+        i <- i + 1
+    sigBad.[p.SignatureBytes - 1] <- sigBad.[p.SignatureBytes - 1] ^^^ 1
+    checkTest st (isVerifyInvalid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigBad)))) $"{label}: flipped signature byte rejected"
+
+    // Wrong length pk/sig and 256B context rejected with exact outcomes
+    let shortBuf : int array = Array.zeroCreate 8
+    checkTest st (isVerifyMalformedPk (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray shortBuf)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigDet)))) $"{label}: short pk rejected as MalformedPublicKey"
+    checkTest st (isVerifyMalformedSig (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray shortBuf)))) $"{label}: short sig rejected as MalformedSignature"
+    checkTest st (isErrBadCtx (SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx256)) None (View.ofArray sigDet))) $"{label}: 256B context rejected by sign"
+    checkTest st (isVerifyBadCtx (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx256)) (View.asReadOnly (View.ofArray sigDet)))) $"{label}: 256B context rejected by verify"
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Pure-Clef SHA-512 FIPS 180-4 KATs (empty, "abc", 112-byte 2-block NIST vector)
+    let emptyIn : int array = Array.zeroCreate 0
+    let dig64 : int array = Array.zeroCreate 64
+    let r512_0 = Sha512.sha512Into (View.asReadOnly (View.ofArray emptyIn)) (View.ofArray dig64)
+    checkTest st (isHashOk r512_0 && bytesToHex dig64 = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e") "SHA-512 KAT: empty message"
+
+    let abcIn = String.toBytes "abc"
+    let r512_1 = Sha512.sha512Into (View.asReadOnly (View.ofArray abcIn)) (View.ofArray dig64)
+    checkTest st (isHashOk r512_1 && bytesToHex dig64 = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") "SHA-512 KAT: 'abc'"
+
+    let twoBlkIn = String.toBytes "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    let r512_2 = Sha512.sha512Into (View.asReadOnly (View.ofArray twoBlkIn)) (View.ofArray dig64)
+    checkTest st (isHashOk r512_2 && bytesToHex dig64 = "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909") "SHA-512 KAT: 112-byte 2-block NIST vector"
+
+    // 2. Round-trips across all 6 fast sets (SHA2 & SHAKE 128f/192f/256f) + 128s SHA2/SHAKE
+    runSlhRoundTrip st SlhDsaSha2_128f "SLH-DSA-SHA2-128f" 100
+    runSlhRoundTrip st SlhDsaSha2_192f "SLH-DSA-SHA2-192f" 200
+    runSlhRoundTrip st SlhDsaSha2_256f "SLH-DSA-SHA2-256f" 300
+    runSlhRoundTrip st SlhDsaShake_128f "SLH-DSA-SHAKE-128f" 400
+    runSlhRoundTrip st SlhDsaShake_192f "SLH-DSA-SHAKE-192f" 500
+    runSlhRoundTrip st SlhDsaShake_256f "SLH-DSA-SHAKE-256f" 600
+    runSlhRoundTrip st SlhDsaSha2_128s "SLH-DSA-SHA2-128s" 700
+    runSlhRoundTrip st SlhDsaShake_128s "SLH-DSA-SHAKE-128s" 800
+
+    // 3. HashSLH-DSA native pre-hash + security-level enforcement + RandomSource zeroization (incl. signPreHashWithRandom!)
+    let rngOk : RandomSourceDescriptor = {
+        Kind = OsCsprng
+        MaxBytesPerRequest = 1024
+        MaxRequestsBeforeReseed = 10
+        SupportsPredictionResistance = true
+    }
+    let ent48 = makeSeedBytes 901 48
+    let pk128 : int array = Array.zeroCreate 32
+    let sk128 : int array = Array.zeroCreate 64
+    let sig128 : int array = Array.zeroCreate 17088
+    let rKgRng = SlhDsa.keygenWithRandom SlhDsaSha2_128f rngOk 0 (View.ofArray ent48) (View.ofArray pk128) (View.ofArray sk128)
+    checkTest st (isSignOk rKgRng && allZero ent48) "RandomSource: keygenWithRandom succeeds and zeroizes entropy3N"
+
+    let msg = makeSeedBytes 902 61
+    let ctx = makeSeedBytes 903 11
+    let ent16a = makeSeedBytes 904 16
+    let rSpRng = SlhDsa.signPureWithRandom SlhDsaSha2_128f rngOk 1 (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.ofArray ent16a) (View.ofArray sig128)
+    checkTest st (isSignOk rSpRng && allZero ent16a && isVerifyValid (SlhDsa.verifyPure SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sig128)))) "RandomSource: signPureWithRandom succeeds, verifies, and zeroizes entropyN"
+
+    let ent16b = makeSeedBytes 905 16
+    let rPhRng = SlhDsa.signPreHashWithRandom SlhDsaSha2_128f Sha512 rngOk 2 (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.ofArray ent16b) (View.ofArray sig128)
+    checkTest st (isSignOk rPhRng && allZero ent16b && isVerifyValid (SlhDsa.verifyPreHash SlhDsaSha2_128f Sha512 (View.asReadOnly (View.ofArray pk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sig128)))) "RandomSource: signPreHashWithRandom (SHA-512) succeeds, verifies, and zeroizes entropyN"
+
+    // Exhausted RNG fails AND zeroizes entropy across ALL 3 RandomSource entrypoints
+    let entExh1 = makeSeedBytes 906 48
+    let entExh2 = makeSeedBytes 907 16
+    let entExh3 = makeSeedBytes 908 16
+    checkTest st (isErrEntropy (SlhDsa.keygenWithRandom SlhDsaSha2_128f rngOk 10 (View.ofArray entExh1) (View.ofArray pk128) (View.ofArray sk128)) && allZero entExh1) "RandomSource: exhausted keygenWithRandom fails and zeroizes"
+    checkTest st (isErrEntropy (SlhDsa.signPureWithRandom SlhDsaSha2_128f rngOk 10 (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.ofArray entExh2) (View.ofArray sig128)) && allZero entExh2) "RandomSource: exhausted signPureWithRandom fails and zeroizes"
+    checkTest st (isErrEntropy (SlhDsa.signPreHashWithRandom SlhDsaSha2_128f Sha512 rngOk 10 (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.ofArray entExh3) (View.ofArray sig128)) && allZero entExh3) "RandomSource: exhausted signPreHashWithRandom fails and zeroizes"
+
+    // Security-level enforcement: SHA-256 rejected for 256f (needs >= 256-bit), Blake3 rejected everywhere
+    let ent96 = makeSeedBytes 909 96
+    let pk256 : int array = Array.zeroCreate 64
+    let sk256 : int array = Array.zeroCreate 128
+    let sig256 : int array = Array.zeroCreate 49856
+    let _ = SlhDsa.keygenWithRandom SlhDsaShake_256f rngOk 0 (View.ofArray ent96) (View.ofArray pk256) (View.ofArray sk256)
+    checkTest st (isErrBadPreHash (SlhDsa.signPreHashInternal SlhDsaShake_256f Sha256 (View.asReadOnly (View.ofArray sk256)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) None (View.ofArray sig256))) "HashSLH-DSA: SHA-256 rejected for 256f"
+    checkTest st (isVerifyUnavail (SlhDsa.verifyPreHash SlhDsaShake_256f Sha256 (View.asReadOnly (View.ofArray pk256)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sig256)))) "HashSLH-DSA verify: SHA-256 rejected for 256f"
+    checkTest st (isErrBadPreHash (SlhDsa.signPreHashInternal SlhDsaSha2_128f Blake3 (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) None (View.ofArray sig128))) "HashSLH-DSA: non-NIST Blake3 rejected"
+
+    // 4. KeyStation standing root cross-endorsement cosigner & verifier contract (CRYPTO-ADL-08, #16)
+    let delRoot = makeSeedBytes 1001 32
+    let subjFp = makeSeedBytes 1002 32
+    let hdr : KeyStationEndorsementHeader = {
+        Epoch = 7
+        LogSequence = 4201
+        DelegationRoot32 = View.asReadOnly (View.ofArray delRoot)
+        SubjectKeyFingerprint32 = View.asReadOnly (View.ofArray subjFp)
+    }
+    let ksSig : int array = Array.zeroCreate 17088
+    let entKs = makeSeedBytes 1003 16
+    let rKs1 = SlhDsa.cosignKeyStationEndorsementWithRandom SlhDsaSha2_128f rngOk 0 (View.asReadOnly (View.ofArray sk128)) hdr (View.ofArray entKs) (View.ofArray ksSig)
+    checkTest st (isSignOk rKs1 && allZero entKs && isVerifyValid (SlhDsa.verifyKeyStationEndorsement SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) hdr (View.asReadOnly (View.ofArray ksSig)))) "KeyStation: standing root cosign+verify round-trip and entropy zeroization"
+
+    let hdrBadEpoch : KeyStationEndorsementHeader = { hdr with Epoch = 8 }
+    checkTest st (isVerifyInvalid (SlhDsa.verifyKeyStationEndorsement SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) hdrBadEpoch (View.asReadOnly (View.ofArray ksSig)))) "KeyStation: altered Epoch rejected"
+
+    let hdrBadSeq : KeyStationEndorsementHeader = { hdr with LogSequence = 4202 }
+    checkTest st (isVerifyInvalid (SlhDsa.verifyKeyStationEndorsement SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) hdrBadSeq (View.asReadOnly (View.ofArray ksSig)))) "KeyStation: altered LogSequence rejected"
+
+    // Domain separation check: signing raw 80B payload with empty context MUST NOT verify as a KeyStation endorsement
+    let rawPayload : int array = Array.zeroCreate 80
+    let _ = SlhDsaCore.encodeKeyStationPayload hdr rawPayload
+    let emptyCtx : int array = Array.zeroCreate 0
+    let wrongDomSig : int array = Array.zeroCreate 17088
+    let _ = SlhDsa.signPureInternal SlhDsaSha2_128f (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray rawPayload)) (View.asReadOnly (View.ofArray emptyCtx)) None (View.ofArray wrongDomSig)
+    checkTest st (isVerifyInvalid (SlhDsa.verifyKeyStationEndorsement SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) hdr (View.asReadOnly (View.ofArray wrongDomSig)))) "KeyStation: empty-context pure signature rejected by domain-separated endorsement verifier"
+
+    let entKsExh = makeSeedBytes 1004 16
+    checkTest st (isErrEntropy (SlhDsa.cosignKeyStationEndorsementWithRandom SlhDsaSha2_128f rngOk 10 (View.asReadOnly (View.ofArray sk128)) hdr (View.ofArray entKsExh) (View.ofArray ksSig)) && allZero entKsExh) "KeyStation: exhausted RNG fails and zeroizes entropyN"
+
+    // Scratch memory estimate sanity across all 12 sets
+    let est256f = SlhDsa.scratchEstimateOf SlhDsaSha2_256f
+    checkTest st (est256f.KeyGenScratchBytes > 0 && est256f.SignScratchBytes > est256f.VerifyScratchBytes) "Scratch estimate: positive and sign > verify for SLH-DSA-SHA2-256f"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"SlhDsaTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-batch" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            let mutable j = i
+            while j < argv.Length && argv.[j] <> "--" do
+                j <- j + 1
+            if j > i then
+                rc <- evalCommand argv i j
+            i <- j + 1
+        rc
+    else
+        runBuiltInSuite ()

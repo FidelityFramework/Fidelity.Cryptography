@@ -20,5 +20,7 @@ output_kind = "library"
 sources = [
     "VerifyContracts.clef",
     "MlDsaRing.clef",
-    "MlDsaVerify.clef"
+    "MlDsaVerify.clef",
+    "SlhDsaCore.clef",
+    "SlhDsaVerify.clef"
 ]

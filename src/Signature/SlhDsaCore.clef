@@ -1,0 +1,928 @@
+///{ Pure-NTU Clef SLH-DSA (FIPS 205) core tweakable hash contexts, ADRS/ADRS^c encoding,
+     WOTS+ base-16 chain lengths, FORS base_2^b decoder, H_msg (SHAKE256 / MGF1-SHA256 / MGF1-SHA512),
+     PRF_msg (SHAKE256 / HMAC-SHA256 / HMAC-SHA512), Merkle root reconstruction, and KeyStation
+     endorsement transcript encoder (#16, CRYPTO-ADL-01, CRYPTO-ADL-08, CRYPTO-ADL-12).
+     Zero heap allocations inside inner WOTS+/FORS/XMSS loops; 2x32-bit (treeHi, treeLo) arithmetic
+     avoids 64-bit signed right-shift hazards for TREE_BITS = 64 (SLH-DSA-*-256f).
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Signature.SlhDsaCore
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Signature.VerifyContracts
+
+type SlhScratchEstimate = {
+    KeyGenScratchBytes: int
+    SignScratchBytes: int
+    VerifyScratchBytes: int
+}
+
+signature
+    type SlhContext
+    val createContext (p: SlhDsaParams) (pkSeed: ReadOnlyView<int>) (hasSk: bool) (skSeed: ReadOnlyView<int>) : SlhContext
+    val cleanContext (ctx: SlhContext) : unit
+    val adrsBytesOf (p: SlhDsaParams) : int
+    val setLayer (p: SlhDsaParams) (adrs: int array) (layer: int) : unit
+    val setTree (p: SlhDsaParams) (adrs: int array) (treeHi: int) (treeLo: int) : unit
+    val setType (p: SlhDsaParams) (adrs: int array) (t: int) : unit
+    val setKeypair (p: SlhDsaParams) (adrs: int array) (kp: int) : unit
+    val setChain (p: SlhDsaParams) (adrs: int array) (chain: int) : unit
+    val setTreeHeight (p: SlhDsaParams) (adrs: int array) (h: int) : unit
+    val setIndex (p: SlhDsaParams) (adrs: int array) (idx: int) : unit
+    val setHashAddr (p: SlhDsaParams) (adrs: int array) (h: int) : unit
+    val copySubtree (p: SlhDsaParams) (dst: int array) (src: int array) : unit
+    val copyKeypairAddr (p: SlhDsaParams) (dst: int array) (src: int array) : unit
+    val clearAdrs (adrs: int array) : unit
+    val copySlice (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit
+    val prfInto (ctx: SlhContext) (adrs: int array) (dst: int array) (dstOff: int) : unit
+    val thash1Into (ctx: SlhContext) (adrs: int array) (inp: int array) (inpOff: int) (dst: int array) (dstOff: int) : unit
+    val thash2Into (ctx: SlhContext) (adrs: int array) (inp2N: int array) (dst: int array) (dstOff: int) : unit
+    val thashNInto (ctx: SlhContext) (adrs: int array) (blocks: int) (inp: int array) (dst: int array) (dstOff: int) : unit
+    val forsLeafInto (ctx: SlhContext) (adrs: int array) (dst: int array) (dstOff: int) : unit
+    val wotsChainGen (ctx: SlhContext) (adrs: int array) (pkOut: int array) (pkOff: int) (writeSig: bool) (sigOut: View<int>) (sigOff: int) (sigStep: int) : unit
+    val wotsChainVer (ctx: SlhContext) (adrs: int array) (sigIn: ReadOnlyView<int>) (sigOff: int) (startStep: int) (pkOut: int array) (pkOff: int) : unit
+    val prfMsgInto (ctx: SlhContext) (skPrf: ReadOnlyView<int>) (optRand: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outN: int array) : bool
+    val hashMessageInto (ctx: SlhContext) (rN: ReadOnlyView<int>) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (mdOut: int array) (treeOutHiLo: int array) : bool
+    val chainLengthsInto (n: int) (msgN: int array) (outSteps: int array) : unit
+    val base2bInto (bytes: int array) (outLen: int) (b: int) (outIndices: int array) : unit
+    val computeRootInto (ctx: SlhContext) (leaf: int array) (leafOff: int) (leafIdx: int) (idxOffset: int) (authSrc: ReadOnlyView<int>) (authOff: int) (treeHeight: int) (adrs: int array) (buf2N: int array) (outRoot: int array) (outOff: int) : unit
+    val encodeKeyStationPayload (hdr: KeyStationEndorsementHeader) (payload80: int array) : bool
+    val scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate
+end
+module SlhDsaCore : gradeZero =
+    let literal MASK32 = 4294967295
+    let literal ADRS_WOTS = 0
+    let literal ADRS_WOTSPK = 1
+    let literal ADRS_HASHTREE = 2
+    let literal ADRS_FORSTREE = 3
+    let literal ADRS_FORSPK = 4
+    let literal ADRS_WOTSPRF = 5
+    let literal ADRS_FORSPRF = 6
+
+    type SlhContext = {
+        Params: SlhDsaParams
+        AdrsBytes: int
+        NWords: int
+        HasSk: bool
+        PkSeed: int array
+        SkSeed: int array
+        ShakeState: KeccakState
+        Sha256Init: int array
+        Sha256State: int array
+        Sha256W: int array
+        Sha256Blk: int array
+        Sha256PrfBlk: int array
+        Sha256Bits1Hi: int
+        Sha256Bits1Lo: int
+        Sha512InitHi: int array
+        Sha512InitLo: int array
+        Sha512StateHi: int array
+        Sha512StateLo: int array
+        Sha512WHi: int array
+        Sha512WLo: int array
+        Sha512Blk: int array
+        Sha512Bits2Hi: int
+        Sha512Bits2Lo: int
+        ChainBuf: int array
+        TmpDigest64: int array
+    }
+
+    let copySlice (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyViewToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let clearAdrs (adrs: int array) : unit =
+        let mutable i = 0
+        while i < adrs.Length do
+            adrs.[i] <- 0
+            i <- i + 1
+
+    let adrsBytesOf (p: SlhDsaParams) : int =
+        if p.IsCompressedAdrs then 22 else 32
+
+    let setLayer (p: SlhDsaParams) (adrs: int array) (layer: int) : unit =
+        let off = if p.IsCompressedAdrs then 0 else 3
+        adrs.[off] <- layer &&& 255
+
+    let setTree (p: SlhDsaParams) (adrs: int array) (treeHi: int) (treeLo: int) : unit =
+        let off = if p.IsCompressedAdrs then 1 else 8
+        adrs.[off] <- (treeHi >>> 24) &&& 255
+        adrs.[off + 1] <- (treeHi >>> 16) &&& 255
+        adrs.[off + 2] <- (treeHi >>> 8) &&& 255
+        adrs.[off + 3] <- treeHi &&& 255
+        adrs.[off + 4] <- (treeLo >>> 24) &&& 255
+        adrs.[off + 5] <- (treeLo >>> 16) &&& 255
+        adrs.[off + 6] <- (treeLo >>> 8) &&& 255
+        adrs.[off + 7] <- treeLo &&& 255
+
+    let setType (p: SlhDsaParams) (adrs: int array) (t: int) : unit =
+        let off = if p.IsCompressedAdrs then 9 else 19
+        adrs.[off] <- t &&& 255
+
+    let setKeypair (p: SlhDsaParams) (adrs: int array) (kp: int) : unit =
+        let off1 = if p.IsCompressedAdrs then 13 else 23
+        adrs.[off1] <- kp &&& 255
+        if p.TreeHeight > 8 then
+            let off2 = if p.IsCompressedAdrs then 12 else 22
+            adrs.[off2] <- (kp >>> 8) &&& 255
+
+    let setChain (p: SlhDsaParams) (adrs: int array) (chain: int) : unit =
+        let off = if p.IsCompressedAdrs then 17 else 27
+        adrs.[off] <- chain &&& 255
+
+    let setTreeHeight (p: SlhDsaParams) (adrs: int array) (h: int) : unit =
+        setChain p adrs h
+
+    let setIndex (p: SlhDsaParams) (adrs: int array) (idx: int) : unit =
+        let off = if p.IsCompressedAdrs then 18 else 28
+        adrs.[off] <- (idx >>> 24) &&& 255
+        adrs.[off + 1] <- (idx >>> 16) &&& 255
+        adrs.[off + 2] <- (idx >>> 8) &&& 255
+        adrs.[off + 3] <- idx &&& 255
+
+    let setHashAddr (p: SlhDsaParams) (adrs: int array) (h: int) : unit =
+        let off = if p.IsCompressedAdrs then 21 else 31
+        adrs.[off] <- h &&& 255
+
+    let copySubtree (p: SlhDsaParams) (dst: int array) (src: int array) : unit =
+        let subLen = if p.IsCompressedAdrs then 9 else 16
+        copySlice dst 0 src 0 subLen
+
+    let copyKeypairAddr (p: SlhDsaParams) (dst: int array) (src: int array) : unit =
+        copySubtree p dst src
+        let off1 = if p.IsCompressedAdrs then 13 else 23
+        dst.[off1] <- src.[off1]
+        if p.TreeHeight > 8 then
+            let off2 = if p.IsCompressedAdrs then 12 else 22
+            dst.[off2] <- src.[off2]
+
+    // Zero-div, zero-allocation SHA-256 block compression using explicit 32-bit bitmasks.
+    // Reuses FIPS 180-4 roundConstants from Fidelity.Cryptography.Hash.Sha256.
+    let rotr32 (v: int) (c: int) : int =
+        ((v >>> c) ||| (v <<< (32 - c))) &&& MASK32
+
+    let readWord32BE (b: int array) (off: int) : int =
+        (b.[off] <<< 24) ||| (b.[off + 1] <<< 16) ||| (b.[off + 2] <<< 8) ||| b.[off + 3]
+
+    let writeWords32BE (dst: int array) (dstOff: int) (words: int array) (count: int) : unit =
+        let mutable i = 0
+        while i < count do
+            let w = words.[i]
+            let p = dstOff + (i <<< 2)
+            dst.[p] <- (w >>> 24) &&& 255
+            dst.[p + 1] <- (w >>> 16) &&& 255
+            dst.[p + 2] <- (w >>> 8) &&& 255
+            dst.[p + 3] <- w &&& 255
+            i <- i + 1
+
+    let sha256CompressFast (st: int array) (w: int array) (blk: int array) (off: int) : unit =
+        let mutable i = 0
+        while i < 16 do
+            w.[i] <- readWord32BE blk (off + (i <<< 2))
+            i <- i + 1
+        while i < 64 do
+            let x = w.[i - 15]
+            let s0 = (rotr32 x 7) ^^^ (rotr32 x 18) ^^^ (x >>> 3)
+            let y = w.[i - 2]
+            let s1 = (rotr32 y 17) ^^^ (rotr32 y 19) ^^^ (y >>> 10)
+            w.[i] <- (w.[i - 16] + s0 + w.[i - 7] + s1) &&& MASK32
+            i <- i + 1
+        let mutable a = st.[0]
+        let mutable b = st.[1]
+        let mutable c = st.[2]
+        let mutable d = st.[3]
+        let mutable e = st.[4]
+        let mutable f = st.[5]
+        let mutable g = st.[6]
+        let mutable h = st.[7]
+        i <- 0
+        while i < 64 do
+            let S1 = (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+            let ch = (e &&& f) ^^^ ((MASK32 ^^^ e) &&& g)
+            let t1 = (h + S1 + ch + roundConstants.[i] + w.[i]) &&& MASK32
+            let S0 = (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+            let maj = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+            let t2 = (S0 + maj) &&& MASK32
+            h <- g
+            g <- f
+            f <- e
+            e <- (d + t1) &&& MASK32
+            d <- c
+            c <- b
+            b <- a
+            a <- (t1 + t2) &&& MASK32
+            i <- i + 1
+        st.[0] <- (st.[0] + a) &&& MASK32
+        st.[1] <- (st.[1] + b) &&& MASK32
+        st.[2] <- (st.[2] + c) &&& MASK32
+        st.[3] <- (st.[3] + d) &&& MASK32
+        st.[4] <- (st.[4] + e) &&& MASK32
+        st.[5] <- (st.[5] + f) &&& MASK32
+        st.[6] <- (st.[6] + g) &&& MASK32
+        st.[7] <- (st.[7] + h) &&& MASK32
+
+    let initSha256Iv (st: int array) : unit =
+        st.[0] <- 1779033703
+        st.[1] <- 3144134277
+        st.[2] <- 1013904242
+        st.[3] <- 2773480762
+        st.[4] <- 1359893119
+        st.[5] <- 2600822924
+        st.[6] <- 528734635
+        st.[7] <- 1541459225
+
+    // Streaming SHA-256 over up to 4 views into 32-byte out32 (zero div/idiv, zero full-message copy).
+    let sha256Stream4
+        (usePre: bool)
+        (preSt: int array)
+        (in1: ReadOnlyView<int>)
+        (in2: ReadOnlyView<int>)
+        (in3: ReadOnlyView<int>)
+        (in4: ReadOnlyView<int>)
+        (out32: int array) : unit =
+        let st : int array = Array.zeroCreate 8
+        let w : int array = Array.zeroCreate 64
+        let blk : int array = Array.zeroCreate 64
+        if usePre then copySlice st 0 preSt 0 8 else initSha256Iv st
+        let mutable pos = 0
+        let absorbOne (v: ReadOnlyView<int>) =
+            let len = View.length v
+            let mutable i = 0
+            while i < len do
+                blk.[pos] <- v.[i]
+                pos <- pos + 1
+                if pos = 64 then
+                    sha256CompressFast st w blk 0
+                    pos <- 0
+                i <- i + 1
+        absorbOne in1
+        absorbOne in2
+        absorbOne in3
+        absorbOne in4
+        let baseBytes = if usePre then 64 else 0
+        let totalBytes = baseBytes + View.length in1 + View.length in2 + View.length in3 + View.length in4
+        blk.[pos] <- 128
+        pos <- pos + 1
+        if pos > 56 then
+            while pos < 64 do
+                blk.[pos] <- 0
+                pos <- pos + 1
+            sha256CompressFast st w blk 0
+            pos <- 0
+        while pos < 56 do
+            blk.[pos] <- 0
+            pos <- pos + 1
+        let bitHi = (totalBytes >>> 29) &&& MASK32
+        let bitLo = (totalBytes <<< 3) &&& MASK32
+        blk.[56] <- (bitHi >>> 24) &&& 255
+        blk.[57] <- (bitHi >>> 16) &&& 255
+        blk.[58] <- (bitHi >>> 8) &&& 255
+        blk.[59] <- bitHi &&& 255
+        blk.[60] <- (bitLo >>> 24) &&& 255
+        blk.[61] <- (bitLo >>> 16) &&& 255
+        blk.[62] <- (bitLo >>> 8) &&& 255
+        blk.[63] <- bitLo &&& 255
+        sha256CompressFast st w blk 0
+        writeWords32BE out32 0 st 8
+        Octets.zeroize (View.ofArray st)
+        Octets.zeroize (View.ofArray w)
+        Octets.zeroize (View.ofArray blk)
+
+    let createContext
+        (p: SlhDsaParams)
+        (pkSeed: ReadOnlyView<int>)
+        (hasSk: bool)
+        (skSeed: ReadOnlyView<int>) : SlhContext =
+        let n = p.N
+        let pkArr : int array = Array.zeroCreate n
+        let skArr : int array = Array.zeroCreate n
+        copyViewToArr pkArr 0 pkSeed 0 n
+        if hasSk then copyViewToArr skArr 0 skSeed 0 n
+
+        let sha256Init : int array = Array.zeroCreate 8
+        let sha256State : int array = Array.zeroCreate 8
+        let sha256W : int array = Array.zeroCreate 64
+        let sha256Blk : int array = Array.zeroCreate 64
+        let sha256PrfBlk : int array = Array.zeroCreate 64
+        let sha512InitHi : int array = Array.zeroCreate 8
+        let sha512InitLo : int array = Array.zeroCreate 8
+        let sha512StateHi : int array = Array.zeroCreate 8
+        let sha512StateLo : int array = Array.zeroCreate 8
+        let sha512WHi : int array = Array.zeroCreate 80
+        let sha512WLo : int array = Array.zeroCreate 80
+        let sha512Blk : int array = Array.zeroCreate 128
+
+        let bits1 = (86 + n) <<< 3
+        let bits1Hi = (bits1 >>> 8) &&& 255
+        let bits1Lo = bits1 &&& 255
+
+        let len2 = 22 + (n <<< 1)
+        let bits2 = (128 + len2) <<< 3
+        let bits2Hi = (bits2 >>> 8) &&& 255
+        let bits2Lo = bits2 &&& 255
+
+        match p.HashFamily with
+        | SlhHashShake -> ()
+        | SlhHashSha2Cat1 ->
+            initSha256Iv sha256Init
+            copySlice sha256Blk 0 pkArr 0 n
+            sha256CompressFast sha256Init sha256W sha256Blk 0
+            Octets.zeroize (View.ofArray sha256Blk)
+            Octets.zeroize (View.ofArray sha256W)
+            if hasSk then
+                copySlice sha256PrfBlk 22 skArr 0 n
+                sha256PrfBlk.[22 + n] <- 128
+                sha256PrfBlk.[62] <- bits1Hi
+                sha256PrfBlk.[63] <- bits1Lo
+        | SlhHashSha2Cat35 ->
+            initSha256Iv sha256Init
+            copySlice sha256Blk 0 pkArr 0 n
+            sha256CompressFast sha256Init sha256W sha256Blk 0
+            Octets.zeroize (View.ofArray sha256Blk)
+            Octets.zeroize (View.ofArray sha256W)
+            if hasSk then
+                copySlice sha256PrfBlk 22 skArr 0 n
+                sha256PrfBlk.[22 + n] <- 128
+                sha256PrfBlk.[62] <- bits1Hi
+                sha256PrfBlk.[63] <- bits1Lo
+            Sha512.initState sha512InitHi sha512InitLo
+            copySlice sha512Blk 0 pkArr 0 n
+            Sha512.compressBlock sha512InitHi sha512InitLo sha512WHi sha512WLo sha512Blk 0
+            Octets.zeroize (View.ofArray sha512Blk)
+            Octets.zeroize (View.ofArray sha512WHi)
+            Octets.zeroize (View.ofArray sha512WLo)
+
+        {
+            Params = p
+            AdrsBytes = adrsBytesOf p
+            NWords = n >>> 2
+            HasSk = hasSk
+            PkSeed = pkArr
+            SkSeed = skArr
+            ShakeState = Keccak.createShake256 ()
+            Sha256Init = sha256Init
+            Sha256State = sha256State
+            Sha256W = sha256W
+            Sha256Blk = sha256Blk
+            Sha256PrfBlk = sha256PrfBlk
+            Sha256Bits1Hi = bits1Hi
+            Sha256Bits1Lo = bits1Lo
+            Sha512InitHi = sha512InitHi
+            Sha512InitLo = sha512InitLo
+            Sha512StateHi = sha512StateHi
+            Sha512StateLo = sha512StateLo
+            Sha512WHi = sha512WHi
+            Sha512WLo = sha512WLo
+            Sha512Blk = sha512Blk
+            Sha512Bits2Hi = bits2Hi
+            Sha512Bits2Lo = bits2Lo
+            ChainBuf = Array.zeroCreate n
+            TmpDigest64 = Array.zeroCreate 64
+        }
+
+    let cleanContext (ctx: SlhContext) : unit =
+        Keccak.zeroize ctx.ShakeState
+        Octets.zeroize (View.ofArray ctx.PkSeed)
+        Octets.zeroize (View.ofArray ctx.SkSeed)
+        Octets.zeroize (View.ofArray ctx.Sha256Init)
+        Octets.zeroize (View.ofArray ctx.Sha256State)
+        Octets.zeroize (View.ofArray ctx.Sha256W)
+        Octets.zeroize (View.ofArray ctx.Sha256Blk)
+        Octets.zeroize (View.ofArray ctx.Sha256PrfBlk)
+        Octets.zeroize (View.ofArray ctx.Sha512InitHi)
+        Octets.zeroize (View.ofArray ctx.Sha512InitLo)
+        Octets.zeroize (View.ofArray ctx.Sha512StateHi)
+        Octets.zeroize (View.ofArray ctx.Sha512StateLo)
+        Octets.zeroize (View.ofArray ctx.Sha512WHi)
+        Octets.zeroize (View.ofArray ctx.Sha512WLo)
+        Octets.zeroize (View.ofArray ctx.Sha512Blk)
+        Octets.zeroize (View.ofArray ctx.ChainBuf)
+        Octets.zeroize (View.ofArray ctx.TmpDigest64)
+
+    let shakeAbsorb3AndSqueeze (ctx: SlhContext) (adrs: int array) (inp: int array) (inpOff: int) (inpLen: int) (dst: int array) (dstOff: int) : unit =
+        let n = ctx.Params.N
+        Keccak.shake256Into3Arrays ctx.ShakeState ctx.PkSeed n adrs 32 inp inpOff inpLen dst dstOff n
+
+    let sha256PrfCompress (ctx: SlhContext) (adrs: int array) : unit =
+        copySlice ctx.Sha256PrfBlk 0 adrs 0 22
+        copySlice ctx.Sha256State 0 ctx.Sha256Init 0 8
+        sha256CompressFast ctx.Sha256State ctx.Sha256W ctx.Sha256PrfBlk 0
+
+    let sha256Thash1Compress (ctx: SlhContext) (adrs: int array) (inp: int array) (inpOff: int) : unit =
+        let n = ctx.Params.N
+        copySlice ctx.Sha256Blk 0 adrs 0 22
+        copySlice ctx.Sha256Blk 22 inp inpOff n
+        ctx.Sha256Blk.[22 + n] <- 128
+        let mutable i = 23 + n
+        while i < 62 do
+            ctx.Sha256Blk.[i] <- 0
+            i <- i + 1
+        ctx.Sha256Blk.[62] <- ctx.Sha256Bits1Hi
+        ctx.Sha256Blk.[63] <- ctx.Sha256Bits1Lo
+        copySlice ctx.Sha256State 0 ctx.Sha256Init 0 8
+        sha256CompressFast ctx.Sha256State ctx.Sha256W ctx.Sha256Blk 0
+
+    let prfInto (ctx: SlhContext) (adrs: int array) (dst: int array) (dstOff: int) : unit =
+        match ctx.Params.HashFamily with
+        | SlhHashShake ->
+            shakeAbsorb3AndSqueeze ctx adrs ctx.SkSeed 0 ctx.Params.N dst dstOff
+        | _ ->
+            sha256PrfCompress ctx adrs
+            writeWords32BE dst dstOff ctx.Sha256State ctx.NWords
+
+    let thash1Into (ctx: SlhContext) (adrs: int array) (inp: int array) (inpOff: int) (dst: int array) (dstOff: int) : unit =
+        match ctx.Params.HashFamily with
+        | SlhHashShake ->
+            shakeAbsorb3AndSqueeze ctx adrs inp inpOff ctx.Params.N dst dstOff
+        | _ ->
+            sha256Thash1Compress ctx adrs inp inpOff
+            writeWords32BE dst dstOff ctx.Sha256State ctx.NWords
+
+    let thash2Into (ctx: SlhContext) (adrs: int array) (inp2N: int array) (dst: int array) (dstOff: int) : unit =
+        let n = ctx.Params.N
+        match ctx.Params.HashFamily with
+        | SlhHashShake ->
+            shakeAbsorb3AndSqueeze ctx adrs inp2N 0 (n <<< 1) dst dstOff
+        | SlhHashSha2Cat1 ->
+            // N = 16: 22 + 32 = 54 <= 55 fits in 1 SHA-256 block; total bits = (64 + 54)*8 = 944 = (3 << 8) | 176.
+            copySlice ctx.Sha256Blk 0 adrs 0 22
+            copySlice ctx.Sha256Blk 22 inp2N 0 32
+            ctx.Sha256Blk.[54] <- 128
+            let mutable i = 55
+            while i < 62 do
+                ctx.Sha256Blk.[i] <- 0
+                i <- i + 1
+            ctx.Sha256Blk.[62] <- 3
+            ctx.Sha256Blk.[63] <- 176
+            copySlice ctx.Sha256State 0 ctx.Sha256Init 0 8
+            sha256CompressFast ctx.Sha256State ctx.Sha256W ctx.Sha256Blk 0
+            writeWords32BE dst dstOff ctx.Sha256State 4
+        | SlhHashSha2Cat35 ->
+            // N = 24 or 32: 22 + 2*N = 70 or 86 <= 111 fits in 1 SHA-512 block.
+            let n2 = n <<< 1
+            let len2 = 22 + n2
+            copySlice ctx.Sha512StateHi 0 ctx.Sha512InitHi 0 8
+            copySlice ctx.Sha512StateLo 0 ctx.Sha512InitLo 0 8
+            copySlice ctx.Sha512Blk 0 adrs 0 22
+            copySlice ctx.Sha512Blk 22 inp2N 0 n2
+            ctx.Sha512Blk.[len2] <- 128
+            let mutable i = len2 + 1
+            while i < 126 do
+                ctx.Sha512Blk.[i] <- 0
+                i <- i + 1
+            ctx.Sha512Blk.[126] <- ctx.Sha512Bits2Hi
+            ctx.Sha512Blk.[127] <- ctx.Sha512Bits2Lo
+            Sha512.compressBlock ctx.Sha512StateHi ctx.Sha512StateLo ctx.Sha512WHi ctx.Sha512WLo ctx.Sha512Blk 0
+            Sha512.writeDigestWords ctx.Sha512StateHi ctx.Sha512StateLo dst dstOff ctx.NWords
+
+    let thashNInto (ctx: SlhContext) (adrs: int array) (blocks: int) (inp: int array) (dst: int array) (dstOff: int) : unit =
+        let n = ctx.Params.N
+        let len = blocks * n
+        match ctx.Params.HashFamily with
+        | SlhHashShake ->
+            shakeAbsorb3AndSqueeze ctx adrs inp 0 len dst dstOff
+        | SlhHashSha2Cat1 ->
+            // Zero-allocation streaming SHA-256 over pre-hashed PK.seed block + 22B adrs + len-byte inp.
+            let st = ctx.Sha256State
+            let w = ctx.Sha256W
+            let blk = ctx.Sha256Blk
+            copySlice st 0 ctx.Sha256Init 0 8
+            copySlice blk 0 adrs 0 22
+            let mutable pos = 22
+            let mutable i = 0
+            while i < len do
+                blk.[pos] <- inp.[i]
+                pos <- pos + 1
+                if pos = 64 then
+                    sha256CompressFast st w blk 0
+                    pos <- 0
+                i <- i + 1
+            let totalBytes = 64 + 22 + len
+            blk.[pos] <- 128
+            pos <- pos + 1
+            if pos > 56 then
+                while pos < 64 do
+                    blk.[pos] <- 0
+                    pos <- pos + 1
+                sha256CompressFast st w blk 0
+                pos <- 0
+            while pos < 56 do
+                blk.[pos] <- 0
+                pos <- pos + 1
+            let bitHi = (totalBytes >>> 29) &&& MASK32
+            let bitLo = (totalBytes <<< 3) &&& MASK32
+            blk.[56] <- (bitHi >>> 24) &&& 255
+            blk.[57] <- (bitHi >>> 16) &&& 255
+            blk.[58] <- (bitHi >>> 8) &&& 255
+            blk.[59] <- bitHi &&& 255
+            blk.[60] <- (bitLo >>> 24) &&& 255
+            blk.[61] <- (bitLo >>> 16) &&& 255
+            blk.[62] <- (bitLo >>> 8) &&& 255
+            blk.[63] <- bitLo &&& 255
+            sha256CompressFast st w blk 0
+            writeWords32BE dst dstOff st ctx.NWords
+        | SlhHashSha2Cat35 ->
+            // Zero-allocation streaming SHA-512 over pre-hashed PK.seed block + 22B adrs + len-byte inp.
+            let hHi = ctx.Sha512StateHi
+            let hLo = ctx.Sha512StateLo
+            let wHi = ctx.Sha512WHi
+            let wLo = ctx.Sha512WLo
+            let blk = ctx.Sha512Blk
+            copySlice hHi 0 ctx.Sha512InitHi 0 8
+            copySlice hLo 0 ctx.Sha512InitLo 0 8
+            copySlice blk 0 adrs 0 22
+            let mutable pos = 22
+            let mutable i = 0
+            while i < len do
+                blk.[pos] <- inp.[i]
+                pos <- pos + 1
+                if pos = 128 then
+                    Sha512.compressBlock hHi hLo wHi wLo blk 0
+                    pos <- 0
+                i <- i + 1
+            let totalBytes = 128 + 22 + len
+            blk.[pos] <- 128
+            pos <- pos + 1
+            if pos > 112 then
+                while pos < 128 do
+                    blk.[pos] <- 0
+                    pos <- pos + 1
+                Sha512.compressBlock hHi hLo wHi wLo blk 0
+                pos <- 0
+            while pos < 120 do
+                blk.[pos] <- 0
+                pos <- pos + 1
+            let bitHi = (totalBytes >>> 29) &&& MASK32
+            let bitLo = (totalBytes <<< 3) &&& MASK32
+            blk.[120] <- (bitHi >>> 24) &&& 255
+            blk.[121] <- (bitHi >>> 16) &&& 255
+            blk.[122] <- (bitHi >>> 8) &&& 255
+            blk.[123] <- bitHi &&& 255
+            blk.[124] <- (bitLo >>> 24) &&& 255
+            blk.[125] <- (bitLo >>> 16) &&& 255
+            blk.[126] <- (bitLo >>> 8) &&& 255
+            blk.[127] <- bitLo &&& 255
+            Sha512.compressBlock hHi hLo wHi wLo blk 0
+            Sha512.writeDigestWords hHi hLo dst dstOff ctx.NWords
+
+    let forsLeafInto (ctx: SlhContext) (adrs: int array) (dst: int array) (dstOff: int) : unit =
+        setType ctx.Params adrs ADRS_FORSPRF
+        prfInto ctx adrs ctx.ChainBuf 0
+        setType ctx.Params adrs ADRS_FORSTREE
+        thash1Into ctx adrs ctx.ChainBuf 0 dst dstOff
+
+    let wotsChainGen
+        (ctx: SlhContext)
+        (adrs: int array)
+        (pkOut: int array)
+        (pkOff: int)
+        (writeSig: bool)
+        (sigOut: View<int>)
+        (sigOff: int)
+        (sigStep: int) : unit =
+        let p = ctx.Params
+        let n = p.N
+        setHashAddr p adrs 0
+        setType p adrs ADRS_WOTSPRF
+        prfInto ctx adrs ctx.ChainBuf 0
+        setType p adrs ADRS_WOTS
+        if writeSig && sigStep = 0 then
+            copyArrToView sigOut sigOff ctx.ChainBuf 0 n
+        let mutable k = 0
+        while k < 15 do
+            setHashAddr p adrs k
+            thash1Into ctx adrs ctx.ChainBuf 0 ctx.ChainBuf 0
+            if writeSig && (k + 1 = sigStep) then
+                copyArrToView sigOut sigOff ctx.ChainBuf 0 n
+            k <- k + 1
+        copySlice pkOut pkOff ctx.ChainBuf 0 n
+
+    let wotsChainVer
+        (ctx: SlhContext)
+        (adrs: int array)
+        (sigIn: ReadOnlyView<int>)
+        (sigOff: int)
+        (startStep: int)
+        (pkOut: int array)
+        (pkOff: int) : unit =
+        let p = ctx.Params
+        let n = p.N
+        copyViewToArr ctx.ChainBuf 0 sigIn sigOff n
+        let mutable k = startStep
+        while k < 15 do
+            setHashAddr p adrs k
+            thash1Into ctx adrs ctx.ChainBuf 0 ctx.ChainBuf 0
+            k <- k + 1
+        copySlice pkOut pkOff ctx.ChainBuf 0 n
+
+    // FIPS 205 §11.1 / §11.2 PRF_msg(SK.prf, opt_rand, M) -> N bytes.
+    let prfMsgInto
+        (ctx: SlhContext)
+        (skPrf: ReadOnlyView<int>)
+        (optRand: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (outN: int array) : bool =
+        let n = ctx.Params.N
+        match ctx.Params.HashFamily with
+        | SlhHashShake ->
+            let st = ctx.ShakeState
+            Keccak.reset st
+            let r1 = Keccak.absorb st skPrf
+            let r2 = match r1 with | Ok _ -> Keccak.absorb st optRand | Error e -> Error e
+            let r3 = match r2 with | Ok _ -> Keccak.absorb st msg | Error e -> Error e
+            let r4 = match r3 with | Ok _ -> Keccak.squeezeInto st (View.slice 0 (n - 1) (View.ofArray outN)) | Error e -> Error e
+            Keccak.zeroize st
+            match r4 with | Ok _ -> true | Error _ -> false
+        | SlhHashSha2Cat1 ->
+            // Trunc_N(HMAC-SHA-256(SK.prf, opt_rand || msg)); N = 16 < 64 block length.
+            let ipad : int array = Array.zeroCreate 64
+            let opad : int array = Array.zeroCreate 64
+            let inner : int array = Array.zeroCreate 32
+            let outer : int array = Array.zeroCreate 32
+            let empty : int array = Array.zeroCreate 0
+            let eRo = View.asReadOnly (View.ofArray empty)
+            let mutable i = 0
+            while i < 64 do
+                let kb = if i < n then skPrf.[i] else 0
+                ipad.[i] <- kb ^^^ 54
+                opad.[i] <- kb ^^^ 92
+                i <- i + 1
+            sha256Stream4 false ctx.Sha256Init (View.asReadOnly (View.ofArray ipad)) optRand msg eRo inner
+            sha256Stream4 false ctx.Sha256Init (View.asReadOnly (View.ofArray opad)) (View.asReadOnly (View.ofArray inner)) eRo eRo outer
+            copySlice outN 0 outer 0 n
+            Octets.zeroize (View.ofArray ipad)
+            Octets.zeroize (View.ofArray opad)
+            Octets.zeroize (View.ofArray inner)
+            Octets.zeroize (View.ofArray outer)
+            true
+        | SlhHashSha2Cat35 ->
+            // Trunc_N(HMAC-SHA-512(SK.prf, opt_rand || msg)); N in {24, 32} < 128 block length.
+            let ipad : int array = Array.zeroCreate 128
+            let opad : int array = Array.zeroCreate 128
+            let inner : int array = Array.zeroCreate 64
+            let outer : int array = Array.zeroCreate 64
+            let mutable i = 0
+            while i < 128 do
+                let kb = if i < n then skPrf.[i] else 0
+                ipad.[i] <- kb ^^^ 54
+                opad.[i] <- kb ^^^ 92
+                i <- i + 1
+            let r1 = Sha512.sha512ThreeInto (View.asReadOnly (View.ofArray ipad)) optRand msg (View.ofArray inner)
+            let r2 =
+                match r1 with
+                | Ok _ -> Sha512.sha512TwoInto (View.asReadOnly (View.ofArray opad)) (View.asReadOnly (View.ofArray inner)) (View.ofArray outer)
+                | Error e -> Error e
+            let ok = match r2 with | Ok _ -> true | Error _ -> false
+            if ok then copySlice outN 0 outer 0 n
+            Octets.zeroize (View.ofArray ipad)
+            Octets.zeroize (View.ofArray opad)
+            Octets.zeroize (View.ofArray inner)
+            Octets.zeroize (View.ofArray outer)
+            ok
+
+    // FIPS 205 §11.1 / §11.2 H_msg(R, PK.seed, PK.root, M) -> splits into mdOut[0..MdBytes-1]
+    // and treeOutHiLo = [| treeHi; treeLo; leafIdx |].
+    let hashMessageInto
+        (ctx: SlhContext)
+        (rN: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (mdOut: int array)
+        (treeOutHiLo: int array) : bool =
+        let p = ctx.Params
+        let n = p.N
+        let m = p.HashMsgLen
+        let digest : int array = Array.zeroCreate m
+        let mutable ok = true
+
+        match p.HashFamily with
+        | SlhHashShake ->
+            let st = ctx.ShakeState
+            Keccak.reset st
+            let r1 = Keccak.absorb st rN
+            let r2 = match r1 with | Ok _ -> Keccak.absorb st pk | Error e -> Error e
+            let r3 = match r2 with | Ok _ -> Keccak.absorb st msg | Error e -> Error e
+            let r4 = match r3 with | Ok _ -> Keccak.squeezeInto st (View.ofArray digest) | Error e -> Error e
+            Keccak.zeroize st
+            ok <- match r4 with | Ok _ -> true | Error _ -> false
+        | SlhHashSha2Cat1 ->
+            // MGF1-SHA-256(R || PK.seed || SHA-256(R || PK.seed || PK.root || M), m)
+            let hMsg : int array = Array.zeroCreate 32
+            let empty : int array = Array.zeroCreate 0
+            let eRo = View.asReadOnly (View.ofArray empty)
+            sha256Stream4 false ctx.Sha256Init rN pk msg eRo hMsg
+            let seed : int array = Array.zeroCreate (2 * n + 32)
+            copyViewToArr seed 0 rN 0 n
+            copyViewToArr seed n pk 0 n
+            copySlice seed (2 * n) hMsg 0 32
+            let ctr : int array = Array.zeroCreate 4
+            let blkOut : int array = Array.zeroCreate 32
+            let mutable outOff = 0
+            let mutable counter = 0
+            while outOff < m do
+                ctr.[0] <- (counter >>> 24) &&& 255
+                ctr.[1] <- (counter >>> 16) &&& 255
+                ctr.[2] <- (counter >>> 8) &&& 255
+                ctr.[3] <- counter &&& 255
+                sha256Stream4 false ctx.Sha256Init (View.asReadOnly (View.ofArray seed)) (View.asReadOnly (View.ofArray ctr)) eRo eRo blkOut
+                let rem = m - outOff
+                let take = if rem < 32 then rem else 32
+                copySlice digest outOff blkOut 0 take
+                outOff <- outOff + take
+                counter <- counter + 1
+            Octets.zeroize (View.ofArray hMsg)
+            Octets.zeroize (View.ofArray seed)
+            Octets.zeroize (View.ofArray blkOut)
+        | SlhHashSha2Cat35 ->
+            // MGF1-SHA-512(R || PK.seed || SHA-512(R || PK.seed || PK.root || M), m)
+            let hMsg : int array = Array.zeroCreate 64
+            let r1 = Sha512.sha512ThreeInto rN pk msg (View.ofArray hMsg)
+            match r1 with
+            | Error _ -> ok <- false
+            | Ok _ ->
+                let seed : int array = Array.zeroCreate (2 * n + 64)
+                copyViewToArr seed 0 rN 0 n
+                copyViewToArr seed n pk 0 n
+                copySlice seed (2 * n) hMsg 0 64
+                let ctr : int array = Array.zeroCreate 4
+                let blkOut : int array = Array.zeroCreate 64
+                let mutable outOff = 0
+                let mutable counter = 0
+                while outOff < m && ok do
+                    ctr.[0] <- (counter >>> 24) &&& 255
+                    ctr.[1] <- (counter >>> 16) &&& 255
+                    ctr.[2] <- (counter >>> 8) &&& 255
+                    ctr.[3] <- counter &&& 255
+                    match Sha512.sha512TwoInto (View.asReadOnly (View.ofArray seed)) (View.asReadOnly (View.ofArray ctr)) (View.ofArray blkOut) with
+                    | Error _ -> ok <- false
+                    | Ok _ ->
+                        let rem = m - outOff
+                        let take = if rem < 64 then rem else 64
+                        copySlice digest outOff blkOut 0 take
+                        outOff <- outOff + take
+                        counter <- counter + 1
+                Octets.zeroize (View.ofArray seed)
+                Octets.zeroize (View.ofArray blkOut)
+            Octets.zeroize (View.ofArray hMsg)
+
+        if ok then
+            copySlice mdOut 0 digest 0 p.MdBytes
+            let mutable treeHi = 0
+            let mutable treeLo = 0
+            let mutable i = 0
+            while i < p.TreeBytes do
+                treeHi <- ((treeHi <<< 8) ||| (treeLo >>> 24)) &&& MASK32
+                treeLo <- ((treeLo <<< 8) ||| digest.[p.MdBytes + i]) &&& MASK32
+                i <- i + 1
+            let hiBits = p.TreeBits - 32
+            let hiMask = if hiBits = 32 then MASK32 else (1 <<< hiBits) - 1
+            treeHi <- treeHi &&& hiMask
+
+            let mutable leafRaw = 0
+            i <- 0
+            while i < p.LeafBytes do
+                leafRaw <- (leafRaw <<< 8) ||| digest.[p.MdBytes + p.TreeBytes + i]
+                i <- i + 1
+            let leafMask = (1 <<< p.LeafBits) - 1
+            treeOutHiLo.[0] <- treeHi
+            treeOutHiLo.[1] <- treeLo
+            treeOutHiLo.[2] <- leafRaw &&& leafMask
+
+        Octets.zeroize (View.ofArray digest)
+        ok
+
+    // FIPS 205 WOTS+ base-16 chain lengths (w = 16, len2 = 3): unpack nibbles + checksum.
+    let chainLengthsInto (n: int) (msgN: int array) (outSteps: int array) : unit =
+        let mutable csum = 0
+        let mutable i = 0
+        let mutable p = 0
+        while i < n do
+            let b = msgN.[i]
+            let hi = b >>> 4
+            let lo = b &&& 15
+            outSteps.[p] <- hi
+            outSteps.[p + 1] <- lo
+            p <- p + 2
+            csum <- csum + 30 - hi - lo
+            i <- i + 1
+        let len1 = n <<< 1
+        outSteps.[len1] <- (csum >>> 8) &&& 15
+        outSteps.[len1 + 1] <- (csum >>> 4) &&& 15
+        outSteps.[len1 + 2] <- csum &&& 15
+
+    // FIPS 205 Algorithm 4 base_2^b(X, b, out_len): consumes bits in big-endian order (b <= 14).
+    let base2bInto (bytes: int array) (outLen: int) (b: int) (outIndices: int array) : unit =
+        let mask = (1 <<< b) - 1
+        let mutable pos = 0
+        let mutable bits = 0
+        let mutable total = 0
+        let mutable out = 0
+        while out < outLen do
+            while bits < b do
+                total <- (total <<< 8) ||| bytes.[pos]
+                pos <- pos + 1
+                bits <- bits + 8
+            bits <- bits - b
+            outIndices.[out] <- (total >>> bits) &&& mask
+            out <- out + 1
+
+    // FIPS 205 Algorithms 11 / 17: reconstruct Merkle root from leaf + auth path into outRoot[outOff..].
+    let computeRootInto
+        (ctx: SlhContext)
+        (leaf: int array)
+        (leafOff: int)
+        (leafIdx0: int)
+        (idxOffset0: int)
+        (authSrc: ReadOnlyView<int>)
+        (authOff: int)
+        (treeHeight: int)
+        (adrs: int array)
+        (buf2N: int array)
+        (outRoot: int array)
+        (outOff: int) : unit =
+        let p = ctx.Params
+        let n = p.N
+        if (leafIdx0 &&& 1) <> 0 then
+            copySlice buf2N n leaf leafOff n
+            copyViewToArr buf2N 0 authSrc authOff n
+        else
+            copySlice buf2N 0 leaf leafOff n
+            copyViewToArr buf2N n authSrc authOff n
+        let mutable leafIdx = leafIdx0 >>> 1
+        let mutable idxOffset = idxOffset0 >>> 1
+        let mutable i = 0
+        while i < treeHeight - 1 do
+            setTreeHeight p adrs (i + 1)
+            setIndex p adrs (leafIdx + idxOffset)
+            let aOff = authOff + (i + 1) * n
+            if (leafIdx &&& 1) <> 0 then
+                thash2Into ctx adrs buf2N buf2N n
+                copyViewToArr buf2N 0 authSrc aOff n
+            else
+                thash2Into ctx adrs buf2N buf2N 0
+                copyViewToArr buf2N n authSrc aOff n
+            leafIdx <- leafIdx >>> 1
+            idxOffset <- idxOffset >>> 1
+            i <- i + 1
+        setTreeHeight p adrs treeHeight
+        setIndex p adrs (leafIdx + idxOffset)
+        thash2Into ctx adrs buf2N outRoot outOff
+
+    // Canonical 80-byte big-endian KeyStation standing root cross-endorsement payload (CRYPTO-ADL-08).
+    let encodeKeyStationPayload (hdr: KeyStationEndorsementHeader) (payload80: int array) : bool =
+        if payload80.Length <> 80 || hdr.Epoch < 0 || hdr.LogSequence < 0 then
+            false
+        elif View.length hdr.DelegationRoot32 <> 32 || View.length hdr.SubjectKeyFingerprint32 <> 32 then
+            false
+        elif not (Octets.allOctetsValid hdr.DelegationRoot32) || not (Octets.allOctetsValid hdr.SubjectKeyFingerprint32) then
+            false
+        else
+            let writeU64BE (off: int) (v: int) =
+                payload80.[off] <- (v >>> 56) &&& 255
+                payload80.[off + 1] <- (v >>> 48) &&& 255
+                payload80.[off + 2] <- (v >>> 40) &&& 255
+                payload80.[off + 3] <- (v >>> 32) &&& 255
+                payload80.[off + 4] <- (v >>> 24) &&& 255
+                payload80.[off + 5] <- (v >>> 16) &&& 255
+                payload80.[off + 6] <- (v >>> 8) &&& 255
+                payload80.[off + 7] <- v &&& 255
+            writeU64BE 0 hdr.Epoch
+            writeU64BE 8 hdr.LogSequence
+            copyViewToArr payload80 16 hdr.DelegationRoot32 0 32
+            copyViewToArr payload80 48 hdr.SubjectKeyFingerprint32 0 32
+            true
+
+    // Deterministic per-operation scratch footprint estimate (in logical octets) per FIPS 205 parameter set (#16).
+    let scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate =
+        let p = slhDsaParamsOf param
+        let adrsB = adrsBytesOf p
+        let ctxBase =
+            match p.HashFamily with
+            | SlhHashShake -> 2 * p.N + 400 + p.N + 64
+            | SlhHashSha2Cat1 -> 2 * p.N + 256 + p.N + 64
+            | SlhHashSha2Cat35 -> 2 * p.N + 256 + 640 + p.N + 64
+        let kg = ctxBase + 4 * adrsB + p.WotsBytes + p.AuthBytes + 2 * p.N
+        let sg = ctxBase + 7 * adrsB + p.K * p.N + p.A * p.N + p.AuthBytes + 2 * p.N + p.WotsBytes + p.WotsLen * 4 + p.N + p.MdBytes + p.K * 4
+        let vr = ctxBase + 5 * adrsB + p.K * p.N + p.WotsBytes + p.WotsLen * 4 + 4 * p.N + p.MdBytes + p.K * 4
+        {
+            KeyGenScratchBytes = kg
+            SignScratchBytes = sg
+            VerifyScratchBytes = vr
+        }

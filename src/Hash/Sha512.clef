@@ -1,0 +1,333 @@
+///{ Pure-NTU Clef SHA-512 (FIPS 180-4) using explicit nonnegative 32-bit half-words (hi, lo in [0, 2^32 - 1])
+     for exact arithmetic across 64-bit hosts and 32-bit MCUs without signed right-shift hazards or hardware div/idiv.
+     Provides zero-allocation block compression (for SLH-DSA-SHA2-192/256 pre-hashed contexts) and
+     streaming one-/two-/three-part ReadOnlyView<int> entrypoints with deterministic scratch zeroization.
+     Signature-sealed, gradeZero (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Hash.Sha512
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+
+signature
+    val initState (hHi: int array) (hLo: int array) : unit
+    val compressBlock (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (block: int array) (offset: int) : unit
+    val writeDigestWords (hHi: int array) (hLo: int array) (dst: int array) (dstOff: int) (num32BitWords: int) : unit
+    val sha512Into (input: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
+    val sha512TwoInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
+    val sha512ThreeInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (in3: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
+    val sha512WithPrehashedBlock (initHi: int array) (initLo: int array) (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
+end
+module Sha512 : gradeZero =
+    let literal MASK32 = 4294967295
+
+    let ivHi : int array =
+        [ 1779033703; 3144134277; 1013904242; 2773480762
+          1359893119; 2600822924; 528734635; 1541459225 ]
+
+    let ivLo : int array =
+        [ 4089235720; 2227873595; 4271175723; 1595750129
+          2917565137; 725511199; 4215389547; 327033209 ]
+
+    let kHi : int array =
+        [ 1116352408; 1899447441; 3049323471; 3921009573; 961987163; 1508970993; 2453635748; 2870763221
+          3624381080; 310598401; 607225278; 1426881987; 1925078388; 2162078206; 2614888103; 3248222580
+          3835390401; 4022224774; 264347078; 604807628; 770255983; 1249150122; 1555081692; 1996064986
+          2554220882; 2821834349; 2952996808; 3210313671; 3336571891; 3584528711; 113926993; 338241895
+          666307205; 773529912; 1294757372; 1396182291; 1695183700; 1986661051; 2177026350; 2456956037
+          2730485921; 2820302411; 3259730800; 3345764771; 3516065817; 3600352804; 4094571909; 275423344
+          430227734; 506948616; 659060556; 883997877; 958139571; 1322822218; 1537002063; 1747873779
+          1955562222; 2024104815; 2227730452; 2361852424; 2428436474; 2756734187; 3204031479; 3329325298
+          3391569614; 3515267271; 3940187606; 4118630271; 116418474; 174292421; 289380356; 460393269
+          685471733; 852142971; 1017036298; 1126000580; 1288033470; 1501505948; 1607167915; 1816402316 ]
+
+    let kLo : int array =
+        [ 3609767458; 602891725; 3964484399; 2173295548; 4081628472; 3053834265; 2937671579; 3664609560
+          2734883394; 1164996542; 1323610764; 3590304994; 4068182383; 991336113; 633803317; 3479774868
+          2666613458; 944711139; 2341262773; 2007800933; 1495990901; 1856431235; 3175218132; 2198950837
+          3999719339; 766784016; 2566594879; 3203337956; 1034457026; 2466948901; 3758326383; 168717936
+          1188179964; 1546045734; 1522805485; 2643833823; 2343527390; 1014477480; 1206759142; 344077627
+          1290863460; 3158454273; 3505952657; 106217008; 3606008344; 1432725776; 1467031594; 851169720
+          3100823752; 1363258195; 3750685593; 3785050280; 3318307427; 3812723403; 2003034995; 3602036899
+          1575990012; 1125592928; 2716904306; 442776044; 593698344; 3733110249; 2999351573; 3815920427
+          3928383900; 566280711; 3454069534; 4000239992; 1914138554; 2731055270; 3203993006; 320620315
+          587496836; 1086792851; 365543100; 2618297676; 3409855158; 4234509866; 987167468; 1246189591 ]
+
+    let initState (hHi: int array) (hLo: int array) : unit =
+        let mutable i = 0
+        while i < 8 do
+            hHi.[i] <- ivHi.[i]
+            hLo.[i] <- ivLo.[i]
+            i <- i + 1
+
+    let readWordBE (buf: int array) (off: int) : int =
+        (buf.[off] <<< 24)
+        ||| (buf.[off + 1] <<< 16)
+        ||| (buf.[off + 2] <<< 8)
+        ||| buf.[off + 3]
+
+    let writeWordBE (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- (w >>> 24) &&& 255
+        dst.[off + 1] <- (w >>> 16) &&& 255
+        dst.[off + 2] <- (w >>> 8) &&& 255
+        dst.[off + 3] <- w &&& 255
+
+    let writeDigestWords (hHi: int array) (hLo: int array) (dst: int array) (dstOff: int) (num32BitWords: int) : unit =
+        let mutable wIdx = 0
+        while wIdx < num32BitWords do
+            let lane = wIdx >>> 1
+            let word = if (wIdx &&& 1) = 0 then hHi.[lane] else hLo.[lane]
+            writeWordBE dst (dstOff + (wIdx <<< 2)) word
+            wIdx <- wIdx + 1
+
+    // FIPS 180-4 SHA-512 single-block (128-byte) compression in place.
+    // Preconditions: hHi/hLo length >= 8, wHi/wLo length >= 80, block has 128 valid octets from offset.
+    let compressBlock
+        (hHi: int array)
+        (hLo: int array)
+        (wHi: int array)
+        (wLo: int array)
+        (block: int array)
+        (offset: int) : unit =
+        let mutable i = 0
+        while i < 16 do
+            let bo = offset + (i <<< 3)
+            wHi.[i] <- readWordBE block bo
+            wLo.[i] <- readWordBE block (bo + 4)
+            i <- i + 1
+
+        while i < 80 do
+            // s0 = ROTR(1) ^ ROTR(8) ^ SHR(7) of w[i - 15]
+            let xHi = wHi.[i - 15]
+            let xLo = wLo.[i - 15]
+            let s0Hi =
+                (((xHi >>> 1) ||| (xLo <<< 31))
+                 ^^^ ((xHi >>> 8) ||| (xLo <<< 24))
+                 ^^^ (xHi >>> 7)) &&& MASK32
+            let s0Lo =
+                (((xLo >>> 1) ||| (xHi <<< 31))
+                 ^^^ ((xLo >>> 8) ||| (xHi <<< 24))
+                 ^^^ ((xLo >>> 7) ||| (xHi <<< 25))) &&& MASK32
+
+            // s1 = ROTR(19) ^ ROTR(61) ^ SHR(6) of w[i - 2]
+            // Note ROTR(61) = ROTR(32 + 29): hi' = (lo >>> 29) | (hi <<< 3), lo' = (hi >>> 29) | (lo <<< 3)
+            let yHi = wHi.[i - 2]
+            let yLo = wLo.[i - 2]
+            let s1Hi =
+                (((yHi >>> 19) ||| (yLo <<< 13))
+                 ^^^ ((yLo >>> 29) ||| (yHi <<< 3))
+                 ^^^ (yHi >>> 6)) &&& MASK32
+            let s1Lo =
+                (((yLo >>> 19) ||| (yHi <<< 13))
+                 ^^^ ((yHi >>> 29) ||| (yLo <<< 3))
+                 ^^^ ((yLo >>> 6) ||| (yHi <<< 26))) &&& MASK32
+
+            let loSum = wLo.[i - 16] + s0Lo + wLo.[i - 7] + s1Lo
+            wLo.[i] <- loSum &&& MASK32
+            wHi.[i] <- (wHi.[i - 16] + s0Hi + wHi.[i - 7] + s1Hi + (loSum >>> 32)) &&& MASK32
+            i <- i + 1
+
+        let mutable aHi = hHi.[0]
+        let mutable aLo = hLo.[0]
+        let mutable bHi = hHi.[1]
+        let mutable bLo = hLo.[1]
+        let mutable cHi = hHi.[2]
+        let mutable cLo = hLo.[2]
+        let mutable dHi = hHi.[3]
+        let mutable dLo = hLo.[3]
+        let mutable eHi = hHi.[4]
+        let mutable eLo = hLo.[4]
+        let mutable fHi = hHi.[5]
+        let mutable fLo = hLo.[5]
+        let mutable gHi = hHi.[6]
+        let mutable gLo = hLo.[6]
+        let mutable hhHi = hHi.[7]
+        let mutable hhLo = hLo.[7]
+
+        i <- 0
+        while i < 80 do
+            // S1 = ROTR(14) ^ ROTR(18) ^ ROTR(41) of e (41 = 32 + 9)
+            let S1Hi =
+                (((eHi >>> 14) ||| (eLo <<< 18))
+                 ^^^ ((eHi >>> 18) ||| (eLo <<< 14))
+                 ^^^ ((eLo >>> 9) ||| (eHi <<< 23))) &&& MASK32
+            let S1Lo =
+                (((eLo >>> 14) ||| (eHi <<< 18))
+                 ^^^ ((eLo >>> 18) ||| (eHi <<< 14))
+                 ^^^ ((eHi >>> 9) ||| (eLo <<< 23))) &&& MASK32
+
+            let chHi = ((eHi &&& fHi) ^^^ ((MASK32 ^^^ eHi) &&& gHi)) &&& MASK32
+            let chLo = ((eLo &&& fLo) ^^^ ((MASK32 ^^^ eLo) &&& gLo)) &&& MASK32
+
+            let t1LoSum = hhLo + S1Lo + chLo + kLo.[i] + wLo.[i]
+            let t1Lo = t1LoSum &&& MASK32
+            let t1Hi = (hhHi + S1Hi + chHi + kHi.[i] + wHi.[i] + (t1LoSum >>> 32)) &&& MASK32
+
+            // S0 = ROTR(28) ^ ROTR(34) ^ ROTR(39) of a (34 = 32 + 2, 39 = 32 + 7)
+            let S0Hi =
+                (((aHi >>> 28) ||| (aLo <<< 4))
+                 ^^^ ((aLo >>> 2) ||| (aHi <<< 30))
+                 ^^^ ((aLo >>> 7) ||| (aHi <<< 25))) &&& MASK32
+            let S0Lo =
+                (((aLo >>> 28) ||| (aHi <<< 4))
+                 ^^^ ((aHi >>> 2) ||| (aLo <<< 30))
+                 ^^^ ((aHi >>> 7) ||| (aLo <<< 25))) &&& MASK32
+
+            let majHi = ((aHi &&& bHi) ^^^ (aHi &&& cHi) ^^^ (bHi &&& cHi)) &&& MASK32
+            let majLo = ((aLo &&& bLo) ^^^ (aLo &&& cLo) ^^^ (bLo &&& cLo)) &&& MASK32
+
+            let t2LoSum = S0Lo + majLo
+            let t2Lo = t2LoSum &&& MASK32
+            let t2Hi = (S0Hi + majHi + (t2LoSum >>> 32)) &&& MASK32
+
+            hhHi <- gHi; hhLo <- gLo
+            gHi <- fHi; gLo <- fLo
+            fHi <- eHi; fLo <- eLo
+
+            let newELoSum = dLo + t1Lo
+            eLo <- newELoSum &&& MASK32
+            eHi <- (dHi + t1Hi + (newELoSum >>> 32)) &&& MASK32
+
+            dHi <- cHi; dLo <- cLo
+            cHi <- bHi; cLo <- bLo
+            bHi <- aHi; bLo <- aLo
+
+            let newALoSum = t1Lo + t2Lo
+            aLo <- newALoSum &&& MASK32
+            aHi <- (t1Hi + t2Hi + (newALoSum >>> 32)) &&& MASK32
+
+            i <- i + 1
+
+        let s0 = hLo.[0] + aLo in hLo.[0] <- s0 &&& MASK32; hHi.[0] <- (hHi.[0] + aHi + (s0 >>> 32)) &&& MASK32
+        let s1 = hLo.[1] + bLo in hLo.[1] <- s1 &&& MASK32; hHi.[1] <- (hHi.[1] + bHi + (s1 >>> 32)) &&& MASK32
+        let s2 = hLo.[2] + cLo in hLo.[2] <- s2 &&& MASK32; hHi.[2] <- (hHi.[2] + cHi + (s2 >>> 32)) &&& MASK32
+        let s3 = hLo.[3] + dLo in hLo.[3] <- s3 &&& MASK32; hHi.[3] <- (hHi.[3] + dHi + (s3 >>> 32)) &&& MASK32
+        let s4 = hLo.[4] + eLo in hLo.[4] <- s4 &&& MASK32; hHi.[4] <- (hHi.[4] + eHi + (s4 >>> 32)) &&& MASK32
+        let s5 = hLo.[5] + fLo in hLo.[5] <- s5 &&& MASK32; hHi.[5] <- (hHi.[5] + fHi + (s5 >>> 32)) &&& MASK32
+        let s6 = hLo.[6] + gLo in hLo.[6] <- s6 &&& MASK32; hHi.[6] <- (hHi.[6] + gHi + (s6 >>> 32)) &&& MASK32
+        let s7 = hLo.[7] + hhLo in hLo.[7] <- s7 &&& MASK32; hHi.[7] <- (hHi.[7] + hhHi + (s7 >>> 32)) &&& MASK32
+
+    let absorbView
+        (hHi: int array)
+        (hLo: int array)
+        (wHi: int array)
+        (wLo: int array)
+        (block: int array)
+        (posRef: int array)
+        (src: ReadOnlyView<int>) : unit =
+        let n = View.length src
+        let mutable pos = posRef.[0]
+        let mutable i = 0
+        while i < n do
+            block.[pos] <- src.[i]
+            pos <- pos + 1
+            if pos = 128 then
+                compressBlock hHi hLo wHi wLo block 0
+                pos <- 0
+            i <- i + 1
+        posRef.[0] <- pos
+
+    let finalizeState
+        (hHi: int array)
+        (hLo: int array)
+        (wHi: int array)
+        (wLo: int array)
+        (block: int array)
+        (pos: int)
+        (totalBytes: int)
+        (digest64: View<int>) : unit =
+        let mutable p = pos
+        block.[p] <- 128
+        p <- p + 1
+        if p > 112 then
+            while p < 128 do
+                block.[p] <- 0
+                p <- p + 1
+            compressBlock hHi hLo wHi wLo block 0
+            p <- 0
+        while p < 120 do
+            block.[p] <- 0
+            p <- p + 1
+        // Total length in bits fits in 64 bits (totalBytes < 2^60).
+        // High 64 bits of 128-bit FIPS 180-4 length field are 0 (bytes 112..119).
+        let bitLenLo = (totalBytes <<< 3) &&& MASK32
+        let bitLenHi = (totalBytes >>> 29) &&& MASK32
+        writeWordBE block 120 bitLenHi
+        writeWordBE block 124 bitLenLo
+        compressBlock hHi hLo wHi wLo block 0
+        let outTmp : int array = Array.zeroCreate 64
+        writeDigestWords hHi hLo outTmp 0 16
+        let mutable i = 0
+        while i < 64 do
+            digest64.[i] <- outTmp.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray outTmp)
+
+    let sha512Core
+        (usePrehashed: bool)
+        (preHi: int array)
+        (preLo: int array)
+        (in1: ReadOnlyView<int>)
+        (in2: ReadOnlyView<int>)
+        (in3: ReadOnlyView<int>)
+        (digest64: View<int>) : Result<unit, HashError> =
+        if View.length digest64 <> 64 then
+            Error InvalidDigestLength
+        else
+            let b1 = Octets.findInvalidOctet in1
+            let b2 = Octets.findInvalidOctet in2
+            let b3 = Octets.findInvalidOctet in3
+            if b1 <> -1 then Error (InvalidOctet b1)
+            elif b2 <> -1 then Error (InvalidOctet b2)
+            elif b3 <> -1 then Error (InvalidOctet b3)
+            else
+                let hHi : int array = Array.zeroCreate 8
+                let hLo : int array = Array.zeroCreate 8
+                let wHi : int array = Array.zeroCreate 80
+                let wLo : int array = Array.zeroCreate 80
+                let block : int array = Array.zeroCreate 128
+                let posRef : int array = Array.zeroCreate 1
+                if usePrehashed then
+                    let mutable i = 0
+                    while i < 8 do
+                        hHi.[i] <- preHi.[i]
+                        hLo.[i] <- preLo.[i]
+                        i <- i + 1
+                else
+                    initState hHi hLo
+                absorbView hHi hLo wHi wLo block posRef in1
+                absorbView hHi hLo wHi wLo block posRef in2
+                absorbView hHi hLo wHi wLo block posRef in3
+                let baseLen = if usePrehashed then 128 else 0
+                let totalBytes = baseLen + View.length in1 + View.length in2 + View.length in3
+                finalizeState hHi hLo wHi wLo block posRef.[0] totalBytes digest64
+                Octets.zeroize (View.ofArray hHi)
+                Octets.zeroize (View.ofArray hLo)
+                Octets.zeroize (View.ofArray wHi)
+                Octets.zeroize (View.ofArray wLo)
+                Octets.zeroize (View.ofArray block)
+                Ok ()
+
+    let emptyRo () : ReadOnlyView<int> =
+        let e : int array = Array.zeroCreate 0
+        View.asReadOnly (View.ofArray e)
+
+    let sha512Into (input: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError> =
+        let e = emptyRo ()
+        sha512Core false ivHi ivLo input e e digest64
+
+    let sha512TwoInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError> =
+        let e = emptyRo ()
+        sha512Core false ivHi ivLo in1 in2 e digest64
+
+    let sha512ThreeInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (in3: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError> =
+        sha512Core false ivHi ivLo in1 in2 in3 digest64
+
+    let sha512WithPrehashedBlock
+        (initHi: int array)
+        (initLo: int array)
+        (in1: ReadOnlyView<int>)
+        (in2: ReadOnlyView<int>)
+        (digest64: View<int>) : Result<unit, HashError> =
+        let e = emptyRo ()
+        sha512Core true initHi initLo in1 in2 e digest64

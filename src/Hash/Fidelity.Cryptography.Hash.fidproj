@@ -17,6 +17,7 @@ output = "fidelity_cryptography_hash"
 output_kind = "library"
 sources = [
     "Sha256.clef",
+    "Sha512.clef",
     "Blake3.clef",
     "Md5.clef",
     "Keccak.clef",

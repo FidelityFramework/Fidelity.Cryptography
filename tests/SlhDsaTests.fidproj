@@ -1,0 +1,24 @@
+[package]
+name = "Fidelity.Cryptography.SlhDsaTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef SHA-512 and SLH-DSA (FIPS 205, all 12 SHA2/SHAKE 128/192/256 s/f sets + KeyStation cosigner) verification harness (#16)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
+Fidelity.Cryptography.Signature = { path = "../src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+
+[build]
+output = "SlhDsaTests"
+output_kind = "executable"
+sources = [
+    "SlhDsaTests.clef"
+]

@@ -132,3 +132,126 @@ let mlDsaParamsOf (param: MlDsaParameterSet) : MlDsaParams =
         SignatureBytes = 4627
         SecurityLevelBits = 256
       }
+
+type SlhDsaParameterSet =
+    | SlhDsaSha2_128s
+    | SlhDsaSha2_128f
+    | SlhDsaSha2_192s
+    | SlhDsaSha2_192f
+    | SlhDsaSha2_256s
+    | SlhDsaSha2_256f
+    | SlhDsaShake_128s
+    | SlhDsaShake_128f
+    | SlhDsaShake_192s
+    | SlhDsaShake_192f
+    | SlhDsaShake_256s
+    | SlhDsaShake_256f
+
+type SlhDsaHashFamily =
+    | SlhHashShake
+    | SlhHashSha2Cat1
+    | SlhHashSha2Cat35
+
+type SlhDsaParams = {
+    ParameterSet: SlhDsaParameterSet
+    HashFamily: SlhDsaHashFamily
+    IsCompressedAdrs: bool
+    N: int
+    H: int
+    D: int
+    TreeHeight: int
+    A: int
+    K: int
+    WotsLen1: int
+    WotsLen2: int
+    WotsLen: int
+    WotsBytes: int
+    AuthBytes: int
+    ForsBytes: int
+    HtLayerBytes: int
+    MdBytes: int
+    TreeBits: int
+    TreeBytes: int
+    LeafBits: int
+    LeafBytes: int
+    HashMsgLen: int
+    SeedBytes: int
+    PublicKeyBytes: int
+    SecretKeyBytes: int
+    SignatureBytes: int
+    SecurityLevelBits: int
+}
+
+// Exact FIPS 205 Table 2 parameters for all 12 SHA2 and SHAKE 128/192/256 s/f parameter sets.
+let slhDsaParamsOf (param: SlhDsaParameterSet) : SlhDsaParams =
+    let build (ps: SlhDsaParameterSet) (fam: SlhDsaHashFamily) (n: int) (h: int) (d: int) (th: int) (a: int) (k: int) (mdB: int) (treeBits: int) (treeB: int) (leafB: int) (secBits: int) : SlhDsaParams =
+        let isComp =
+            match fam with
+            | SlhHashShake -> false
+            | _ -> true
+        let wotsLen1 = n * 2
+        let wotsLen2 = 3
+        let wotsLen = wotsLen1 + wotsLen2
+        let wotsBytes = wotsLen * n
+        let authBytes = th * n
+        let forsBytes = k * (a + 1) * n
+        let htLayerBytes = wotsBytes + authBytes
+        {
+            ParameterSet = ps
+            HashFamily = fam
+            IsCompressedAdrs = isComp
+            N = n
+            H = h
+            D = d
+            TreeHeight = th
+            A = a
+            K = k
+            WotsLen1 = wotsLen1
+            WotsLen2 = wotsLen2
+            WotsLen = wotsLen
+            WotsBytes = wotsBytes
+            AuthBytes = authBytes
+            ForsBytes = forsBytes
+            HtLayerBytes = htLayerBytes
+            MdBytes = mdB
+            TreeBits = treeBits
+            TreeBytes = treeB
+            LeafBits = th
+            LeafBytes = leafB
+            HashMsgLen = mdB + treeB + leafB
+            SeedBytes = 3 * n
+            PublicKeyBytes = 2 * n
+            SecretKeyBytes = 4 * n
+            SignatureBytes = n + forsBytes + d * htLayerBytes
+            SecurityLevelBits = secBits
+        }
+    match param with
+    | SlhDsaSha2_128f -> build SlhDsaSha2_128f SlhHashSha2Cat1 16 66 22 3 6 33 25 63 8 1 128
+    | SlhDsaSha2_128s -> build SlhDsaSha2_128s SlhHashSha2Cat1 16 63 7 9 12 14 21 54 7 2 128
+    | SlhDsaSha2_192f -> build SlhDsaSha2_192f SlhHashSha2Cat35 24 66 22 3 8 33 33 63 8 1 192
+    | SlhDsaSha2_192s -> build SlhDsaSha2_192s SlhHashSha2Cat35 24 63 7 9 14 17 30 54 7 2 192
+    | SlhDsaSha2_256f -> build SlhDsaSha2_256f SlhHashSha2Cat35 32 68 17 4 9 35 40 64 8 1 256
+    | SlhDsaSha2_256s -> build SlhDsaSha2_256s SlhHashSha2Cat35 32 64 8 8 14 22 39 56 7 1 256
+    | SlhDsaShake_128f -> build SlhDsaShake_128f SlhHashShake 16 66 22 3 6 33 25 63 8 1 128
+    | SlhDsaShake_128s -> build SlhDsaShake_128s SlhHashShake 16 63 7 9 12 14 21 54 7 2 128
+    | SlhDsaShake_192f -> build SlhDsaShake_192f SlhHashShake 24 66 22 3 8 33 33 63 8 1 192
+    | SlhDsaShake_192s -> build SlhDsaShake_192s SlhHashShake 24 63 7 9 14 17 30 54 7 2 192
+    | SlhDsaShake_256f -> build SlhDsaShake_256f SlhHashShake 32 68 17 4 9 35 40 64 8 1 256
+    | SlhDsaShake_256s -> build SlhDsaShake_256s SlhHashShake 32 64 8 8 14 22 39 56 7 1 256
+
+// Standing root cross-endorsement contract for post-quantum-credential / KeyStation delegation log (CRYPTO-ADL-08, #16).
+// Domain-separated under fixed FIPS 205 context "fidelity.keystation.root.endorsement.v1" (39 bytes).
+type KeyStationEndorsementHeader = {
+    Epoch: int
+    LogSequence: int
+    DelegationRoot32: ReadOnlyView<int>
+    SubjectKeyFingerprint32: ReadOnlyView<int>
+}
+
+// ASCII bytes of "fidelity.keystation.root.endorsement.v1" (39 bytes <= 255).
+let keyStationEndorsementContextBytes () : int array =
+    [ 102; 105; 100; 101; 108; 105; 116; 121; 46
+      107; 101; 121; 115; 116; 97; 116; 105; 111; 110; 46
+      114; 111; 111; 116; 46
+      101; 110; 100; 111; 114; 115; 101; 109; 101; 110; 116; 46
+      118; 49 ]

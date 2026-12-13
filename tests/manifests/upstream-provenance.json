@@ -249,6 +249,24 @@
           "localPath": null
         },
         {
+          "path": "gen-val/json-files/SLH-DSA-sigGen-FIPS205/prompt.json",
+          "bytes": 5570836,
+          "sha256": "b261941fdb250fa3f8613a1109b344d40fc96907afc327b0517780b387d4ed8a",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SLH-DSA-sigGen-FIPS205/expectedResults.json",
+          "bytes": 32595492,
+          "sha256": "4e0954ddcb751fd081ac46dcf96333cffb628ac6d1fcf1302804cd685b5cdeaf",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SLH-DSA-sigVer-FIPS205/prompt.json",
+          "bytes": 30579590,
+          "sha256": "42c00dcb860901b310ab6b3b3e25c6cb18d473306cb6a173a8675e93c88245ad",
+          "localPath": null
+        },
+        {
           "path": "gen-val/json-files/SLH-DSA-sigVer-FIPS205/expectedResults.json",
           "bytes": 39216,
           "sha256": "f7a5744806df55bd603fbefc637f438756246f963cd5160c5596ec3c7919d3fe",
@@ -410,6 +428,30 @@
           "path": "src/blake2.ts",
           "bytes": 32724,
           "sha256": "8055c14b121748c586f3b9fbde511171063033cf1c9459b838d76fc94caca6cb",
+          "localPath": null
+        },
+        {
+          "path": "src/hmac.ts",
+          "bytes": 4701,
+          "sha256": "be4487d213b0df8cd4ec91f5eb5948b20411bd88931fa073abe7a02c07ac3b9c",
+          "localPath": null
+        },
+        {
+          "path": "src/sha2.ts",
+          "bytes": 24141,
+          "sha256": "e6190ced9f17e4e6b933d279b44684182126cec4ac413d0c195bf892c19cc910",
+          "localPath": null
+        },
+        {
+          "path": "src/_md.ts",
+          "bytes": 11911,
+          "sha256": "e88fd256bc34d0d7091ab39d625913075eb90a47d092ad46c4a37b5fa2b12fd8",
+          "localPath": null
+        },
+        {
+          "path": "src/_u64.ts",
+          "bytes": 5743,
+          "sha256": "db5d0648ef6f0628b0e088fa5395548a9e39ddc60045010bb6d66351b804b080",
           "localPath": null
         }
       ]
