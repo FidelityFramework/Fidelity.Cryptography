@@ -255,3 +255,64 @@ let keyStationEndorsementContextBytes () : int array =
       114; 111; 111; 116; 46
       101; 110; 100; 111; 114; 115; 101; 109; 101; 110; 116; 46
       118; 49 ]
+
+// Pure-integer FN-DSA-512 and FN-DSA-1024 verify-only contracts (CRYPTO-ADL-03, CRYPTO-ADL-14, CRYPTO-ADL-15, #18).
+type FnDsaParameterSet =
+    | FnDsa512Param
+    | FnDsa1024Param
+
+// Dual explicit versioned wire profiles per CRYPTO-ADL-14; zero cross-profile mixing.
+//   FnDsaIpdV1   : fn-dsa-ipd-v1 (FIPS 206 IPD draft / pornin/c-fn-dsa)
+//   FalconRound3 : falcon-r3     (Falcon Round-3 padded / fxp-falcon-py)
+type FnDsaWireProfile =
+    | FnDsaIpdV1
+    | FalconRound3
+
+type FnDsaParams = {
+    ParameterSet: FnDsaParameterSet
+    Algorithm: SignatureAlgorithm
+    LogN: int
+    N: int
+    Q: int
+    PublicKeyBytes: int
+    SignatureBytes: int
+    NonceBytes: int
+    SqNormBound: int
+    InfNormBoundIpd: int
+    SecurityLevelBits: int
+}
+
+let fnDsaParamsOf (param: FnDsaParameterSet) : FnDsaParams =
+    match param with
+    | FnDsa512Param -> {
+        ParameterSet = FnDsa512Param
+        Algorithm = FnDsa512
+        LogN = 9
+        N = 512
+        Q = 12289
+        PublicKeyBytes = 897
+        SignatureBytes = 666
+        NonceBytes = 40
+        SqNormBound = 34034726
+        InfNormBoundIpd = 840
+        SecurityLevelBits = 128
+      }
+    | FnDsa1024Param -> {
+        ParameterSet = FnDsa1024Param
+        Algorithm = FnDsa1024
+        LogN = 10
+        N = 1024
+        Q = 12289
+        PublicKeyBytes = 1793
+        SignatureBytes = 1280
+        NonceBytes = 40
+        SqNormBound = 70265242
+        InfNormBoundIpd = 840
+        SecurityLevelBits = 256
+      }
+
+let fnDsaVerifySpec (alg: SignatureAlgorithm) : Option<SignatureVerifySpec> =
+    match alg with
+    | FnDsa512 -> Some { Algorithm = FnDsa512; PublicKeyBytes = 897; MaxSignatureBytes = 666; MaxContextBytes = 255 }
+    | FnDsa1024 -> Some { Algorithm = FnDsa1024; PublicKeyBytes = 1793; MaxSignatureBytes = 1280; MaxContextBytes = 255 }
+    | _ -> None

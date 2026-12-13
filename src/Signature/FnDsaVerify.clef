@@ -1,0 +1,864 @@
+///{ First-party Pure-NTU Clef pure-integer FN-DSA-512 and FN-DSA-1024 verifier (#18).
+     Implements distinct q = 12289 negacyclic NTT (n = 512 with primitive 1024th root zeta = 49,
+     n = 1024 with primitive 2048th root zeta = 7; CRYPTO-ADL-03), HashToPoint over an advancing
+     SHAKE256 cursor, strict Golomb-Rice padded signature decoding (rejecting -0, non-zero trailing
+     bits/bytes, and out-of-range coefficients), and exact integer L2 squared-norm verification.
+     Supports dual strictly separated explicit wire profiles per CRYPTO-ADL-14:
+       - FnDsaIpdV1   (fn-dsa-ipd-v1: FIPS 206 IPD draft / pornin/c-fn-dsa)
+       - FalconRound3 (falcon-r3:     Falcon Round-3 padded / fxp-falcon-py)
+     Verify-only sub-package boundary (CRYPTO-ADL-11, CRYPTO-ADL-15): zero floating point,
+     zero hardware div/idiv, zero signing/keygen code linked.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Signature.FnDsaVerify
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Lattice.Contracts
+open Fidelity.Cryptography.Lattice.Modular
+open Fidelity.Cryptography.Signature.VerifyContracts
+
+signature
+    val verifySpec (param: FnDsaParameterSet) : SignatureVerifySpec
+    val nttForward (param: FnDsaParameterSet) (poly: View<int>) : VerifyOutcome
+    val nttInverse (param: FnDsaParameterSet) (poly: View<int>) : VerifyOutcome
+    val decodePublicKey (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (outPoly: View<int>) : VerifyOutcome
+    val decodeSignature (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (sig: ReadOnlyView<int>) (outNonce: View<int>) (outS2: View<int>) : VerifyOutcome
+    val hashToPointIpd (param: FnDsaParameterSet) (nonce: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (outC: View<int>) : VerifyOutcome
+    val hashToPointRound3 (param: FnDsaParameterSet) (nonce: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outC: View<int>) : VerifyOutcome
+    val computeHashedPublicKey (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (outHvk64: View<int>) : VerifyOutcome
+    val computeMuIpd (hvk64: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (mode: SignatureMode) (msgOrDigest: ReadOnlyView<int>) (outMu64: View<int>) : VerifyOutcome
+    val verifyIpd (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyIpdPreHash (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (hashAlg: HashAlgorithm) (preHashDigest: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyIpdExternalMu (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyRound3 (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verify (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+end
+module FnDsaVerify : gradeZero =
+    let literal FN_Q = 12289
+    let literal FN_HALF_Q = 6144
+    let literal FN_INV2 = 6145
+    let literal FN_REJ_LIMIT = 61445
+    let literal FN_NONCE_LEN = 40
+    let literal FN_HASH_LEN = 64
+    let literal FN_SIG_HDR_BASE = 48
+    let literal FN_B_INF_IPD = 840
+    let literal FN_B_INF_R3 = 2047
+    let literal FN_SHAKE256_RATE = 136
+
+    // Exact modular inverses of primitive roots in Z_12289 (CRYPTO-ADL-03):
+    //   n = 512:  zeta = 49 (order 1024), 49 * 1254 = 61446 = 5 * 12289 + 1
+    //   n = 1024: zeta = 7  (order 2048),  7 * 8778 = 61446 = 5 * 12289 + 1
+    let literal FN_INV_ZETA_512 = 1254
+    let literal FN_INV_ZETA_1024 = 8778
+
+    // Common 10-byte DER prefix for NIST hash OIDs (2.16.840.1.101.3.4.2.*).
+    let nistOidPrefix : int array = [ 6; 9; 96; 134; 72; 1; 101; 3; 4; 2 ]
+
+    let barrettFor (param: FnDsaParameterSet) : BarrettLimbContract =
+        match param with
+        | FnDsa512Param -> Modular.fnDsa512Barrett ()
+        | FnDsa1024Param -> Modular.fnDsa1024Barrett ()
+
+    let zetaFor (param: FnDsaParameterSet) : int =
+        match param with
+        | FnDsa512Param -> fnDsa512Ring.PrimitiveRootZeta
+        | FnDsa1024Param -> fnDsa1024Ring.PrimitiveRootZeta
+
+    let invZetaFor (param: FnDsaParameterSet) : int =
+        match param with
+        | FnDsa512Param -> FN_INV_ZETA_512
+        | FnDsa1024Param -> FN_INV_ZETA_1024
+
+    let verifySpec (param: FnDsaParameterSet) : SignatureVerifySpec =
+        let p = fnDsaParamsOf param
+        {
+            Algorithm = p.Algorithm
+            PublicKeyBytes = p.PublicKeyBytes
+            MaxSignatureBytes = p.SignatureBytes
+            MaxContextBytes = 255
+        }
+
+    // Branchless division by 2 modulo q = 12289 for 0 <= x < 12289.
+    let halfModQ (x: int) : int =
+        let oddMask = 0 - (x &&& 1)
+        (x + (FN_Q &&& oddMask)) >>> 1
+
+    // Bit-reverse low `bits` bits of `x` (pure shifts/masks, zero division).
+    let bitRev (bits: int) (x: int) : int =
+        let mutable v = x
+        let mutable r = 0
+        let mutable i = 0
+        while i < bits do
+            r <- (r <<< 1) ||| (v &&& 1)
+            v <- v >>> 1
+            i <- i + 1
+        r
+
+    // Build exact bit-reversed forward twiddle table gm[k] = zeta^bitrev(logn, k) mod q
+    // and scaled inverse twiddle table igmHalf[k] = (zeta^(-bitrev(logn, k)) * inv2) mod q.
+    // Pure Barrett multiplications only: zero hardware division, zero floating point.
+    let fillTwiddles (param: FnDsaParameterSet) (gm: int array) (igmHalf: int array) : unit =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let logn = p.LogN
+        let b = barrettFor param
+        let zeta = zetaFor param
+        let invZeta = invZetaFor param
+        let powZeta = Array.zeroCreate n
+        let powInvZetaHalf = Array.zeroCreate n
+        powZeta.[0] <- 1
+        powInvZetaHalf.[0] <- FN_INV2
+        let mutable k = 1
+        while k < n do
+            powZeta.[k] <- Modular.barrettMulRaw b powZeta.[k - 1] zeta
+            powInvZetaHalf.[k] <- Modular.barrettMulRaw b powInvZetaHalf.[k - 1] invZeta
+            k <- k + 1
+        let mutable idx = 0
+        while idx < n do
+            let rev = bitRev logn idx
+            gm.[idx] <- powZeta.[rev]
+            igmHalf.[idx] <- powInvZetaHalf.[rev]
+            idx <- idx + 1
+
+    // In-place Cooley-Tukey forward negacyclic NTT over Z_12289[X]/(X^n + 1).
+    // Requires canonical coefficients in [0, 12288] and exact bit-reversed gm[0..n-1].
+    let nttForwardArray (logn: int) (n: int) (b: BarrettLimbContract) (gm: int array) (d: int array) : unit =
+        let mutable t = n
+        let mutable lm = 0
+        while lm < logn do
+            let m = 1 <<< lm
+            let ht = t >>> 1
+            let mutable j0 = 0
+            let mutable i = 0
+            while i < m do
+                let s = gm.[i + m]
+                let mutable j = 0
+                while j < ht do
+                    let j1 = j0 + j
+                    let j2 = j1 + ht
+                    let x1 = d.[j1]
+                    let x2 = Modular.barrettMulRaw b d.[j2] s
+                    d.[j1] <- Modular.modAdd FN_Q x1 x2
+                    d.[j2] <- Modular.modSub FN_Q x1 x2
+                    j <- j + 1
+                j0 <- j0 + t
+                i <- i + 1
+            t <- ht
+            lm <- lm + 1
+
+    // In-place Gentleman-Sande inverse negacyclic NTT over Z_12289[X]/(X^n + 1).
+    // Folds the 1/n scaling factor via halfModQ and pre-halved igmHalf[0..n-1].
+    let nttInverseArray (logn: int) (b: BarrettLimbContract) (igmHalf: int array) (d: int array) : unit =
+        let mutable t = 1
+        let mutable lm = 0
+        while lm < logn do
+            let hm = 1 <<< (logn - 1 - lm)
+            let dt = t <<< 1
+            let mutable j0 = 0
+            let mutable i = 0
+            while i < hm do
+                let s = igmHalf.[i + hm]
+                let mutable j = 0
+                while j < t do
+                    let j1 = j0 + j
+                    let j2 = j1 + t
+                    let x1 = d.[j1]
+                    let x2 = d.[j2]
+                    d.[j1] <- halfModQ (Modular.modAdd FN_Q x1 x2)
+                    d.[j2] <- Modular.barrettMulRaw b (Modular.modSub FN_Q x1 x2) s
+                    j <- j + 1
+                j0 <- j0 + dt
+                i <- i + 1
+            t <- dt
+            lm <- lm + 1
+
+    let validateCanonicalPoly (n: int) (poly: View<int>) : bool =
+        if View.length poly <> n then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < n && ok do
+                let v = poly.[i]
+                if v < 0 || v >= FN_Q then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    let nttForward (param: FnDsaParameterSet) (poly: View<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if not (validateCanonicalPoly p.N poly) then
+            MalformedPublicKey
+        else
+            let b = barrettFor param
+            let gm = Array.zeroCreate p.N
+            let igm = Array.zeroCreate p.N
+            fillTwiddles param gm igm
+            let work = Array.zeroCreate p.N
+            let mutable i = 0
+            while i < p.N do
+                work.[i] <- poly.[i]
+                i <- i + 1
+            nttForwardArray p.LogN p.N b gm work
+            let mutable j = 0
+            while j < p.N do
+                poly.[j] <- work.[j]
+                j <- j + 1
+            SignatureValid
+
+    let nttInverse (param: FnDsaParameterSet) (poly: View<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if not (validateCanonicalPoly p.N poly) then
+            MalformedPublicKey
+        else
+            let b = barrettFor param
+            let gm = Array.zeroCreate p.N
+            let igm = Array.zeroCreate p.N
+            fillTwiddles param gm igm
+            let work = Array.zeroCreate p.N
+            let mutable i = 0
+            while i < p.N do
+                work.[i] <- poly.[i]
+                i <- i + 1
+            nttInverseArray p.LogN b igm work
+            let mutable j = 0
+            while j < p.N do
+                poly.[j] <- work.[j]
+                j <- j + 1
+            SignatureValid
+
+    // Validate every byte of a ReadOnlyView<int> is in [0, 255].
+    let checkOctets (view: ReadOnlyView<int>) : bool =
+        Octets.allOctetsValid view
+
+    // Zero an output view cleanly on malformed/error exit paths.
+    let zeroOutView (outView: View<int>) : unit =
+        Octets.zeroize outView
+
+    // Decode FN-DSA public key into canonical [0, 12288] array `outArr`.
+    //   FnDsaIpdV1   : header = logn, LE 14-bit packed h in NTT domain (pornin/c-fn-dsa codec.c:mqpoly_decode)
+    //   FalconRound3 : header = logn, MSB-first 14-bit packed h in coefficient domain (Falcon R3 modq_decode)
+    let decodePublicKeyIntoArray (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (outArr: int array) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length pk <> p.PublicKeyBytes || not (checkOctets pk) then
+            MalformedPublicKey
+        elif pk.[0] <> p.LogN then
+            MalformedPublicKey
+        else
+            let mutable i = 0
+            let mutable j = 1
+            let mutable ok = true
+            match profile with
+            | FnDsaIpdV1 ->
+                while i < p.N && ok do
+                    let d0 = pk.[j]
+                    let d1 = pk.[j + 1]
+                    let d2 = pk.[j + 2]
+                    let d3 = pk.[j + 3]
+                    let d4 = pk.[j + 4]
+                    let d5 = pk.[j + 5]
+                    let d6 = pk.[j + 6]
+                    let h0 = (d0 ||| (d1 <<< 8)) &&& 16383
+                    let h1 = ((d1 >>> 6) ||| (d2 <<< 2) ||| (d3 <<< 10)) &&& 16383
+                    let h2 = ((d3 >>> 4) ||| (d4 <<< 4) ||| (d5 <<< 12)) &&& 16383
+                    let h3 = (d5 >>> 2) ||| (d6 <<< 6)
+                    if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
+                        ok <- false
+                    else
+                        outArr.[i] <- h0
+                        outArr.[i + 1] <- h1
+                        outArr.[i + 2] <- h2
+                        outArr.[i + 3] <- h3
+                    i <- i + 4
+                    j <- j + 7
+            | FalconRound3 ->
+                while i < p.N && ok do
+                    let d0 = pk.[j]
+                    let d1 = pk.[j + 1]
+                    let d2 = pk.[j + 2]
+                    let d3 = pk.[j + 3]
+                    let d4 = pk.[j + 4]
+                    let d5 = pk.[j + 5]
+                    let d6 = pk.[j + 6]
+                    let h0 = (d0 <<< 6) ||| (d1 >>> 2)
+                    let h1 = ((d1 &&& 3) <<< 12) ||| (d2 <<< 4) ||| (d3 >>> 4)
+                    let h2 = ((d3 &&& 15) <<< 10) ||| (d4 <<< 2) ||| (d5 >>> 6)
+                    let h3 = ((d5 &&& 63) <<< 8) ||| d6
+                    if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
+                        ok <- false
+                    else
+                        outArr.[i] <- h0
+                        outArr.[i + 1] <- h1
+                        outArr.[i + 2] <- h2
+                        outArr.[i + 3] <- h3
+                    i <- i + 4
+                    j <- j + 7
+            if ok then SignatureValid else MalformedPublicKey
+
+    let decodePublicKey (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (outPoly: View<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length outPoly <> p.N then
+            MalformedPublicKey
+        else
+            let tmp = Array.zeroCreate p.N
+            let res = decodePublicKeyIntoArray param profile pk tmp
+            match res with
+            | SignatureValid ->
+                let mutable i = 0
+                while i < p.N do
+                    outPoly.[i] <- tmp.[i]
+                    i <- i + 1
+                SignatureValid
+            | err ->
+                zeroOutView outPoly
+                err
+
+    // Decode FN-DSA IPD v1 signature (LE Golomb-Rice, pornin/c-fn-dsa codec.c:comp_decode).
+    // Strictly enforces:
+    //   - exact signature length and header byte 0x30 + logn
+    //   - |s2[i]| <= B_INF_IPD (840)
+    //   - rejects non-canonical "-0" (m == 0 && sign == 1)
+    //   - rejects any non-zero trailing padding bits or bytes
+    let decodeSigIpdIntoArrays (p: FnDsaParams) (sig: ReadOnlyView<int>) (nonceOut: int array) (s2Out: int array) : VerifyOutcome =
+        let mutable k = 0
+        while k < FN_NONCE_LEN do
+            nonceOut.[k] <- sig.[1 + k]
+            k <- k + 1
+        let dLen = p.SignatureBytes
+        let mutable j = 1 + FN_NONCE_LEN
+        let mutable acc = 0
+        let mutable accLen = 0
+        let mutable i = 0
+        let mutable ok = true
+        while i < p.N && ok do
+            if j >= dLen then
+                ok <- false
+            else
+                acc <- acc ||| (sig.[j] <<< accLen)
+                j <- j + 1
+                let signBit = acc &&& 1
+                let low7 = (acc >>> 1) &&& 127
+                acc <- acc >>> 8
+                if acc = 0 then
+                    if j >= dLen then
+                        ok <- false
+                    else
+                        acc <- acc ||| (sig.[j] <<< accLen)
+                        j <- j + 1
+                        accLen <- accLen + 8
+                        if acc = 0 then
+                            ok <- false
+                if ok then
+                    // Count trailing zeros of guaranteed non-zero acc (fits in 15 bits).
+                    let mutable tz = 0
+                    while (acc &&& 1) = 0 do
+                        acc <- acc >>> 1
+                        tz <- tz + 1
+                    acc <- acc >>> 1
+                    accLen <- accLen - (tz + 1)
+                    let mag = low7 + (tz <<< 7)
+                    if mag > FN_B_INF_IPD then
+                        ok <- false
+                    elif mag = 0 && signBit <> 0 then
+                        // Reject non-canonical "-0".
+                        ok <- false
+                    else
+                        let signedVal = if signBit <> 0 then 0 - mag else mag
+                        s2Out.[i] <- signedVal
+            i <- i + 1
+        if not ok then
+            MalformedSignature
+        elif acc <> 0 then
+            MalformedSignature
+        else
+            let mutable padOk = true
+            while j < dLen && padOk do
+                if sig.[j] <> 0 then
+                    padOk <- false
+                j <- j + 1
+            if padOk then SignatureValid else MalformedSignature
+
+    // Decode Falcon Round-3 padded signature (MSB-first Golomb-Rice, fxp-falcon-py encoding.py / Falcon R3 spec).
+    // Strictly enforces:
+    //   - exact padded signature length and header byte 0x30 + logn
+    //   - |s2[i]| <= 2047 (Falcon R3 comp_decode upper bound)
+    //   - rejects non-canonical "-0" (m == 0 && sign == 1)
+    //   - rejects any non-zero trailing padding bits or bytes
+    let decodeSigRound3IntoArrays (p: FnDsaParams) (sig: ReadOnlyView<int>) (nonceOut: int array) (s2Out: int array) : VerifyOutcome =
+        let mutable k = 0
+        while k < FN_NONCE_LEN do
+            nonceOut.[k] <- sig.[1 + k]
+            k <- k + 1
+        let dLen = p.SignatureBytes
+        let mutable j = 1 + FN_NONCE_LEN
+        let mutable acc = 0
+        let mutable accLen = 0
+        let mutable i = 0
+        let mutable ok = true
+        while i < p.N && ok do
+            if j >= dLen then
+                ok <- false
+            else
+                acc <- (acc <<< 8) ||| sig.[j]
+                j <- j + 1
+                let b8 = (acc >>> accLen) &&& 255
+                let signBit = (b8 >>> 7) &&& 1
+                let low7 = b8 &&& 127
+                let mutable high = 0
+                let mutable foundOne = false
+                while (not foundOne) && ok do
+                    if accLen = 0 then
+                        if j >= dLen then
+                            ok <- false
+                        else
+                            acc <- (acc <<< 8) ||| sig.[j]
+                            j <- j + 1
+                            accLen <- 8
+                    if ok then
+                        accLen <- accLen - 1
+                        let bit = (acc >>> accLen) &&& 1
+                        if bit = 1 then
+                            foundOne <- true
+                        else
+                            high <- high + 1
+                            if high > 16 then
+                                ok <- false
+                if ok then
+                    let mag = low7 + (high <<< 7)
+                    if mag > FN_B_INF_R3 then
+                        ok <- false
+                    elif mag = 0 && signBit <> 0 then
+                        // Reject non-canonical "-0".
+                        ok <- false
+                    else
+                        let signedVal = if signBit <> 0 then 0 - mag else mag
+                        s2Out.[i] <- signedVal
+            i <- i + 1
+        if not ok then
+            MalformedSignature
+        else
+            // Check remaining low accLen bits in acc are all zero.
+            let remMask = (1 <<< accLen) - 1
+            if (acc &&& remMask) <> 0 then
+                MalformedSignature
+            else
+                let mutable padOk = true
+                while j < dLen && padOk do
+                    if sig.[j] <> 0 then
+                        padOk <- false
+                    j <- j + 1
+                if padOk then SignatureValid else MalformedSignature
+
+    let decodeSignatureIntoArrays (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (sig: ReadOnlyView<int>) (nonceOut: int array) (s2Out: int array) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length sig <> p.SignatureBytes || not (checkOctets sig) then
+            MalformedSignature
+        elif sig.[0] <> FN_SIG_HDR_BASE + p.LogN then
+            MalformedSignature
+        else
+            match profile with
+            | FnDsaIpdV1 -> decodeSigIpdIntoArrays p sig nonceOut s2Out
+            | FalconRound3 -> decodeSigRound3IntoArrays p sig nonceOut s2Out
+
+    let decodeSignature (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (sig: ReadOnlyView<int>) (outNonce: View<int>) (outS2: View<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length outNonce <> FN_NONCE_LEN || View.length outS2 <> p.N then
+            MalformedSignature
+        else
+            let nonceArr = Array.zeroCreate FN_NONCE_LEN
+            let s2Arr = Array.zeroCreate p.N
+            let res = decodeSignatureIntoArrays param profile sig nonceArr s2Arr
+            match res with
+            | SignatureValid ->
+                let mutable k = 0
+                while k < FN_NONCE_LEN do
+                    outNonce.[k] <- nonceArr.[k]
+                    k <- k + 1
+                let mutable i = 0
+                while i < p.N do
+                    outS2.[i] <- s2Arr.[i]
+                    i <- i + 1
+                SignatureValid
+            | err ->
+                zeroOutView outNonce
+                zeroOutView outS2
+                err
+
+    // HashToPoint over an advancing SHAKE256 cursor (rate = 136 bytes per squeeze block).
+    // Uses Modular.barrettReduceRaw (zero hardware idiv, zero floating point) for w mod 12289
+    // when w < 61445 = 5 * 12289.
+    //   isLittleEndian = true  -> FnDsaIpdV1 (w = b0 | (b1 << 8), pornin/c-fn-dsa util.c)
+    //   isLittleEndian = false -> FalconRound3 (w = (b0 << 8) | b1, fxp-falcon-py falcon.py)
+    let hashToPointCore (param: FnDsaParameterSet) (isLittleEndian: bool) (nonce: ReadOnlyView<int>) (payload: ReadOnlyView<int>) (outC: int array) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length nonce <> FN_NONCE_LEN || not (checkOctets nonce) || not (checkOctets payload) then
+            MalformedSignature
+        else
+            let b = barrettFor param
+            let st = Keccak.createShake256 ()
+            match Keccak.absorb st nonce with
+            | Error _ ->
+                Keccak.zeroize st
+                MalformedSignature
+            | Ok () ->
+                match Keccak.absorb st payload with
+                | Error _ ->
+                    Keccak.zeroize st
+                    MalformedSignature
+                | Ok () ->
+                    let sbuf = Array.zeroCreate FN_SHAKE256_RATE
+                    let sbufView = View.ofArray sbuf
+                    let mutable i = 0
+                    let mutable j = FN_SHAKE256_RATE
+                    let mutable ok = true
+                    while i < p.N && ok do
+                        if j = FN_SHAKE256_RATE then
+                            match Keccak.squeezeInto st sbufView with
+                            | Ok () -> j <- 0
+                            | Error _ -> ok <- false
+                        if ok then
+                            let b0 = sbuf.[j]
+                            let b1 = sbuf.[j + 1]
+                            j <- j + 2
+                            let w =
+                                if isLittleEndian then b0 ||| (b1 <<< 8)
+                                else (b0 <<< 8) ||| b1
+                            if w < FN_REJ_LIMIT then
+                                outC.[i] <- Modular.barrettReduceRaw b w
+                                i <- i + 1
+                    Keccak.zeroize st
+                    if ok then SignatureValid else MalformedSignature
+
+    let hashToPointIpd (param: FnDsaParameterSet) (nonce: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (outC: View<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length mu64 <> FN_HASH_LEN || View.length outC <> p.N then
+            MalformedSignature
+        else
+            let cArr = Array.zeroCreate p.N
+            let res = hashToPointCore param true nonce mu64 cArr
+            match res with
+            | SignatureValid ->
+                let mutable i = 0
+                while i < p.N do
+                    outC.[i] <- cArr.[i]
+                    i <- i + 1
+                SignatureValid
+            | err ->
+                zeroOutView outC
+                err
+
+    let hashToPointRound3 (param: FnDsaParameterSet) (nonce: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outC: View<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length outC <> p.N then
+            MalformedSignature
+        else
+            let cArr = Array.zeroCreate p.N
+            let res = hashToPointCore param false nonce msg cArr
+            match res with
+            | SignatureValid ->
+                let mutable i = 0
+                while i < p.N do
+                    outC.[i] <- cArr.[i]
+                    i <- i + 1
+                SignatureValid
+            | err ->
+                zeroOutView outC
+                err
+
+    // Compute 64-byte hashed verifying key hvk = SHAKE256(vk, 64) for FnDsaIpdV1.
+    let computeHashedPublicKeyIntoArray (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (hvkOut: int array) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length pk <> p.PublicKeyBytes || not (checkOctets pk) || pk.[0] <> p.LogN then
+            MalformedPublicKey
+        else
+            let st = Keccak.createShake256 ()
+            match Keccak.absorb st pk with
+            | Error _ ->
+                Keccak.zeroize st
+                MalformedPublicKey
+            | Ok () ->
+                let outView = View.ofArray hvkOut
+                let sqRes = Keccak.squeezeInto st outView
+                Keccak.zeroize st
+                match sqRes with
+                | Ok () -> SignatureValid
+                | Error _ -> MalformedPublicKey
+
+    let computeHashedPublicKey (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (outHvk64: View<int>) : VerifyOutcome =
+        if View.length outHvk64 <> FN_HASH_LEN then
+            MalformedPublicKey
+        else
+            let hvkArr = Array.zeroCreate FN_HASH_LEN
+            let res = computeHashedPublicKeyIntoArray param pk hvkArr
+            match res with
+            | SignatureValid ->
+                let mutable i = 0
+                while i < FN_HASH_LEN do
+                    outHvk64.[i] <- hvkArr.[i]
+                    i <- i + 1
+                SignatureValid
+            | err ->
+                zeroOutView outHvk64
+                err
+
+    // Map supported NIST hash algorithm to its DER OID leaf byte and expected digest byte length
+    // per pornin/c-fn-dsa fndsa.h (FNDSA_HASH_ID_*).
+    let preHashOidLeafAndDigestLen (hashAlg: HashAlgorithm) : Option<int * int> =
+        match hashAlg with
+        | Sha256 -> Some (1, 32)
+        | Sha512 -> Some (3, 64)
+        | Sha3_256 -> Some (8, 32)
+        | Sha3_512 -> Some (10, 64)
+        | Shake128 -> Some (11, 32)
+        | Shake256 -> Some (12, 64)
+        | _ -> None
+
+    // Compute 64-byte FN-DSA IPD v1 message representative:
+    //   Pure    : mu = SHAKE256(hvk64 || 0x00 || len(ctx) || ctx || msg, 64)
+    //   PreHash : mu = SHAKE256(hvk64 || 0x01 || len(ctx) || ctx || DER_OID || digest, 64)
+    let computeMuIpdIntoArray (hvk64: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (mode: SignatureMode) (msgOrDigest: ReadOnlyView<int>) (muOut: int array) : VerifyOutcome =
+        let ctxLen = View.length ctx
+        if ctxLen > 255 then
+            InvalidContextLength
+        elif View.length hvk64 <> FN_HASH_LEN || not (checkOctets hvk64) then
+            MalformedPublicKey
+        elif not (checkOctets ctx) then
+            InvalidContextLength
+        elif not (checkOctets msgOrDigest) then
+            MalformedSignature
+        else
+            let st = Keccak.createShake256 ()
+            let hdr2 = Array.zeroCreate 2
+            hdr2.[1] <- ctxLen
+            let mutable inputOk = true
+            let mutable oidArr = Array.zeroCreate 11
+            let mutable useOid = false
+            match mode with
+            | PureSignature ->
+                hdr2.[0] <- 0
+            | PreHashSignature hashAlg ->
+                match preHashOidLeafAndDigestLen hashAlg with
+                | None -> inputOk <- false
+                | Some (leaf, expectedLen) ->
+                    if View.length msgOrDigest <> expectedLen then
+                        inputOk <- false
+                    else
+                        hdr2.[0] <- 1
+                        let mutable i = 0
+                        while i < 10 do
+                            oidArr.[i] <- nistOidPrefix.[i]
+                            i <- i + 1
+                        oidArr.[10] <- leaf
+                        useOid <- true
+            if not inputOk then
+                Keccak.zeroize st
+                VerifyUnavailable
+            else
+                let hdrView = View.asReadOnly (View.ofArray hdr2)
+                let oidView = View.asReadOnly (View.ofArray oidArr)
+                let mutable stepOk = true
+                match Keccak.absorb st hvk64 with
+                | Ok () -> ()
+                | Error _ -> stepOk <- false
+                if stepOk then
+                    match Keccak.absorb st hdrView with
+                    | Ok () -> ()
+                    | Error _ -> stepOk <- false
+                if stepOk && ctxLen > 0 then
+                    match Keccak.absorb st ctx with
+                    | Ok () -> ()
+                    | Error _ -> stepOk <- false
+                if stepOk && useOid then
+                    match Keccak.absorb st oidView with
+                    | Ok () -> ()
+                    | Error _ -> stepOk <- false
+                if stepOk then
+                    match Keccak.absorb st msgOrDigest with
+                    | Ok () -> ()
+                    | Error _ -> stepOk <- false
+                if stepOk then
+                    let muView = View.ofArray muOut
+                    match Keccak.squeezeInto st muView with
+                    | Ok () -> ()
+                    | Error _ -> stepOk <- false
+                Keccak.zeroize st
+                if stepOk then SignatureValid else MalformedSignature
+
+    let computeMuIpd (hvk64: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (mode: SignatureMode) (msgOrDigest: ReadOnlyView<int>) (outMu64: View<int>) : VerifyOutcome =
+        if View.length outMu64 <> FN_HASH_LEN then
+            MalformedSignature
+        else
+            let muArr = Array.zeroCreate FN_HASH_LEN
+            let res = computeMuIpdIntoArray hvk64 ctx mode msgOrDigest muArr
+            match res with
+            | SignatureValid ->
+                let mutable i = 0
+                while i < FN_HASH_LEN do
+                    outMu64.[i] <- muArr.[i]
+                    i <- i + 1
+                SignatureValid
+            | err ->
+                zeroOutView outMu64
+                err
+
+    // Shared pure-integer verification algebraic core:
+    // Given canonical hNtt[0..n-1] (already in NTT domain), signed s2[0..n-1], and challenge c[0..n-1] in [0, q-1]:
+    //   1) s2_mod = s2 mod q -> NTT -> pointwise mul hNtt -> INTT -> prod = s2 * h mod (X^n + 1, q)
+    //   2) s1[i] = center((c[i] - prod[i]) mod q) in [-6144, 6144]
+    //   3) If enforceBInfIpd: require |s1[i]| <= 840 for all i
+    //   4) Compute exact integer squared L2 norm sum(s1[i]^2 + s2[i]^2) with overflow-safe clamping
+    //      (provably bounded < 2^27 on both 32-bit MCU and 64-bit host) and check norm <= SqNormBound.
+    let verifyAlgebraicCore
+        (param: FnDsaParameterSet)
+        (enforceBInfIpd: bool)
+        (hNtt: int array)
+        (s2: int array)
+        (c: int array)
+        (gm: int array)
+        (igmHalf: int array) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let b = barrettFor param
+        let work = Array.zeroCreate n
+        let mutable norm = 0
+        let mutable overBound = false
+        let mutable i = 0
+        while i < n do
+            let v = s2.[i]
+            let sq = v * v
+            if not overBound then
+                let next = norm + sq
+                if next > p.SqNormBound then
+                    overBound <- true
+                    norm <- p.SqNormBound + 1
+                else
+                    norm <- next
+            // Map signed v in [-2047, 2047] to canonical [0, q - 1] branchlessly.
+            let negMask = v >>> 63
+            work.[i] <- v + (FN_Q &&& negMask)
+            i <- i + 1
+        nttForwardArray p.LogN n b gm work
+        let mutable k = 0
+        while k < n do
+            work.[k] <- Modular.barrettMulRaw b work.[k] hNtt.[k]
+            k <- k + 1
+        nttInverseArray p.LogN b igmHalf work
+        let mutable bInfOk = true
+        let mutable m = 0
+        while m < n do
+            let diff = Modular.modSub FN_Q c.[m] work.[m]
+            // Center canonical [0, 12288] to [-6144, 6144]: subtract q if diff > 6144.
+            let gtMask = (FN_HALF_Q - diff) >>> 63
+            let s1m = diff - (FN_Q &&& gtMask)
+            if enforceBInfIpd then
+                if s1m > FN_B_INF_IPD || s1m < (0 - FN_B_INF_IPD) then
+                    bInfOk <- false
+            let sq1 = s1m * s1m
+            if not overBound then
+                let next = norm + sq1
+                if next > p.SqNormBound then
+                    overBound <- true
+                    norm <- p.SqNormBound + 1
+                else
+                    norm <- next
+            m <- m + 1
+        if bInfOk && (not overBound) && norm <= p.SqNormBound then
+            SignatureValid
+        else
+            SignatureInvalid
+
+    // Verify FN-DSA IPD v1 signature given precomputed 64-byte external mu.
+    let verifyIpdExternalMu (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        if View.length mu64 <> FN_HASH_LEN || not (checkOctets mu64) then
+            MalformedSignature
+        else
+            let hNtt = Array.zeroCreate p.N
+            match decodePublicKeyIntoArray param FnDsaIpdV1 pk hNtt with
+            | SignatureValid ->
+                let nonce = Array.zeroCreate FN_NONCE_LEN
+                let s2 = Array.zeroCreate p.N
+                match decodeSignatureIntoArrays param FnDsaIpdV1 sig nonce s2 with
+                | SignatureValid ->
+                    let c = Array.zeroCreate p.N
+                    let nonceView = View.asReadOnly (View.ofArray nonce)
+                    match hashToPointCore param true nonceView mu64 c with
+                    | SignatureValid ->
+                        let gm = Array.zeroCreate p.N
+                        let igmHalf = Array.zeroCreate p.N
+                        fillTwiddles param gm igmHalf
+                        verifyAlgebraicCore param true hNtt s2 c gm igmHalf
+                    | err -> err
+                | err -> err
+            | err -> err
+
+    // Verify FN-DSA IPD v1 signature (pure message mode with optional domain-separation context <= 255 B).
+    let verifyIpd (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        if View.length ctx > 255 then
+            InvalidContextLength
+        else
+            let hvk = Array.zeroCreate FN_HASH_LEN
+            match computeHashedPublicKeyIntoArray param pk hvk with
+            | SignatureValid ->
+                let mu = Array.zeroCreate FN_HASH_LEN
+                let hvkView = View.asReadOnly (View.ofArray hvk)
+                match computeMuIpdIntoArray hvkView ctx PureSignature msg mu with
+                | SignatureValid ->
+                    let muView = View.asReadOnly (View.ofArray mu)
+                    verifyIpdExternalMu param pk muView sig
+                | err -> err
+            | err -> err
+
+    // Verify FN-DSA IPD v1 pre-hashed signature (DER OID + pre-hash digest + optional context <= 255 B).
+    let verifyIpdPreHash (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (hashAlg: HashAlgorithm) (preHashDigest: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        if View.length ctx > 255 then
+            InvalidContextLength
+        else
+            let hvk = Array.zeroCreate FN_HASH_LEN
+            match computeHashedPublicKeyIntoArray param pk hvk with
+            | SignatureValid ->
+                let mu = Array.zeroCreate FN_HASH_LEN
+                let hvkView = View.asReadOnly (View.ofArray hvk)
+                match computeMuIpdIntoArray hvkView ctx (PreHashSignature hashAlg) preHashDigest mu with
+                | SignatureValid ->
+                    let muView = View.asReadOnly (View.ofArray mu)
+                    verifyIpdExternalMu param pk muView sig
+                | err -> err
+            | err -> err
+
+    // Verify Falcon Round-3 padded signature (falcon-r3 profile, fxp-falcon-py / Round-3 spec).
+    let verifyRound3 (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        let p = fnDsaParamsOf param
+        let hCoeff = Array.zeroCreate p.N
+        match decodePublicKeyIntoArray param FalconRound3 pk hCoeff with
+        | SignatureValid ->
+            let nonce = Array.zeroCreate FN_NONCE_LEN
+            let s2 = Array.zeroCreate p.N
+            match decodeSignatureIntoArrays param FalconRound3 sig nonce s2 with
+            | SignatureValid ->
+                let c = Array.zeroCreate p.N
+                let nonceView = View.asReadOnly (View.ofArray nonce)
+                match hashToPointCore param false nonceView msg c with
+                | SignatureValid ->
+                    let gm = Array.zeroCreate p.N
+                    let igmHalf = Array.zeroCreate p.N
+                    fillTwiddles param gm igmHalf
+                    let b = barrettFor param
+                    // Convert decoded Round-3 coefficient-domain h to NTT domain.
+                    nttForwardArray p.LogN p.N b gm hCoeff
+                    verifyAlgebraicCore param false hCoeff s2 c gm igmHalf
+                | err -> err
+            | err -> err
+        | err -> err
+
+    // Unified profile-dispatched verifier (explicitly enforces profile separation per CRYPTO-ADL-14).
+    let verify (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        match profile with
+        | FnDsaIpdV1 -> verifyIpd param pk msg ctx sig
+        | FalconRound3 ->
+            if View.length ctx <> 0 then
+                InvalidContextLength
+            else
+                verifyRound3 param pk msg sig

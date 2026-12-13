@@ -22,5 +22,6 @@ sources = [
     "MlDsaRing.clef",
     "MlDsaVerify.clef",
     "SlhDsaCore.clef",
-    "SlhDsaVerify.clef"
+    "SlhDsaVerify.clef",
+    "FnDsaVerify.clef"
 ]

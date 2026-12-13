@@ -1,0 +1,638 @@
+module Fidelity.Cryptography.Tests.FnDsaTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Lattice.Contracts
+open Fidelity.Cryptography.Lattice.Modular
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.FnDsaVerify
+
+let literal Q = 12289
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let isModOk (r: Result<unit, ModError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isValid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureValid -> true
+    | _ -> false
+
+let isInvalid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureInvalid -> true
+    | _ -> false
+
+let isMalformedPk (o: VerifyOutcome) : bool =
+    match o with
+    | MalformedPublicKey -> true
+    | _ -> false
+
+let isMalformedSig (o: VerifyOutcome) : bool =
+    match o with
+    | MalformedSignature -> true
+    | _ -> false
+
+let isBadCtx (o: VerifyOutcome) : bool =
+    match o with
+    | InvalidContextLength -> true
+    | _ -> false
+
+let isUnavail (o: VerifyOutcome) : bool =
+    match o with
+    | VerifyUnavailable -> true
+    | _ -> false
+
+let outcomeToTag (o: VerifyOutcome) : string =
+    match o with
+    | SignatureValid -> "valid"
+    | SignatureInvalid -> "invalid"
+    | MalformedPublicKey -> "malformed-pk"
+    | MalformedSignature -> "malformed-sig"
+    | InvalidContextLength -> "bad-ctx"
+    | VerifyUnavailable -> "unavail"
+
+let allZero (arr: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let len = (endExclusive - startIdx) / 2
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[startIdx + i * 2]
+        let lo = hexNibble raw.[startIdx + i * 2 + 1]
+        out.[i] <- (hi * 16) + lo
+        i <- i + 1
+    out
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i * 2] <- digits.[(b >>> 4) &&& 15]
+        out.[i * 2 + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let parseParam (code: int) : FnDsaParameterSet =
+    if code = 512 then FnDsa512Param else FnDsa1024Param
+
+let parseHashAlg (bytes: int array) (s: int) (e: int) : HashAlgorithm =
+    if sliceEqualsAscii bytes s e "sha256" then Sha256
+    elif sliceEqualsAscii bytes s e "sha512" then Sha512
+    elif sliceEqualsAscii bytes s e "sha3-256" then Sha3_256
+    elif sliceEqualsAscii bytes s e "sha3-512" then Sha3_512
+    elif sliceEqualsAscii bytes s e "shake128" then Shake128
+    elif sliceEqualsAscii bytes s e "shake256" then Shake256
+    else Blake3
+
+// Test-only encoder helpers for constructing exact-boundary algebraic positive/negative controls.
+let encodePkIpd (logn: int) (hNtt: int array) : int array =
+    let n = 1 <<< logn
+    let out : int array = Array.zeroCreate (1 + (n / 4) * 7)
+    out.[0] <- logn
+    let mutable i = 0
+    let mutable j = 1
+    while i < n do
+        let h0 = hNtt.[i]
+        let h1 = hNtt.[i + 1]
+        let h2 = hNtt.[i + 2]
+        let h3 = hNtt.[i + 3]
+        out.[j] <- h0 &&& 255
+        out.[j + 1] <- ((h0 >>> 8) ||| (h1 <<< 6)) &&& 255
+        out.[j + 2] <- (h1 >>> 2) &&& 255
+        out.[j + 3] <- ((h1 >>> 10) ||| (h2 <<< 4)) &&& 255
+        out.[j + 4] <- (h2 >>> 4) &&& 255
+        out.[j + 5] <- ((h2 >>> 12) ||| (h3 <<< 2)) &&& 255
+        out.[j + 6] <- (h3 >>> 6) &&& 255
+        i <- i + 4
+        j <- j + 7
+    out
+
+let encodePkRound3 (logn: int) (hCoeff: int array) : int array =
+    let n = 1 <<< logn
+    let out : int array = Array.zeroCreate (1 + (n / 4) * 7)
+    out.[0] <- logn
+    let mutable i = 0
+    let mutable j = 1
+    while i < n do
+        let h0 = hCoeff.[i]
+        let h1 = hCoeff.[i + 1]
+        let h2 = hCoeff.[i + 2]
+        let h3 = hCoeff.[i + 3]
+        out.[j] <- (h0 >>> 6) &&& 255
+        out.[j + 1] <- ((h0 <<< 2) ||| (h1 >>> 12)) &&& 255
+        out.[j + 2] <- (h1 >>> 4) &&& 255
+        out.[j + 3] <- ((h1 <<< 4) ||| (h2 >>> 10)) &&& 255
+        out.[j + 4] <- (h2 >>> 2) &&& 255
+        out.[j + 5] <- ((h2 <<< 6) ||| (h3 >>> 8)) &&& 255
+        out.[j + 6] <- h3 &&& 255
+        i <- i + 4
+        j <- j + 7
+    out
+
+// Encode signed s2 into FN-DSA IPD v1 LE Golomb-Rice padded signature (test helper only).
+let encodeSigIpd (p: FnDsaParams) (nonce: int array) (s2: int array) : int array =
+    let out : int array = Array.zeroCreate p.SignatureBytes
+    out.[0] <- 48 + p.LogN
+    let mutable k = 0
+    while k < 40 do
+        out.[1 + k] <- nonce.[k]
+        k <- k + 1
+    let mutable acc = 0
+    let mutable accLen = 0
+    let mutable j = 41
+    let mutable i = 0
+    while i < p.N do
+        let x = s2.[i]
+        let signBit = if x < 0 then 1 else 0
+        let mag = if x < 0 then 0 - x else x
+        let low7 = mag &&& 127
+        let high = mag >>> 7
+        acc <- acc ||| ((signBit ||| (low7 <<< 1)) <<< accLen)
+        accLen <- accLen + 8
+        acc <- acc ||| (1 <<< (accLen + high))
+        accLen <- accLen + high + 1
+        while accLen >= 8 do
+            out.[j] <- acc &&& 255
+            j <- j + 1
+            acc <- acc >>> 8
+            accLen <- accLen - 8
+        i <- i + 1
+    if accLen > 0 then
+        out.[j] <- acc &&& 255
+    out
+
+// Encode signed s2 into Falcon Round-3 MSB-first Golomb-Rice padded signature (test helper only).
+let encodeSigRound3 (p: FnDsaParams) (nonce: int array) (s2: int array) : int array =
+    let out : int array = Array.zeroCreate p.SignatureBytes
+    out.[0] <- 48 + p.LogN
+    let mutable k = 0
+    while k < 40 do
+        out.[1 + k] <- nonce.[k]
+        k <- k + 1
+    let mutable acc = 0
+    let mutable accLen = 0
+    let mutable j = 41
+    let mutable i = 0
+    while i < p.N do
+        let x = s2.[i]
+        let signBit = if x < 0 then 1 else 0
+        let mag = if x < 0 then 0 - x else x
+        let low7 = mag &&& 127
+        let high = mag >>> 7
+        acc <- (acc <<< 8) ||| (signBit <<< 7) ||| low7
+        accLen <- accLen + 8
+        acc <- (acc <<< (high + 1)) ||| 1
+        accLen <- accLen + high + 1
+        while accLen >= 8 do
+            accLen <- accLen - 8
+            out.[j] <- (acc >>> accLen) &&& 255
+            j <- j + 1
+            acc <- acc &&& ((1 <<< accLen) - 1)
+        i <- i + 1
+    if accLen > 0 then
+        out.[j] <- (acc <<< (8 - accLen)) &&& 255
+    out
+
+// Schoolbook negacyclic polynomial multiplication in Z_12289[X]/(X^n + 1).
+let schoolbookNegacyclicMul (n: int) (a: int array) (b: int array) : int array =
+    let res : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        let ai = a.[i]
+        let mutable j = 0
+        while j < n do
+            let prod = (ai * b.[j]) % Q
+            let deg = i + j
+            if deg < n then
+                res.[deg] <- (res.[deg] + prod) % Q
+            else
+                res.[deg - n] <- (res.[deg - n] + Q - prod) % Q
+            j <- j + 1
+        i <- i + 1
+    res
+
+let makeDeterministicBytes (seed: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable s = seed
+    let mutable i = 0
+    while i < len do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        out.[i] <- (s >>> 16) &&& 255
+        i <- i + 1
+    out
+
+let makeDeterministicPoly (seed: int) (n: int) : int array =
+    let out : int array = Array.zeroCreate n
+    let mutable s = seed
+    let mutable i = 0
+    while i < n do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        out.[i] <- ((s >>> 10) &&& 32767) % Q
+        i <- i + 1
+    out
+
+let runNttEquivalenceCheck (st: int array) (param: FnDsaParameterSet) (label: string) (seed: int) : unit =
+    let p = fnDsaParamsOf param
+    let b = if p.N = 512 then Modular.fnDsa512Barrett () else Modular.fnDsa1024Barrett ()
+    let a = makeDeterministicPoly seed p.N
+    let c = makeDeterministicPoly (seed + 99) p.N
+    let expected = schoolbookNegacyclicMul p.N a c
+    // Round-trip NTT -> INTT == identity
+    let rt : int array = Array.zeroCreate p.N
+    let mutable i = 0
+    while i < p.N do
+        rt.[i] <- a.[i]
+        i <- i + 1
+    let rFwd = FnDsaVerify.nttForward param (View.ofArray rt)
+    let rInv = FnDsaVerify.nttInverse param (View.ofArray rt)
+    checkTest st (isValid rFwd && isValid rInv && arraysEqual a rt) $"{label}: NTT -> INTT round-trip identity"
+
+    // Negacyclic multiplication via NTT matches schoolbook mod (X^n + 1, 12289)
+    let aNtt : int array = Array.zeroCreate p.N
+    let cNtt : int array = Array.zeroCreate p.N
+    i <- 0
+    while i < p.N do
+        aNtt.[i] <- a.[i]
+        cNtt.[i] <- c.[i]
+        i <- i + 1
+    let r1 = FnDsaVerify.nttForward param (View.ofArray aNtt)
+    let r2 = FnDsaVerify.nttForward param (View.ofArray cNtt)
+    let prod : int array = Array.zeroCreate p.N
+    i <- 0
+    while i < p.N do
+        prod.[i] <- Modular.barrettMulRaw b aNtt.[i] cNtt.[i]
+        i <- i + 1
+    let r3 = FnDsaVerify.nttInverse param (View.ofArray prod)
+    checkTest st (isValid r1 && isValid r2 && isValid r3 && arraysEqual expected prod) $"{label}: NTT negacyclic multiplication matches schoolbook mod (X^{p.N}+1, 12289)"
+
+// Construct exact-boundary algebraic signatures where s2(X) = 1 and h(X) = c(X) - s1(X) mod q,
+// testing norm == SqNormBound (PASS), norm == SqNormBound + 1 (FAIL), and B_INF = 840 vs 841.
+let runAlgebraicBoundaryChecks
+    (st: int array)
+    (param: FnDsaParameterSet)
+    (label: string)
+    (bOk: int) (xOk: int) (yOk: int) (zOk: int)
+    (bOver: int) (xOver: int) (yOver: int) (zOver: int) : unit =
+    let p = fnDsaParamsOf param
+    let nonce = makeDeterministicBytes (700 + p.N) 40
+    let mu64 = makeDeterministicBytes (800 + p.N) 64
+    let msg = makeDeterministicBytes (900 + p.N) 23
+    let s2One : int array = Array.zeroCreate p.N
+    s2One.[0] <- 1
+    let sigIpd = encodeSigIpd p nonce s2One
+    let sigR3 = encodeSigRound3 p nonce s2One
+
+    let cIpd : int array = Array.zeroCreate p.N
+    let cR3 : int array = Array.zeroCreate p.N
+    let rH1 = FnDsaVerify.hashToPointIpd param (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray mu64)) (View.ofArray cIpd)
+    let rH2 = FnDsaVerify.hashToPointRound3 param (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray msg)) (View.ofArray cR3)
+    checkTest st (isValid rH1 && isValid rH2) $"{label}: hashToPointIpd and hashToPointRound3 succeed"
+
+    let buildPkForS1 (isIpd: bool) (cArr: int array) (s1Arr: int array) : int array =
+        let h : int array = Array.zeroCreate p.N
+        let mutable i = 0
+        while i < p.N do
+            let s1Mod = ((s1Arr.[i] % Q) + Q) % Q
+            h.[i] <- Modular.modSub Q cArr.[i] s1Mod
+            i <- i + 1
+        if isIpd then
+            let _ = FnDsaVerify.nttForward param (View.ofArray h)
+            encodePkIpd p.LogN h
+        else
+            encodePkRound3 p.LogN h
+
+    // 1. Exact L2 boundary: norm == SqNormBound -> MUST PASS on both IPD and Round-3
+    let s1Exact : int array = Array.zeroCreate p.N
+    let mutable i = 0
+    while i < p.N - 3 do
+        s1Exact.[i] <- if (i &&& 1) = 0 then bOk else (0 - bOk)
+        i <- i + 1
+    s1Exact.[p.N - 3] <- xOk
+    s1Exact.[p.N - 2] <- 0 - yOk
+    s1Exact.[p.N - 1] <- zOk
+
+    let pkIpdExact = buildPkForS1 true cIpd s1Exact
+    let pkR3Exact = buildPkForS1 false cR3 s1Exact
+    checkTest st (isValid (FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray pkIpdExact)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD: exact norm == SqNormBound accepted"
+    checkTest st (isValid (FnDsaVerify.verifyRound3 param (View.asReadOnly (View.ofArray pkR3Exact)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigR3)))) $"{label} Round-3: exact norm == SqNormBound accepted"
+
+    // 2. Exact L2 + 1 boundary: norm == SqNormBound + 1 -> MUST REJECT (SignatureInvalid) on both profiles
+    let s1Over : int array = Array.zeroCreate p.N
+    i <- 0
+    while i < p.N - 3 do
+        s1Over.[i] <- if (i &&& 1) = 0 then bOver else (0 - bOver)
+        i <- i + 1
+    s1Over.[p.N - 3] <- xOver
+    s1Over.[p.N - 2] <- 0 - yOver
+    s1Over.[p.N - 1] <- zOver
+
+    let pkIpdOver = buildPkForS1 true cIpd s1Over
+    let pkR3Over = buildPkForS1 false cR3 s1Over
+    checkTest st (isInvalid (FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray pkIpdOver)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD: norm == SqNormBound + 1 rejected"
+    checkTest st (isInvalid (FnDsaVerify.verifyRound3 param (View.asReadOnly (View.ofArray pkR3Over)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigR3)))) $"{label} Round-3: norm == SqNormBound + 1 rejected"
+
+    // 3. Exact B_INF = 840 boundary on s1: 840 accepted on IPD, 841 rejected on IPD (while accepted on Round-3 since L2 << SqNormBound)
+    let s1B840 : int array = Array.zeroCreate p.N
+    s1B840.[0] <- 840
+    let pkIpd840 = buildPkForS1 true cIpd s1B840
+    checkTest st (isValid (FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray pkIpd840)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD: |s1| = 840 (B_INF) accepted"
+
+    let s1B841 : int array = Array.zeroCreate p.N
+    s1B841.[0] <- (-841)
+    let pkIpd841 = buildPkForS1 true cIpd s1B841
+    let pkR3_841 = buildPkForS1 false cR3 s1B841
+    checkTest st (isInvalid (FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray pkIpd841)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD: |s1| = 841 (> B_INF=840) rejected despite tiny L2 norm"
+    checkTest st (isValid (FnDsaVerify.verifyRound3 param (View.asReadOnly (View.ofArray pkR3_841)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigR3)))) $"{label} Round-3: |s1| = 841 accepted when L2 << SqNormBound"
+
+    // 4. Exact B_INF = 840 boundary on s2 during decodeSignature (IPD)
+    let s2_840 : int array = Array.zeroCreate p.N
+    s2_840.[0] <- (-840)
+    let sigIpd840 = encodeSigIpd p nonce s2_840
+    let outNonce : int array = Array.zeroCreate 40
+    let outS2 : int array = Array.zeroCreate p.N
+    checkTest st (isValid (FnDsaVerify.decodeSignature param FnDsaIpdV1 (View.asReadOnly (View.ofArray sigIpd840)) (View.ofArray outNonce) (View.ofArray outS2)) && outS2.[0] = (-840)) $"{label} IPD: decodeSignature accepts s2 = -840"
+
+    let s2_841 : int array = Array.zeroCreate p.N
+    s2_841.[0] <- 841
+    let sigIpd841 = encodeSigIpd p nonce s2_841
+    outS2.[0] <- 77
+    checkTest st (isMalformedSig (FnDsaVerify.decodeSignature param FnDsaIpdV1 (View.asReadOnly (View.ofArray sigIpd841)) (View.ofArray outNonce) (View.ofArray outS2)) && allZero outS2 && allZero outNonce) $"{label} IPD: decodeSignature rejects s2 = 841 (> B_INF) and zeros outputs"
+
+    // 5. Non-canonical "-0" rejection on BOTH IPD (LSB-first) and Round-3 (MSB-first)
+    let sigIpdNegZero : int array = Array.zeroCreate p.SignatureBytes
+    i <- 0
+    while i < p.SignatureBytes do
+        sigIpdNegZero.[i] <- sigIpd.[i]
+        i <- i + 1
+    // Coefficient 1 starts at bit 9 (since coeff 0 = +1 took 9 bits: 0_0000001_1 => byte 41 = 0x02, bit 8 = 1 -> byte 42 bit 0 = 1).
+    // Coeff 1 = 0 has bits 0_0000000_1 at byte 42 bits 1..7 + byte 43 bits 0..1. Flip sign bit of coeff 1 (byte 42 bit 1 = 0x02) -> "-0"!
+    sigIpdNegZero.[42] <- sigIpdNegZero.[42] ^^^ 2
+    checkTest st (isMalformedSig (FnDsaVerify.decodeSignature param FnDsaIpdV1 (View.asReadOnly (View.ofArray sigIpdNegZero)) (View.ofArray outNonce) (View.ofArray outS2))) $"{label} IPD: rejects non-canonical -0 in Golomb-Rice"
+
+    let sigR3NegZero : int array = Array.zeroCreate p.SignatureBytes
+    i <- 0
+    while i < p.SignatureBytes do
+        sigR3NegZero.[i] <- sigR3.[i]
+        i <- i + 1
+    // Round-3 MSB-first: coeff 0 = +1 -> 0_0000001_1 (byte 41 = 0x01, byte 42 MSB bit 7 = 1).
+    // Coeff 1 = 0 starts at byte 42 bit 6 (0x40) -> flip bit 6 to set sign=1 for 0 ("-0")!
+    sigR3NegZero.[42] <- sigR3NegZero.[42] ^^^ 64
+    checkTest st (isMalformedSig (FnDsaVerify.decodeSignature param FalconRound3 (View.asReadOnly (View.ofArray sigR3NegZero)) (View.ofArray outNonce) (View.ofArray outS2))) $"{label} Round-3: rejects non-canonical -0 in Golomb-Rice"
+
+    // 6. Non-zero trailing padding byte and non-zero trailing padding bit in final byte -> MalformedSignature
+    let sigIpdBadPadByte : int array = Array.zeroCreate p.SignatureBytes
+    i <- 0
+    while i < p.SignatureBytes do
+        sigIpdBadPadByte.[i] <- sigIpd.[i]
+        i <- i + 1
+    sigIpdBadPadByte.[p.SignatureBytes - 1] <- 1
+    checkTest st (isMalformedSig (FnDsaVerify.decodeSignature param FnDsaIpdV1 (View.asReadOnly (View.ofArray sigIpdBadPadByte)) (View.ofArray outNonce) (View.ofArray outS2))) $"{label} IPD: rejects non-zero trailing padding byte"
+
+    let sigR3BadPadByte : int array = Array.zeroCreate p.SignatureBytes
+    i <- 0
+    while i < p.SignatureBytes do
+        sigR3BadPadByte.[i] <- sigR3.[i]
+        i <- i + 1
+    sigR3BadPadByte.[p.SignatureBytes - 1] <- 1
+    checkTest st (isMalformedSig (FnDsaVerify.decodeSignature param FalconRound3 (View.asReadOnly (View.ofArray sigR3BadPadByte)) (View.ofArray outNonce) (View.ofArray outS2))) $"{label} Round-3: rejects non-zero trailing padding byte"
+
+    // 7. Corrupted header bytes on pk and sig -> MalformedPublicKey / MalformedSignature
+    let badPkHdr : int array = Array.zeroCreate p.PublicKeyBytes
+    i <- 0
+    while i < p.PublicKeyBytes do
+        badPkHdr.[i] <- pkIpdExact.[i]
+        i <- i + 1
+    badPkHdr.[0] <- badPkHdr.[0] ^^^ 1
+    checkTest st (isMalformedPk (FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray badPkHdr)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD: wrong pk header rejected with MalformedPublicKey"
+
+    let badSigHdr : int array = Array.zeroCreate p.SignatureBytes
+    i <- 0
+    while i < p.SignatureBytes do
+        badSigHdr.[i] <- sigIpd.[i]
+        i <- i + 1
+    badSigHdr.[0] <- 32 + p.LogN
+    checkTest st (isMalformedSig (FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray pkIpdExact)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray badSigHdr)))) $"{label} IPD: wrong sig header rejected with MalformedSignature"
+
+    // 8. Non-canonical pk coefficient == 12289 -> MalformedPublicKey (and zeros output view)
+    let badPkCoeffIpd : int array = Array.zeroCreate p.PublicKeyBytes
+    badPkCoeffIpd.[0] <- p.LogN
+    // LE 14-bit h0 = 12289 = 0x3001 => d0 = 0x01, d1 = 0x30
+    badPkCoeffIpd.[1] <- 1
+    badPkCoeffIpd.[2] <- 48
+    let outH : int array = Array.zeroCreate p.N
+    outH.[0] <- 99
+    checkTest st (isMalformedPk (FnDsaVerify.decodePublicKey param FnDsaIpdV1 (View.asReadOnly (View.ofArray badPkCoeffIpd)) (View.ofArray outH)) && allZero outH) $"{label} IPD: pk coeff == 12289 rejected and zeros outPoly"
+
+    let badPkCoeffR3 : int array = Array.zeroCreate p.PublicKeyBytes
+    badPkCoeffR3.[0] <- p.LogN
+    // BE 14-bit h0 = 12289 = 0b11_0000_0000_0001 => d0 = 12289 >>> 6 = 192, d1 = (12289 &&& 63) <<< 2 = 4
+    badPkCoeffR3.[1] <- 192
+    badPkCoeffR3.[2] <- 4
+    outH.[0] <- 99
+    checkTest st (isMalformedPk (FnDsaVerify.decodePublicKey param FalconRound3 (View.asReadOnly (View.ofArray badPkCoeffR3)) (View.ofArray outH)) && allZero outH) $"{label} Round-3: pk coeff == 12289 rejected and zeros outPoly"
+
+    // 9. Context length checks & Round-3 non-empty context rejection
+    let ctx256 : int array = Array.zeroCreate 256
+    checkTest st (isBadCtx (FnDsaVerify.verify param FnDsaIpdV1 (View.asReadOnly (View.ofArray pkIpdExact)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx256)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD: ctx length 256 rejected with InvalidContextLength"
+    let ctx1 : int array = [ 65 ]
+    checkTest st (isBadCtx (FnDsaVerify.verify param FalconRound3 (View.asReadOnly (View.ofArray pkR3Exact)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx1)) (View.asReadOnly (View.ofArray sigR3)))) $"{label} Round-3: non-empty ctx rejected with InvalidContextLength"
+
+    // 10. PreHash mode validation (unsupported hash & wrong digest length -> VerifyUnavailable)
+    let digest32 : int array = Array.zeroCreate 32
+    let digest31 : int array = Array.zeroCreate 31
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Blake3 (View.asReadOnly (View.ofArray digest32)) (View.asReadOnly (View.ofArray (Array.zeroCreate 0))) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: unsupported hash algorithm rejected with VerifyUnavailable"
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha256 (View.asReadOnly (View.ofArray digest31)) (View.asReadOnly (View.ofArray (Array.zeroCreate 0))) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: wrong SHA-256 digest length (31) rejected with VerifyUnavailable"
+
+    // 11. Out-of-range octet check (256 / -1)
+    let badOctPk : int array = Array.zeroCreate p.PublicKeyBytes
+    i <- 0
+    while i < p.PublicKeyBytes do
+        badOctPk.[i] <- pkIpdExact.[i]
+        i <- i + 1
+    badOctPk.[5] <- 256
+    checkTest st (isMalformedPk (FnDsaVerify.decodePublicKey param FnDsaIpdV1 (View.asReadOnly (View.ofArray badOctPk)) (View.ofArray outH))) $"{label} IPD: out-of-range octet 256 in pk rejected"
+
+// Batch CLI evaluator for external pinned KAT / negative-control suites.
+// Formats:
+//   ipd-verify:<512|1024>:<pkHex>:<msgHex>:<ctxHex>:<sigHex>
+//   ipd-extmu:<512|1024>:<pkHex>:<mu64Hex>:<sigHex>
+//   ipd-prehash:<512|1024>:<hashAlg>:<pkHex>:<digestHex>:<ctxHex>:<sigHex>
+//   ipd-mu:<512|1024>:<pkHex>:<msgHex>:<ctxHex>
+//   r3-verify:<512|1024>:<pkHex>:<msgHex>:<sigHex>
+//   verify-profile:<512|1024>:<ipd|r3>:<pkHex>:<msgHex>:<ctxHex>:<sigHex>
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let len = bytes.Length
+    let colons : int array = Array.zeroCreate 10
+    let mutable cCount = 0
+    let mutable idx = 0
+    while idx < len && cCount < 10 do
+        if bytes.[idx] = 58 then
+            colons.[cCount] <- idx
+            cCount <- cCount + 1
+        idx <- idx + 1
+    if cCount < 4 then
+        Console.ewriteln "ERR:malformed-spec"
+        2
+    else
+        let opEnd = colons.[0]
+        let paramCode = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
+        let param = parseParam paramCode
+        if sliceEqualsAscii bytes 0 opEnd "ipd-verify" && cCount = 5 then
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ctx = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let sigBytes = hexSliceToBytes bytes (colons.[4] + 1) len
+            let outcome = FnDsaVerify.verifyIpd param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+            let tag = outcomeToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "ipd-extmu" && cCount = 4 then
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let mu64 = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let sigBytes = hexSliceToBytes bytes (colons.[3] + 1) len
+            let outcome = FnDsaVerify.verifyIpdExternalMu param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigBytes))
+            let tag = outcomeToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "ipd-prehash" && cCount = 6 then
+            let hashAlg = parseHashAlg bytes (colons.[1] + 1) colons.[2]
+            let pk = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let digest = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let ctx = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+            let sigBytes = hexSliceToBytes bytes (colons.[5] + 1) len
+            let outcome = FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pk)) hashAlg (View.asReadOnly (View.ofArray digest)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+            let tag = outcomeToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "ipd-mu" && cCount = 4 then
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ctx = hexSliceToBytes bytes (colons.[3] + 1) len
+            let hvk : int array = Array.zeroCreate 64
+            let r1 = FnDsaVerify.computeHashedPublicKey param (View.asReadOnly (View.ofArray pk)) (View.ofArray hvk)
+            if not (isValid r1) then
+                let tag = outcomeToTag r1
+                Console.writeln $"ERR:{tag}"
+                0
+            else
+                let mu : int array = Array.zeroCreate 64
+                let r2 = FnDsaVerify.computeMuIpd (View.asReadOnly (View.ofArray hvk)) (View.asReadOnly (View.ofArray ctx)) PureSignature (View.asReadOnly (View.ofArray msg)) (View.ofArray mu)
+                if not (isValid r2) then
+                    let tag = outcomeToTag r2
+                    Console.writeln $"ERR:{tag}"
+                    0
+                else
+                    let hvkHex = bytesToHex hvk
+                    let muHex = bytesToHex mu
+                    Console.writeln $"OK:{hvkHex}:{muHex}"
+                    0
+        elif sliceEqualsAscii bytes 0 opEnd "r3-verify" && cCount = 4 then
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let sigBytes = hexSliceToBytes bytes (colons.[3] + 1) len
+            let outcome = FnDsaVerify.verifyRound3 param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigBytes))
+            let tag = outcomeToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "verify-profile" && cCount = 6 then
+            let profile = if sliceEqualsAscii bytes (colons.[1] + 1) colons.[2] "ipd" then FnDsaIpdV1 else FalconRound3
+            let pk = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let msg = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let ctx = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+            let sigBytes = hexSliceToBytes bytes (colons.[5] + 1) len
+            let outcome = FnDsaVerify.verify param profile (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+            let tag = outcomeToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        else
+            Console.ewriteln "ERR:unknown-op"
+            2
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Verify ring descriptors & Barrett contracts (CRYPTO-ADL-03)
+    checkTest st (isModOk (Modular.verifyRingDescriptor fnDsa512Ring)) "ring: fnDsa512Ring (q=12289, n=512, zeta=49, order=1024) verified"
+    checkTest st (isModOk (Modular.verifyRingDescriptor fnDsa1024Ring)) "ring: fnDsa1024Ring (q=12289, n=1024, zeta=7, order=2048) verified"
+    let spec512 = FnDsaVerify.verifySpec FnDsa512Param
+    let spec1024 = FnDsaVerify.verifySpec FnDsa1024Param
+    checkTest st (spec512.PublicKeyBytes = 897 && spec512.MaxSignatureBytes = 666 && spec512.MaxContextBytes = 255) "spec: FN-DSA-512 verifySpec sizes exact (897, 666, 255)"
+    checkTest st (spec1024.PublicKeyBytes = 1793 && spec1024.MaxSignatureBytes = 1280 && spec1024.MaxContextBytes = 255) "spec: FN-DSA-1024 verifySpec sizes exact (1793, 1280, 255)"
+
+    // 2. Distinct q=12289 NTT/INTT schoolbook negacyclic equivalence for n=512 and n=1024
+    runNttEquivalenceCheck st FnDsa512Param "FN-DSA-512" 101
+    runNttEquivalenceCheck st FnDsa1024Param "FN-DSA-1024" 202
+
+    // 3. Exact algebraic L2 norm, B_INF=840, -0, padding, header, coeff>=q, ctx, pre-hash, octet boundary tests
+    runAlgebraicBoundaryChecks st FnDsa512Param "FN-DSA-512" 257 642 58 16 257 644 32 5
+    runAlgebraicBoundaryChecks st FnDsa1024Param "FN-DSA-1024" 261 840 90 0 261 840 90 1
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"FnDsaTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()

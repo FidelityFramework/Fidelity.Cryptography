@@ -519,6 +519,42 @@
           "bytes": 5782,
           "sha256": "18c2e2cc6e52913043598c0da16f54d125a10d45bdfb16415283d285f89dc78f",
           "localPath": null
+        },
+        {
+          "path": "falcon_ref/common.py",
+          "bytes": 915,
+          "sha256": "88cef87540313a81bdcafdc1b2dae66035cd9990e42ef59d327bdf4119bb6b29",
+          "localPath": null
+        },
+        {
+          "path": "falcon_ref/encoding.py",
+          "bytes": 2318,
+          "sha256": "9a772c39b7b91ebd551c2540a88800c04a81e78dfba2d6a4f4b058b4f13cef7a",
+          "localPath": null
+        },
+        {
+          "path": "falcon_ref/falcon.py",
+          "bytes": 15817,
+          "sha256": "dd22478fb71d043e0f5f61ee8546c8fccaa046adeb3b494a14f488de5e10bc5f",
+          "localPath": null
+        },
+        {
+          "path": "falcon_ref/ntt.py",
+          "bytes": 4547,
+          "sha256": "0bfdf2c99f4fc7cba1a1cad2c38705251c5a238ec818c89d771e1e8b039ac868",
+          "localPath": null
+        },
+        {
+          "path": "falcon_ref/ntt_constants.py",
+          "bytes": 88761,
+          "sha256": "b050a6bc8df3f7f228f604b9bfc6376c1d1f7f60be8ec0fa5d69c1da9d85dfcc",
+          "localPath": null
+        },
+        {
+          "path": "scripts/sign_KAT.py",
+          "bytes": 622095,
+          "sha256": "cbfc06b67b95b82b465541052cbf909ef33c830a4b1d2fe9282829ba0aa608bd",
+          "localPath": null
         }
       ]
     },
@@ -562,6 +598,48 @@
           "path": "README.md",
           "bytes": 6563,
           "sha256": "9814d9d03a787f239d439c2f8fed51f7c04a007e47acd00d3af85f0c8bbf515b",
+          "localPath": null
+        },
+        {
+          "path": "fndsa.h",
+          "bytes": 18850,
+          "sha256": "8c8cd534e01d1b177960736cc4627a46c42327ca4cd30657554abff55db96d2b",
+          "localPath": null
+        },
+        {
+          "path": "inner.h",
+          "bytes": 28130,
+          "sha256": "c51d8463c2e1a8b3bd587ffe554ecd0a02581b56bbfc70b50bc9a1b85bb8ce71",
+          "localPath": null
+        },
+        {
+          "path": "vrfy.c",
+          "bytes": 7623,
+          "sha256": "d6db7c9a50ef36c30ef951127bdee0ed90774b4a5811817beb19850c265db58f",
+          "localPath": null
+        },
+        {
+          "path": "codec.c",
+          "bytes": 5244,
+          "sha256": "d72b5b03b6b74aec02de60cc69bbe232c6f13e0ff94cbd096f157ea178bb6cc7",
+          "localPath": null
+        },
+        {
+          "path": "mq.c",
+          "bytes": 88646,
+          "sha256": "2b2ae9e56124018d03c073e68be7ccb034523b2bb2b748d2b7c3353dc34577f6",
+          "localPath": null
+        },
+        {
+          "path": "util.c",
+          "bytes": 3916,
+          "sha256": "eeaaa063aa1e5987ba81d6cb13941300d9e55d0c428aa33ef6127693d8eca80f",
+          "localPath": null
+        },
+        {
+          "path": "test_fndsa.c",
+          "bytes": 353203,
+          "sha256": "893ef158f2c55110c157293184cb4d87dbc294d16b08e531af4ee07d64927bdd",
           "localPath": null
         }
       ]
