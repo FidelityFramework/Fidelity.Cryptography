@@ -2,7 +2,8 @@ module Fidelity.Cryptography.Lattice.Contracts
 
 // Separate NTT and modular-reduction ring contracts (CRYPTO-ADL-03, CRYPTO-ADL-06).
 // Never reuse a transform whose modulus, root order, or reduction range differs.
-// Arithmetic kernels land in M2 (#8, #9); zero placeholder success functions here.
+// Every ring descriptor explicitly records RootOrder (N for FIPS 203 incomplete NTT,
+// 2N for complete negacyclic NTT in ML-DSA, FN-DSA, and BFV; #34).
 
 type LatticeRingId =
     | MlKemQ3329
@@ -16,52 +17,79 @@ type LatticeRingDescriptor = {
     ModulusQ: int
     DegreeN: int
     PrimitiveRootZeta: int
+    RootOrder: int
 }
 
+// Worked fixed-point Barrett limb contract (HelloFHE Cache-Aware Compilation, #8):
+// 2^(l - 1) < q < 2^l, mu = floor(2^(2l) / q), canonical inputs in [0, q - 1].
 type BarrettLimbContract = {
     RingId: LatticeRingId
+    LimbWidthL: int
     ModulusQ: int
-    ShiftK: int
     MultiplierMu: int
     MaxInputExclusive: int
 }
 
+// Montgomery reduction limb contract: odd modulus q < R = 2^RadixBits,
+// NegQInvModR = -q^(-1) mod R, R2ModQ = R^2 mod q.
 type MontgomeryLimbContract = {
     RingId: LatticeRingId
     ModulusQ: int
-    RadixR: int
+    RadixBits: int
+    RadixMask: int
     NegQInvModR: int
+    R2ModQ: int
 }
 
 type ModError =
     | NonCanonicalElement of int
     | InvalidPolynomialLength
     | RingMismatch
+    | InvalidRingParameters
+    | InvalidRootOrder
+    | AccumulatorOverflow
 
+// FIPS 203 ML-KEM incomplete NTT: zeta = 17 has exact multiplicative order 256 = N mod 3329.
 let mlKemRing : LatticeRingDescriptor = {
     RingId = MlKemQ3329
     ModulusQ = 3329
     DegreeN = 256
     PrimitiveRootZeta = 17
+    RootOrder = 256
 }
 
+// FIPS 204 ML-DSA complete negacyclic NTT: zeta = 1753 has exact multiplicative order 512 = 2N mod 8380417.
 let mlDsaRing : LatticeRingDescriptor = {
     RingId = MlDsaQ8380417
     ModulusQ = 8380417
     DegreeN = 256
     PrimitiveRootZeta = 1753
+    RootOrder = 512
 }
 
+// FIPS 206 FN-DSA N=512 complete negacyclic NTT: zeta = 49 has exact multiplicative order 1024 = 2N mod 12289.
 let fnDsa512Ring : LatticeRingDescriptor = {
     RingId = FnDsaQ12289N512
     ModulusQ = 12289
     DegreeN = 512
     PrimitiveRootZeta = 49
+    RootOrder = 1024
 }
 
+// FIPS 206 FN-DSA N=1024 complete negacyclic NTT: zeta = 7 has exact multiplicative order 2048 = 2N mod 12289 (#34).
 let fnDsa1024Ring : LatticeRingDescriptor = {
     RingId = FnDsaQ12289N1024
     ModulusQ = 12289
     DegreeN = 1024
-    PrimitiveRootZeta = 49
+    PrimitiveRootZeta = 7
+    RootOrder = 2048
+}
+
+// BFV NTT-friendly prime q = 65537, N = 8192: zeta = 81 (= 3^4) has exact order 16384 = 2N mod 65537.
+let bfv65537Ring : LatticeRingDescriptor = {
+    RingId = BfvRnsLimb
+    ModulusQ = 65537
+    DegreeN = 8192
+    PrimitiveRootZeta = 81
+    RootOrder = 16384
 }

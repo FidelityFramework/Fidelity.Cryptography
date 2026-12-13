@@ -1,0 +1,326 @@
+///{ Pure-NTU Clef scalar modular arithmetic, worked fixed-point Barrett limb,
+     Montgomery limb, lazy-reduction budget checks, and primitive root-order verifier (#8, #34).
+     Enforces CRYPTO-ADL-01 (Pure-NTU int with explicit moduli, zero exceptions) and
+     CRYPTO-ADL-03 (separate per-ring contracts; never conflate incompatible moduli or root orders).
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Lattice.Modular
+
+open Fidelity.Cryptography.Lattice.Contracts
+
+signature
+    val isCanonical (q: int) (a: int) : bool
+    val modAdd (q: int) (a: int) (b: int) : int
+    val modSub (q: int) (a: int) (b: int) : int
+    val modAddChecked (q: int) (a: int) (b: int) : Result<int, ModError>
+    val modSubChecked (q: int) (a: int) (b: int) : Result<int, ModError>
+    val makeBarrettContract (ringId: LatticeRingId) (l: int) (q: int) : Result<BarrettLimbContract, ModError>
+    val barrettReduceRaw (c: BarrettLimbContract) (z: int) : int
+    val barrettMulRaw (c: BarrettLimbContract) (a: int) (b: int) : int
+    val barrettMulChecked (c: BarrettLimbContract) (a: int) (b: int) : Result<int, ModError>
+    val lazyReductionBudgetFits (q: int) (k: int) (accWidthBits: int) : bool
+    val makeMontgomeryContract (ringId: LatticeRingId) (radixBits: int) (q: int) : Result<MontgomeryLimbContract, ModError>
+    val montReduce (c: MontgomeryLimbContract) (t: int) : int
+    val montMul (c: MontgomeryLimbContract) (aMont: int) (bMont: int) : int
+    val toMontgomery (c: MontgomeryLimbContract) (a: int) : int
+    val fromMontgomery (c: MontgomeryLimbContract) (aMont: int) : int
+    val montMulChecked (c: MontgomeryLimbContract) (a: int) (b: int) : Result<int, ModError>
+    val modPow (q: int) (baseVal: int) (exp: int) : int
+    val verifyRingDescriptor (desc: LatticeRingDescriptor) : Result<unit, ModError>
+    val mlKemBarrett () : BarrettLimbContract
+    val mlDsaBarrett () : BarrettLimbContract
+    val fnDsa512Barrett () : BarrettLimbContract
+    val fnDsa1024Barrett () : BarrettLimbContract
+    val bfv65537Barrett () : BarrettLimbContract
+    val bfv30BitBarrett () : BarrettLimbContract
+    val mlKemMontgomery () : MontgomeryLimbContract
+    val mlDsaMontgomery () : MontgomeryLimbContract
+    val fnDsa512Montgomery () : MontgomeryLimbContract
+    val fnDsa1024Montgomery () : MontgomeryLimbContract
+end
+module Modular : gradeZero =
+    let literal MAX_NATIVE_LIMB_L = 30
+
+    let isCanonical (q: int) (a: int) : bool =
+        q > 1 && a >= 0 && a < q
+
+    // Branchless conditional subtraction: given 0 <= x < 2q, returns x - q if x >= q else x.
+    // Relies on signed arithmetic right-shift (diff >>> 63 is -1 when diff < 0, 0 when diff >= 0).
+    let subIfGe (x: int) (q: int) : int =
+        let diff = x - q
+        let negMask = diff >>> 63
+        diff + (q &&& negMask)
+
+    // Canonical branchless modular addition for 0 <= a, b < q.
+    let modAdd (q: int) (a: int) (b: int) : int =
+        subIfGe (a + b) q
+
+    // Canonical branchless modular subtraction for 0 <= a, b < q.
+    let modSub (q: int) (a: int) (b: int) : int =
+        let diff = a - b
+        let negMask = diff >>> 63
+        diff + (q &&& negMask)
+
+    let modAddChecked (q: int) (a: int) (b: int) : Result<int, ModError> =
+        if q <= 1 then Error InvalidRingParameters
+        elif not (isCanonical q a) then Error (NonCanonicalElement a)
+        elif not (isCanonical q b) then Error (NonCanonicalElement b)
+        else Ok (modAdd q a b)
+
+    let modSubChecked (q: int) (a: int) (b: int) : Result<int, ModError> =
+        if q <= 1 then Error InvalidRingParameters
+        elif not (isCanonical q a) then Error (NonCanonicalElement a)
+        elif not (isCanonical q b) then Error (NonCanonicalElement b)
+        else Ok (modSub q a b)
+
+    // Construct a worked fixed-point Barrett limb contract per HelloFHE Cache-Aware Compilation:
+    // l >= 2, l <= 30 (exact signed 64-bit intermediate p < 2^(2l+2) <= 2^62 < 2^63),
+    // 2^(l-1) < q < 2^l, mu = floor(2^(2l) / q).
+    let makeBarrettContract (ringId: LatticeRingId) (l: int) (q: int) : Result<BarrettLimbContract, ModError> =
+        if l < 2 || l > MAX_NATIVE_LIMB_L then
+            Error InvalidRingParameters
+        else
+            let loBound = 1 <<< (l - 1)
+            let hiBound = 1 <<< l
+            if q <= loBound || q >= hiBound then
+                Error InvalidRingParameters
+            else
+                let twoPow2L = 1 <<< (2 * l)
+                let mu = twoPow2L / q
+                Ok {
+                    RingId = ringId
+                    LimbWidthL = l
+                    ModulusQ = q
+                    MultiplierMu = mu
+                    MaxInputExclusive = q
+                }
+
+    // Worked Barrett reduction for 0 <= z < q^2 (exact intermediate capacity < 2^(2l+2)):
+    // z_hi = floor(z / 2^(l-1))
+    // p = z_hi * mu
+    // q_hat = floor(p / 2^(l+1))
+    // r_prime = z - q_hat * q   (0 <= r_prime < 3q)
+    // r = two branchless conditional subtractions -> 0 <= r < q.
+    let barrettReduceRaw (c: BarrettLimbContract) (z: int) : int =
+        let zHi = z >>> (c.LimbWidthL - 1)
+        let p = zHi * c.MultiplierMu
+        let qHat = p >>> (c.LimbWidthL + 1)
+        let rPrime = z - qHat * c.ModulusQ
+        let r1 = subIfGe rPrime c.ModulusQ
+        subIfGe r1 c.ModulusQ
+
+    let barrettMulRaw (c: BarrettLimbContract) (a: int) (b: int) : int =
+        barrettReduceRaw c (a * b)
+
+    let barrettMulChecked (c: BarrettLimbContract) (a: int) (b: int) : Result<int, ModError> =
+        if c.ModulusQ <= 1 then Error InvalidRingParameters
+        elif not (isCanonical c.ModulusQ a) then Error (NonCanonicalElement a)
+        elif not (isCanonical c.ModulusQ b) then Error (NonCanonicalElement b)
+        else Ok (barrettMulRaw c a b)
+
+    // Overflow-safe check of lazy-reduction accumulator budget:
+    // k * (q - 1)^2 <= 2^W - 1, for q >= 2, k >= 0, 1 <= W <= 62 (signed 64-bit safe).
+    let lazyReductionBudgetFits (q: int) (k: int) (accWidthBits: int) : bool =
+        if q < 2 || k < 0 || accWidthBits < 1 || accWidthBits > 62 then
+            false
+        elif k = 0 then
+            true
+        else
+            let maxAcc = (1 <<< accWidthBits) - 1
+            let qm1 = q - 1
+            if qm1 > maxAcc / qm1 then
+                false
+            else
+                let maxTerm = qm1 * qm1
+                k <= maxAcc / maxTerm
+
+    // Compute q^(-1) mod 2^radixBits via Newton-Hensel lifting (odd q only).
+    let computeOddInvModPow2 (q: int) (radixBits: int) : int =
+        let mask = (1 <<< radixBits) - 1
+        let mutable inv = 1
+        let mutable bits = 1
+        while bits < radixBits do
+            let term = (2 - ((q * inv) &&& mask)) &&& mask
+            inv <- (inv * term) &&& mask
+            bits <- bits * 2
+        inv &&& mask
+
+    // Compute R^2 mod q using exact repeated doubling modulo q (avoids R^2 overflow).
+    let computeR2ModQ (q: int) (radixBits: int) : int =
+        let mutable acc = 1
+        let mutable i = 0
+        let totalDoublings = 2 * radixBits
+        while i < totalDoublings do
+            acc <- modAdd q acc acc
+            i <- i + 1
+        acc
+
+    let makeMontgomeryContract (ringId: LatticeRingId) (radixBits: int) (q: int) : Result<MontgomeryLimbContract, ModError> =
+        if radixBits < 2 || radixBits > MAX_NATIVE_LIMB_L then
+            Error InvalidRingParameters
+        elif q <= 2 || (q % 2) = 0 then
+            Error InvalidRingParameters
+        else
+            let r = 1 <<< radixBits
+            if q >= r then
+                Error InvalidRingParameters
+            else
+                let mask = r - 1
+                let qInv = computeOddInvModPow2 q radixBits
+                let negQInv = (r - qInv) &&& mask
+                let r2 = computeR2ModQ q radixBits
+                Ok {
+                    RingId = ringId
+                    ModulusQ = q
+                    RadixBits = radixBits
+                    RadixMask = mask
+                    NegQInvModR = negQInv
+                    R2ModQ = r2
+                }
+
+    // Montgomery reduction: given 0 <= t < q * R, computes canonical t * R^(-1) mod q in [0, q - 1].
+    let montReduce (c: MontgomeryLimbContract) (t: int) : int =
+        let m = ((t &&& c.RadixMask) * c.NegQInvModR) &&& c.RadixMask
+        let u = (t + m * c.ModulusQ) >>> c.RadixBits
+        subIfGe u c.ModulusQ
+
+    let montMul (c: MontgomeryLimbContract) (aMont: int) (bMont: int) : int =
+        montReduce c (aMont * bMont)
+
+    let toMontgomery (c: MontgomeryLimbContract) (a: int) : int =
+        montMul c a c.R2ModQ
+
+    let fromMontgomery (c: MontgomeryLimbContract) (aMont: int) : int =
+        montReduce c aMont
+
+    let montMulChecked (c: MontgomeryLimbContract) (a: int) (b: int) : Result<int, ModError> =
+        if c.ModulusQ <= 2 || (c.ModulusQ % 2) = 0 then Error InvalidRingParameters
+        elif not (isCanonical c.ModulusQ a) then Error (NonCanonicalElement a)
+        elif not (isCanonical c.ModulusQ b) then Error (NonCanonicalElement b)
+        else
+            let aM = toMontgomery c a
+            let bM = toMontgomery c b
+            let prodM = montMul c aM bM
+            Ok (fromMontgomery c prodM)
+
+    // Exact modular exponentiation (0 <= baseVal < q, exp >= 0, q <= 2^30).
+    let modPow (q: int) (baseVal: int) (exp: int) : int =
+        let mutable result = 1 % q
+        let mutable cur = ((baseVal % q) + q) % q
+        let mutable e = exp
+        while e > 0 do
+            if (e &&& 1) = 1 then
+                result <- (result * cur) % q
+            cur <- (cur * cur) % q
+            e <- e >>> 1
+        result
+
+    let isPowerOfTwo (x: int) : bool =
+        x > 0 && ((x &&& (x - 1)) = 0)
+
+    // Verify ring descriptor well-formedness and primitive power-of-2 RootOrder (#34):
+    // Requires zeta^RootOrder = 1 (mod q) AND zeta^(RootOrder / 2) = q - 1 (mod q).
+    let verifyRingDescriptor (desc: LatticeRingDescriptor) : Result<unit, ModError> =
+        if desc.ModulusQ <= 2 || desc.DegreeN <= 0 || desc.RootOrder < 2 || not (isPowerOfTwo desc.RootOrder) then
+            Error InvalidRingParameters
+        elif desc.PrimitiveRootZeta <= 0 || desc.PrimitiveRootZeta >= desc.ModulusQ then
+            Error InvalidRootOrder
+        else
+            let halfOrder = desc.RootOrder / 2
+            let zHalf = modPow desc.ModulusQ desc.PrimitiveRootZeta halfOrder
+            let zFull = (zHalf * zHalf) % desc.ModulusQ
+            if zFull = 1 && zHalf = desc.ModulusQ - 1 then
+                Ok ()
+            else
+                Error InvalidRootOrder
+
+    // Separate pre-wired contracts per ring (CRYPTO-ADL-03).
+    // ML-KEM: q = 3329, l = 12 (2^11 < 3329 < 2^12), mu = floor(2^24 / 3329) = 5039.
+    let mlKemBarrett () : BarrettLimbContract = {
+        RingId = MlKemQ3329
+        LimbWidthL = 12
+        ModulusQ = 3329
+        MultiplierMu = 5039
+        MaxInputExclusive = 3329
+    }
+
+    // ML-DSA: q = 8380417, l = 23 (2^22 < 8380417 < 2^23), mu = floor(2^46 / 8380417) = 8396807.
+    let mlDsaBarrett () : BarrettLimbContract = {
+        RingId = MlDsaQ8380417
+        LimbWidthL = 23
+        ModulusQ = 8380417
+        MultiplierMu = 8396807
+        MaxInputExclusive = 8380417
+    }
+
+    // FN-DSA: q = 12289, l = 14 (2^13 < 12289 < 2^14), mu = floor(2^28 / 12289) = 21843.
+    let fnDsa512Barrett () : BarrettLimbContract = {
+        RingId = FnDsaQ12289N512
+        LimbWidthL = 14
+        ModulusQ = 12289
+        MultiplierMu = 21843
+        MaxInputExclusive = 12289
+    }
+
+    let fnDsa1024Barrett () : BarrettLimbContract = {
+        RingId = FnDsaQ12289N1024
+        LimbWidthL = 14
+        ModulusQ = 12289
+        MultiplierMu = 21843
+        MaxInputExclusive = 12289
+    }
+
+    // BFV prime q = 65537, l = 17 (2^16 < 65537 < 2^17), mu = floor(2^34 / 65537) = 262140.
+    let bfv65537Barrett () : BarrettLimbContract = {
+        RingId = BfvRnsLimb
+        LimbWidthL = 17
+        ModulusQ = 65537
+        MultiplierMu = 262140
+        MaxInputExclusive = 65537
+    }
+
+    // BFV 30-bit NTT-friendly RNS limb prime q = 1073643521 (= 65530 * 16384 + 1), l = 30.
+    // mu = floor(2^60 / 1073643521) = 1073840136.
+    let bfv30BitBarrett () : BarrettLimbContract = {
+        RingId = BfvRnsLimb
+        LimbWidthL = 30
+        ModulusQ = 1073643521
+        MultiplierMu = 1073840136
+        MaxInputExclusive = 1073643521
+    }
+
+    let mlKemMontgomery () : MontgomeryLimbContract = {
+        RingId = MlKemQ3329
+        ModulusQ = 3329
+        RadixBits = 16
+        RadixMask = 65535
+        NegQInvModR = 3327
+        R2ModQ = 1353
+    }
+
+    let mlDsaMontgomery () : MontgomeryLimbContract = {
+        RingId = MlDsaQ8380417
+        ModulusQ = 8380417
+        RadixBits = 24
+        RadixMask = 16777215
+        NegQInvModR = 8380415
+        R2ModQ = 196580
+    }
+
+    let fnDsa512Montgomery () : MontgomeryLimbContract = {
+        RingId = FnDsaQ12289N512
+        ModulusQ = 12289
+        RadixBits = 16
+        RadixMask = 65535
+        NegQInvModR = 12287
+        R2ModQ = 10952
+    }
+
+    let fnDsa1024Montgomery () : MontgomeryLimbContract = {
+        RingId = FnDsaQ12289N1024
+        ModulusQ = 12289
+        RadixBits = 16
+        RadixMask = 65535
+        NegQInvModR = 12287
+        R2ModQ = 10952
+    }

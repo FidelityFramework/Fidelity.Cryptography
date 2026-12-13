@@ -8,6 +8,7 @@ type private CliOptions = {
     RunSha256: bool
     RunManifest: bool
     RunFips202: bool
+    RunLattice: bool
     ExplicitSelection: bool
     RepoRoot: string option
 }
@@ -30,17 +31,18 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunSha256 = false
         RunManifest = false
         RunFips202 = false
+        RunLattice = false
         ExplicitSelection = false
         RepoRoot = None
     }
     let rec loop idx opts =
         if idx >= argv.Length then
             if opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true }
+            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; ExplicitSelection = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true }
             | "--sha256" ->
@@ -49,14 +51,24 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 loop (idx + 1) { opts with RunManifest = true; ExplicitSelection = true }
             | "--fips202" ->
                 loop (idx + 1) { opts with RunFips202 = true; ExplicitSelection = true }
+            | "--lattice" ->
+                loop (idx + 1) { opts with RunLattice = true; ExplicitSelection = true }
             | "--root" ->
                 if idx + 1 >= argv.Length then
                     Error "Missing path argument for --root."
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --root <path>."
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --root <path>."
     loop 0 initial
+
+let private reportSuite (name: string) (passed: int) (failed: int) (notes: string list) : bool =
+    let ok = failed = 0
+    let tag = if ok then "PASS" else "FAIL"
+    printfn "[%s] %s: passed=%d, failed=%d" tag name passed failed
+    for note in notes do
+        printfn "  - %s" note
+    ok
 
 [<EntryPoint>]
 let main (argv: string array) : int =
@@ -87,46 +99,27 @@ let main (argv: string array) : int =
 
             if opts.RunProviderSelection then
                 match ProviderSelectionSuite.run repoRoot with
-                | Error err ->
-                    eprintfn "[FAIL] %s" err
-                    allOk <- false
-                | Ok outcome ->
-                    printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
-                    for note in outcome.Notes do
-                        printfn "  - %s" note
-                    if outcome.Failed <> 0 then allOk <- false
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 
             if opts.RunSha256 then
                 match Sha256ArithmeticSuite.run repoRoot with
-                | Error err ->
-                    eprintfn "[FAIL] %s" err
-                    allOk <- false
-                | Ok outcome ->
-                    printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
-                    for note in outcome.Notes do
-                        printfn "  - %s" note
-                    if outcome.Failed <> 0 then allOk <- false
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 
             if opts.RunManifest then
                 match ManifestVerifierSuite.run repoRoot with
-                | Error err ->
-                    eprintfn "[FAIL] %s" err
-                    allOk <- false
-                | Ok outcome ->
-                    printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
-                    for note in outcome.Notes do
-                        printfn "  - %s" note
-                    if outcome.Failed <> 0 then allOk <- false
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 
             if opts.RunFips202 then
                 match Fips202DifferentialSuite.run repoRoot with
-                | Error err ->
-                    eprintfn "[FAIL] %s" err
-                    allOk <- false
-                | Ok outcome ->
-                    printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
-                    for note in outcome.Notes do
-                        printfn "  - %s" note
-                    if outcome.Failed <> 0 then allOk <- false
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunLattice then
+                match LatticeModularSuite.run repoRoot with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 
             if allOk then 0 else 1

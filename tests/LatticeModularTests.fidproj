@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.LatticeModularTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef exhaustive small-width, full-width boundary, Montgomery, and ring root-order verification harness (#8, #34)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+
+[build]
+output = "LatticeModularTests"
+output_kind = "executable"
+sources = [
+    "LatticeModularTests.clef"
+]

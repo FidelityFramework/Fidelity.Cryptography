@@ -1,0 +1,342 @@
+module Fidelity.Cryptography.Tests.LatticeModularTests
+
+open Fidelity.Cryptography.Lattice.Contracts
+open Fidelity.Cryptography.Lattice.Modular
+
+let modErrTag (e: ModError) : int =
+    match e with
+    | NonCanonicalElement v -> 1000000 + v
+    | InvalidPolynomialLength -> 2
+    | RingMismatch -> 3
+    | InvalidRingParameters -> 4
+    | InvalidRootOrder -> 5
+    | AccumulatorOverflow -> 6
+
+let isOkUnit (r: Result<unit, ModError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isErrUnit (expectedTag: int) (r: Result<unit, ModError>) : bool =
+    match r with
+    | Error e -> modErrTag e = expectedTag
+    | Ok _ -> false
+
+let isErrInt (expectedTag: int) (r: Result<int, ModError>) : bool =
+    match r with
+    | Error e -> modErrTag e = expectedTag
+    | Ok _ -> false
+
+let isErrBarrett (expectedTag: int) (r: Result<BarrettLimbContract, ModError>) : bool =
+    match r with
+    | Error e -> modErrTag e = expectedTag
+    | Ok _ -> false
+
+let isErrMont (expectedTag: int) (r: Result<MontgomeryLimbContract, ModError>) : bool =
+    match r with
+    | Error e -> modErrTag e = expectedTag
+    | Ok _ -> false
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let checkExhaustiveSmallWidth (st: int array) (l: int) (q: int) : unit =
+    match Modular.makeBarrettContract BfvRnsLimb l q with
+    | Error _ -> checkTest st false $"makeBarrettContract failed for l={l} q={q}"
+    | Ok bContract ->
+        let mutable ok = true
+        let mutable twoCorrHits = 0
+        let mutable a = 0
+        while a < q && ok do
+            let mutable b = 0
+            while b < q && ok do
+                let addGot = Modular.modAdd q a b
+                let addExp = (a + b) % q
+                let subGot = Modular.modSub q a b
+                let subExp = (a - b + q) % q
+                let mulGot = Modular.barrettMulRaw bContract a b
+                let mulExp = (a * b) % q
+                let z = a * b
+                let zHi = z >>> (l - 1)
+                let qHat = (zHi * bContract.MultiplierMu) >>> (l + 1)
+                let rPrime = z - qHat * q
+                if rPrime < 0 || rPrime >= 3 * q then ok <- false
+                if rPrime >= 2 * q then twoCorrHits <- twoCorrHits + 1
+                if addGot <> addExp || subGot <> subExp || mulGot <> mulExp then
+                    ok <- false
+                b <- b + 1
+            a <- a + 1
+        checkTest st ok $"Exhaustive Barrett/Add/Sub for l={l}, q={q} ({q * q} pairs, twoCorrHits={twoCorrHits})"
+
+        // If odd q, also exhaustively verify Montgomery reduction on all q*q pairs
+        if (q % 2) = 1 then
+            match Modular.makeMontgomeryContract BfvRnsLimb (l + 1) q with
+            | Error _ -> checkTest st false $"makeMontgomeryContract failed for q={q}"
+            | Ok mContract ->
+                let mutable mOk = true
+                let mutable i = 0
+                while i < q && mOk do
+                    let iM = Modular.toMontgomery mContract i
+                    if Modular.fromMontgomery mContract iM <> i then mOk <- false
+                    let mutable j = 0
+                    while j < q && mOk do
+                        let jM = Modular.toMontgomery mContract j
+                        let pM = Modular.montMul mContract iM jM
+                        let got = Modular.fromMontgomery mContract pM
+                        if got <> (i * j) % q then mOk <- false
+                        j <- j + 1
+                    i <- i + 1
+                checkTest st mOk $"Exhaustive Montgomery for q={q}, R=2^{l + 1} ({q * q} pairs)"
+
+let checkFullWidthModulus (st: int array) (label: string) (b: BarrettLimbContract) (mOpt: Option<MontgomeryLimbContract>) : unit =
+    let q = b.ModulusQ
+    // Boundary residues covering 0, 1, 2, q/2, q-3, q-2, q-1
+    let edges : int array = [ 0; 1; 2; 3; q / 3; q / 2; (q / 2) + 1; (2 * q) / 3; q - 3; q - 2; q - 1 ]
+    let mutable ok = true
+    let mutable i = 0
+    while i < edges.Length && ok do
+        let a = edges.[i]
+        let mutable j = 0
+        while j < edges.Length && ok do
+            let bv = edges.[j]
+            if Modular.modAdd q a bv <> (a + bv) % q then ok <- false
+            if Modular.modSub q a bv <> (a - bv + q) % q then ok <- false
+            if Modular.barrettMulRaw b a bv <> (a * bv) % q then ok <- false
+            match mOpt with
+            | Some mc ->
+                match Modular.montMulChecked mc a bv with
+                | Ok r -> if r <> (a * bv) % q then ok <- false
+                | Error _ -> ok <- false
+            | None -> ()
+            j <- j + 1
+        i <- i + 1
+
+    // Deterministic LCG sweep of 4096 pseudo-random pairs across [0, q - 1]
+    let mutable seed = 314159265
+    let mutable k = 0
+    while k < 4096 && ok do
+        seed <- (seed * 1103515245 + 12345) &&& 2147483647
+        let a = seed % q
+        seed <- (seed * 1103515245 + 12345) &&& 2147483647
+        let bv = seed % q
+        if Modular.modAdd q a bv <> (a + bv) % q then ok <- false
+        if Modular.modSub q a bv <> (a - bv + q) % q then ok <- false
+        if Modular.barrettMulRaw b a bv <> (a * bv) % q then ok <- false
+        match mOpt with
+        | Some mc ->
+            let aM = Modular.toMontgomery mc a
+            let bM = Modular.toMontgomery mc bv
+            let r = Modular.fromMontgomery mc (Modular.montMul mc aM bM)
+            if r <> (a * bv) % q then ok <- false
+        | None -> ()
+        k <- k + 1
+
+    checkTest st ok $"Full-width boundary + 4096-pair sweep for {label} (q={q}, l={b.LimbWidthL}, mu={b.MultiplierMu})"
+
+let parseIntDec (bytes: int array) (startIdx: int) (endExcl: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExcl do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+// Batch evaluation spec for .NET BigInt cross-check:
+// "<ringCode>:<aDec>:<bDec>" -> prints "<add>:<sub>:<barrett>:<mont>"
+// ringCode: 0=mlKem(3329), 1=mlDsa(8380417), 2=fnDsa(12289), 3=bfv65537, 4=bfv30bit(1073643521), 5=toy7(l=3,q=7)
+let evalPairSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let mutable c1 = -1
+    let mutable c2 = -1
+    let mutable i = 0
+    while i < bytes.Length do
+        if bytes.[i] = 58 then
+            if c1 = -1 then c1 <- i
+            elif c2 = -1 then c2 <- i
+        i <- i + 1
+    if c1 = -1 || c2 = -1 then
+        Console.ewriteln "ERR:bad-spec"
+        1
+    else
+        let ringCode = parseIntDec bytes 0 c1
+        let a = parseIntDec bytes (c1 + 1) c2
+        let b = parseIntDec bytes (c2 + 1) bytes.Length
+        if ringCode = 0 then
+            let bc = Modular.mlKemBarrett ()
+            let mc = Modular.mlKemMontgomery ()
+            let rAdd = Modular.modAdd bc.ModulusQ a b
+            let rSub = Modular.modSub bc.ModulusQ a b
+            let rBar = Modular.barrettMulRaw bc a b
+            let rMon = Modular.fromMontgomery mc (Modular.montMul mc (Modular.toMontgomery mc a) (Modular.toMontgomery mc b))
+            Console.writeln $"{rAdd}:{rSub}:{rBar}:{rMon}"
+            0
+        elif ringCode = 1 then
+            let bc = Modular.mlDsaBarrett ()
+            let mc = Modular.mlDsaMontgomery ()
+            let rAdd = Modular.modAdd bc.ModulusQ a b
+            let rSub = Modular.modSub bc.ModulusQ a b
+            let rBar = Modular.barrettMulRaw bc a b
+            let rMon = Modular.fromMontgomery mc (Modular.montMul mc (Modular.toMontgomery mc a) (Modular.toMontgomery mc b))
+            Console.writeln $"{rAdd}:{rSub}:{rBar}:{rMon}"
+            0
+        elif ringCode = 2 then
+            let bc = Modular.fnDsa1024Barrett ()
+            let mc = Modular.fnDsa1024Montgomery ()
+            let rAdd = Modular.modAdd bc.ModulusQ a b
+            let rSub = Modular.modSub bc.ModulusQ a b
+            let rBar = Modular.barrettMulRaw bc a b
+            let rMon = Modular.fromMontgomery mc (Modular.montMul mc (Modular.toMontgomery mc a) (Modular.toMontgomery mc b))
+            Console.writeln $"{rAdd}:{rSub}:{rBar}:{rMon}"
+            0
+        elif ringCode = 3 then
+            let bc = Modular.bfv65537Barrett ()
+            let rAdd = Modular.modAdd bc.ModulusQ a b
+            let rSub = Modular.modSub bc.ModulusQ a b
+            let rBar = Modular.barrettMulRaw bc a b
+            Console.writeln $"{rAdd}:{rSub}:{rBar}:-1"
+            0
+        elif ringCode = 4 then
+            let bc = Modular.bfv30BitBarrett ()
+            let rAdd = Modular.modAdd bc.ModulusQ a b
+            let rSub = Modular.modSub bc.ModulusQ a b
+            let rBar = Modular.barrettMulRaw bc a b
+            Console.writeln $"{rAdd}:{rSub}:{rBar}:-1"
+            0
+        elif ringCode = 5 then
+            match Modular.makeBarrettContract BfvRnsLimb 3 7, Modular.makeMontgomeryContract BfvRnsLimb 4 7 with
+            | Ok bc, Ok mc ->
+                let rAdd = Modular.modAdd 7 a b
+                let rSub = Modular.modSub 7 a b
+                let rBar = Modular.barrettMulRaw bc a b
+                let rMon = Modular.fromMontgomery mc (Modular.montMul mc (Modular.toMontgomery mc a) (Modular.toMontgomery mc b))
+                Console.writeln $"{rAdd}:{rSub}:{rBar}:{rMon}"
+                0
+            | _, _ ->
+                Console.ewriteln "ERR:toy7-init"
+                2
+        else
+            Console.ewriteln "ERR:unknown-ring"
+            3
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Exact worked example from HelloFHE Cache-Aware Compilation & Issue #8: l=3, q=7, a=6, b=5 -> r=2
+    match Modular.makeBarrettContract BfvRnsLimb 3 7 with
+    | Ok c7 ->
+        checkTest st (c7.MultiplierMu = 9 && Modular.barrettMulRaw c7 6 5 = 2) "Worked Barrett example l=3, q=7, mu=9, a=6, b=5 -> r=2"
+    | Error _ ->
+        checkTest st false "makeBarrettContract(3, 7) returned Error"
+
+    // 2. Explicit two-correction witness (r_prime >= 2*q):
+    // l=6, q=50 (2^5 < 50 < 2^6), mu=floor(2^12/50)=81, a=49, b=47:
+    // z=2303, z_hi=71, p=5751, q_hat=44, r_prime=2303-2200=103 >= 2*50=100 -> two subtractions yield r=3.
+    match Modular.makeBarrettContract BfvRnsLimb 6 50 with
+    | Ok c50 ->
+        let z = 49 * 47
+        let qHat = ((z >>> 5) * c50.MultiplierMu) >>> 7
+        let rPrime = z - qHat * 50
+        checkTest st (c50.MultiplierMu = 81 && rPrime = 103 && rPrime >= 100 && Modular.barrettMulRaw c50 49 47 = 3) "Two-correction boundary (r_prime=103 >= 2*50) exercised and exact on l=6, q=50, a=49, b=47 -> r=3"
+    | Error _ -> checkTest st false "makeBarrettContract(6, 50) failed"
+
+    // 3. Exhaustive small-width verification across l=2..5 (all q*q pairs)
+    checkExhaustiveSmallWidth st 2 3
+    checkExhaustiveSmallWidth st 3 5
+    checkExhaustiveSmallWidth st 3 7
+    checkExhaustiveSmallWidth st 4 9
+    checkExhaustiveSmallWidth st 4 11
+    checkExhaustiveSmallWidth st 4 13
+    checkExhaustiveSmallWidth st 4 15
+    checkExhaustiveSmallWidth st 5 17
+    checkExhaustiveSmallWidth st 5 23
+    checkExhaustiveSmallWidth st 5 29
+    checkExhaustiveSmallWidth st 5 31
+
+    // 4. Pre-wired per-ring contracts match makeBarrettContract / makeMontgomeryContract identically
+    let kemB = Modular.mlKemBarrett ()
+    let dsaB = Modular.mlDsaBarrett ()
+    let fn512B = Modular.fnDsa512Barrett ()
+    let fn1024B = Modular.fnDsa1024Barrett ()
+    let bfv17B = Modular.bfv65537Barrett ()
+    let bfv30B = Modular.bfv30BitBarrett ()
+    let kemM = Modular.mlKemMontgomery ()
+    let dsaM = Modular.mlDsaMontgomery ()
+    let fn512M = Modular.fnDsa512Montgomery ()
+    let fn1024M = Modular.fnDsa1024Montgomery ()
+
+    match Modular.makeBarrettContract MlKemQ3329 12 3329, Modular.makeMontgomeryContract MlKemQ3329 16 3329 with
+    | Ok b2, Ok m2 -> checkTest st (b2.MultiplierMu = kemB.MultiplierMu && m2.NegQInvModR = kemM.NegQInvModR && m2.R2ModQ = kemM.R2ModQ) "ML-KEM pre-wired Barrett/Montgomery match constructors"
+    | _, _ -> checkTest st false "ML-KEM contract constructor failed"
+
+    match Modular.makeBarrettContract MlDsaQ8380417 23 8380417, Modular.makeMontgomeryContract MlDsaQ8380417 24 8380417 with
+    | Ok b2, Ok m2 -> checkTest st (b2.MultiplierMu = dsaB.MultiplierMu && m2.NegQInvModR = dsaM.NegQInvModR && m2.R2ModQ = dsaM.R2ModQ) "ML-DSA pre-wired Barrett/Montgomery match constructors"
+    | _, _ -> checkTest st false "ML-DSA contract constructor failed"
+
+    match Modular.makeBarrettContract FnDsaQ12289N1024 14 12289, Modular.makeMontgomeryContract FnDsaQ12289N1024 16 12289 with
+    | Ok b2, Ok m2 -> checkTest st (b2.MultiplierMu = fn1024B.MultiplierMu && m2.NegQInvModR = fn1024M.NegQInvModR && m2.R2ModQ = fn1024M.R2ModQ) "FN-DSA pre-wired Barrett/Montgomery match constructors"
+    | _, _ -> checkTest st false "FN-DSA contract constructor failed"
+
+    match Modular.makeBarrettContract BfvRnsLimb 17 65537, Modular.makeBarrettContract BfvRnsLimb 30 1073643521 with
+    | Ok b1, Ok b2 -> checkTest st (b1.MultiplierMu = bfv17B.MultiplierMu && b2.MultiplierMu = bfv30B.MultiplierMu) "BFV 65537 & 30-bit RNS pre-wired Barrett match constructors"
+    | _, _ -> checkTest st false "BFV contract constructor failed"
+
+    // 5. Full-width boundary + 4096-pair sweeps across ALL target moduli
+    checkFullWidthModulus st "ML-KEM" kemB (Some kemM)
+    checkFullWidthModulus st "ML-DSA" dsaB (Some dsaM)
+    checkFullWidthModulus st "FN-DSA-512" fn512B (Some fn512M)
+    checkFullWidthModulus st "FN-DSA-1024" fn1024B (Some fn1024M)
+    checkFullWidthModulus st "BFV-65537" bfv17B None
+    checkFullWidthModulus st "BFV-30bit-RNS" bfv30B None
+
+    // 6. Ring descriptor primitive root-order verification (#34 positive + exact-reason negative)
+    checkTest st (isOkUnit (Modular.verifyRingDescriptor mlKemRing)) "verifyRingDescriptor accepts mlKemRing (q=3329, zeta=17, order=256)"
+    checkTest st (isOkUnit (Modular.verifyRingDescriptor mlDsaRing)) "verifyRingDescriptor accepts mlDsaRing (q=8380417, zeta=1753, order=512)"
+    checkTest st (isOkUnit (Modular.verifyRingDescriptor fnDsa512Ring)) "verifyRingDescriptor accepts fnDsa512Ring (q=12289, zeta=49, order=1024)"
+    checkTest st (isOkUnit (Modular.verifyRingDescriptor fnDsa1024Ring)) "verifyRingDescriptor accepts fnDsa1024Ring (q=12289, zeta=7, order=2048)"
+    checkTest st (isOkUnit (Modular.verifyRingDescriptor bfv65537Ring)) "verifyRingDescriptor accepts bfv65537Ring (q=65537, zeta=81, order=16384)"
+
+    // Exact-reason negative control for #34: zeta=49 has order 1024 (not 2048) mod 12289
+    let brokenFn1024 = { fnDsa1024Ring with PrimitiveRootZeta = 49 }
+    checkTest st (isErrUnit 5 (Modular.verifyRingDescriptor brokenFn1024)) "verifyRingDescriptor rejects broken fnDsa1024 zeta=49 with InvalidRootOrder (#34)"
+    let brokenKemRoot = { mlKemRing with PrimitiveRootZeta = 1 }
+    checkTest st (isErrUnit 5 (Modular.verifyRingDescriptor brokenKemRoot)) "verifyRingDescriptor rejects trivial root zeta=1 with InvalidRootOrder"
+    let brokenNonPow2Order = { mlKemRing with RootOrder = 300 }
+    checkTest st (isErrUnit 4 (Modular.verifyRingDescriptor brokenNonPow2Order)) "verifyRingDescriptor rejects non-power-of-two RootOrder with InvalidRingParameters"
+
+    // 7. Lazy-reduction accumulator budget checks (k * (q - 1)^2 <= 2^W - 1)
+    checkTest st (Modular.lazyReductionBudgetFits 3329 387 32) "ML-KEM q=3329 fits k=387 products in 32-bit unsigned accumulator"
+    checkTest st (not (Modular.lazyReductionBudgetFits 3329 388 32)) "ML-KEM q=3329 rejects k=388 products in 32-bit unsigned accumulator"
+    checkTest st (Modular.lazyReductionBudgetFits 8380417 65664 62) "ML-DSA q=8380417 fits k=65664 products in 62-bit accumulator"
+    checkTest st (not (Modular.lazyReductionBudgetFits 8380417 65665 62)) "ML-DSA q=8380417 rejects k=65665 products in 62-bit accumulator"
+    checkTest st (not (Modular.lazyReductionBudgetFits 3329 (-1) 32)) "lazyReductionBudgetFits rejects negative k"
+
+    // 8. Exact-reason fail-closed negative controls on checked modular operations & constructors
+    checkTest st (isErrInt (1000000 - 1) (Modular.modAddChecked 3329 (-1) 5)) "modAddChecked rejects a=-1"
+    checkTest st (isErrInt (1000000 + 3329) (Modular.modAddChecked 3329 5 3329)) "modAddChecked rejects b=q"
+    checkTest st (isErrInt (1000000 + 3329) (Modular.modSubChecked 3329 3329 0)) "modSubChecked rejects a=q"
+    checkTest st (isErrInt (1000000 - 1) (Modular.barrettMulChecked kemB (-1) 2)) "barrettMulChecked rejects a=-1"
+    checkTest st (isErrInt (1000000 + 3329) (Modular.barrettMulChecked kemB 2 3329)) "barrettMulChecked rejects b=q"
+    checkTest st (isErrInt (1000000 + 3329) (Modular.montMulChecked kemM 3329 1)) "montMulChecked rejects a=q"
+    checkTest st (isErrBarrett 4 (Modular.makeBarrettContract BfvRnsLimb 3 4)) "makeBarrettContract rejects q = 2^(l-1)"
+    checkTest st (isErrBarrett 4 (Modular.makeBarrettContract BfvRnsLimb 3 8)) "makeBarrettContract rejects q = 2^l"
+    checkTest st (isErrBarrett 4 (Modular.makeBarrettContract BfvRnsLimb 31 1073741825)) "makeBarrettContract rejects l > 30"
+    checkTest st (isErrMont 4 (Modular.makeMontgomeryContract BfvRnsLimb 8 100)) "makeMontgomeryContract rejects even q"
+
+    Console.writeln $"LatticeModularTests: passed={st.[0]}, failed={st.[1]}"
+    if st.[1] = 0 then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable i = 1
+        let mutable rc = 0
+        while i < argv.Length && rc = 0 do
+            rc <- evalPairSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()
