@@ -1,0 +1,818 @@
+///{ Pure-NTU Clef ML-DSA-44, ML-DSA-65, and ML-DSA-87 (FIPS 204 Algorithms 1-8; #14).
+     Separates deterministic *Internal cores (for FIPS 204 ACVP KATs and proofs, CRYPTO-ADL-04)
+     from RandomSource-checked public entrypoints (keygenWithRandom, signPureWithRandom, signPreHashWithRandom).
+     Implements pure ML-DSA (M' = 0x00 || len(ctx) || ctx || M), HashML-DSA pre-hash framing
+     (M' = 0x01 || len(ctx) || ctx || OID || PH(M)), external-mu signing/verification, bounded
+     rejection sampling with RejectionLimitExceeded protection, and deterministic zeroization of
+     all secret/intermediate buffers on every return path.
+     Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int> (CRYPTO-ADL-02, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Signature.MlDsa
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Lattice.Modular
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.MlDsaRing
+open Fidelity.Cryptography.Signature.MlDsaVerify
+
+signature
+    val keygenInternal (param: MlDsaParameterSet) (seed32: ReadOnlyView<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
+    val getPublicKey (param: MlDsaParameterSet) (sk: ReadOnlyView<int>) (pkOut: View<int>) : Result<unit, SignError>
+    val signInternal (param: MlDsaParameterSet) (sk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (rnd32: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val signExternalMuInternal (param: MlDsaParameterSet) (sk: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (rnd32: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPureInternal (param: MlDsaParameterSet) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (rnd32: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPreHashInternal (param: MlDsaParameterSet) (hashAlg: HashAlgorithm) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (rnd32: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPreHashDigestInternal (param: MlDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (sk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (rnd32: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val keygenWithRandom (param: MlDsaParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (entropy32: View<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
+    val signPureWithRandom (param: MlDsaParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (entropy32: View<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPreHashWithRandom (param: MlDsaParameterSet) (hashAlg: HashAlgorithm) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (entropy32: View<int>) (sigOut: View<int>) : Result<unit, SignError>
+    val verifyInternal (param: MlDsaParameterSet) (pk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyExternalMuInternal (param: MlDsaParameterSet) (pk: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPure (param: MlDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPreHash (param: MlDsaParameterSet) (hashAlg: HashAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+    val verifyPreHashDigest (param: MlDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (pk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome
+end
+module MlDsa : gradeZero =
+    let literal Q = 8380417
+    let literal N = 256
+    let literal GAMMA2_32 = 261888
+    // Safety bound on rejection sampling attempts: 8192 * L (L <= 7) = 57344 < 65536 (u16 kappa).
+    let literal MAX_SIGN_ATTEMPTS = 8192
+
+    let isRingOk (r: Result<unit, MlDsaRingError>) : bool =
+        match r with
+        | Ok _ -> true
+        | Error _ -> false
+
+    let isRandOk (r: Result<unit, RandomError>) : bool =
+        match r with
+        | Ok _ -> true
+        | Error _ -> false
+
+    let shake256One (input: ReadOnlyView<int>) (outView: View<int>) : bool =
+        match Shake.shake256Into input outView with
+        | Ok _ -> true
+        | Error _ -> false
+
+    let shake256Two (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (outView: View<int>) : bool =
+        let xof = Shake.openShake256 ()
+        let r1 = Shake.absorbXof xof in1
+        let r2 =
+            match r1 with
+            | Ok _ -> Shake.absorbXof xof in2
+            | Error e -> Error e
+        let r3 =
+            match r2 with
+            | Ok _ -> Shake.squeezeXofInto xof outView
+            | Error e -> Error e
+        Shake.closeXof xof
+        match r3 with
+        | Ok _ -> true
+        | Error _ -> false
+
+    let shake256Three (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (in3: ReadOnlyView<int>) (outView: View<int>) : bool =
+        let xof = Shake.openShake256 ()
+        let r1 = Shake.absorbXof xof in1
+        let r2 =
+            match r1 with
+            | Ok _ -> Shake.absorbXof xof in2
+            | Error e -> Error e
+        let r3 =
+            match r2 with
+            | Ok _ -> Shake.absorbXof xof in3
+            | Error e -> Error e
+        let r4 =
+            match r3 with
+            | Ok _ -> Shake.squeezeXofInto xof outView
+            | Error e -> Error e
+        Shake.closeXof xof
+        match r4 with
+        | Ok _ -> true
+        | Error _ -> false
+
+    // Isolated constant-time loops for secret-touching signing sub-steps (1 loop-bound jump each).
+
+    let highBitsRow32 (w: int array) (wOff: int) (w1: int array) (w1Off: int) : unit =
+        let mutable c = 0
+        while c < N do
+            w1.[w1Off + c] <- MlDsaRing.highBits32 w.[wOff + c]
+            c <- c + 1
+
+    let highBitsRow88 (w: int array) (wOff: int) (w1: int array) (w1Off: int) : unit =
+        let mutable c = 0
+        while c < N do
+            w1.[w1Off + c] <- MlDsaRing.highBits88 w.[wOff + c]
+            c <- c + 1
+
+    let lowBitsSubRow32 (w: int array) (wOff: int) (cs2: int array) (r0: int array) (r0Off: int) : unit =
+        let mutable c = 0
+        while c < N do
+            let v = Modular.modSub Q w.[wOff + c] cs2.[c]
+            r0.[r0Off + c] <- MlDsaRing.lowBits32 v
+            c <- c + 1
+
+    let lowBitsSubRow88 (w: int array) (wOff: int) (cs2: int array) (r0: int array) (r0Off: int) : unit =
+        let mutable c = 0
+        while c < N do
+            let v = Modular.modSub Q w.[wOff + c] cs2.[c]
+            r0.[r0Off + c] <- MlDsaRing.lowBits88 v
+            c <- c + 1
+
+    let addCenteredPolyLoop (y: int array) (yOff: int) (cs1: int array) (zOut: int array) (zOff: int) : unit =
+        let mutable c = 0
+        while c < N do
+            zOut.[zOff + c] <- y.[yOff + c] + cs1.[c]
+            c <- c + 1
+
+    let makeHintRowLoop (gamma2: int) (r0: int array) (r0Off: int) (ct0: int array) (w1: int array) (w1Off: int) (hints: int array) (hOff: int) : int =
+        let mutable count = 0
+        let mutable c = 0
+        while c < N do
+            let hBit = MlDsaRing.makeHintScalar gamma2 r0.[r0Off + c] ct0.[c] w1.[w1Off + c]
+            hints.[hOff + c] <- hBit
+            count <- count + hBit
+            c <- c + 1
+        count
+
+    // FIPS 204 Algorithm 6 (ML-DSA.KeyGen_internal): deterministic key generation from 32-byte seed xi.
+    let keygenInternal
+        (param: MlDsaParameterSet)
+        (seed32: ReadOnlyView<int>)
+        (pkOut: View<int>)
+        (skOut: View<int>) : Result<unit, SignError> =
+        let p = mlDsaParamsOf param
+        if View.length seed32 <> 32 then
+            Error InvalidSeedLength
+        elif View.length pkOut <> p.PublicKeyBytes then
+            Error InvalidPublicKeyOutputLength
+        elif View.length skOut <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        else
+            let badOct = Octets.findInvalidOctet seed32
+            if badOct <> -1 then
+                Error (InvalidSignOctet badOct)
+            else
+                let seedDom : int array = Array.zeroCreate 34
+                let mutable idx = 0
+                while idx < 32 do
+                    seedDom.[idx] <- seed32.[idx]
+                    idx <- idx + 1
+                seedDom.[32] <- p.K
+                seedDom.[33] <- p.L
+
+                let seedExpanded : int array = Array.zeroCreate 128
+                let s1 : int array = Array.zeroCreate (p.L * N)
+                let s2 : int array = Array.zeroCreate (p.K * N)
+                let s1Hat : int array = Array.zeroCreate (p.L * N)
+                let aPoly : int array = Array.zeroCreate N
+                let tPoly : int array = Array.zeroCreate N
+                let t0Poly : int array = Array.zeroCreate N
+                let t1Poly : int array = Array.zeroCreate N
+
+                let res : Result<unit, SignError> =
+                    if not (shake256One (View.asReadOnly (View.ofArray seedDom)) (View.ofArray seedExpanded)) then
+                        Error SignUnavailable
+                    else
+                        let expRo = View.asReadOnly (View.ofArray seedExpanded)
+                        let rho = View.slice 0 31 expRo
+                        let rhoPrime = View.slice 32 95 expRo
+                        let keyK = View.slice 96 127 expRo
+
+                        let mutable ok = true
+                        let mutable i = 0
+                        while i < p.L && ok do
+                            if not (isRingOk (MlDsaRing.expandPolyEta p.Eta rhoPrime i s1 (i * N))) then
+                                ok <- false
+                            i <- i + 1
+                        i <- 0
+                        while i < p.K && ok do
+                            if not (isRingOk (MlDsaRing.expandPolyEta p.Eta rhoPrime (p.L + i) s2 (i * N))) then
+                                ok <- false
+                            i <- i + 1
+
+                        if not ok then
+                            Error SignUnavailable
+                        else
+                            let mutable c = 0
+                            while c < p.L * N do
+                                s1Hat.[c] <- s1.[c]
+                                c <- c + 1
+                            i <- 0
+                            while i < p.L do
+                                MlDsaRing.nttForward s1Hat (i * N)
+                                i <- i + 1
+
+                            // Write rho into pk[0..31] and sk[0..31], K into sk[32..63].
+                            i <- 0
+                            while i < 32 do
+                                pkOut.[i] <- rho.[i]
+                                skOut.[i] <- rho.[i]
+                                skOut.[32 + i] <- keyK.[i]
+                                i <- i + 1
+
+                            // Pack s1 and s2 into sk[64 + TR_BYTES ..].
+                            let mutable skOff = 64 + p.TrBytes
+                            i <- 0
+                            while i < p.L && ok do
+                                let dst = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
+                                if not (isRingOk (MlDsaRing.packEta p.Eta s1 (i * N) dst)) then
+                                    ok <- false
+                                skOff <- skOff + p.EtaPolyBytes
+                                i <- i + 1
+                            i <- 0
+                            while i < p.K && ok do
+                                let dst = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
+                                if not (isRingOk (MlDsaRing.packEta p.Eta s2 (i * N) dst)) then
+                                    ok <- false
+                                skOff <- skOff + p.EtaPolyBytes
+                                i <- i + 1
+
+                            // Compute t = NTT^-1(A * s1Hat) + s2, Power2Round -> t1 (pk), t0 (sk).
+                            let mutable pkOff = 32
+                            i <- 0
+                            while i < p.K && ok do
+                                c <- 0
+                                while c < N do
+                                    tPoly.[c] <- 0
+                                    c <- c + 1
+                                let mutable j = 0
+                                while j < p.L && ok do
+                                    if not (isRingOk (MlDsaRing.expandPolyA rho j i aPoly 0)) then
+                                        ok <- false
+                                    else
+                                        MlDsaRing.multiplyNttsAcc aPoly 0 s1Hat (j * N) tPoly 0
+                                    j <- j + 1
+                                if ok then
+                                    MlDsaRing.nttInverse tPoly 0
+                                    MlDsaRing.power2RoundPoly tPoly 0 s2 (i * N) t1Poly 0 t0Poly 0
+                                    let pkSlice = View.slice pkOff (pkOff + 319) pkOut
+                                    let skSlice = View.slice skOff (skOff + 415) skOut
+                                    if not (isRingOk (MlDsaRing.packT1 t1Poly 0 pkSlice)) then
+                                        ok <- false
+                                    elif not (isRingOk (MlDsaRing.packT0 t0Poly 0 skSlice)) then
+                                        ok <- false
+                                pkOff <- pkOff + 320
+                                skOff <- skOff + 416
+                                i <- i + 1
+
+                            if not ok then
+                                Error SignUnavailable
+                            else
+                                // tr = SHAKE256(pk, 64) into sk[64 .. 64 + TR_BYTES - 1].
+                                let trSlice = View.slice 64 (64 + p.TrBytes - 1) skOut
+                                if not (shake256One (View.asReadOnly pkOut) trSlice) then
+                                    Error SignUnavailable
+                                else
+                                    Ok ()
+
+                Octets.zeroize (View.ofArray seedDom)
+                Octets.zeroize (View.ofArray seedExpanded)
+                Octets.zeroize (View.ofArray s1)
+                Octets.zeroize (View.ofArray s2)
+                Octets.zeroize (View.ofArray s1Hat)
+                Octets.zeroize (View.ofArray aPoly)
+                Octets.zeroize (View.ofArray tPoly)
+                Octets.zeroize (View.ofArray t0Poly)
+                Octets.zeroize (View.ofArray t1Poly)
+                res
+
+    // Derive the FIPS 204 public key from a validated secret key.
+    let getPublicKey
+        (param: MlDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (pkOut: View<int>) : Result<unit, SignError> =
+        let p = mlDsaParamsOf param
+        if View.length sk <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        elif View.length pkOut <> p.PublicKeyBytes then
+            Error InvalidPublicKeyOutputLength
+        else
+            let badOct = Octets.findInvalidOctet sk
+            if badOct <> -1 then
+                Error (InvalidSignOctet badOct)
+            else
+                let rho = View.slice 0 31 sk
+                let s1Hat : int array = Array.zeroCreate (p.L * N)
+                let s2 : int array = Array.zeroCreate (p.K * N)
+                let aPoly : int array = Array.zeroCreate N
+                let tmp : int array = Array.zeroCreate N
+                let t1Poly : int array = Array.zeroCreate N
+                let t0Poly : int array = Array.zeroCreate N
+
+                let res : Result<unit, SignError> =
+                    let mutable off = 64 + p.TrBytes
+                    let mutable ok = true
+                    let mutable i = 0
+                    while i < p.L && ok do
+                        let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
+                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s1Hat (i * N))) then
+                            ok <- false
+                        else
+                            MlDsaRing.nttForward s1Hat (i * N)
+                        off <- off + p.EtaPolyBytes
+                        i <- i + 1
+                    i <- 0
+                    while i < p.K && ok do
+                        let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
+                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s2 (i * N))) then
+                            ok <- false
+                        off <- off + p.EtaPolyBytes
+                        i <- i + 1
+                    if not ok then
+                        Error MalformedSecretKey
+                    else
+                        i <- 0
+                        while i < 32 do
+                            pkOut.[i] <- rho.[i]
+                            i <- i + 1
+                        let mutable pkOff = 32
+                        i <- 0
+                        while i < p.K && ok do
+                            let mutable c = 0
+                            while c < N do
+                                tmp.[c] <- 0
+                                c <- c + 1
+                            let mutable j = 0
+                            while j < p.L && ok do
+                                if not (isRingOk (MlDsaRing.expandPolyA rho j i aPoly 0)) then
+                                    ok <- false
+                                else
+                                    MlDsaRing.multiplyNttsAcc aPoly 0 s1Hat (j * N) tmp 0
+                                j <- j + 1
+                            if ok then
+                                MlDsaRing.nttInverse tmp 0
+                                MlDsaRing.power2RoundPoly tmp 0 s2 (i * N) t1Poly 0 t0Poly 0
+                                let pkSlice = View.slice pkOff (pkOff + 319) pkOut
+                                if not (isRingOk (MlDsaRing.packT1 t1Poly 0 pkSlice)) then
+                                    ok <- false
+                            pkOff <- pkOff + 320
+                            i <- i + 1
+                        if ok then Ok () else Error SignUnavailable
+
+                Octets.zeroize (View.ofArray s1Hat)
+                Octets.zeroize (View.ofArray s2)
+                Octets.zeroize (View.ofArray aPoly)
+                Octets.zeroize (View.ofArray tmp)
+                Octets.zeroize (View.ofArray t1Poly)
+                Octets.zeroize (View.ofArray t0Poly)
+                res
+
+    // Shared core for FIPS 204 Algorithm 7 (ML-DSA.Sign_internal), supporting both M' and externalMu.
+    let signCore
+        (param: MlDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (msgOrMu: ReadOnlyView<int>)
+        (externalMu: bool)
+        (rnd32: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = mlDsaParamsOf param
+        if View.length sk <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        elif View.length sigOut <> p.SignatureBytes then
+            Error InvalidSignatureOutputLength
+        elif View.length rnd32 <> 32 then
+            Error InvalidSeedLength
+        elif externalMu && View.length msgOrMu <> p.CrhBytes then
+            Error InvalidExternalMuLength
+        else
+            let badSk = Octets.findInvalidOctet sk
+            let badRnd = Octets.findInvalidOctet rnd32
+            let badMsg = Octets.findInvalidOctet msgOrMu
+            if badSk <> -1 then Error (InvalidSignOctet badSk)
+            elif badRnd <> -1 then Error (InvalidSignOctet badRnd)
+            elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            else
+                let s1Hat : int array = Array.zeroCreate (p.L * N)
+                let s2Hat : int array = Array.zeroCreate (p.K * N)
+                let t0Hat : int array = Array.zeroCreate (p.K * N)
+                let matA : int array = Array.zeroCreate (p.K * p.L * N)
+                let muBuf : int array = Array.zeroCreate p.CrhBytes
+                let rhoPrime : int array = Array.zeroCreate p.CrhBytes
+                let y : int array = Array.zeroCreate (p.L * N)
+                let zNtt : int array = Array.zeroCreate (p.L * N)
+                let w : int array = Array.zeroCreate (p.K * N)
+                let w1 : int array = Array.zeroCreate (p.K * N)
+                let cTildeIn : int array = Array.zeroCreate (p.CrhBytes + p.K * p.W1PolyBytes)
+                let cTilde : int array = Array.zeroCreate p.CTildeBytes
+                let cHat : int array = Array.zeroCreate N
+                let zOut : int array = Array.zeroCreate (p.L * N)
+                let tmp : int array = Array.zeroCreate N
+                let r0All : int array = Array.zeroCreate (p.K * N)
+                let hints : int array = Array.zeroCreate (p.K * N)
+
+                let res : Result<unit, SignError> =
+                    let mutable off = 64 + p.TrBytes
+                    let mutable decodeOk = true
+                    let mutable i = 0
+                    while i < p.L && decodeOk do
+                        let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
+                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s1Hat (i * N))) then
+                            decodeOk <- false
+                        else
+                            MlDsaRing.nttForward s1Hat (i * N)
+                        off <- off + p.EtaPolyBytes
+                        i <- i + 1
+                    i <- 0
+                    while i < p.K && decodeOk do
+                        let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
+                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s2Hat (i * N))) then
+                            decodeOk <- false
+                        else
+                            MlDsaRing.nttForward s2Hat (i * N)
+                        off <- off + p.EtaPolyBytes
+                        i <- i + 1
+                    i <- 0
+                    while i < p.K && decodeOk do
+                        let sl = View.slice off (off + 415) sk
+                        if not (isRingOk (MlDsaRing.unpackT0 sl t0Hat (i * N))) then
+                            decodeOk <- false
+                        else
+                            MlDsaRing.nttForward t0Hat (i * N)
+                        off <- off + 416
+                        i <- i + 1
+
+                    if not decodeOk then
+                        Error MalformedSecretKey
+                    else
+                        let rho = View.slice 0 31 sk
+                        let keyK = View.slice 32 63 sk
+                        let tr = View.slice 64 (64 + p.TrBytes - 1) sk
+
+                        let mutable prepOk = true
+                        i <- 0
+                        while i < p.K && prepOk do
+                            let mutable j = 0
+                            while j < p.L && prepOk do
+                                if not (isRingOk (MlDsaRing.expandPolyA rho j i matA ((i * p.L + j) * N))) then
+                                    prepOk <- false
+                                j <- j + 1
+                            i <- i + 1
+
+                        if prepOk then
+                            if externalMu then
+                                let mutable mi = 0
+                                while mi < p.CrhBytes do
+                                    muBuf.[mi] <- msgOrMu.[mi]
+                                    mi <- mi + 1
+                            else
+                                if not (shake256Two tr msgOrMu (View.ofArray muBuf)) then
+                                    prepOk <- false
+
+                        if prepOk then
+                            if not (shake256Three keyK rnd32 (View.asReadOnly (View.ofArray muBuf)) (View.ofArray rhoPrime)) then
+                                prepOk <- false
+
+                        if not prepOk then
+                            Error SignUnavailable
+                        else
+                            let mutable mi = 0
+                            while mi < p.CrhBytes do
+                                cTildeIn.[mi] <- muBuf.[mi]
+                                mi <- mi + 1
+
+                            let rhoPrimeRo = View.asReadOnly (View.ofArray rhoPrime)
+                            let mutable attempt = 0
+                            let mutable kappa = 0
+                            let mutable doneFlag = false
+                            let mutable internalFail = false
+
+                            while attempt < MAX_SIGN_ATTEMPTS && not doneFlag && not internalFail do
+                                // 1. y <- ExpandMask(rho', kappa), zNtt <- NTT(y)
+                                let mutable li = 0
+                                while li < p.L && not internalFail do
+                                    if not (isRingOk (MlDsaRing.expandMask p.Gamma1 rhoPrimeRo kappa y (li * N))) then
+                                        internalFail <- true
+                                    else
+                                        let mutable c = 0
+                                        let baseOff = li * N
+                                        while c < N do
+                                            zNtt.[baseOff + c] <- y.[baseOff + c]
+                                            c <- c + 1
+                                        MlDsaRing.nttForward zNtt baseOff
+                                    kappa <- kappa + 1
+                                    li <- li + 1
+
+                                // 2. w <- NTT^-1(A * NTT(y)), w1 <- HighBits(w), pack w1 into cTildeIn[64..]
+                                i <- 0
+                                while i < p.K && not internalFail do
+                                    let wOff = i * N
+                                    let mutable c = 0
+                                    while c < N do
+                                        w.[wOff + c] <- 0
+                                        c <- c + 1
+                                    let mutable j = 0
+                                    while j < p.L do
+                                        MlDsaRing.multiplyNttsAcc matA ((i * p.L + j) * N) zNtt (j * N) w wOff
+                                        j <- j + 1
+                                    MlDsaRing.nttInverse w wOff
+                                    if p.Gamma2 = GAMMA2_32 then
+                                        highBitsRow32 w wOff w1 wOff
+                                    else
+                                        highBitsRow88 w wOff w1 wOff
+                                    let w1PackOff = p.CrhBytes + i * p.W1PolyBytes
+                                    let w1Dest = View.slice w1PackOff (w1PackOff + p.W1PolyBytes - 1) (View.ofArray cTildeIn)
+                                    if not (isRingOk (MlDsaRing.packW1 p.Gamma2 w1 wOff w1Dest)) then
+                                        internalFail <- true
+                                    i <- i + 1
+
+                                // 3. cTilde <- H(mu || w1Encode(w1), C_TILDE_BYTES); cHat <- NTT(SampleInBall(cTilde))
+                                if not internalFail then
+                                    if not (shake256One (View.asReadOnly (View.ofArray cTildeIn)) (View.ofArray cTilde)) then
+                                        internalFail <- true
+                                    elif not (isRingOk (MlDsaRing.sampleInBall (View.asReadOnly (View.ofArray cTilde)) p.Tau cHat 0)) then
+                                        internalFail <- true
+                                    else
+                                        MlDsaRing.nttForward cHat 0
+
+                                // 4. z <- y + NTT^-1(cHat * s1Hat); reject if ||z||_inf >= gamma1 - beta
+                                let mutable rejected = false
+                                li <- 0
+                                while li < p.L && not rejected && not internalFail do
+                                    let zOff = li * N
+                                    MlDsaRing.multiplyNtts s1Hat zOff cHat 0 tmp 0
+                                    MlDsaRing.nttInverse tmp 0
+                                    MlDsaRing.polyCenter tmp 0
+                                    addCenteredPolyLoop y zOff tmp zOut zOff
+                                    if MlDsaRing.polyChknormCentered zOut zOff (p.Gamma1 - p.Beta) then
+                                        rejected <- true
+                                    li <- li + 1
+
+                                // 5. r0 <- LowBits(w - NTT^-1(cHat * s2Hat)); reject if ||r0||_inf >= gamma2 - beta
+                                i <- 0
+                                while i < p.K && not rejected && not internalFail do
+                                    let rOff = i * N
+                                    MlDsaRing.multiplyNtts s2Hat rOff cHat 0 tmp 0
+                                    MlDsaRing.nttInverse tmp 0
+                                    if p.Gamma2 = GAMMA2_32 then
+                                        lowBitsSubRow32 w rOff tmp r0All rOff
+                                    else
+                                        lowBitsSubRow88 w rOff tmp r0All rOff
+                                    if MlDsaRing.polyChknormCentered r0All rOff (p.Gamma2 - p.Beta) then
+                                        rejected <- true
+                                    i <- i + 1
+
+                                // 6. ct0 <- NTT^-1(cHat * t0Hat); reject if ||ct0||_inf >= gamma2 or hintCount > omega
+                                let mutable hintCount = 0
+                                i <- 0
+                                while i < p.K && not rejected && not internalFail do
+                                    let hOff = i * N
+                                    MlDsaRing.multiplyNtts t0Hat hOff cHat 0 tmp 0
+                                    MlDsaRing.nttInverse tmp 0
+                                    MlDsaRing.polyCenter tmp 0
+                                    if MlDsaRing.polyChknormCentered tmp 0 p.Gamma2 then
+                                        rejected <- true
+                                    else
+                                        let rowHints = makeHintRowLoop p.Gamma2 r0All hOff tmp w1 hOff hints hOff
+                                        hintCount <- hintCount + rowHints
+                                        if hintCount > p.Omega then
+                                            rejected <- true
+                                    i <- i + 1
+
+                                // 7. Encode valid signature (cTilde || z || h) into sigOut
+                                if not rejected && not internalFail then
+                                    let mutable ci = 0
+                                    while ci < p.CTildeBytes do
+                                        sigOut.[ci] <- cTilde.[ci]
+                                        ci <- ci + 1
+                                    let mutable sigOff = p.CTildeBytes
+                                    li <- 0
+                                    while li < p.L && not internalFail do
+                                        let zDest = View.slice sigOff (sigOff + p.ZPolyBytes - 1) sigOut
+                                        if not (isRingOk (MlDsaRing.packZ p.Gamma1 zOut (li * N) zDest)) then
+                                            internalFail <- true
+                                        sigOff <- sigOff + p.ZPolyBytes
+                                        li <- li + 1
+                                    if not internalFail then
+                                        let hDest = View.slice sigOff (p.SignatureBytes - 1) sigOut
+                                        if not (isRingOk (MlDsaRing.packHints p.K p.Omega hints hDest)) then
+                                            internalFail <- true
+                                        else
+                                            doneFlag <- true
+
+                                attempt <- attempt + 1
+
+                            if internalFail then Error SignUnavailable
+                            elif doneFlag then Ok ()
+                            else Error RejectionLimitExceeded
+
+                Octets.zeroize (View.ofArray s1Hat)
+                Octets.zeroize (View.ofArray s2Hat)
+                Octets.zeroize (View.ofArray t0Hat)
+                Octets.zeroize (View.ofArray matA)
+                Octets.zeroize (View.ofArray muBuf)
+                Octets.zeroize (View.ofArray rhoPrime)
+                Octets.zeroize (View.ofArray y)
+                Octets.zeroize (View.ofArray zNtt)
+                Octets.zeroize (View.ofArray w)
+                Octets.zeroize (View.ofArray w1)
+                Octets.zeroize (View.ofArray cTildeIn)
+                Octets.zeroize (View.ofArray cTilde)
+                Octets.zeroize (View.ofArray cHat)
+                Octets.zeroize (View.ofArray zOut)
+                Octets.zeroize (View.ofArray tmp)
+                Octets.zeroize (View.ofArray r0All)
+                Octets.zeroize (View.ofArray hints)
+                res
+
+    let signInternal
+        (param: MlDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (mPrime: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        signCore param sk mPrime false rnd32 sigOut
+
+    let signExternalMuInternal
+        (param: MlDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (mu64: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        signCore param sk mu64 true rnd32 sigOut
+
+    // FIPS 204 Algorithm 2 (ML-DSA.Sign) with explicit rnd32 (zeros for deterministic, random for hedged).
+    let signPureInternal
+        (param: MlDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let ctxLen = View.length ctx
+        if ctxLen > 255 then
+            Error InvalidSignContextLength
+        else
+            let badCtx = Octets.findInvalidOctet ctx
+            let badMsg = Octets.findInvalidOctet msg
+            if badCtx <> -1 then Error (InvalidSignOctet badCtx)
+            elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            else
+                let msgLen = View.length msg
+                let mPrime : int array = Array.zeroCreate (2 + ctxLen + msgLen)
+                mPrime.[0] <- 0
+                mPrime.[1] <- ctxLen
+                let mutable i = 0
+                while i < ctxLen do
+                    mPrime.[2 + i] <- ctx.[i]
+                    i <- i + 1
+                i <- 0
+                while i < msgLen do
+                    mPrime.[2 + ctxLen + i] <- msg.[i]
+                    i <- i + 1
+                let res = signCore param sk (View.asReadOnly (View.ofArray mPrime)) false rnd32 sigOut
+                Octets.zeroize (View.ofArray mPrime)
+                res
+
+    // FIPS 204 Algorithm 4 (HashML-DSA.Sign) over explicit NIST DER OID + pre-computed digest.
+    let signPreHashDigestInternal
+        (param: MlDsaParameterSet)
+        (oid11: ReadOnlyView<int>)
+        (digest: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let ctxLen = View.length ctx
+        let digLen = View.length digest
+        if ctxLen > 255 then
+            Error InvalidSignContextLength
+        else
+            let badCtx = Octets.findInvalidOctet ctx
+            let badOid = Octets.findInvalidOctet oid11
+            let badDig = Octets.findInvalidOctet digest
+            if badCtx <> -1 then Error (InvalidSignOctet badCtx)
+            elif badOid <> -1 then Error (InvalidSignOctet badOid)
+            elif badDig <> -1 then Error (InvalidSignOctet badDig)
+            elif not (MlDsaVerify.validateNistPreHashOid oid11 digLen) then
+                Error InvalidPreHashAlgorithm
+            else
+                let mPrime : int array = Array.zeroCreate (2 + ctxLen + 11 + digLen)
+                mPrime.[0] <- 1
+                mPrime.[1] <- ctxLen
+                let mutable i = 0
+                while i < ctxLen do
+                    mPrime.[2 + i] <- ctx.[i]
+                    i <- i + 1
+                i <- 0
+                while i < 11 do
+                    mPrime.[2 + ctxLen + i] <- oid11.[i]
+                    i <- i + 1
+                i <- 0
+                while i < digLen do
+                    mPrime.[2 + ctxLen + 11 + i] <- digest.[i]
+                    i <- i + 1
+                let res = signCore param sk (View.asReadOnly (View.ofArray mPrime)) false rnd32 sigOut
+                Octets.zeroize (View.ofArray mPrime)
+                res
+
+    // FIPS 204 Algorithm 4 (HashML-DSA.Sign) using native Fidelity.Cryptography.Hash algorithms
+    // with FIPS 204 §5.4 security-level floor enforcement.
+    let signPreHashInternal
+        (param: MlDsaParameterSet)
+        (hashAlg: HashAlgorithm)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        if View.length ctx > 255 then
+            Error InvalidSignContextLength
+        elif not (MlDsaVerify.checkNativePreHashStrength param hashAlg) then
+            Error InvalidPreHashAlgorithm
+        else
+            let badMsg = Octets.findInvalidOctet msg
+            if badMsg <> -1 then
+                Error (InvalidSignOctet badMsg)
+            else
+                let oidBuf : int array = Array.zeroCreate 11
+                let digestBuf : int array = Array.zeroCreate 64
+                let res : Result<unit, SignError> =
+                    match MlDsaVerify.writeNativePreHashOid hashAlg (View.ofArray oidBuf) with
+                    | None -> Error InvalidPreHashAlgorithm
+                    | Some expectedLen ->
+                        match MlDsaVerify.computeNativePreHashInto hashAlg msg (View.ofArray digestBuf) with
+                        | None -> Error SignUnavailable
+                        | Some actualLen ->
+                            if actualLen <> expectedLen then
+                                Error SignUnavailable
+                            else
+                                let digView = View.slice 0 (actualLen - 1) (View.asReadOnly (View.ofArray digestBuf))
+                                signPreHashDigestInternal param (View.asReadOnly (View.ofArray oidBuf)) digView sk ctx rnd32 sigOut
+                Octets.zeroize (View.ofArray oidBuf)
+                Octets.zeroize (View.ofArray digestBuf)
+                res
+
+    // Public RandomSource-backed entrypoints (CRYPTO-ADL-04):
+    // Validate RandomSource policy before touching key material and deterministically zeroize caller entropy.
+
+    let keygenWithRandom
+        (param: MlDsaParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>)
+        (pkOut: View<int>)
+        (skOut: View<int>) : Result<unit, SignError> =
+        let req = { ByteCount = 32; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            else
+                keygenInternal param (View.asReadOnly entropy32) pkOut skOut
+        Octets.zeroize entropy32
+        res
+
+    let signPureWithRandom
+        (param: MlDsaParameterSet)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (entropy32: View<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let req = { ByteCount = 32; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            else
+                signPureInternal param sk msg ctx (View.asReadOnly entropy32) sigOut
+        Octets.zeroize entropy32
+        res
+
+    let signPreHashWithRandom
+        (param: MlDsaParameterSet)
+        (hashAlg: HashAlgorithm)
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (entropy32: View<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let req = { ByteCount = 32; RequirePredictionResistance = false }
+        let res : Result<unit, SignError> =
+            if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
+                Error EntropyFailure
+            else
+                signPreHashInternal param hashAlg sk msg ctx (View.asReadOnly entropy32) sigOut
+        Octets.zeroize entropy32
+        res
+
+    let verifyInternal (param: MlDsaParameterSet) (pk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        MlDsaVerify.verifyInternal param pk mPrime sig
+
+    let verifyExternalMuInternal (param: MlDsaParameterSet) (pk: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        MlDsaVerify.verifyExternalMuInternal param pk mu64 sig
+
+    let verifyPure (param: MlDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        MlDsaVerify.verifyPure param pk msg ctx sig
+
+    let verifyPreHash (param: MlDsaParameterSet) (hashAlg: HashAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        MlDsaVerify.verifyPreHash param hashAlg pk msg ctx sig
+
+    let verifyPreHashDigest (param: MlDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (pk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
+        MlDsaVerify.verifyPreHashDigest param oid11 digest pk ctx sig

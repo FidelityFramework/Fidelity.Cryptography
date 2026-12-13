@@ -18,5 +18,7 @@ Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Latti
 output = "fidelity_cryptography_signature_verify"
 output_kind = "library"
 sources = [
-    "VerifyContracts.clef"
+    "VerifyContracts.clef",
+    "MlDsaRing.clef",
+    "MlDsaVerify.clef"
 ]

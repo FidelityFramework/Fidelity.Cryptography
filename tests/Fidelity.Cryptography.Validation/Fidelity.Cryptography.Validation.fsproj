@@ -18,6 +18,7 @@
     <Compile Include="Fips202DifferentialSuite.fs" />
     <Compile Include="LatticeModularSuite.fs" />
     <Compile Include="MlKemAcvpSuite.fs" />
+    <Compile Include="MlDsaAcvpSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

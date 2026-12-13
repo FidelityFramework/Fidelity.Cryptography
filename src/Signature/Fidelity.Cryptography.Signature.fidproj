@@ -19,5 +19,6 @@ Fidelity.Cryptography.Signature.Verify = { path = "Fidelity.Cryptography.Signatu
 output = "fidelity_cryptography_signature"
 output_kind = "library"
 sources = [
-    "SignContracts.clef"
+    "SignContracts.clef",
+    "MlDsa.clef"
 ]

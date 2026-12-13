@@ -1,0 +1,805 @@
+module Fidelity.Cryptography.Tests.MlDsaTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Lattice.Contracts
+open Fidelity.Cryptography.Lattice.Modular
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.MlDsaRing
+open Fidelity.Cryptography.Signature.MlDsaVerify
+open Fidelity.Cryptography.Signature.MlDsa
+
+let literal Q = 8380417
+let literal N = 256
+let literal GAMMA2_88 = 95232
+let literal GAMMA2_32 = 261888
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let isSignOk (r: Result<unit, SignError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isRingOk (r: Result<unit, MlDsaRingError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isModOk (r: Result<unit, ModError>) : bool =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let isErrMalformedSk (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error MalformedSecretKey -> true
+    | _ -> false
+
+let isErrBadCtx (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error InvalidSignContextLength -> true
+    | _ -> false
+
+let isErrBadPreHash (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error InvalidPreHashAlgorithm -> true
+    | _ -> false
+
+let isErrEntropy (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error EntropyFailure -> true
+    | _ -> false
+
+let isErrExtMu (r: Result<unit, SignError>) : bool =
+    match r with
+    | Error InvalidExternalMuLength -> true
+    | _ -> false
+
+let isErrEtaCoeff (r: Result<unit, MlDsaRingError>) : bool =
+    match r with
+    | Error MalformedEtaCoefficient -> true
+    | _ -> false
+
+let isErrBadHint (r: Result<unit, MlDsaRingError>) : bool =
+    match r with
+    | Error NonCanonicalHintEncoding -> true
+    | _ -> false
+
+let isVerifyValid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureValid -> true
+    | _ -> false
+
+let isVerifyInvalid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureInvalid -> true
+    | _ -> false
+
+let isVerifyMalformedPk (o: VerifyOutcome) : bool =
+    match o with
+    | MalformedPublicKey -> true
+    | _ -> false
+
+let isVerifyMalformedSig (o: VerifyOutcome) : bool =
+    match o with
+    | MalformedSignature -> true
+    | _ -> false
+
+let isVerifyBadCtx (o: VerifyOutcome) : bool =
+    match o with
+    | InvalidContextLength -> true
+    | _ -> false
+
+let isVerifyUnavail (o: VerifyOutcome) : bool =
+    match o with
+    | VerifyUnavailable -> true
+    | _ -> false
+
+let outcomeToTag (o: VerifyOutcome) : string =
+    match o with
+    | SignatureValid -> "valid"
+    | SignatureInvalid -> "invalid"
+    | MalformedPublicKey -> "malformed-pk"
+    | MalformedSignature -> "malformed-sig"
+    | InvalidContextLength -> "bad-ctx"
+    | VerifyUnavailable -> "unavail"
+
+let allZero (arr: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let len = (endExclusive - startIdx) / 2
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[startIdx + i * 2]
+        let lo = hexNibble raw.[startIdx + i * 2 + 1]
+        out.[i] <- (hi * 16) + lo
+        i <- i + 1
+    out
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i * 2] <- digits.[(b >>> 4) &&& 15]
+        out.[i * 2 + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let polyToI32LeHex (poly: int array) : string =
+    let buf : int array = Array.zeroCreate (N * 4)
+    let mutable i = 0
+    while i < N do
+        let v = poly.[i]
+        buf.[i * 4] <- v &&& 255
+        buf.[i * 4 + 1] <- (v >>> 8) &&& 255
+        buf.[i * 4 + 2] <- (v >>> 16) &&& 255
+        buf.[i * 4 + 3] <- (v >>> 24) &&& 255
+        i <- i + 1
+    bytesToHex buf
+
+let i32LeHexToPoly (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let bytes = hexSliceToBytes raw startIdx endExclusive
+    let poly : int array = Array.zeroCreate N
+    let mutable i = 0
+    while i < N do
+        let u =
+            bytes.[i * 4]
+            ||| (bytes.[i * 4 + 1] <<< 8)
+            ||| (bytes.[i * 4 + 2] <<< 16)
+            ||| (bytes.[i * 4 + 3] <<< 24)
+        // Sign-extend 32-bit signed integer to 64-bit Clef int
+        let s = if u >= 2147483648 then u - 4294967296 else u
+        poly.[i] <- s
+        i <- i + 1
+    poly
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let parseParam (code: int) : MlDsaParameterSet =
+    if code = 44 then MlDsa44Param
+    elif code = 65 then MlDsa65Param
+    else MlDsa87Param
+
+let parseHashAlg (bytes: int array) (startIdx: int) (endExclusive: int) : Option<HashAlgorithm> =
+    if sliceEqualsAscii bytes startIdx endExclusive "sha256" then Some Sha256
+    elif sliceEqualsAscii bytes startIdx endExclusive "sha3-256" then Some Sha3_256
+    elif sliceEqualsAscii bytes startIdx endExclusive "sha3-512" then Some Sha3_512
+    elif sliceEqualsAscii bytes startIdx endExclusive "shake128" then Some Shake128
+    elif sliceEqualsAscii bytes startIdx endExclusive "shake256" then Some Shake256
+    else None
+
+let makeSeedBytes (seed: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable s = seed
+    let mutable i = 0
+    while i < len do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        out.[i] <- (s >>> 16) &&& 255
+        i <- i + 1
+    out
+
+let makeTestPoly (seed: int) : int array =
+    let p : int array = Array.zeroCreate N
+    let mutable s = seed
+    let mutable i = 0
+    while i < N do
+        s <- (s * 1103515245 + 12345) &&& 2147483647
+        p.[i] <- ((s >>> 4) * 31 + i * 997) % Q
+        i <- i + 1
+    p
+
+// Naive O(N^2) negacyclic polynomial multiplication mod (X^256 + 1, 8380417) for algebraic oracle control.
+let schoolbookNegacyclicMul (a: int array) (b: int array) : int array =
+    let barrett = Modular.mlDsaBarrett ()
+    let out : int array = Array.zeroCreate N
+    let mutable i = 0
+    while i < N do
+        let mutable j = 0
+        while j < N do
+            let prod = Modular.barrettMulRaw barrett a.[i] b.[j]
+            let idx = i + j
+            if idx < N then
+                out.[idx] <- Modular.modAdd Q out.[idx] prod
+            else
+                let wrap = idx - N
+                out.[wrap] <- Modular.modSub Q out.[wrap] prod
+            j <- j + 1
+        i <- i + 1
+    out
+
+// Batch evaluator for .NET NIST ACVP FIPS 204 & Noble differential harnesses.
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let colons : int array = Array.zeroCreate 8
+    let mutable nCol = 0
+    let mutable i = 0
+    while i < bytes.Length do
+        if bytes.[i] = 58 && nCol < 8 then
+            colons.[nCol] <- i
+            nCol <- nCol + 1
+        i <- i + 1
+
+    if nCol < 1 then
+        Console.ewriteln "ERR:malformed-spec"
+        1
+    else
+        let c0 = colons.[0]
+        if sliceEqualsAscii bytes 0 c0 "kg" && nCol = 2 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            let seed = hexSliceToBytes bytes (colons.[1] + 1) bytes.Length
+            let pk : int array = Array.zeroCreate p.PublicKeyBytes
+            let sk : int array = Array.zeroCreate p.SecretKeyBytes
+            match MlDsa.keygenInternal param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+            | Ok _ ->
+                let pkHex = bytesToHex pk
+                let skHex = bytesToHex sk
+                Console.writeln $"{pkHex}:{skHex}"
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "getpk" && nCol = 2 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            let sk = hexSliceToBytes bytes (colons.[1] + 1) bytes.Length
+            let pk : int array = Array.zeroCreate p.PublicKeyBytes
+            match MlDsa.getPublicKey param (View.asReadOnly (View.ofArray sk)) (View.ofArray pk) with
+            | Ok _ ->
+                Console.writeln (bytesToHex pk)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "sign-int" && nCol = 4 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            let sk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let mPrime = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let rnd = hexSliceToBytes bytes (colons.[3] + 1) bytes.Length
+            let sigOut : int array = Array.zeroCreate p.SignatureBytes
+            match MlDsa.signInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray mPrime)) (View.asReadOnly (View.ofArray rnd)) (View.ofArray sigOut) with
+            | Ok _ ->
+                Console.writeln (bytesToHex sigOut)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "sign-mu" && nCol = 4 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            let sk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let mu = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let rnd = hexSliceToBytes bytes (colons.[3] + 1) bytes.Length
+            let sigOut : int array = Array.zeroCreate p.SignatureBytes
+            match MlDsa.signExternalMuInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray mu)) (View.asReadOnly (View.ofArray rnd)) (View.ofArray sigOut) with
+            | Ok _ ->
+                Console.writeln (bytesToHex sigOut)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "sign-pure" && nCol = 5 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            let sk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ctx = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let rnd = hexSliceToBytes bytes (colons.[4] + 1) bytes.Length
+            let sigOut : int array = Array.zeroCreate p.SignatureBytes
+            match MlDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray rnd)) (View.ofArray sigOut) with
+            | Ok _ ->
+                Console.writeln (bytesToHex sigOut)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "sign-ph-native" && nCol = 6 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            match parseHashAlg bytes (colons.[1] + 1) colons.[2] with
+            | None ->
+                Console.writeln "ERR"
+                0
+            | Some hAlg ->
+                let sk = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+                let msg = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+                let ctx = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+                let rnd = hexSliceToBytes bytes (colons.[5] + 1) bytes.Length
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                match MlDsa.signPreHashInternal param hAlg (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray rnd)) (View.ofArray sigOut) with
+                | Ok _ ->
+                    Console.writeln (bytesToHex sigOut)
+                    0
+                | Error _ ->
+                    Console.writeln "ERR"
+                    0
+        elif sliceEqualsAscii bytes 0 c0 "sign-ph-dig" && nCol = 6 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let p = mlDsaParamsOf param
+            let oid11 = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let dig = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let sk = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let ctx = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+            let rnd = hexSliceToBytes bytes (colons.[5] + 1) bytes.Length
+            let sigOut : int array = Array.zeroCreate p.SignatureBytes
+            match MlDsa.signPreHashDigestInternal param (View.asReadOnly (View.ofArray oid11)) (View.asReadOnly (View.ofArray dig)) (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray rnd)) (View.ofArray sigOut) with
+            | Ok _ ->
+                Console.writeln (bytesToHex sigOut)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                0
+        elif sliceEqualsAscii bytes 0 c0 "ver-int" && nCol = 4 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let mPrime = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let sigBytes = hexSliceToBytes bytes (colons.[3] + 1) bytes.Length
+            let o = MlDsa.verifyInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray mPrime)) (View.asReadOnly (View.ofArray sigBytes))
+            Console.writeln (if isVerifyValid o then "1" else "0")
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ver-mu" && nCol = 4 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let mu = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let sigBytes = hexSliceToBytes bytes (colons.[3] + 1) bytes.Length
+            let o = MlDsa.verifyExternalMuInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray mu)) (View.asReadOnly (View.ofArray sigBytes))
+            Console.writeln (if isVerifyValid o then "1" else "0")
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ver-pure" && nCol = 5 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ctx = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let sigBytes = hexSliceToBytes bytes (colons.[4] + 1) bytes.Length
+            let o = MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+            Console.writeln (if isVerifyValid o then "1" else "0")
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ver-pure-tag" && nCol = 5 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ctx = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let sigBytes = hexSliceToBytes bytes (colons.[4] + 1) bytes.Length
+            let o = MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+            Console.writeln (outcomeToTag o)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ver-ph-native" && nCol = 6 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            match parseHashAlg bytes (colons.[1] + 1) colons.[2] with
+            | None ->
+                Console.writeln "0"
+                0
+            | Some hAlg ->
+                let pk = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+                let msg = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+                let ctx = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+                let sigBytes = hexSliceToBytes bytes (colons.[5] + 1) bytes.Length
+                let o = MlDsa.verifyPreHash param hAlg (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+                Console.writeln (if isVerifyValid o then "1" else "0")
+                0
+        elif sliceEqualsAscii bytes 0 c0 "ver-ph-dig" && nCol = 6 then
+            let param = parseParam (parseIntDecimal bytes (c0 + 1) colons.[1])
+            let oid11 = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let dig = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let pk = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let ctx = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+            let sigBytes = hexSliceToBytes bytes (colons.[5] + 1) bytes.Length
+            let o = MlDsa.verifyPreHashDigest param (View.asReadOnly (View.ofArray oid11)) (View.asReadOnly (View.ofArray dig)) (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigBytes))
+            Console.writeln (if isVerifyValid o then "1" else "0")
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-ntt" && nCol = 1 then
+            let p = i32LeHexToPoly bytes (c0 + 1) bytes.Length
+            MlDsaRing.nttForward p 0
+            Console.writeln (polyToI32LeHex p)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-intt" && nCol = 1 then
+            let p = i32LeHexToPoly bytes (c0 + 1) bytes.Length
+            MlDsaRing.nttInverse p 0
+            Console.writeln (polyToI32LeHex p)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-mul" && nCol = 2 then
+            let a = i32LeHexToPoly bytes (c0 + 1) colons.[1]
+            let b = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let dst : int array = Array.zeroCreate N
+            MlDsaRing.multiplyNtts a 0 b 0 dst 0
+            Console.writeln (polyToI32LeHex dst)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-p2r" && nCol = 2 then
+            let tPoly = i32LeHexToPoly bytes (c0 + 1) colons.[1]
+            let s2Poly = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let t1 : int array = Array.zeroCreate N
+            let t0 : int array = Array.zeroCreate N
+            MlDsaRing.power2RoundPoly tPoly 0 s2Poly 0 t1 0 t0 0
+            let h1 = polyToI32LeHex t1
+            let h0 = polyToI32LeHex t0
+            Console.writeln $"{h1}:{h0}"
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-hb" && nCol = 2 then
+            let gCode = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let gamma2 = if gCode = 32 then GAMMA2_32 else GAMMA2_88
+            let wPoly = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let w1Poly : int array = Array.zeroCreate N
+            let mutable k = 0
+            while k < N do
+                let v = MlDsaRing.toCanonical wPoly.[k]
+                w1Poly.[k] <- if gamma2 = GAMMA2_32 then MlDsaRing.highBits32 v else MlDsaRing.highBits88 v
+                k <- k + 1
+            let packedLen = if gamma2 = GAMMA2_32 then 128 else 192
+            let packed : int array = Array.zeroCreate packedLen
+            let _ = MlDsaRing.packW1 gamma2 w1Poly 0 (View.ofArray packed)
+            let hW1 = polyToI32LeHex w1Poly
+            let hPack = bytesToHex packed
+            Console.writeln $"{hW1}:{hPack}"
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-lb" && nCol = 3 then
+            let gCode = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let gamma2 = if gCode = 32 then GAMMA2_32 else GAMMA2_88
+            let wPoly = i32LeHexToPoly bytes (colons.[1] + 1) colons.[2]
+            let cs2Poly = i32LeHexToPoly bytes (colons.[2] + 1) bytes.Length
+            let r0Poly : int array = Array.zeroCreate N
+            let mutable k = 0
+            while k < N do
+                let v = Modular.modSub Q (MlDsaRing.toCanonical wPoly.[k]) (MlDsaRing.toCanonical cs2Poly.[k])
+                r0Poly.[k] <- if gamma2 = GAMMA2_32 then MlDsaRing.lowBits32 v else MlDsaRing.lowBits88 v
+                k <- k + 1
+            Console.writeln (polyToI32LeHex r0Poly)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-uh" && nCol = 3 then
+            let gCode = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let gamma2 = if gCode = 32 then GAMMA2_32 else GAMMA2_88
+            let wPoly = i32LeHexToPoly bytes (colons.[1] + 1) colons.[2]
+            let hBytes = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
+            let w1Poly : int array = Array.zeroCreate N
+            let mutable k = 0
+            while k < N do
+                let v = MlDsaRing.toCanonical wPoly.[k]
+                w1Poly.[k] <- if gamma2 = GAMMA2_32 then MlDsaRing.useHint32 hBytes.[k] v else MlDsaRing.useHint88 hBytes.[k] v
+                k <- k + 1
+            let packedLen = if gamma2 = GAMMA2_32 then 128 else 192
+            let packed : int array = Array.zeroCreate packedLen
+            let _ = MlDsaRing.packW1 gamma2 w1Poly 0 (View.ofArray packed)
+            Console.writeln (bytesToHex packed)
+            0
+        else
+            Console.ewriteln "ERR:unknown-op"
+            1
+
+let runDsaRoundTrip (st: int array) (param: MlDsaParameterSet) (label: string) (seedBase: int) : unit =
+    let p = mlDsaParamsOf param
+    let seed = makeSeedBytes seedBase 32
+    let pk : int array = Array.zeroCreate p.PublicKeyBytes
+    let sk : int array = Array.zeroCreate p.SecretKeyBytes
+    let rKg = MlDsa.keygenInternal param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk)
+    checkTest st (isSignOk rKg) $"{label}: keygenInternal succeeds"
+
+    let pkDerived : int array = Array.zeroCreate p.PublicKeyBytes
+    let rPk = MlDsa.getPublicKey param (View.asReadOnly (View.ofArray sk)) (View.ofArray pkDerived)
+    checkTest st (isSignOk rPk && arraysEqual pk pkDerived) $"{label}: getPublicKey matches keygenInternal pk"
+
+    let msg = makeSeedBytes (seedBase + 10) 73
+    let emptyCtx : int array = Array.zeroCreate 0
+    let ctx17 = makeSeedBytes (seedBase + 20) 17
+    let ctx255 = makeSeedBytes (seedBase + 30) 255
+    let ctx256 = makeSeedBytes (seedBase + 40) 256
+    let rndZero : int array = Array.zeroCreate 32
+    let rndHedged = makeSeedBytes (seedBase + 50) 32
+
+    // Pure ML-DSA deterministic (empty context)
+    let sigDet : int array = Array.zeroCreate p.SignatureBytes
+    let rS1 = MlDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigDet)
+    checkTest st (isSignOk rS1) $"{label}: pure deterministic sign succeeds"
+    checkTest st (isVerifyValid (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigDet)))) $"{label}: pure deterministic verify succeeds"
+
+    // Pure ML-DSA hedged with 17-byte context
+    let sigHed : int array = Array.zeroCreate p.SignatureBytes
+    let rS2 = MlDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray rndHedged)) (View.ofArray sigHed)
+    checkTest st (isSignOk rS2) $"{label}: pure hedged sign with 17B ctx succeeds"
+    checkTest st (isVerifyValid (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray sigHed)))) $"{label}: pure hedged verify with 17B ctx succeeds"
+    checkTest st (isVerifyInvalid (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigHed)))) $"{label}: wrong context rejected"
+
+    // Max 255-byte context accepted; 256-byte context rejected
+    let sig255 : int array = Array.zeroCreate p.SignatureBytes
+    let rS255 = MlDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx255)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sig255)
+    checkTest st (isSignOk rS255 && isVerifyValid (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx255)) (View.asReadOnly (View.ofArray sig255)))) $"{label}: 255-byte max context accepted"
+    let rS256 = MlDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx256)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sig255)
+    checkTest st (isErrBadCtx rS256) $"{label}: 256-byte context rejected by sign"
+    checkTest st (isVerifyBadCtx (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx256)) (View.asReadOnly (View.ofArray sig255)))) $"{label}: 256-byte context rejected by verify"
+
+    // Flipped signature byte rejected
+    let sigBad : int array = Array.zeroCreate p.SignatureBytes
+    let mutable i = 0
+    while i < p.SignatureBytes do
+        sigBad.[i] <- sigDet.[i]
+        i <- i + 1
+    sigBad.[0] <- sigBad.[0] ^^^ 1
+    checkTest st (isVerifyInvalid (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigBad)))) $"{label}: flipped cTilde byte rejected as SignatureInvalid"
+
+    // Non-canonical hint encoding (ki > omega) rejected as MalformedSignature
+    let sigBadHint : int array = Array.zeroCreate p.SignatureBytes
+    i <- 0
+    while i < p.SignatureBytes do
+        sigBadHint.[i] <- sigDet.[i]
+        i <- i + 1
+    sigBadHint.[p.SignatureBytes - 1] <- p.Omega + 1
+    checkTest st (isVerifyMalformedSig (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigBadHint)))) $"{label}: non-canonical hint (ki > omega) rejected as MalformedSignature"
+
+    // Wrong pk/sig lengths rejected with exact outcomes
+    let shortBuf : int array = Array.zeroCreate 16
+    checkTest st (isVerifyMalformedPk (MlDsa.verifyPure param (View.asReadOnly (View.ofArray shortBuf)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigDet)))) $"{label}: short pk rejected as MalformedPublicKey"
+    checkTest st (isVerifyMalformedSig (MlDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray shortBuf)))) $"{label}: short sig rejected as MalformedSignature"
+
+    // External-mu round-trip + wrong length rejection
+    let mu64 = makeSeedBytes (seedBase + 60) 64
+    let sigMu : int array = Array.zeroCreate p.SignatureBytes
+    let rMu = MlDsa.signExternalMuInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigMu)
+    checkTest st (isSignOk rMu && isVerifyValid (MlDsa.verifyExternalMuInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray mu64)) (View.asReadOnly (View.ofArray sigMu)))) $"{label}: external-mu sign/verify round-trip"
+    checkTest st (isErrExtMu (MlDsa.signExternalMuInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray shortBuf)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigMu))) $"{label}: wrong external-mu length rejected"
+
+    // Native HashML-DSA (SHA3-512 and SHAKE256 valid across all 3 levels; Blake3 always rejected)
+    let sigPh : int array = Array.zeroCreate p.SignatureBytes
+    let rPh1 = MlDsa.signPreHashInternal param Sha3_512 (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigPh)
+    checkTest st (isSignOk rPh1 && isVerifyValid (MlDsa.verifyPreHash param Sha3_512 (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray sigPh)))) $"{label}: HashML-DSA SHA3-512 round-trip"
+    let rPh2 = MlDsa.signPreHashInternal param Shake256 (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigPh)
+    checkTest st (isSignOk rPh2 && isVerifyValid (MlDsa.verifyPreHash param Shake256 (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray sigPh)))) $"{label}: HashML-DSA SHAKE256 round-trip"
+    checkTest st (isErrBadPreHash (MlDsa.signPreHashInternal param Blake3 (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigPh))) $"{label}: HashML-DSA rejects non-NIST Blake3"
+    checkTest st (isVerifyUnavail (MlDsa.verifyPreHash param Blake3 (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx17)) (View.asReadOnly (View.ofArray sigPh)))) $"{label}: HashML-DSA verify rejects non-NIST Blake3"
+
+    // Malformed secret key (out-of-range eta byte 0xFF in s1 region) rejected
+    let skBad : int array = Array.zeroCreate p.SecretKeyBytes
+    i <- 0
+    while i < p.SecretKeyBytes do
+        skBad.[i] <- sk.[i]
+        i <- i + 1
+    skBad.[64 + p.TrBytes] <- 255
+    checkTest st (isErrMalformedSk (MlDsa.signPureInternal param (View.asReadOnly (View.ofArray skBad)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigDet))) $"{label}: malformed sk (out-of-range s1 eta) rejected by sign"
+    checkTest st (isErrMalformedSk (MlDsa.getPublicKey param (View.asReadOnly (View.ofArray skBad)) (View.ofArray pkDerived))) $"{label}: malformed sk (out-of-range s1 eta) rejected by getPublicKey"
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Distinct ML-DSA ring descriptor verification (CRYPTO-ADL-03)
+    checkTest st (isModOk (Modular.verifyRingDescriptor (MlDsaRing.mlDsaRingDescriptor ()))) "ring: ML-DSA ring descriptor (q=8380417, zeta=1753, order=512) verified"
+
+    // 2. NTT / INTT round-trip & algebraic schoolbook multiplication equivalence (#13)
+    let pA = makeTestPoly 101
+    let pB = makeTestPoly 202
+    let pExpected = schoolbookNegacyclicMul pA pB
+
+    let pAWork : int array = Array.zeroCreate N
+    let pBWork : int array = Array.zeroCreate N
+    let pProdNtt : int array = Array.zeroCreate N
+    let mutable i = 0
+    while i < N do
+        pAWork.[i] <- pA.[i]
+        pBWork.[i] <- pB.[i]
+        i <- i + 1
+
+    MlDsaRing.nttForward pAWork 0
+    let pARoundTrip : int array = Array.zeroCreate N
+    i <- 0
+    while i < N do
+        pARoundTrip.[i] <- pAWork.[i]
+        i <- i + 1
+    MlDsaRing.nttInverse pARoundTrip 0
+    checkTest st (arraysEqual pA pARoundTrip) "ring: INTT(NTT(a)) == a over Z_8380417[X]/(X^256+1)"
+
+    MlDsaRing.nttForward pBWork 0
+    MlDsaRing.multiplyNtts pAWork 0 pBWork 0 pProdNtt 0
+    MlDsaRing.nttInverse pProdNtt 0
+    checkTest st (arraysEqual pExpected pProdNtt) "ring: INTT(MultiplyNTTs(NTT(a), NTT(b))) == schoolbook negacyclic product"
+
+    // Edge NTT cases (all 0 and all q-1)
+    let pZero : int array = Array.zeroCreate N
+    let pMax : int array = Array.zeroCreate N
+    let pMaxOrig : int array = Array.zeroCreate N
+    i <- 0
+    while i < N do
+        pMax.[i] <- Q - 1
+        pMaxOrig.[i] <- Q - 1
+        i <- i + 1
+    MlDsaRing.nttForward pZero 0
+    MlDsaRing.nttInverse pZero 0
+    checkTest st (allZero pZero) "ring: INTT(NTT(0)) == 0"
+    MlDsaRing.nttForward pMax 0
+    MlDsaRing.nttInverse pMax 0
+    checkTest st (arraysEqual pMaxOrig pMax) "ring: INTT(NTT(q-1)) == q-1"
+
+    // 3. Exact scalar rounding & hint boundary checks
+    checkTest st (MlDsaRing.power2RoundR1 0 = 0 && MlDsaRing.power2RoundR0 0 = 0 && MlDsaRing.power2RoundR1 4096 = 0 && MlDsaRing.power2RoundR0 4096 = 4096 && MlDsaRing.power2RoundR1 4097 = 1 && MlDsaRing.power2RoundR0 4097 = -4095 && MlDsaRing.power2RoundR1 (Q - 1) = 1023 && MlDsaRing.power2RoundR0 (Q - 1) = 0) "ring: Power2Round exact boundary values"
+    checkTest st (MlDsaRing.highBits88 0 = 0 && MlDsaRing.lowBits88 0 = 0 && MlDsaRing.highBits88 (Q - 1) = 0 && MlDsaRing.lowBits88 (Q - 1) = -1 && MlDsaRing.highBits32 (Q - 1) = 0 && MlDsaRing.lowBits32 (Q - 1) = -1) "ring: Decompose/HighBits/LowBits exact wrap-around at q-1"
+    checkTest st (MlDsaRing.makeHintScalar GAMMA2_88 (-GAMMA2_88) 0 0 = 0 && MlDsaRing.makeHintScalar GAMMA2_88 (-GAMMA2_88) 0 1 = 1 && MlDsaRing.makeHintScalar GAMMA2_32 GAMMA2_32 1 0 = 1 && MlDsaRing.makeHintScalar GAMMA2_32 GAMMA2_32 0 0 = 0) "ring: MakeHint boundary at z = -gamma2 and z = +gamma2"
+    checkTest st (MlDsaRing.useHint88 1 (Q - 1) = 43 && MlDsaRing.useHint88 1 1 = 1 && MlDsaRing.useHint32 1 (Q - 1) = 15 && MlDsaRing.useHint32 1 1 = 1) "ring: UseHint exact wrap-around for both gamma2 profiles"
+
+    // 4. Bit-packing codec round-trips + strict error rejection
+    let pT1 : int array = Array.zeroCreate N
+    let pT1Out : int array = Array.zeroCreate N
+    let bT1 : int array = Array.zeroCreate 320
+    let pT0 : int array = Array.zeroCreate N
+    let pT0Out : int array = Array.zeroCreate N
+    let bT0 : int array = Array.zeroCreate 416
+    let pEta2 : int array = Array.zeroCreate N
+    let pEta2Out : int array = Array.zeroCreate N
+    let bEta2 : int array = Array.zeroCreate 96
+    let pEta4 : int array = Array.zeroCreate N
+    let pEta4Out : int array = Array.zeroCreate N
+    let bEta4 : int array = Array.zeroCreate 128
+    let pZ18 : int array = Array.zeroCreate N
+    let pZ18Out : int array = Array.zeroCreate N
+    let bZ18 : int array = Array.zeroCreate 576
+    let pZ20 : int array = Array.zeroCreate N
+    let pZ20Out : int array = Array.zeroCreate N
+    let bZ20 : int array = Array.zeroCreate 640
+    i <- 0
+    while i < N do
+        pT1.[i] <- (i * 17 + 3) % 1024
+        pT0.[i] <- ((i * 53) % 8192) - 4095
+        pEta2.[i] <- (i % 5) - 2
+        pEta4.[i] <- (i % 9) - 4
+        pZ18.[i] <- ((i * 1021) % 262144) - 131071
+        pZ20.[i] <- ((i * 4093) % 1048576) - 524287
+        i <- i + 1
+    checkTest st (isRingOk (MlDsaRing.packT1 pT1 0 (View.ofArray bT1)) && isRingOk (MlDsaRing.unpackT1 (View.asReadOnly (View.ofArray bT1)) pT1Out 0) && arraysEqual pT1 pT1Out) "ring: packT1/unpackT1 round-trip"
+    checkTest st (isRingOk (MlDsaRing.packT0 pT0 0 (View.ofArray bT0)) && isRingOk (MlDsaRing.unpackT0 (View.asReadOnly (View.ofArray bT0)) pT0Out 0) && arraysEqual pT0 pT0Out) "ring: packT0/unpackT0 round-trip"
+    checkTest st (isRingOk (MlDsaRing.packEta 2 pEta2 0 (View.ofArray bEta2)) && isRingOk (MlDsaRing.unpackEta 2 (View.asReadOnly (View.ofArray bEta2)) pEta2Out 0) && arraysEqual pEta2 pEta2Out) "ring: packEta(2)/unpackEta(2) round-trip"
+    checkTest st (isRingOk (MlDsaRing.packEta 4 pEta4 0 (View.ofArray bEta4)) && isRingOk (MlDsaRing.unpackEta 4 (View.asReadOnly (View.ofArray bEta4)) pEta4Out 0) && arraysEqual pEta4 pEta4Out) "ring: packEta(4)/unpackEta(4) round-trip"
+    checkTest st (isRingOk (MlDsaRing.packZ 131072 pZ18 0 (View.ofArray bZ18)) && isRingOk (MlDsaRing.unpackZ 131072 (View.asReadOnly (View.ofArray bZ18)) pZ18Out 0) && arraysEqual pZ18 pZ18Out) "ring: packZ(2^17)/unpackZ(2^17) round-trip"
+    checkTest st (isRingOk (MlDsaRing.packZ 524288 pZ20 0 (View.ofArray bZ20)) && isRingOk (MlDsaRing.unpackZ 524288 (View.asReadOnly (View.ofArray bZ20)) pZ20Out 0) && arraysEqual pZ20 pZ20Out) "ring: packZ(2^19)/unpackZ(2^19) round-trip"
+
+    // Strict eta range rejection
+    bEta2.[0] <- 5
+    checkTest st (isErrEtaCoeff (MlDsaRing.unpackEta 2 (View.asReadOnly (View.ofArray bEta2)) pEta2Out 0)) "ring: unpackEta(2) rejects lane value 5"
+    bEta4.[0] <- 9
+    checkTest st (isErrEtaCoeff (MlDsaRing.unpackEta 4 (View.asReadOnly (View.ofArray bEta4)) pEta4Out 0)) "ring: unpackEta(4) rejects lane value 9"
+
+    // HintBitPack / HintBitUnpack round-trip + strict canonical rejection
+    let hintsIn : int array = Array.zeroCreate (4 * N)
+    let hintsOut : int array = Array.zeroCreate (4 * N)
+    let hintBytes : int array = Array.zeroCreate (80 + 4)
+    hintsIn.[5] <- 1
+    hintsIn.[100] <- 1
+    hintsIn.[N + 12] <- 1
+    hintsIn.[3 * N + 255] <- 1
+    checkTest st (isRingOk (MlDsaRing.packHints 4 80 hintsIn (View.ofArray hintBytes)) && isRingOk (MlDsaRing.unpackHints 4 80 (View.asReadOnly (View.ofArray hintBytes)) hintsOut) && arraysEqual hintsIn hintsOut) "ring: packHints/unpackHints round-trip"
+    // Non-zero trailing padding byte rejected
+    hintBytes.[4] <- 1
+    checkTest st (isErrBadHint (MlDsaRing.unpackHints 4 80 (View.asReadOnly (View.ofArray hintBytes)) hintsOut)) "ring: unpackHints rejects non-zero trailing byte"
+    hintBytes.[4] <- 0
+    // Duplicate / non-ascending index rejected
+    hintBytes.[1] <- 5
+    checkTest st (isErrBadHint (MlDsaRing.unpackHints 4 80 (View.asReadOnly (View.ofArray hintBytes)) hintsOut)) "ring: unpackHints rejects duplicate/non-ascending index"
+
+    // Infinity-norm check exact boundaries
+    let normPoly : int array = Array.zeroCreate N
+    normPoly.[17] <- 99
+    checkTest st (not (MlDsaRing.polyChknormCentered normPoly 0 100)) "ring: polyChknormCentered accepts |v| = bound - 1"
+    normPoly.[17] <- 100
+    checkTest st (MlDsaRing.polyChknormCentered normPoly 0 100) "ring: polyChknormCentered rejects v = +bound"
+    normPoly.[17] <- -100
+    checkTest st (MlDsaRing.polyChknormCentered normPoly 0 100) "ring: polyChknormCentered rejects v = -bound"
+
+    // SampleInBall exact Hamming weight tau
+    let cSeed = makeSeedBytes 888 32
+    let cPoly : int array = Array.zeroCreate N
+    let rBall = MlDsaRing.sampleInBall (View.asReadOnly (View.ofArray cSeed)) 39 cPoly 0
+    let mutable weight = 0
+    let mutable validVals = isRingOk rBall
+    i <- 0
+    while i < N do
+        let v = cPoly.[i]
+        if v = 1 || v = -1 then weight <- weight + 1
+        elif v <> 0 then validVals <- false
+        i <- i + 1
+    checkTest st (validVals && weight = 39) "ring: SampleInBall produces exact Hamming weight tau=39 in {-1, 0, 1}"
+
+    // 5. Full ML-DSA-44, ML-DSA-65, ML-DSA-87 round-trips & negative controls (#14)
+    runDsaRoundTrip st MlDsa44Param "ML-DSA-44" 1000
+    runDsaRoundTrip st MlDsa65Param "ML-DSA-65" 2000
+    runDsaRoundTrip st MlDsa87Param "ML-DSA-87" 3000
+
+    // Security-level HashML-DSA check: SHA-256 accepted on ML-DSA-44 (128-bit), rejected on ML-DSA-65/87 (192/256-bit)
+    let seed44 = makeSeedBytes 5001 32
+    let pk44 : int array = Array.zeroCreate 1312
+    let sk44 : int array = Array.zeroCreate 2560
+    let sig44 : int array = Array.zeroCreate 2420
+    let msgTest = makeSeedBytes 5002 41
+    let emptyCtx : int array = Array.zeroCreate 0
+    let rndZero : int array = Array.zeroCreate 32
+    let _ = MlDsa.keygenInternal MlDsa44Param (View.asReadOnly (View.ofArray seed44)) (View.ofArray pk44) (View.ofArray sk44)
+    let rSha256_44 = MlDsa.signPreHashInternal MlDsa44Param Sha256 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sig44)
+    checkTest st (isSignOk rSha256_44 && isVerifyValid (MlDsa.verifyPreHash MlDsa44Param Sha256 (View.asReadOnly (View.ofArray pk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sig44)))) "HashML-DSA: SHA-256 accepted for ML-DSA-44 (128-bit)"
+
+    let pk65 : int array = Array.zeroCreate 1952
+    let sk65 : int array = Array.zeroCreate 4032
+    let sig65 : int array = Array.zeroCreate 3309
+    let _ = MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed44)) (View.ofArray pk65) (View.ofArray sk65)
+    checkTest st (isErrBadPreHash (MlDsa.signPreHashInternal MlDsa65Param Sha256 (View.asReadOnly (View.ofArray sk65)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sig65))) "HashML-DSA: SHA-256 rejected for ML-DSA-65 (needs >= 192-bit)"
+    checkTest st (isVerifyUnavail (MlDsa.verifyPreHash MlDsa65Param Sha256 (View.asReadOnly (View.ofArray pk65)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sig65)))) "HashML-DSA verify: SHA-256 rejected for ML-DSA-65"
+
+    // 6. RandomSource public entrypoints + deterministic zeroization on BOTH Ok and Error paths
+    let rngOk : RandomSourceDescriptor = {
+        Kind = OsCsprng
+        MaxBytesPerRequest = 1024
+        MaxRequestsBeforeReseed = 10
+        SupportsPredictionResistance = true
+    }
+    let entKg = makeSeedBytes 6001 32
+    let rKgRng = MlDsa.keygenWithRandom MlDsa44Param rngOk 0 (View.ofArray entKg) (View.ofArray pk44) (View.ofArray sk44)
+    checkTest st (isSignOk rKgRng && allZero entKg) "RandomSource: keygenWithRandom succeeds and zeroizes entropy32"
+
+    let entSign = makeSeedBytes 6002 32
+    let rSignRng = MlDsa.signPureWithRandom MlDsa44Param rngOk 1 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.ofArray entSign) (View.ofArray sig44)
+    checkTest st (isSignOk rSignRng && allZero entSign && isVerifyValid (MlDsa.verifyPure MlDsa44Param (View.asReadOnly (View.ofArray pk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sig44)))) "RandomSource: signPureWithRandom succeeds, verifies, and zeroizes entropy32"
+
+    let entExh1 = makeSeedBytes 6003 32
+    checkTest st (isErrEntropy (MlDsa.keygenWithRandom MlDsa44Param rngOk 10 (View.ofArray entExh1) (View.ofArray pk44) (View.ofArray sk44)) && allZero entExh1) "RandomSource: exhausted keygenWithRandom fails AND still zeroizes entropy32"
+
+    let entExh2 = makeSeedBytes 6004 32
+    checkTest st (isErrEntropy (MlDsa.signPureWithRandom MlDsa44Param rngOk 10 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.ofArray entExh2) (View.ofArray sig44)) && allZero entExh2) "RandomSource: exhausted signPureWithRandom fails AND still zeroizes entropy32"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"MlDsaTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()

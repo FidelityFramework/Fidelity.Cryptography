@@ -11,9 +11,14 @@ type FnDsaKeyCustodyForm =
 
 type SignError =
     | InvalidSecretKeyLength
+    | InvalidPublicKeyOutputLength
     | InvalidSignatureOutputLength
+    | InvalidSeedLength
+    | InvalidExternalMuLength
     | InvalidSignContextLength
+    | InvalidPreHashAlgorithm
     | InvalidSignOctet of int
+    | MalformedSecretKey
     | RejectionLimitExceeded
     | EntropyFailure
     | SignUnavailable

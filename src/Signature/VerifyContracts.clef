@@ -31,3 +31,104 @@ let mlDsaVerifySpec (alg: SignatureAlgorithm) : Option<SignatureVerifySpec> =
     | MlDsa65 -> Some { Algorithm = MlDsa65; PublicKeyBytes = 1952; MaxSignatureBytes = 3309; MaxContextBytes = 255 }
     | MlDsa87 -> Some { Algorithm = MlDsa87; PublicKeyBytes = 2592; MaxSignatureBytes = 4627; MaxContextBytes = 255 }
     | _ -> None
+
+type MlDsaParameterSet =
+    | MlDsa44Param
+    | MlDsa65Param
+    | MlDsa87Param
+
+type MlDsaParams = {
+    ParameterSet: MlDsaParameterSet
+    K: int
+    L: int
+    Eta: int
+    Tau: int
+    Beta: int
+    Gamma1: int
+    Gamma2: int
+    Omega: int
+    CTildeBytes: int
+    TrBytes: int
+    CrhBytes: int
+    EtaPolyBytes: int
+    ZPolyBytes: int
+    W1PolyBytes: int
+    PublicKeyBytes: int
+    SecretKeyBytes: int
+    SignatureBytes: int
+    SecurityLevelBits: int
+}
+
+type MlDsaRingError =
+    | InvalidRingArgument
+    | InvalidRingOctet of int
+    | InvalidRingLength
+    | MalformedEtaCoefficient
+    | NonCanonicalHintEncoding
+
+// Exact FIPS 204 Table 1 and Table 2 parameters for ML-DSA-44, ML-DSA-65, and ML-DSA-87.
+let mlDsaParamsOf (param: MlDsaParameterSet) : MlDsaParams =
+    match param with
+    | MlDsa44Param -> {
+        ParameterSet = MlDsa44Param
+        K = 4
+        L = 4
+        Eta = 2
+        Tau = 39
+        Beta = 78
+        Gamma1 = 131072
+        Gamma2 = 95232
+        Omega = 80
+        CTildeBytes = 32
+        TrBytes = 64
+        CrhBytes = 64
+        EtaPolyBytes = 96
+        ZPolyBytes = 576
+        W1PolyBytes = 192
+        PublicKeyBytes = 1312
+        SecretKeyBytes = 2560
+        SignatureBytes = 2420
+        SecurityLevelBits = 128
+      }
+    | MlDsa65Param -> {
+        ParameterSet = MlDsa65Param
+        K = 6
+        L = 5
+        Eta = 4
+        Tau = 49
+        Beta = 196
+        Gamma1 = 524288
+        Gamma2 = 261888
+        Omega = 55
+        CTildeBytes = 48
+        TrBytes = 64
+        CrhBytes = 64
+        EtaPolyBytes = 128
+        ZPolyBytes = 640
+        W1PolyBytes = 128
+        PublicKeyBytes = 1952
+        SecretKeyBytes = 4032
+        SignatureBytes = 3309
+        SecurityLevelBits = 192
+      }
+    | MlDsa87Param -> {
+        ParameterSet = MlDsa87Param
+        K = 8
+        L = 7
+        Eta = 2
+        Tau = 60
+        Beta = 120
+        Gamma1 = 524288
+        Gamma2 = 261888
+        Omega = 75
+        CTildeBytes = 64
+        TrBytes = 64
+        CrhBytes = 64
+        EtaPolyBytes = 96
+        ZPolyBytes = 640
+        W1PolyBytes = 128
+        PublicKeyBytes = 2592
+        SecretKeyBytes = 4896
+        SignatureBytes = 4627
+        SecurityLevelBits = 256
+      }

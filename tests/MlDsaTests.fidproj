@@ -1,0 +1,24 @@
+[package]
+name = "Fidelity.Cryptography.MlDsaTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef ML-DSA ring, NTT/INTT, rounding, codec, sampler, and ML-DSA-44/65/87 FIPS 204 verification harness (#13, #14)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
+Fidelity.Cryptography.Signature = { path = "../src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+
+[build]
+output = "MlDsaTests"
+output_kind = "executable"
+sources = [
+    "MlDsaTests.clef"
+]
