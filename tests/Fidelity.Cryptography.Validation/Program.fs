@@ -3,13 +3,11 @@ module Fidelity.Cryptography.Validation.Program
 open System
 open System.IO
 
-type private TargetSuite =
-    | AllSuites
-    | ProviderSelectionOnly
-    | Sha256Only
-
 type private CliOptions = {
-    Suite: TargetSuite
+    RunProviderSelection: bool
+    RunSha256: bool
+    RunManifest: bool
+    ExplicitSelection: bool
     RepoRoot: string option
 }
 
@@ -26,22 +24,35 @@ let private findRepoRoot (startDir: string) : Result<string, string> =
     walk (DirectoryInfo(startDir))
 
 let private parseArgs (argv: string array) : Result<CliOptions, string> =
+    let initial = {
+        RunProviderSelection = false
+        RunSha256 = false
+        RunManifest = false
+        ExplicitSelection = false
+        RepoRoot = None
+    }
     let rec loop idx opts =
         if idx >= argv.Length then
-            Ok opts
+            if opts.ExplicitSelection then Ok opts
+            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true }
         else
             match argv.[idx] with
-            | "--all" -> loop (idx + 1) { opts with Suite = AllSuites }
-            | "--provider-selection" -> loop (idx + 1) { opts with Suite = ProviderSelectionOnly }
-            | "--sha256" -> loop (idx + 1) { opts with Suite = Sha256Only }
+            | "--all" ->
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; ExplicitSelection = true }
+            | "--provider-selection" ->
+                loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true }
+            | "--sha256" ->
+                loop (idx + 1) { opts with RunSha256 = true; ExplicitSelection = true }
+            | "--manifest" ->
+                loop (idx + 1) { opts with RunManifest = true; ExplicitSelection = true }
             | "--root" ->
                 if idx + 1 >= argv.Length then
                     Error "Missing path argument for --root."
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --root <path>."
-    loop 0 { Suite = AllSuites; RepoRoot = None }
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --root <path>."
+    loop 0 initial
 
 [<EntryPoint>]
 let main (argv: string array) : int =
@@ -68,35 +79,39 @@ let main (argv: string array) : int =
             eprintfn "%s" err
             1
         | Ok repoRoot ->
-            let runProvider () =
+            let mutable allOk = true
+
+            if opts.RunProviderSelection then
                 match ProviderSelectionSuite.run repoRoot with
                 | Error err ->
                     eprintfn "[FAIL] %s" err
-                    false
+                    allOk <- false
                 | Ok outcome ->
                     printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
                     for note in outcome.Notes do
                         printfn "  - %s" note
-                    outcome.Failed = 0
+                    if outcome.Failed <> 0 then allOk <- false
 
-            let runSha256 () =
+            if opts.RunSha256 then
                 match Sha256ArithmeticSuite.run repoRoot with
                 | Error err ->
                     eprintfn "[FAIL] %s" err
-                    false
+                    allOk <- false
                 | Ok outcome ->
                     printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
                     for note in outcome.Notes do
                         printfn "  - %s" note
-                    outcome.Failed = 0
+                    if outcome.Failed <> 0 then allOk <- false
 
-            let allOk =
-                match opts.Suite with
-                | ProviderSelectionOnly -> runProvider ()
-                | Sha256Only -> runSha256 ()
-                | AllSuites ->
-                    let pOk = runProvider ()
-                    let sOk = runSha256 ()
-                    pOk && sOk
+            if opts.RunManifest then
+                match ManifestVerifierSuite.run repoRoot with
+                | Error err ->
+                    eprintfn "[FAIL] %s" err
+                    allOk <- false
+                | Ok outcome ->
+                    printfn "[PASS] %s: passed=%d, failed=%d" outcome.Name outcome.Passed outcome.Failed
+                    for note in outcome.Notes do
+                        printfn "  - %s" note
+                    if outcome.Failed <> 0 then allOk <- false
 
             if allOk then 0 else 1

@@ -14,6 +14,7 @@
     <Compile Include="FsiRunner.fs" />
     <Compile Include="ProviderSelectionSuite.fs" />
     <Compile Include="Sha256ArithmeticSuite.fs" />
+    <Compile Include="ManifestVerifierSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

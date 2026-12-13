@@ -1,0 +1,498 @@
+{
+  "schemaVersion": 1,
+  "policy": {
+    "governingAdl": [
+      "CRYPTO-ADL-02",
+      "CRYPTO-ADL-05",
+      "CRYPTO-ADL-15",
+      "CRYPTO-ADL-16"
+    ],
+    "rejectLegacyPreStandardAlgorithms": [
+      "kyber",
+      "crystals-kyber",
+      "dilithium",
+      "crystals-dilithium",
+      "sphincs+",
+      "fips203-ipd",
+      "fips204-ipd",
+      "fips205-ipd"
+    ],
+    "minimumNoblePostQuantumVersion": "0.7.0"
+  },
+  "corpora": [
+    {
+      "id": "nist-acvp-fips180-4-sha2-256",
+      "category": "NistAcvp",
+      "standard": "FIPS-180-4",
+      "algorithms": ["SHA2-256"],
+      "repositoryUrl": "https://github.com/usnistgov/ACVP-Server",
+      "commitSha": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+      "releaseTag": "acvp-server-master-2026-12",
+      "license": "NIST-PD",
+      "auditReference": "NIST ACVP-Server official test-vector generator (FIPS 180-4)",
+      "errataDisposition": "FIPS-180-4-2015-08-final-no-open-errata",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "gen-val/json-files/SHA2-256-1.0/prompt.json",
+          "bytes": 948259,
+          "sha256": "9c4ec74e526cced84cd6dfdf130f2908e2d340b45ea5d9ea0a4019987ee49dac",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHA2-256-1.0/expectedResults.json",
+          "bytes": 77375,
+          "sha256": "776688ef7b6e4dd18ce203ee7d9ee45c6c597248f6c00ec70bdbd59176109e05",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "nist-acvp-fips202-sha3-shake",
+      "category": "NistAcvp",
+      "standard": "FIPS-202",
+      "algorithms": ["SHA3-256", "SHA3-512", "SHAKE-128", "SHAKE-256"],
+      "repositoryUrl": "https://github.com/usnistgov/ACVP-Server",
+      "commitSha": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+      "releaseTag": "acvp-server-master-2026-12",
+      "license": "NIST-PD",
+      "auditReference": "NIST ACVP-Server official test-vector generator (FIPS 202)",
+      "errataDisposition": "FIPS-202-2015-08-final-no-open-errata",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "gen-val/json-files/SHA3-256-2.0/prompt.json",
+          "bytes": 1102048,
+          "sha256": "1dd47c747b93dfdef583d62074a2097f207753d94969766a84ce3e917a1e1446",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHA3-256-2.0/expectedResults.json",
+          "bytes": 164189,
+          "sha256": "f3d600d1cd031bb339f8d32ff94e19a6ab5f4e82d3f6115e564ebbf521d22e70",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHA3-512-2.0/prompt.json",
+          "bytes": 1025895,
+          "sha256": "670801995987d9f80ec2a124477020242bbfee51d02d799b60fd05fc9147c2df",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHA3-512-2.0/expectedResults.json",
+          "bytes": 149269,
+          "sha256": "a6bd247f6d0b45b0c41c11d6284fe8ac833c2bcfc8c9375361ee8493c2b56d82",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHAKE-128-FIPS202/prompt.json",
+          "bytes": 840204,
+          "sha256": "afebc2a6b0366ff77d87d6824af64c5ff44a7dc50300af3e0fed417d85eedaa1",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHAKE-128-FIPS202/expectedResults.json",
+          "bytes": 42855,
+          "sha256": "aa71446ad7a6f700b1f47a585d49b49ffbdca476c18a0f9a2dd37dbceeae1e9d",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHAKE-256-FIPS202/prompt.json",
+          "bytes": 868965,
+          "sha256": "b9d6e0e74cbfe485e7f3c0ccec98d21f3e68216678b1486d0ac49e821310d662",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SHAKE-256-FIPS202/expectedResults.json",
+          "bytes": 94813,
+          "sha256": "7a346ad391c2e945d099eb8ad8fbb3d9d7f9526a3a2d094927c0055df8c0e068",
+          "localPath": null
+        },
+        {
+          "path": "tests/manifests/fips202-acvp-byte-kats.json",
+          "bytes": 148311,
+          "sha256": "b2e3852ddc9a68b964091332b9e5b709e95cd260632fa53622a4e8f2ed13fb60",
+          "localPath": "tests/manifests/fips202-acvp-byte-kats.json"
+        }
+      ]
+    },
+    {
+      "id": "nist-acvp-fips203-ml-kem",
+      "category": "NistAcvp",
+      "standard": "FIPS-203",
+      "algorithms": ["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"],
+      "repositoryUrl": "https://github.com/usnistgov/ACVP-Server",
+      "commitSha": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+      "releaseTag": "acvp-server-master-2026-12",
+      "license": "NIST-PD",
+      "auditReference": "NIST ACVP-Server official final FIPS 203 test vectors (refuses Round-3 Kyber / IPD)",
+      "errataDisposition": "FIPS-203-final-2024-08-plus-errata-tracked",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "gen-val/json-files/ML-KEM-keyGen-FIPS203/prompt.json",
+          "bytes": 16066,
+          "sha256": "41fba17a98bd1f1964b0aadc5ea0c719a25c2a147a953a8671e55a5008363fec",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ML-KEM-keyGen-FIPS203/expectedResults.json",
+          "bytes": 544032,
+          "sha256": "f88e02c023e01202529f4701fcfd81426ba6a074c0d2a64df044fbadf01e170f",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ML-KEM-encapDecap-FIPS203/prompt.json",
+          "bytes": 624189,
+          "sha256": "ace9bd00814c71c9b1043438533c28c81f57b880d795ff1ab0d0b5a5edc2f29d",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ML-KEM-encapDecap-FIPS203/expectedResults.json",
+          "bytes": 190940,
+          "sha256": "47709884b4d8b462f5fa7de8b5f88a06b9a774e223c55f32c004351c65fcf122",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "nist-acvp-fips204-ml-dsa",
+      "category": "NistAcvp",
+      "standard": "FIPS-204",
+      "algorithms": ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
+      "repositoryUrl": "https://github.com/usnistgov/ACVP-Server",
+      "commitSha": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+      "releaseTag": "acvp-server-master-2026-12",
+      "license": "NIST-PD",
+      "auditReference": "NIST ACVP-Server official final FIPS 204 test vectors (refuses Round-3 Dilithium / IPD)",
+      "errataDisposition": "FIPS-204-final-2024-08-plus-errata-tracked",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "gen-val/json-files/ML-DSA-keyGen-FIPS204/prompt.json",
+          "bytes": 10062,
+          "sha256": "e452891e6849605ece0dedaf0d4cd216cda283abd950d7503921e7b46a3f7953",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json",
+          "bytes": 873632,
+          "sha256": "2de20e48f07d0e3895b84197917f564504670f17c368a36eae1eed4bc20dbf85",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ML-DSA-sigGen-FIPS204/registration.json",
+          "bytes": 960,
+          "sha256": "77d55da953f3d4b0f4ce08363c40957cb70a8105a03edcf5437eb3e76f33dcc6",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ML-DSA-sigVer-FIPS204/expectedResults.json",
+          "bytes": 13956,
+          "sha256": "09404115e6ae01df4d7da39d26923f5e7d0f4f4aa8337968e06151ec322e4013",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "nist-acvp-fips205-slh-dsa",
+      "category": "NistAcvp",
+      "standard": "FIPS-205",
+      "algorithms": ["SLH-DSA-SHA2", "SLH-DSA-SHAKE"],
+      "repositoryUrl": "https://github.com/usnistgov/ACVP-Server",
+      "commitSha": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+      "releaseTag": "acvp-server-master-2026-12",
+      "license": "NIST-PD",
+      "auditReference": "NIST ACVP-Server official final FIPS 205 test vectors (refuses legacy SPHINCS+)",
+      "errataDisposition": "FIPS-205-final-2024-08-no-open-errata",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "gen-val/json-files/SLH-DSA-keyGen-FIPS205/prompt.json",
+          "bytes": 32454,
+          "sha256": "20a6614abc77fb6e9a6046727e07eddcd1d49bfad6d9b2cd6b8f01b5e05c2dc6",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SLH-DSA-keyGen-FIPS205/expectedResults.json",
+          "bytes": 45192,
+          "sha256": "d3f5ba0b5e729b1dfe7907ef8fd600b6318e98c2879baec73dbad8c1e55ad092",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SLH-DSA-sigGen-FIPS205/registration.json",
+          "bytes": 1776,
+          "sha256": "f7db21f297028ae806a07b482a7bad73e49c8df2bf0dec492786c1313ba9fa72",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/SLH-DSA-sigVer-FIPS205/expectedResults.json",
+          "bytes": 39216,
+          "sha256": "f7a5744806df55bd603fbefc637f438756246f963cd5160c5596ec3c7919d3fe",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "wycheproof-classical-and-aead",
+      "category": "Wycheproof",
+      "standard": "SP-800-38D/RFC-8439/RFC-4231/RFC-5869/RFC-7748/RFC-8032/FIPS-186-5",
+      "algorithms": [
+        "AES-GCM",
+        "ChaCha20-Poly1305",
+        "HMAC-SHA256",
+        "HKDF-SHA256",
+        "X25519",
+        "Ed25519",
+        "P-256"
+      ],
+      "repositoryUrl": "https://github.com/C2SP/wycheproof",
+      "commitSha": "c0cfeee0654850a5f407628a00381e6e685227cd",
+      "releaseTag": "c2sp-wycheproof-v1-2026-12",
+      "license": "Apache-2.0",
+      "auditReference": "C2SP Wycheproof v1 edge-case and malformed-input vector suite",
+      "errataDisposition": "wycheproof-v1-canonical-strict-acceptance",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "testvectors_v1/aes_gcm_test.json",
+          "bytes": 213177,
+          "sha256": "985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7",
+          "localPath": null
+        },
+        {
+          "path": "testvectors_v1/chacha20_poly1305_test.json",
+          "bytes": 241127,
+          "sha256": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
+          "localPath": null
+        },
+        {
+          "path": "testvectors_v1/hmac_sha256_test.json",
+          "bytes": 69111,
+          "sha256": "2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f",
+          "localPath": null
+        },
+        {
+          "path": "testvectors_v1/hkdf_sha256_test.json",
+          "bytes": 92505,
+          "sha256": "bb2b462a38b251cb52a2aede706d6d4b62b26864f4e80c95497507ddb07c5f1e",
+          "localPath": null
+        },
+        {
+          "path": "testvectors_v1/x25519_test.json",
+          "bytes": 253890,
+          "sha256": "35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d",
+          "localPath": null
+        },
+        {
+          "path": "testvectors_v1/ed25519_test.json",
+          "bytes": 172628,
+          "sha256": "ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3",
+          "localPath": null
+        },
+        {
+          "path": "testvectors_v1/ecdsa_secp256r1_sha256_test.json",
+          "bytes": 327156,
+          "sha256": "182db4f3e230f6f9fa9f800d2a614dede30284b8e8438bbfe1171905402e9332",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "noble-post-quantum",
+      "category": "NobleOracle",
+      "standard": "FIPS-203/FIPS-204/FIPS-205/X-Wing",
+      "algorithms": ["ML-KEM", "ML-DSA", "SLH-DSA", "X-Wing"],
+      "repositoryUrl": "https://github.com/paulmillr/noble-post-quantum",
+      "commitSha": "1cafc45fca17e25d922cac777fac18157e5e9000",
+      "releaseTag": "0.8.0",
+      "license": "MIT",
+      "auditReference": "QuantaKrypto Aug 2026 audit (>= 0.7.x; FP64 Falcon signer explicitly excluded per CRYPTO-ADL-02/15)",
+      "errataDisposition": "noble-pq-0.8.0-fp64-falcon-excluded-quantakrypto-lessons-enforced",
+      "usagePolicy": "DifferentialOracleOnly",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "package.json",
+          "bytes": 2236,
+          "sha256": "b895089ee641cfbc048b461f40ee24526799ec85762fa36c692809ec60a4564b",
+          "localPath": null
+        },
+        {
+          "path": "src/ml-kem.ts",
+          "bytes": 48267,
+          "sha256": "f303ceecdeb663a16acc6613a1dceea8e46b2efe5c64bf931460fd141ae2fee4",
+          "localPath": null
+        },
+        {
+          "path": "src/ml-dsa.ts",
+          "bytes": 54287,
+          "sha256": "3fa3b87d68fa83a367f813402e3bca3eec1cb4d5078f1ed87642dce153c8c5a4",
+          "localPath": null
+        },
+        {
+          "path": "src/slh-dsa.ts",
+          "bytes": 55713,
+          "sha256": "5741dc27c742c2dd8acc4a82e880fdc659593512d9026adf336a0d131f6b4e0e",
+          "localPath": null
+        },
+        {
+          "path": "src/hybrid.ts",
+          "bytes": 42092,
+          "sha256": "49256ae1fbb2e7117b5e739e5406907ae5a67d3900f5781c4897219502ad3937",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "noble-hashes",
+      "category": "NobleOracle",
+      "standard": "FIPS-180-4/FIPS-202/RFC-7693/RFC-4231/RFC-5869",
+      "algorithms": ["SHA-256", "SHA3-256", "SHA3-512", "SHAKE128", "SHAKE256", "BLAKE2s", "HMAC", "HKDF"],
+      "repositoryUrl": "https://github.com/paulmillr/noble-hashes",
+      "commitSha": "c8d739c12a1cde9b4431b3f3115a3fa2282479dc",
+      "releaseTag": "2.5.0",
+      "license": "MIT",
+      "auditReference": "Cure53 audited zero-dependency hash reference suite",
+      "errataDisposition": "noble-hashes-2.5.0-rfc7693-blake2s-and-fips202-oracle",
+      "usagePolicy": "DifferentialOracleOnly",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "package.json",
+          "bytes": 2556,
+          "sha256": "33f05f1d6ee0bf936486279f18e8eac26378ede285023a1e4375568f588cb996",
+          "localPath": null
+        },
+        {
+          "path": "src/sha3.ts",
+          "bytes": 34556,
+          "sha256": "18bd6e16f0ca138b4a4e66158a6ca0c8db32cf18798a797385285683b30616b1",
+          "localPath": null
+        },
+        {
+          "path": "src/blake2.ts",
+          "bytes": 32724,
+          "sha256": "8055c14b121748c586f3b9fbde511171063033cf1c9459b838d76fc94caca6cb",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "noble-curves",
+      "category": "NobleOracle",
+      "standard": "RFC-7748/RFC-8032/FIPS-186-5",
+      "algorithms": ["X25519", "Ed25519", "P-256"],
+      "repositoryUrl": "https://github.com/paulmillr/noble-curves",
+      "commitSha": "1c5358ee0ed9191bac080475bbb47d8973ad149a",
+      "releaseTag": "2.5.0",
+      "license": "MIT",
+      "auditReference": "Independently audited zero-dependency curve suite",
+      "errataDisposition": "noble-curves-2.5.0-differential-oracle-only",
+      "usagePolicy": "DifferentialOracleOnly",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "package.json",
+          "bytes": 2695,
+          "sha256": "2b2383c9b18674341d4f77bd1fd28379a3da6bb191b732b5009d4ea7b52402aa",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "noble-ciphers",
+      "category": "NobleOracle",
+      "standard": "SP-800-38D/RFC-8439",
+      "algorithms": ["AES-256-GCM", "ChaCha20-Poly1305"],
+      "repositoryUrl": "https://github.com/paulmillr/noble-ciphers",
+      "commitSha": "32885b0cc92b7e7b3ffb69bc777501dba5fd7ab9",
+      "releaseTag": "2.5.0",
+      "license": "MIT",
+      "auditReference": "Independently audited Wycheproof-tested cipher suite",
+      "errataDisposition": "noble-ciphers-2.5.0-differential-oracle-only",
+      "usagePolicy": "DifferentialOracleOnly",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "package.json",
+          "bytes": 1946,
+          "sha256": "57bfda9f52fffd9fe27ba03ce249b466704a641c12e7febf3cd0f71461622f18",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "fixed-point-fndsa-fxp-falcon-py",
+      "category": "FixedPointReference",
+      "standard": "FIPS-206-FixedPoint",
+      "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
+      "repositoryUrl": "https://github.com/fixed-point-fndsa/fxp-falcon-py",
+      "commitSha": "84002969906f4ec97964bc1eccc3f252e29b77d8",
+      "releaseTag": "eprint-2026-1531-fxp-py",
+      "license": "Research-Artifact-ePrint-2026-1531",
+      "auditReference": "ePrint 2026/1531 Type-2 FxR/FxC fixed-point Falcon algorithmic oracle (read-only)",
+      "errataDisposition": "fips206-pre-final-fixed-point-read-only-oracle",
+      "usagePolicy": "ReadOnlySpecCrossCheck",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "README.md",
+          "bytes": 5782,
+          "sha256": "18c2e2cc6e52913043598c0da16f54d125a10d45bdfb16415283d285f89dc78f",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "fixed-point-fndsa-fixed-point-c",
+      "category": "FixedPointReference",
+      "standard": "FIPS-206-FixedPoint",
+      "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
+      "repositoryUrl": "https://github.com/fixed-point-fndsa/fixed-point-c",
+      "commitSha": "ad1e5bf7714d53230ad457364db8a46a1b459c94",
+      "releaseTag": "eprint-2026-1531-fxp-c",
+      "license": "Research-Artifact-ePrint-2026-1531",
+      "auditReference": "ePrint 2026/1531 Type-1 64.64 fixed-point Falcon reference (zero C bindings per CRYPTO-ADL-16)",
+      "errataDisposition": "fips206-pre-final-fixed-point-read-only-oracle",
+      "usagePolicy": "ReadOnlySpecCrossCheck",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "README.md",
+          "bytes": 9199,
+          "sha256": "1cb45fefdbc4feaf4b5134a6491b1294f2dc3f3984b2d02331a612fa70d6033b",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "pornin-c-fn-dsa",
+      "category": "FixedPointReference",
+      "standard": "FIPS-206-WireFormat",
+      "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
+      "repositoryUrl": "https://github.com/pornin/c-fn-dsa",
+      "commitSha": "1b858880dcac091b5e5f84f0e4d8617c35ba1392",
+      "releaseTag": "c-fn-dsa-master-2026-12",
+      "license": "Unlicense",
+      "auditReference": "Thomas Pornin FN-DSA read-only spec/KAT cross-check (zero C bindings per CRYPTO-ADL-16)",
+      "errataDisposition": "fips206-pre-final-wire-format-crosscheck-only",
+      "usagePolicy": "ReadOnlySpecCrossCheck",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "README.md",
+          "bytes": 6563,
+          "sha256": "9814d9d03a787f239d439c2f8fed51f7c04a007e47acd00d3af85f0c8bbf515b",
+          "localPath": null
+        }
+      ]
+    }
+  ]
+}
