@@ -1,0 +1,38 @@
+{
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "source": ["src/Kem/Hybrid.clef"],
+  "issue": "#28",
+  "standards": ["draft-connolly-cfrg-xwing-kem", "WireGuard Noise_IKpsk2", "CRYPTO-ADL-04", "CRYPTO-ADL-17"],
+  "ownership": "CCS derives program facts and records joint applications in the PHG; FSharp.Data.Rocq theorem bindings discharge Tier 4 relational lemmas.",
+  "obligations": [
+    {
+      "id": "xwing.combiner-and-seed-expansion",
+      "status": "Open",
+      "participants": ["seed32", "SHAKE256(seed32, 96)", "ML-KEM-768(pkM, dkM, ctM, ssM)", "X25519(pkX, skX, ctX, ssX)", "SHA3-256 combiner"],
+      "required": ["exact 96-byte SHAKE256 seed split (d[32] || z[32] || skX[32])", "exact pk = pkM[1184] || pkX[32] (1216B) and ct = ctM[1088] || ctX[32] (1120B)", "exact combiner SHA3-256(ssM || ssX || ctX || pkX || '\\.//^\\')", "strict FIPS 203 ByteDecode_12 < q and X25519 contributory non-zero checks", "RandomSource validation and entropy scrubbing on WithRandom entrypoints", "deterministic Octets.zeroize on expanded secret keys and component shared secrets on every exit path"],
+      "reasoning": ["FIPS 203 + RFC 7748 + FIPS 202 composition", "IND-CCA2 hybrid combiner preservation under ML-KEM-768 hardness", "ELF objdump zeroize gate"]
+    },
+    {
+      "id": "wireguard.hybrid-psk-transcript-and-teardown",
+      "status": "Open",
+      "participants": ["mlKemSs32", "x25519Ss32", "anchorPsk (0B or 32B)", "initiatorStaticPk32", "responderStaticPk32", "x25519EphPk32", "mlKemPk1184", "mlKemCt1088", "ceremonyId", "WireGuardCeremonySession"],
+      "required": ["zero classical-only downgrade: rejects all-zero mlKemSs32 or x25519Ss32 with InvalidPublicInput", "fixed >=256-bit long-key discipline (CRYPTO-ADL-17): anchorPsk strictly 0B or 32B, hybridPsk and chainingKey fixed 32B", "full BLAKE2s-256 transcript hash + HKDF-SHA256 Extract/ExpandWithDomain + WireGuard Noise_IKpsk2 BLAKE2s HMAC chaining-key mix (zero ad-hoc XOR/concatenation)", "teardownSession zeroizes HybridPsk32/ChainingKey32/TranscriptHash32 and enforces StaleKeyReference on any subsequent read"],
+      "reasoning": ["session lifecycle state machine", "transcript binding collision resistance", "CRYPTO-ADL-17 key-length invariant"]
+    }
+  ],
+  "falsifiedControls": [
+    "X-Wing malformed ML-KEM-768 encapsulation key (12-bit coeff >= 3329) rejected with InvalidPublicInput",
+    "X-Wing low-order / all-zero X25519 pkX (encaps) and ctX (decaps) rejected with InvalidPublicInput",
+    "X-Wing corrupted ML-KEM ctM yields implicit-rejection shared secret differing from honest ss",
+    "X-Wing WithRandom rejects exhausted RandomSource with ExhaustedRandomness and scrubs entropy buffer",
+    "WireGuard hybrid combiner rejects all-zero mlKemSs32 (classical downgrade), all-zero x25519Ss32, short 16B anchorPsk, empty ceremonyId, and malformed ML-KEM pk",
+    "WireGuard ceremony teardown rejects post-teardown readSessionPskInto / readSessionChainingKeyInto / readSessionTranscriptHashInto with StaleKeyReference"
+  ],
+  "restsOn": [
+    "ML-KEM-768 IND-CCA2 hardness assumption (carries full PQ confidentiality even if X25519 fails completely)",
+    "SHA3-256 / SHAKE256 / BLAKE2s / HKDF-SHA256 256-bit symmetric security margin (CRYPTO-ADL-17)",
+    "CPU constant-time execution of bitwise and integer arithmetic instructions"
+  ],
+  "admission": "Each law requires a checked FSharp.Data.Rocq theorem binding and Composer SourceProofReceipt. This file is an honest inventory scaffold and supplies no proof certificate."
+}

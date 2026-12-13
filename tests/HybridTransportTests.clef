@@ -1,0 +1,679 @@
+module Fidelity.Cryptography.Tests.HybridTransportTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Blake2s
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Kem.X25519
+open Fidelity.Cryptography.Kem.Hybrid
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let len = (endExclusive - startIdx) >>> 1
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[startIdx + (i <<< 1)]
+        let lo = hexNibble raw.[startIdx + (i <<< 1) + 1]
+        out.[i] <- (hi <<< 4) ||| lo
+        i <- i + 1
+    out
+
+let hexToBytes (s: string) : int array =
+    let raw = String.toBytes s
+    hexSliceToBytes raw 0 raw.Length
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length <<< 1)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i <<< 1] <- digits.[(b >>> 4) &&& 15]
+        out.[(i <<< 1) + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let allEqualByte (arr: int array) (v: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> v then ok <- false
+        i <- i + 1
+    ok
+
+let fillByte (arr: int array) (v: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- v
+        i <- i + 1
+
+let cloneArray (src: int array) : int array =
+    let dst : int array = Array.zeroCreate src.Length
+    let mutable i = 0
+    while i < src.Length do
+        dst.[i] <- src.[i]
+        i <- i + 1
+    dst
+
+let cryptoErrTag (e: CryptoError) : string =
+    match e with
+    | InvalidPublicInput -> "InvalidPublicInput"
+    | InvalidOctet _ -> "InvalidOctet"
+    | InvalidLength -> "InvalidLength"
+    | AuthenticationFailed -> "AuthenticationFailed"
+    | StaleKeyReference -> "StaleKeyReference"
+    | UnavailableCapability -> "UnavailableCapability"
+    | ExhaustedRandomness -> "ExhaustedRandomness"
+    | ResourceExhausted -> "ResourceExhausted"
+    | DeviceFault -> "DeviceFault"
+
+let isOkUnit (r: Result<unit, CryptoError>) : bool =
+    match r with
+    | Ok () -> true
+    | Error _ -> false
+
+let isErrTag (r: Result<unit, CryptoError>) (tag: string) : bool =
+    match r with
+    | Ok () -> false
+    | Error e -> cryptoErrTag e = tag
+
+let isErrSess (r: Result<WireGuardCeremonySession, CryptoError>) (tag: string) : bool =
+    match r with
+    | Ok s ->
+        Hybrid.teardownSession s
+        false
+    | Error e -> cryptoErrTag e = tag
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // --- 1. RFC 7693 BLAKE2s KATs & Negative Controls ---
+    // BLAKE2s-256("") = 69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9
+    let empty : int array = Array.zeroCreate 0
+    let out32 : int array = Array.zeroCreate 32
+    let rEmpty = Blake2s.hashInto (View.asReadOnly (View.ofArray empty)) (View.ofArray out32)
+    checkTest st (isOkUnit rEmpty && bytesToHex out32 = "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9") "BLAKE2s-256 empty string (RFC 7693)"
+
+    // BLAKE2s-256("abc") = 508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982
+    let abc = String.toBytes "abc"
+    let rAbc = Blake2s.hashInto (View.asReadOnly (View.ofArray abc)) (View.ofArray out32)
+    checkTest st (isOkUnit rAbc && bytesToHex out32 = "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982") "BLAKE2s-256 'abc' (RFC 7693 Appendix B)"
+
+    // Streaming split update across 64-byte block boundary matches single-shot hashInto.
+    let multi : int array = Array.zeroCreate 131
+    let mutable mi = 0
+    while mi < 131 do
+        multi.[mi] <- (mi * 37 + 11) &&& 255
+        mi <- mi + 1
+    let outOneShot : int array = Array.zeroCreate 32
+    let outStream : int array = Array.zeroCreate 32
+    let rOne = Blake2s.hashInto (View.asReadOnly (View.ofArray multi)) (View.ofArray outOneShot)
+    let streamOk =
+        match Blake2s.create 32 (View.asReadOnly (View.ofArray empty)) with
+        | Error _ -> false
+        | Ok bs ->
+            let u1 = Blake2s.update bs (View.slice 0 18 (View.asReadOnly (View.ofArray multi)))
+            let u2 = Blake2s.update bs (View.slice 19 89 (View.asReadOnly (View.ofArray multi)))
+            let u3 = Blake2s.update bs (View.slice 90 130 (View.asReadOnly (View.ofArray multi)))
+            let fin = Blake2s.finalizeInto bs (View.ofArray outStream)
+            Blake2s.zeroize bs
+            isOkUnit u1 && isOkUnit u2 && isOkUnit u3 && isOkUnit fin
+    checkTest st (isOkUnit rOne && streamOk && arraysEqual outOneShot outStream) "BLAKE2s streaming multi-block split equivalence"
+
+    // WireGuard Noise_IKpsk2 construction hash check (RFC 7693 + WireGuard protocol)
+    let wgProto = String.toBytes "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+    let wgProtoHash : int array = Array.zeroCreate 32
+    let rWgProto = Blake2s.hashInto (View.asReadOnly (View.ofArray wgProto)) (View.ofArray wgProtoHash)
+    checkTest st (isOkUnit rWgProto && bytesToHex wgProtoHash = "60e26daef327efc02ec335e2a025d2d016eb4206f87277f52d38d1988b78cd36") "BLAKE2s-256 WireGuard Noise_IKpsk2 construction hash"
+
+    // BLAKE2s negative controls: invalid key (> 32B), invalid digest len (0, 33), invalid octet
+    let key33 : int array = Array.zeroCreate 33
+    checkTest st (isErrTag (Blake2s.keyedHashInto (View.asReadOnly (View.ofArray key33)) (View.asReadOnly (View.ofArray abc)) (View.ofArray out32)) "InvalidLength") "BLAKE2s rejects key > 32B"
+    let out0 : int array = Array.zeroCreate 0
+    checkTest st (isErrTag (Blake2s.hashInto (View.asReadOnly (View.ofArray abc)) (View.ofArray out0)) "InvalidLength") "BLAKE2s rejects 0-byte digest"
+    let out33 : int array = Array.zeroCreate 33
+    checkTest st (isErrTag (Blake2s.hashInto (View.asReadOnly (View.ofArray abc)) (View.ofArray out33)) "InvalidLength") "BLAKE2s rejects 33-byte digest"
+    let badMsg : int array = [ 1; 256; 3 ]
+    checkTest st (isErrTag (Blake2s.hashInto (View.asReadOnly (View.ofArray badMsg)) (View.ofArray out32)) "InvalidOctet") "BLAKE2s rejects out-of-range octet"
+
+    // --- 2. RFC 7748 X25519 KATs & Low-Order / Malformed Negative Controls ---
+    // RFC 7748 §5.2 Vector 1
+    let x1Scalar = hexToBytes "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    let x1U = hexToBytes "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"
+    let xOut : int array = Array.zeroCreate 32
+    let rx1 = X25519.scalarMultInto (View.asReadOnly (View.ofArray x1Scalar)) (View.asReadOnly (View.ofArray x1U)) (View.ofArray xOut)
+    checkTest st (isOkUnit rx1 && bytesToHex xOut = "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552") "X25519 RFC 7748 §5.2 vector 1"
+
+    // RFC 7748 §5.2 Vector 2
+    let x2Scalar = hexToBytes "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"
+    let x2U = hexToBytes "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"
+    let rx2 = X25519.scalarMultInto (View.asReadOnly (View.ofArray x2Scalar)) (View.asReadOnly (View.ofArray x2U)) (View.ofArray xOut)
+    checkTest st (isOkUnit rx2 && bytesToHex xOut = "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957") "X25519 RFC 7748 §5.2 vector 2"
+
+    // RFC 7748 §5.2 Iterated 1000-step chain starting from k=9, u=9
+    let kIter : int array = Array.zeroCreate 32
+    let uIter : int array = Array.zeroCreate 32
+    let tmpIter : int array = Array.zeroCreate 32
+    kIter.[0] <- 9
+    uIter.[0] <- 9
+    let mutable step = 0
+    let mutable iterOk = true
+    while step < 1000 && iterOk do
+        match X25519.scalarMultRawInto (View.asReadOnly (View.ofArray kIter)) (View.asReadOnly (View.ofArray uIter)) (View.ofArray tmpIter) with
+        | Ok () ->
+            let mutable j = 0
+            while j < 32 do
+                uIter.[j] <- kIter.[j]
+                kIter.[j] <- tmpIter.[j]
+                j <- j + 1
+        | Error _ -> iterOk <- false
+        step <- step + 1
+    checkTest st (iterOk && bytesToHex kIter = "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51") "X25519 RFC 7748 §5.2 1000-iteration chain"
+
+    // RFC 7748 §6.1 Alice/Bob Diffie-Hellman
+    let aliceSk = hexToBytes "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    let bobSk = hexToBytes "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+    let alicePk : int array = Array.zeroCreate 32
+    let bobPk : int array = Array.zeroCreate 32
+    let ssA : int array = Array.zeroCreate 32
+    let ssB : int array = Array.zeroCreate 32
+    let rAp = X25519.publicKeyInto (View.asReadOnly (View.ofArray aliceSk)) (View.ofArray alicePk)
+    let rBp = X25519.publicKeyInto (View.asReadOnly (View.ofArray bobSk)) (View.ofArray bobPk)
+    let rSa = X25519.scalarMultInto (View.asReadOnly (View.ofArray aliceSk)) (View.asReadOnly (View.ofArray bobPk)) (View.ofArray ssA)
+    let rSb = X25519.scalarMultInto (View.asReadOnly (View.ofArray bobSk)) (View.asReadOnly (View.ofArray alicePk)) (View.ofArray ssB)
+    checkTest st (isOkUnit rAp && bytesToHex alicePk = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") "X25519 RFC 7748 §6.1 Alice public key"
+    checkTest st (isOkUnit rBp && bytesToHex bobPk = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f") "X25519 RFC 7748 §6.1 Bob public key"
+    checkTest st (isOkUnit rSa && isOkUnit rSb && bytesToHex ssA = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" && arraysEqual ssA ssB) "X25519 RFC 7748 §6.1 Alice/Bob shared secret"
+
+    // Low-order / all-zero point rejection in contributory scalarMultInto
+    let lowOrderPoints : string array =
+        [ "0000000000000000000000000000000000000000000000000000000000000000"
+          "0100000000000000000000000000000000000000000000000000000000000000"
+          "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+          "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+          "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+          "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+          "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f" ]
+    let mutable allLowRejected = true
+    let mutable li = 0
+    while li < lowOrderPoints.Length do
+        let lp = hexToBytes lowOrderPoints.[li]
+        fillByte xOut 204
+        let rl = X25519.scalarMultInto (View.asReadOnly (View.ofArray aliceSk)) (View.asReadOnly (View.ofArray lp)) (View.ofArray xOut)
+        if not (isErrTag rl "InvalidPublicInput" && allEqualByte xOut 0) then
+            allLowRejected <- false
+        li <- li + 1
+    checkTest st allLowRejected "X25519 contributory rejects all 7 low-order points and zeroizes output"
+
+    // --- 3. X-Wing (X25519 + ML-KEM-768) Round-Trip, RandomSource, & Negative Controls ---
+    let xwSeed : int array = Array.zeroCreate 32
+    let xwRand : int array = Array.zeroCreate 64
+    let mutable xi = 0
+    while xi < 32 do
+        xwSeed.[xi] <- (xi * 13 + 7) &&& 255
+        xi <- xi + 1
+    xi <- 0
+    while xi < 64 do
+        xwRand.[xi] <- (xi * 29 + 3) &&& 255
+        xi <- xi + 1
+    let xwPk : int array = Array.zeroCreate 1216
+    let xwPk2 : int array = Array.zeroCreate 1216
+    let xwSk : int array = Array.zeroCreate 32
+    let xwCt : int array = Array.zeroCreate 1120
+    let xwSsEnc : int array = Array.zeroCreate 32
+    let xwSsDec : int array = Array.zeroCreate 32
+
+    let rXwKg = Hybrid.xWingKeygenInternal (View.asReadOnly (View.ofArray xwSeed)) (View.ofArray xwPk) (View.ofArray xwSk)
+    let rXwPk2 = Hybrid.xWingPublicKeyFromSecretInto (View.asReadOnly (View.ofArray xwSk)) (View.ofArray xwPk2)
+    let rXwEnc = Hybrid.xWingEncapsulateInternal (View.asReadOnly (View.ofArray xwPk)) (View.asReadOnly (View.ofArray xwRand)) (View.ofArray xwCt) (View.ofArray xwSsEnc)
+    let rXwDec = Hybrid.xWingDecapsulate (View.asReadOnly (View.ofArray xwSk)) (View.asReadOnly (View.ofArray xwCt)) (View.ofArray xwSsDec)
+    checkTest st (isOkUnit rXwKg && arraysEqual xwSk xwSeed) "X-Wing keygenInternal succeeds and preserves 32B root seed"
+    checkTest st (isOkUnit rXwPk2 && arraysEqual xwPk xwPk2) "X-Wing publicKeyFromSecretInto matches keygenInternal pk"
+    checkTest st (isOkUnit rXwEnc && isOkUnit rXwDec && arraysEqual xwSsEnc xwSsDec && not (X25519.isAllZero32 (View.asReadOnly (View.ofArray xwSsEnc)))) "X-Wing encapsulate/decapsulate round-trip produces matching 32B shared secret"
+
+    // X-Wing negative: corrupted ML-KEM-768 ciphertext triggers implicit rejection (distinct shared secret)
+    let badCtM = cloneArray xwCt
+    badCtM.[0] <- badCtM.[0] ^^^ 1
+    let xwSsBadM : int array = Array.zeroCreate 32
+    let rXwBadM = Hybrid.xWingDecapsulate (View.asReadOnly (View.ofArray xwSk)) (View.asReadOnly (View.ofArray badCtM)) (View.ofArray xwSsBadM)
+    checkTest st (isOkUnit rXwBadM && not (arraysEqual xwSsBadM xwSsEnc)) "X-Wing corrupted ML-KEM ciphertext yields implicit-rejection distinct shared secret"
+
+    // X-Wing negative: malformed ML-KEM-768 encapsulation key (12-bit coeff 0xfff >= 3329) rejected
+    let tmpCt : int array = Array.zeroCreate 1120
+    fillByte tmpCt 170
+    let badPkM = cloneArray xwPk
+    badPkM.[0] <- 255
+    badPkM.[1] <- 255
+    let rBadPkM = Hybrid.xWingEncapsulateInternal (View.asReadOnly (View.ofArray badPkM)) (View.asReadOnly (View.ofArray xwRand)) (View.ofArray tmpCt) (View.ofArray xwSsBadM)
+    checkTest st (isErrTag rBadPkM "InvalidPublicInput" && allEqualByte tmpCt 0) "X-Wing rejects malformed ML-KEM-768 encapsulation key (coeff >= 3329) and zeroizes output"
+
+    // X-Wing negative: low-order X25519 pkX (encaps) and low-order ctX (decaps) rejected
+    fillByte tmpCt 170
+    let badPkX = cloneArray xwPk
+    let mutable zi = 0
+    while zi < 32 do
+        badPkX.[1184 + zi] <- 0
+        zi <- zi + 1
+    let rBadPkX = Hybrid.xWingEncapsulateInternal (View.asReadOnly (View.ofArray badPkX)) (View.asReadOnly (View.ofArray xwRand)) (View.ofArray tmpCt) (View.ofArray xwSsBadM)
+    checkTest st (isErrTag rBadPkX "InvalidPublicInput" && allEqualByte tmpCt 0) "X-Wing encapsulate rejects all-zero / low-order X25519 pkX and zeroizes output"
+
+    let badCtX = cloneArray xwCt
+    zi <- 0
+    while zi < 32 do
+        badCtX.[1088 + zi] <- 0
+        zi <- zi + 1
+    badCtX.[1088] <- 1
+    let rBadCtX = Hybrid.xWingDecapsulate (View.asReadOnly (View.ofArray xwSk)) (View.asReadOnly (View.ofArray badCtX)) (View.ofArray xwSsBadM)
+    checkTest st (isErrTag rBadCtX "InvalidPublicInput") "X-Wing decapsulate rejects low-order X25519 ctX (u=1)"
+
+    // X-Wing RandomSource-gated public API (CRYPTO-ADL-04): positive + exhausted negative + entropy scrubbed
+    let goodRng : RandomSourceDescriptor = { Kind = Sp800_90aDrbg; MaxBytesPerRequest = 64; MaxRequestsBeforeReseed = 100; SupportsPredictionResistance = true }
+    let ent32 = cloneArray xwSeed
+    let pkRng : int array = Array.zeroCreate 1216
+    let skRng : int array = Array.zeroCreate 32
+    let rKgRng = Hybrid.xWingKeygenWithRandom goodRng 0 (View.ofArray ent32) (View.ofArray pkRng) (View.ofArray skRng)
+    checkTest st (isOkUnit rKgRng && arraysEqual pkRng xwPk && allEqualByte ent32 0) "X-Wing keygenWithRandom succeeds and deterministically scrubs entropy32"
+
+    let ent32Exh = cloneArray xwSeed
+    let rKgExh = Hybrid.xWingKeygenWithRandom goodRng 100 (View.ofArray ent32Exh) (View.ofArray pkRng) (View.ofArray skRng)
+    checkTest st (isErrTag rKgExh "ExhaustedRandomness" && allEqualByte ent32Exh 0) "X-Wing keygenWithRandom rejects exhausted RandomSource and scrubs entropy32"
+
+    let ent64 = cloneArray xwRand
+    let ctRng : int array = Array.zeroCreate 1120
+    let ssRng : int array = Array.zeroCreate 32
+    let rEncRng = Hybrid.xWingEncapsulateWithRandom goodRng 1 (View.asReadOnly (View.ofArray xwPk)) (View.ofArray ent64) (View.ofArray ctRng) (View.ofArray ssRng)
+    checkTest st (isOkUnit rEncRng && arraysEqual ssRng xwSsEnc && allEqualByte ent64 0) "X-Wing encapsulateWithRandom succeeds and deterministically scrubs entropy64"
+
+    // --- 4. WireGuard IKpsk2 Authenticated Transcript-Bound Hybrid PSK Combiner ---
+    // Use real ML-KEM-768 pk/ct/ss from X-Wing keypair + Alice/Bob X25519 keys.
+    let mlPk1184 : int array = Array.zeroCreate 1184
+    let mlCt1088 : int array = Array.zeroCreate 1088
+    let mutable ci = 0
+    while ci < 1184 do
+        mlPk1184.[ci] <- xwPk.[ci]
+        ci <- ci + 1
+    ci <- 0
+    while ci < 1088 do
+        mlCt1088.[ci] <- xwCt.[ci]
+        ci <- ci + 1
+    let anchor32 = hexToBytes "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let ephPk32 : int array = Array.zeroCreate 32
+    ci <- 0
+    while ci < 32 do
+        ephPk32.[ci] <- xwCt.[1088 + ci]
+        ci <- ci + 1
+    let ceremonyId = String.toBytes "keystation-ceremony-2026-12-13-001"
+    let ceremonyId2 = String.toBytes "keystation-ceremony-2026-12-13-002"
+
+    let psk1 : int array = Array.zeroCreate 32
+    let ck1 : int array = Array.zeroCreate 32
+    let th1 : int array = Array.zeroCreate 32
+    let psk2 : int array = Array.zeroCreate 32
+    let ck2 : int array = Array.zeroCreate 32
+    let pskNoAnchor : int array = Array.zeroCreate 32
+
+    let wgOk =
+        match Hybrid.deriveWireGuardHybridSession
+                (View.asReadOnly (View.ofArray xwSsEnc))
+                (View.asReadOnly (View.ofArray ssA))
+                (View.asReadOnly (View.ofArray anchor32))
+                (View.asReadOnly (View.ofArray alicePk))
+                (View.asReadOnly (View.ofArray bobPk))
+                (View.asReadOnly (View.ofArray ephPk32))
+                (View.asReadOnly (View.ofArray mlPk1184))
+                (View.asReadOnly (View.ofArray mlCt1088))
+                (View.asReadOnly (View.ofArray ceremonyId)) with
+        | Error _ -> false
+        | Ok sess ->
+            let activeBefore = Hybrid.isSessionActive sess
+            let rp = Hybrid.readSessionPskInto sess (View.ofArray psk1)
+            let rc = Hybrid.readSessionPskMixSeedInto sess (View.ofArray ck1)
+            let rt = Hybrid.readSessionTranscriptHashInto sess (View.ofArray th1)
+            let mixedCk : int array = Array.zeroCreate 32
+            let rMix = Hybrid.mixPskIntoChainingKeyInto (View.asReadOnly (View.ofArray wgProtoHash)) sess (View.ofArray mixedCk)
+            Hybrid.teardownSession sess
+            let activeAfter = Hybrid.isSessionActive sess
+            let staleOut : int array = Array.zeroCreate 32
+            fillByte staleOut 170
+            let rpStale = Hybrid.readSessionPskInto sess (View.ofArray staleOut)
+            let staleWiped1 = allEqualByte staleOut 0
+            fillByte staleOut 170
+            let rcStale = Hybrid.readSessionPskMixSeedInto sess (View.ofArray staleOut)
+            let staleWiped2 = allEqualByte staleOut 0
+            fillByte staleOut 170
+            let rtStale = Hybrid.readSessionTranscriptHashInto sess (View.ofArray staleOut)
+            let staleWiped3 = allEqualByte staleOut 0
+            fillByte staleOut 170
+            let rmStale = Hybrid.mixPskIntoChainingKeyInto (View.asReadOnly (View.ofArray wgProtoHash)) sess (View.ofArray staleOut)
+            let staleWiped4 = allEqualByte staleOut 0
+            activeBefore
+            && isOkUnit rp && isOkUnit rc && isOkUnit rt && isOkUnit rMix
+            && arraysEqual mixedCk ck1
+            && (not (X25519.isAllZero32 (View.asReadOnly (View.ofArray psk1))))
+            && (not (X25519.isAllZero32 (View.asReadOnly (View.ofArray ck1))))
+            && (not activeAfter)
+            && isErrTag rpStale "StaleKeyReference" && staleWiped1
+            && isErrTag rcStale "StaleKeyReference" && staleWiped2
+            && isErrTag rtStale "StaleKeyReference" && staleWiped3
+            && isErrTag rmStale "StaleKeyReference" && staleWiped4
+    checkTest st wgOk "WireGuard hybrid session derives 256-bit PSK/mix-seed, mixes chaining key, and enforces teardown StaleKeyReference erasure"
+
+    // Bound responder-side deriveWireGuardHybridSessionDecaps matches initiator PSK and changes on tampered mlKemCt
+    let mlDSeed = hexToBytes "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+    let mlZSeed = hexToBytes "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"
+    let mlMSeed = hexToBytes "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f"
+    let boundPk : int array = Array.zeroCreate 1184
+    let boundDk : int array = Array.zeroCreate 2400
+    let boundCt : int array = Array.zeroCreate 1088
+    let boundSs : int array = Array.zeroCreate 32
+    let rBKg = MlKem.keygenInternal MlKem768Param (View.asReadOnly (View.ofArray mlDSeed)) (View.asReadOnly (View.ofArray mlZSeed)) (View.ofArray boundPk) (View.ofArray boundDk)
+    let rBEnc = MlKem.encapsInternal MlKem768Param (View.asReadOnly (View.ofArray boundPk)) (View.asReadOnly (View.ofArray mlMSeed)) (View.ofArray boundCt) (View.ofArray boundSs)
+    let initPsk : int array = Array.zeroCreate 32
+    let respPsk : int array = Array.zeroCreate 32
+    let tampPsk : int array = Array.zeroCreate 32
+    let boundMatchOk =
+        if not (match rBKg, rBEnc with Ok (), Ok () -> true | _ -> false) then false
+        else
+            match Hybrid.deriveWireGuardHybridSession
+                    (View.asReadOnly (View.ofArray boundSs))
+                    (View.asReadOnly (View.ofArray ssA))
+                    (View.asReadOnly (View.ofArray anchor32))
+                    (View.asReadOnly (View.ofArray alicePk))
+                    (View.asReadOnly (View.ofArray bobPk))
+                    (View.asReadOnly (View.ofArray alicePk))
+                    (View.asReadOnly (View.ofArray boundPk))
+                    (View.asReadOnly (View.ofArray boundCt))
+                    (View.asReadOnly (View.ofArray ceremonyId)),
+                  Hybrid.deriveWireGuardHybridSessionDecaps
+                    (View.asReadOnly (View.ofArray boundDk))
+                    (View.asReadOnly (View.ofArray bobSk))
+                    (View.asReadOnly (View.ofArray anchor32))
+                    (View.asReadOnly (View.ofArray alicePk))
+                    (View.asReadOnly (View.ofArray bobPk))
+                    (View.asReadOnly (View.ofArray alicePk))
+                    (View.asReadOnly (View.ofArray boundPk))
+                    (View.asReadOnly (View.ofArray boundCt))
+                    (View.asReadOnly (View.ofArray ceremonyId)) with
+            | Ok sInit, Ok sResp ->
+                let r1 = Hybrid.readSessionPskInto sInit (View.ofArray initPsk)
+                let r2 = Hybrid.readSessionPskInto sResp (View.ofArray respPsk)
+                Hybrid.teardownSession sInit
+                Hybrid.teardownSession sResp
+                let tampCt = cloneArray boundCt
+                tampCt.[0] <- tampCt.[0] ^^^ 1
+                let tampDiff =
+                    match Hybrid.deriveWireGuardHybridSessionDecaps
+                            (View.asReadOnly (View.ofArray boundDk))
+                            (View.asReadOnly (View.ofArray bobSk))
+                            (View.asReadOnly (View.ofArray anchor32))
+                            (View.asReadOnly (View.ofArray alicePk))
+                            (View.asReadOnly (View.ofArray bobPk))
+                            (View.asReadOnly (View.ofArray alicePk))
+                            (View.asReadOnly (View.ofArray boundPk))
+                            (View.asReadOnly (View.ofArray tampCt))
+                            (View.asReadOnly (View.ofArray ceremonyId)) with
+                    | Ok sTamp ->
+                        let r3 = Hybrid.readSessionPskInto sTamp (View.ofArray tampPsk)
+                        Hybrid.teardownSession sTamp
+                        isOkUnit r3 && not (arraysEqual initPsk tampPsk)
+                    | Error _ -> false
+                isOkUnit r1 && isOkUnit r2 && arraysEqual initPsk respPsk && tampDiff
+            | Ok s, Error _ -> Hybrid.teardownSession s; false
+            | Error _, Ok s -> Hybrid.teardownSession s; false
+            | Error _, Error _ -> false
+    checkTest st boundMatchOk "WireGuard deriveWireGuardHybridSessionDecaps binds ML-KEM-768 decaps + X25519 DH and changes PSK on tampered ct"
+
+    // Transcript binding: changing ceremonyId changes PSK and mix seed
+    let wgDiffCid =
+        match Hybrid.deriveWireGuardHybridSession
+                (View.asReadOnly (View.ofArray xwSsEnc))
+                (View.asReadOnly (View.ofArray ssA))
+                (View.asReadOnly (View.ofArray anchor32))
+                (View.asReadOnly (View.ofArray alicePk))
+                (View.asReadOnly (View.ofArray bobPk))
+                (View.asReadOnly (View.ofArray ephPk32))
+                (View.asReadOnly (View.ofArray mlPk1184))
+                (View.asReadOnly (View.ofArray mlCt1088))
+                (View.asReadOnly (View.ofArray ceremonyId2)) with
+        | Error _ -> false
+        | Ok sess ->
+            let rp = Hybrid.readSessionPskInto sess (View.ofArray psk2)
+            let rc = Hybrid.readSessionPskMixSeedInto sess (View.ofArray ck2)
+            Hybrid.teardownSession sess
+            isOkUnit rp && isOkUnit rc && not (arraysEqual psk1 psk2) && not (arraysEqual ck1 ck2)
+    checkTest st wgDiffCid "WireGuard hybrid combiner binds ceremonyId (distinct PSK & mix seed)"
+
+    // Bootstrap mode (empty anchor = 0 bytes) succeeds and differs from anchored mode
+    let wgBootstrap =
+        match Hybrid.deriveWireGuardHybridSession
+                (View.asReadOnly (View.ofArray xwSsEnc))
+                (View.asReadOnly (View.ofArray ssA))
+                (View.asReadOnly (View.ofArray empty))
+                (View.asReadOnly (View.ofArray alicePk))
+                (View.asReadOnly (View.ofArray bobPk))
+                (View.asReadOnly (View.ofArray ephPk32))
+                (View.asReadOnly (View.ofArray mlPk1184))
+                (View.asReadOnly (View.ofArray mlCt1088))
+                (View.asReadOnly (View.ofArray ceremonyId)) with
+        | Error _ -> false
+        | Ok sess ->
+            let rp = Hybrid.readSessionPskInto sess (View.ofArray pskNoAnchor)
+            Hybrid.teardownSession sess
+            isOkUnit rp && not (arraysEqual psk1 pskNoAnchor)
+    checkTest st wgBootstrap "WireGuard hybrid combiner supports 0-byte bootstrap anchor and separates from 32B anchor"
+
+    // Negative controls: zero classical downgrade (all-zero mlKemSs32), all-zero x25519Ss32,
+    // short 16B anchor (CRYPTO-ADL-17 fixed >=256-bit long-key discipline), empty ceremonyId, malformed ML-KEM pk
+    let zero32 : int array = Array.zeroCreate 32
+    let shortAnchor16 : int array = Array.zeroCreate 16
+    shortAnchor16.[0] <- 7
+    checkTest st
+        (isErrSess (Hybrid.deriveWireGuardHybridSession (View.asReadOnly (View.ofArray zero32)) (View.asReadOnly (View.ofArray ssA)) (View.asReadOnly (View.ofArray anchor32)) (View.asReadOnly (View.ofArray alicePk)) (View.asReadOnly (View.ofArray bobPk)) (View.asReadOnly (View.ofArray ephPk32)) (View.asReadOnly (View.ofArray mlPk1184)) (View.asReadOnly (View.ofArray mlCt1088)) (View.asReadOnly (View.ofArray ceremonyId))) "InvalidPublicInput")
+        "WireGuard hybrid combiner rejects all-zero ML-KEM secret (forbids classical-only downgrade)"
+    checkTest st
+        (isErrSess (Hybrid.deriveWireGuardHybridSession (View.asReadOnly (View.ofArray xwSsEnc)) (View.asReadOnly (View.ofArray zero32)) (View.asReadOnly (View.ofArray anchor32)) (View.asReadOnly (View.ofArray alicePk)) (View.asReadOnly (View.ofArray bobPk)) (View.asReadOnly (View.ofArray ephPk32)) (View.asReadOnly (View.ofArray mlPk1184)) (View.asReadOnly (View.ofArray mlCt1088)) (View.asReadOnly (View.ofArray ceremonyId))) "InvalidPublicInput")
+        "WireGuard hybrid combiner rejects all-zero X25519 secret"
+    checkTest st
+        (isErrSess (Hybrid.deriveWireGuardHybridSession (View.asReadOnly (View.ofArray xwSsEnc)) (View.asReadOnly (View.ofArray ssA)) (View.asReadOnly (View.ofArray shortAnchor16)) (View.asReadOnly (View.ofArray alicePk)) (View.asReadOnly (View.ofArray bobPk)) (View.asReadOnly (View.ofArray ephPk32)) (View.asReadOnly (View.ofArray mlPk1184)) (View.asReadOnly (View.ofArray mlCt1088)) (View.asReadOnly (View.ofArray ceremonyId))) "InvalidLength")
+        "WireGuard hybrid combiner rejects short 16B anchor (CRYPTO-ADL-17 fixed 256-bit long-key discipline)"
+    checkTest st
+        (isErrSess (Hybrid.deriveWireGuardHybridSession (View.asReadOnly (View.ofArray xwSsEnc)) (View.asReadOnly (View.ofArray ssA)) (View.asReadOnly (View.ofArray anchor32)) (View.asReadOnly (View.ofArray alicePk)) (View.asReadOnly (View.ofArray bobPk)) (View.asReadOnly (View.ofArray ephPk32)) (View.asReadOnly (View.ofArray mlPk1184)) (View.asReadOnly (View.ofArray mlCt1088)) (View.asReadOnly (View.ofArray empty))) "InvalidLength")
+        "WireGuard hybrid combiner rejects empty ceremonyId"
+    let badMlPk = cloneArray mlPk1184
+    badMlPk.[0] <- 255
+    badMlPk.[1] <- 255
+    checkTest st
+        (isErrSess (Hybrid.deriveWireGuardHybridSession (View.asReadOnly (View.ofArray xwSsEnc)) (View.asReadOnly (View.ofArray ssA)) (View.asReadOnly (View.ofArray anchor32)) (View.asReadOnly (View.ofArray alicePk)) (View.asReadOnly (View.ofArray bobPk)) (View.asReadOnly (View.ofArray ephPk32)) (View.asReadOnly (View.ofArray badMlPk)) (View.asReadOnly (View.ofArray mlCt1088)) (View.asReadOnly (View.ofArray ceremonyId))) "InvalidPublicInput")
+        "WireGuard hybrid combiner rejects malformed ML-KEM-768 encapsulation key"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"HybridTransportTests summary: passed={passed} failed={failed}"
+    if failed = 0 then 0 else 1
+
+// Batch CLI evaluator (`--eval-many <spec1> ...`) for Wycheproof X25519 + Noble differential harness.
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let len = bytes.Length
+    let colons : int array = Array.zeroCreate 12
+    let mutable cCount = 0
+    let mutable idx = 0
+    while idx < len && cCount < 12 do
+        if bytes.[idx] = 58 then
+            colons.[cCount] <- idx
+            cCount <- cCount + 1
+        idx <- idx + 1
+    if cCount < 1 then
+        Console.ewriteln "ERR:malformed-spec"
+        2
+    else
+        let opEnd = colons.[0]
+        if sliceEqualsAscii bytes 0 opEnd "b2s" && cCount = 3 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let msg = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let dkLen = parseIntDecimal bytes (colons.[2] + 1) len
+            let outBuf : int array = Array.zeroCreate (if dkLen < 0 then 0 else dkLen)
+            let r =
+                if key.Length = 0 then Blake2s.hashInto (View.asReadOnly (View.ofArray msg)) (View.ofArray outBuf)
+                else Blake2s.keyedHashInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray msg)) (View.ofArray outBuf)
+            match r with
+            | Ok () ->
+                let h = bytesToHex outBuf
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "b2s-hmac" && cCount = 2 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let msg = hexSliceToBytes bytes (colons.[1] + 1) len
+            let outMac : int array = Array.zeroCreate 32
+            match Blake2s.hmacInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray msg)) (View.ofArray outMac) with
+            | Ok () ->
+                let h = bytesToHex outMac
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "x25519-raw" && cCount = 2 then
+            let sk = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let u = hexSliceToBytes bytes (colons.[1] + 1) len
+            let out32 : int array = Array.zeroCreate 32
+            match X25519.scalarMultRawInto (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray u)) (View.ofArray out32) with
+            | Ok () ->
+                let h = bytesToHex out32
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "x25519" && cCount = 2 then
+            let sk = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let pk = hexSliceToBytes bytes (colons.[1] + 1) len
+            let out32 : int array = Array.zeroCreate 32
+            match X25519.scalarMultInto (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray pk)) (View.ofArray out32) with
+            | Ok () ->
+                let h = bytesToHex out32
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "x25519-pub" && cCount = 1 then
+            let sk = hexSliceToBytes bytes (colons.[0] + 1) len
+            let out32 : int array = Array.zeroCreate 32
+            match X25519.publicKeyInto (View.asReadOnly (View.ofArray sk)) (View.ofArray out32) with
+            | Ok () ->
+                let h = bytesToHex out32
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "xwing-kg" && cCount = 1 then
+            let seed = hexSliceToBytes bytes (colons.[0] + 1) len
+            let pk : int array = Array.zeroCreate 1216
+            let sk : int array = Array.zeroCreate 32
+            match Hybrid.xWingKeygenInternal (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+            | Ok () ->
+                let pkh = bytesToHex pk
+                let skh = bytesToHex sk
+                Console.writeln $"OK:{pkh}:{skh}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "xwing-enc" && cCount = 2 then
+            let pk = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let rand = hexSliceToBytes bytes (colons.[1] + 1) len
+            let ct : int array = Array.zeroCreate 1120
+            let ss : int array = Array.zeroCreate 32
+            match Hybrid.xWingEncapsulateInternal (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray rand)) (View.ofArray ct) (View.ofArray ss) with
+            | Ok () ->
+                let cth = bytesToHex ct
+                let ssh = bytesToHex ss
+                Console.writeln $"OK:{cth}:{ssh}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "xwing-dec" && cCount = 2 then
+            let sk = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let ct = hexSliceToBytes bytes (colons.[1] + 1) len
+            let ss : int array = Array.zeroCreate 32
+            match Hybrid.xWingDecapsulate (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray ct)) (View.ofArray ss) with
+            | Ok () ->
+                let ssh = bytesToHex ss
+                Console.writeln $"OK:{ssh}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        else
+            Console.ewriteln "ERR:unknown-op"
+            2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()

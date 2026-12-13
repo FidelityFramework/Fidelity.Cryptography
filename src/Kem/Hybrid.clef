@@ -1,0 +1,710 @@
+///{ First-party Pure-NTU Clef Post-Quantum Hybrid KEM & WireGuard IKpsk2 Combiner (#28, CRYPTO-ADL-17).
+     Implements:
+       1. X-Wing (`X25519 + ML-KEM-768`, `draft-connolly-cfrg-xwing-kem`):
+          - KeyGen expands 32-byte root seed via SHAKE256 -> 96 bytes (`d || z || skX`).
+          - Public key is 1216 bytes (`pk_MLKEM768[1184] || pk_X25519[32]`).
+          - Ciphertext is 1120 bytes (`ct_MLKEM768[1088] || ct_X25519[32]`).
+          - Shared secret is fixed 32 bytes (256 bits): `SHA3-256(ssM || ssX || ctX || pkX || "\.//^\")`.
+          - Strict FIPS 203 `ByteDecode_12 < q` check + strict X25519 contributory (non-zero) check.
+          - Retains full ML-KEM-768 IND-CCA2 post-quantum security even under total classical ECC compromise.
+          - Separates deterministic `*Internal` cores from `RandomSource`-checked public entrypoints (CRYPTO-ADL-04).
+       2. Authenticated Transcript-Bound WireGuard `IKpsk2` Hybrid PSK Combiner (`Key-Custody-Entropy-and-Sealing`):
+          - Fixed 32-byte (256-bit) long-key discipline (`CRYPTO-ADL-17`): zero arbitrary short key lengths,
+            zero classical-only downgrade (rejects all-zero ML-KEM secret or all-zero X25519 secret),
+            zero ad-hoc XOR/concatenation.
+          - Binds `ceremonyId`, WireGuard static/ephemeral X25519 keys, ML-KEM-768 encapsulation key
+            (validated via `MlKem.checkEncapsulationKey`), and ML-KEM-768 ciphertext via BLAKE2s-256 transcript hash,
+            HKDF-SHA256 Extract/ExpandWithDomain (`"fidelity.wireguard.hybrid.psk.v1"`), and WireGuard Noise
+            `IKpsk2` `BLAKE2s` HMAC chaining-key mixing.
+          - Explicit ceremony lifecycle with deterministic `teardownSession` key erasure; post-teardown
+            reads strictly fail with `Error StaleKeyReference`.
+     Zero hardware division, zero floating point, deterministic `Octets.zeroize` on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-12, CRYPTO-ADL-17).
+}///
+module Fidelity.Cryptography.Kem.Hybrid
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Blake2s
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Kem.X25519
+
+signature
+    type WireGuardCeremonySession
+
+    val xWingKeygenInternal (seed32: ReadOnlyView<int>) (outPk1216: View<int>) (outSk32: View<int>) : Result<unit, CryptoError>
+    val xWingPublicKeyFromSecretInto (sk32: ReadOnlyView<int>) (outPk1216: View<int>) : Result<unit, CryptoError>
+    val xWingEncapsulateInternal (pk1216: ReadOnlyView<int>) (rand64: ReadOnlyView<int>) (outCt1120: View<int>) (outSs32: View<int>) : Result<unit, CryptoError>
+    val xWingDecapsulate (sk32: ReadOnlyView<int>) (ct1120: ReadOnlyView<int>) (outSs32: View<int>) : Result<unit, CryptoError>
+    val xWingKeygenWithRandom (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (entropy32: View<int>) (outPk1216: View<int>) (outSk32: View<int>) : Result<unit, CryptoError>
+    val xWingEncapsulateWithRandom (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (pk1216: ReadOnlyView<int>) (entropy64: View<int>) (outCt1120: View<int>) (outSs32: View<int>) : Result<unit, CryptoError>
+
+    val deriveWireGuardHybridSession
+        (mlKemSs32: ReadOnlyView<int>)
+        (x25519Ss32: ReadOnlyView<int>)
+        (anchorPsk: ReadOnlyView<int>)
+        (initiatorStaticPk32: ReadOnlyView<int>)
+        (responderStaticPk32: ReadOnlyView<int>)
+        (x25519EphPk32: ReadOnlyView<int>)
+        (mlKemPk1184: ReadOnlyView<int>)
+        (mlKemCt1088: ReadOnlyView<int>)
+        (ceremonyId: ReadOnlyView<int>) : Result<WireGuardCeremonySession, CryptoError>
+
+    val deriveWireGuardHybridSessionDecaps
+        (mlKemDk2400: ReadOnlyView<int>)
+        (x25519StaticSk32: ReadOnlyView<int>)
+        (anchorPsk: ReadOnlyView<int>)
+        (initiatorStaticPk32: ReadOnlyView<int>)
+        (responderStaticPk32: ReadOnlyView<int>)
+        (x25519EphPk32: ReadOnlyView<int>)
+        (mlKemPk1184: ReadOnlyView<int>)
+        (mlKemCt1088: ReadOnlyView<int>)
+        (ceremonyId: ReadOnlyView<int>) : Result<WireGuardCeremonySession, CryptoError>
+
+    val isSessionActive (session: WireGuardCeremonySession) : bool
+    val readSessionPskInto (session: WireGuardCeremonySession) (outPsk32: View<int>) : Result<unit, CryptoError>
+    val readSessionPskMixSeedInto (session: WireGuardCeremonySession) (outSeed32: View<int>) : Result<unit, CryptoError>
+    val mixPskIntoChainingKeyInto (handshakeCk32: ReadOnlyView<int>) (session: WireGuardCeremonySession) (outNewCk32: View<int>) : Result<unit, CryptoError>
+    val readSessionTranscriptHashInto (session: WireGuardCeremonySession) (outHash32: View<int>) : Result<unit, CryptoError>
+    val teardownSession (session: WireGuardCeremonySession) : unit
+end
+module Hybrid : gradeZero =
+    let literal XWING_SEED_LEN = 32
+    let literal XWING_SK_LEN = 32
+    let literal XWING_MLKEM_PK_LEN = 1184
+    let literal XWING_MLKEM_DK_LEN = 2400
+    let literal XWING_MLKEM_CT_LEN = 1088
+    let literal XWING_X25519_LEN = 32
+    let literal XWING_PK_LEN = 1216
+    let literal XWING_CT_LEN = 1120
+    let literal XWING_SS_LEN = 32
+    let literal XWING_ENCAPS_RAND_LEN = 64
+    let literal XWING_COMBINER_LEN = 134
+    let literal WG_MAX_CEREMONY_ID_LEN = 128
+
+    // ASCII `\.//^\` (0x5c 0x2e 0x2f 0x2f 0x5e 0x5c) per draft-connolly-cfrg-xwing-kem.
+    let xWingLabel : int array = [ 92; 46; 47; 47; 94; 92 ]
+
+    // ASCII "fidelity.wg.hybrid.transcript.v1" (32 bytes)
+    let wgTranscriptPrefix : int array =
+        [ 102; 105; 100; 101; 108; 105; 116; 121; 46; 119; 103; 46; 104; 121; 98; 114
+          105; 100; 46; 116; 114; 97; 110; 115; 99; 114; 105; 112; 116; 46; 118; 49 ]
+
+    // ASCII "fidelity.wireguard.hybrid.psk.v1" (32 bytes)
+    let wgPskDomainTag : int array =
+        [ 102; 105; 100; 101; 108; 105; 116; 121; 46; 119; 105; 114; 101; 103; 117; 97
+          114; 100; 46; 104; 121; 98; 114; 105; 100; 46; 112; 115; 107; 46; 118; 49 ]
+
+    // Standard WireGuard Noise_IKpsk2 construction name:
+    // "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s" (37 bytes)
+    let wgNoiseConstruction : int array =
+        [ 78; 111; 105; 115; 101; 95; 73; 75; 112; 115; 107; 50; 95; 50; 53; 53
+          49; 57; 95; 67; 104; 97; 67; 104; 97; 80; 111; 108; 121; 95; 66; 76
+          65; 75; 69; 50; 115 ]
+
+    type WireGuardCeremonySession = {
+        HybridPsk32: int array
+        // Pre-shared-key mix seed derived from Noise_IKpsk2 construction hash and HybridPsk32
+        // (for deterministic binding/bootstrap; NOT a post-DH Noise handshake chaining key —
+        // use mixPskIntoChainingKeyInto to fold HybridPsk32 into a live post-DH Noise chaining key).
+        PskMixSeed32: int array
+        TranscriptHash32: int array
+        ActiveFlag: int array
+    }
+
+    let mapKemError (err: KemError) : CryptoError =
+        match err with
+        | InvalidEncapsulationKeyLength -> InvalidLength
+        | EncapsulationKeyModulusCheckFailed -> InvalidPublicInput
+        | InvalidDecapsulationKeyLength -> InvalidLength
+        | DecapsulationKeyHashMismatch -> InvalidPublicInput
+        | InvalidCiphertextLength -> InvalidLength
+        | InvalidSharedSecretLength -> InvalidLength
+        | InvalidSeedLength -> InvalidLength
+        | InvalidOctetInput idx -> InvalidOctet idx
+        | KemUnavailable -> UnavailableCapability
+
+    let mapRandomError (err: RandomError) : CryptoError =
+        match err with
+        | InvalidRequestLength -> InvalidLength
+        | SourceExhausted -> ExhaustedRandomness
+        | HealthTestFailed -> DeviceFault
+        | SourceUnavailable -> UnavailableCapability
+
+    let copyArrayRange (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyRoToArray (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyArrayToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    // X-Wing Combiner: SHA3-256(ssM[32] || ssX[32] || ctX[32] || pkX[32] || "\.//^\"[6]) -> outSs32.
+    let xWingCombineInto
+        (ssM: int array)
+        (ssX: int array)
+        (ctX: int array)
+        (pkX: int array)
+        (outSs32: View<int>) : Result<unit, CryptoError> =
+        let buf : int array = Array.zeroCreate XWING_COMBINER_LEN
+        copyArrayRange buf 0 ssM 0 32
+        copyArrayRange buf 32 ssX 0 32
+        copyArrayRange buf 64 ctX 0 32
+        copyArrayRange buf 96 pkX 0 32
+        copyArrayRange buf 128 xWingLabel 0 6
+        let res : Result<unit, CryptoError> =
+            match Shake.sha3_256Into (View.asReadOnly (View.ofArray buf)) outSs32 with
+            | Ok () -> Ok ()
+            | Error _ -> Error DeviceFault
+        Octets.zeroize (View.ofArray buf)
+        res
+
+    // Expand 32-byte X-Wing secret seed into (pkM[1184], dkM[2400], pkX[32], skX[32]).
+    let xWingExpandSecret
+        (sk32: ReadOnlyView<int>)
+        (pkM: int array)
+        (dkM: int array)
+        (pkX: int array)
+        (skX: int array) : Result<unit, CryptoError> =
+        let expanded : int array = Array.zeroCreate 96
+        let dSeed : int array = Array.zeroCreate 32
+        let zSeed : int array = Array.zeroCreate 32
+        let res : Result<unit, CryptoError> =
+            match Shake.shake256Into sk32 (View.ofArray expanded) with
+            | Error _ -> Error DeviceFault
+            | Ok () ->
+                copyArrayRange dSeed 0 expanded 0 32
+                copyArrayRange zSeed 0 expanded 32 32
+                copyArrayRange skX 0 expanded 64 32
+                match MlKem.keygenInternal MlKem768Param (View.asReadOnly (View.ofArray dSeed)) (View.asReadOnly (View.ofArray zSeed)) (View.ofArray pkM) (View.ofArray dkM) with
+                | Error ke -> Error (mapKemError ke)
+                | Ok () ->
+                    X25519.publicKeyInto (View.asReadOnly (View.ofArray skX)) (View.ofArray pkX)
+        Octets.zeroize (View.ofArray expanded)
+        Octets.zeroize (View.ofArray dSeed)
+        Octets.zeroize (View.ofArray zSeed)
+        res
+
+    let xWingKeygenInternal (seed32: ReadOnlyView<int>) (outPk1216: View<int>) (outSk32: View<int>) : Result<unit, CryptoError> =
+        if View.length seed32 <> XWING_SEED_LEN || View.length outPk1216 <> XWING_PK_LEN || View.length outSk32 <> XWING_SK_LEN then
+            Octets.zeroize outPk1216
+            Octets.zeroize outSk32
+            Error InvalidLength
+        else
+            let badSeed = Octets.findInvalidOctet seed32
+            if badSeed <> -1 then
+                Octets.zeroize outPk1216
+                Octets.zeroize outSk32
+                Error (InvalidOctet badSeed)
+            else
+                let pkM : int array = Array.zeroCreate XWING_MLKEM_PK_LEN
+                let dkM : int array = Array.zeroCreate XWING_MLKEM_DK_LEN
+                let pkX : int array = Array.zeroCreate XWING_X25519_LEN
+                let skX : int array = Array.zeroCreate XWING_X25519_LEN
+                let res : Result<unit, CryptoError> =
+                    match xWingExpandSecret seed32 pkM dkM pkX skX with
+                    | Ok () ->
+                        copyArrayToView outPk1216 0 pkM 0 XWING_MLKEM_PK_LEN
+                        copyArrayToView outPk1216 XWING_MLKEM_PK_LEN pkX 0 XWING_X25519_LEN
+                        let mutable i = 0
+                        while i < XWING_SK_LEN do
+                            outSk32.[i] <- seed32.[i]
+                            i <- i + 1
+                        Ok ()
+                    | Error err ->
+                        Octets.zeroize outPk1216
+                        Octets.zeroize outSk32
+                        Error err
+                Octets.zeroize (View.ofArray dkM)
+                Octets.zeroize (View.ofArray skX)
+                Octets.zeroize (View.ofArray pkM)
+                Octets.zeroize (View.ofArray pkX)
+                res
+
+    let xWingPublicKeyFromSecretInto (sk32: ReadOnlyView<int>) (outPk1216: View<int>) : Result<unit, CryptoError> =
+        if View.length sk32 <> XWING_SK_LEN || View.length outPk1216 <> XWING_PK_LEN then
+            Octets.zeroize outPk1216
+            Error InvalidLength
+        else
+            let badSk = Octets.findInvalidOctet sk32
+            if badSk <> -1 then
+                Octets.zeroize outPk1216
+                Error (InvalidOctet badSk)
+            else
+                let pkM : int array = Array.zeroCreate XWING_MLKEM_PK_LEN
+                let dkM : int array = Array.zeroCreate XWING_MLKEM_DK_LEN
+                let pkX : int array = Array.zeroCreate XWING_X25519_LEN
+                let skX : int array = Array.zeroCreate XWING_X25519_LEN
+                let res : Result<unit, CryptoError> =
+                    match xWingExpandSecret sk32 pkM dkM pkX skX with
+                    | Ok () ->
+                        copyArrayToView outPk1216 0 pkM 0 XWING_MLKEM_PK_LEN
+                        copyArrayToView outPk1216 XWING_MLKEM_PK_LEN pkX 0 XWING_X25519_LEN
+                        Ok ()
+                    | Error err ->
+                        Octets.zeroize outPk1216
+                        Error err
+                Octets.zeroize (View.ofArray dkM)
+                Octets.zeroize (View.ofArray skX)
+                Octets.zeroize (View.ofArray pkM)
+                Octets.zeroize (View.ofArray pkX)
+                res
+
+    let xWingEncapsulateInternal
+        (pk1216: ReadOnlyView<int>)
+        (rand64: ReadOnlyView<int>)
+        (outCt1120: View<int>)
+        (outSs32: View<int>) : Result<unit, CryptoError> =
+        if View.length pk1216 <> XWING_PK_LEN
+           || View.length rand64 <> XWING_ENCAPS_RAND_LEN
+           || View.length outCt1120 <> XWING_CT_LEN
+           || View.length outSs32 <> XWING_SS_LEN then
+            Octets.zeroize outCt1120
+            Octets.zeroize outSs32
+            Error InvalidLength
+        else
+            let badPk = Octets.findInvalidOctet pk1216
+            let badRand = Octets.findInvalidOctet rand64
+            if badPk <> -1 then
+                Octets.zeroize outCt1120
+                Octets.zeroize outSs32
+                Error (InvalidOctet badPk)
+            elif badRand <> -1 then
+                Octets.zeroize outCt1120
+                Octets.zeroize outSs32
+                Error (InvalidOctet badRand)
+            else
+                let pkM : int array = Array.zeroCreate XWING_MLKEM_PK_LEN
+                let pkX : int array = Array.zeroCreate XWING_X25519_LEN
+                let mSeed : int array = Array.zeroCreate 32
+                let ekX : int array = Array.zeroCreate 32
+                let ctM : int array = Array.zeroCreate XWING_MLKEM_CT_LEN
+                let ssM : int array = Array.zeroCreate 32
+                let ctX : int array = Array.zeroCreate 32
+                let ssX : int array = Array.zeroCreate 32
+                copyRoToArray pkM 0 pk1216 0 XWING_MLKEM_PK_LEN
+                copyRoToArray pkX 0 pk1216 XWING_MLKEM_PK_LEN XWING_X25519_LEN
+                copyRoToArray mSeed 0 rand64 0 32
+                copyRoToArray ekX 0 rand64 32 32
+
+                let res : Result<unit, CryptoError> =
+                    match MlKem.encapsInternal MlKem768Param (View.asReadOnly (View.ofArray pkM)) (View.asReadOnly (View.ofArray mSeed)) (View.ofArray ctM) (View.ofArray ssM) with
+                    | Error ke ->
+                        Octets.zeroize outCt1120
+                        Octets.zeroize outSs32
+                        Error (mapKemError ke)
+                    | Ok () ->
+                        match X25519.scalarMultInto (View.asReadOnly (View.ofArray ekX)) (View.asReadOnly (View.ofArray pkX)) (View.ofArray ssX) with
+                        | Error err ->
+                            Octets.zeroize outCt1120
+                            Octets.zeroize outSs32
+                            Error err
+                        | Ok () ->
+                            match X25519.publicKeyInto (View.asReadOnly (View.ofArray ekX)) (View.ofArray ctX) with
+                            | Error err ->
+                                Octets.zeroize outCt1120
+                                Octets.zeroize outSs32
+                                Error err
+                            | Ok () ->
+                                match xWingCombineInto ssM ssX ctX pkX outSs32 with
+                                | Error err ->
+                                    Octets.zeroize outCt1120
+                                    Octets.zeroize outSs32
+                                    Error err
+                                | Ok () ->
+                                    copyArrayToView outCt1120 0 ctM 0 XWING_MLKEM_CT_LEN
+                                    copyArrayToView outCt1120 XWING_MLKEM_CT_LEN ctX 0 XWING_X25519_LEN
+                                    Ok ()
+
+                Octets.zeroize (View.ofArray mSeed)
+                Octets.zeroize (View.ofArray ekX)
+                Octets.zeroize (View.ofArray ssM)
+                Octets.zeroize (View.ofArray ssX)
+                Octets.zeroize (View.ofArray ctM)
+                Octets.zeroize (View.ofArray ctX)
+                Octets.zeroize (View.ofArray pkM)
+                Octets.zeroize (View.ofArray pkX)
+                res
+
+    let xWingDecapsulate (sk32: ReadOnlyView<int>) (ct1120: ReadOnlyView<int>) (outSs32: View<int>) : Result<unit, CryptoError> =
+        if View.length sk32 <> XWING_SK_LEN || View.length ct1120 <> XWING_CT_LEN || View.length outSs32 <> XWING_SS_LEN then
+            Octets.zeroize outSs32
+            Error InvalidLength
+        else
+            let badSk = Octets.findInvalidOctet sk32
+            let badCt = Octets.findInvalidOctet ct1120
+            if badSk <> -1 then
+                Octets.zeroize outSs32
+                Error (InvalidOctet badSk)
+            elif badCt <> -1 then
+                Octets.zeroize outSs32
+                Error (InvalidOctet badCt)
+            else
+                let pkM : int array = Array.zeroCreate XWING_MLKEM_PK_LEN
+                let dkM : int array = Array.zeroCreate XWING_MLKEM_DK_LEN
+                let pkX : int array = Array.zeroCreate XWING_X25519_LEN
+                let skX : int array = Array.zeroCreate XWING_X25519_LEN
+                let ctM : int array = Array.zeroCreate XWING_MLKEM_CT_LEN
+                let ctX : int array = Array.zeroCreate XWING_X25519_LEN
+                let ssM : int array = Array.zeroCreate 32
+                let ssX : int array = Array.zeroCreate 32
+                copyRoToArray ctM 0 ct1120 0 XWING_MLKEM_CT_LEN
+                copyRoToArray ctX 0 ct1120 XWING_MLKEM_CT_LEN XWING_X25519_LEN
+
+                let res : Result<unit, CryptoError> =
+                    match xWingExpandSecret sk32 pkM dkM pkX skX with
+                    | Error err ->
+                        Octets.zeroize outSs32
+                        Error err
+                    | Ok () ->
+                        match MlKem.decapsInternal MlKem768Param (View.asReadOnly (View.ofArray dkM)) (View.asReadOnly (View.ofArray ctM)) (View.ofArray ssM) with
+                        | Error ke ->
+                            Octets.zeroize outSs32
+                            Error (mapKemError ke)
+                        | Ok () ->
+                            match X25519.scalarMultInto (View.asReadOnly (View.ofArray skX)) (View.asReadOnly (View.ofArray ctX)) (View.ofArray ssX) with
+                            | Error err ->
+                                Octets.zeroize outSs32
+                                Error err
+                            | Ok () ->
+                                match xWingCombineInto ssM ssX ctX pkX outSs32 with
+                                | Error err ->
+                                    Octets.zeroize outSs32
+                                    Error err
+                                | Ok () -> Ok ()
+
+                Octets.zeroize (View.ofArray dkM)
+                Octets.zeroize (View.ofArray skX)
+                Octets.zeroize (View.ofArray ssM)
+                Octets.zeroize (View.ofArray ssX)
+                Octets.zeroize (View.ofArray pkM)
+                Octets.zeroize (View.ofArray pkX)
+                Octets.zeroize (View.ofArray ctM)
+                Octets.zeroize (View.ofArray ctX)
+                res
+
+    let xWingKeygenWithRandom
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>)
+        (outPk1216: View<int>)
+        (outSk32: View<int>) : Result<unit, CryptoError> =
+        let req : RandomRequest = { ByteCount = XWING_SEED_LEN; RequirePredictionResistance = false }
+        let res : Result<unit, CryptoError> =
+            match validateRandomRequest rngDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize outPk1216
+                Octets.zeroize outSk32
+                Error (mapRandomError re)
+            | Ok () ->
+                xWingKeygenInternal (View.asReadOnly entropy32) outPk1216 outSk32
+        Octets.zeroize entropy32
+        res
+
+    let xWingEncapsulateWithRandom
+        (rngDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (pk1216: ReadOnlyView<int>)
+        (entropy64: View<int>)
+        (outCt1120: View<int>)
+        (outSs32: View<int>) : Result<unit, CryptoError> =
+        let req : RandomRequest = { ByteCount = XWING_ENCAPS_RAND_LEN; RequirePredictionResistance = false }
+        let res : Result<unit, CryptoError> =
+            match validateRandomRequest rngDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize outCt1120
+                Octets.zeroize outSs32
+                Error (mapRandomError re)
+            | Ok () ->
+                xWingEncapsulateInternal pk1216 (View.asReadOnly entropy64) outCt1120 outSs32
+        Octets.zeroize entropy64
+        res
+
+    // Authenticated transcript-bound WireGuard IKpsk2 hybrid PSK combiner (CRYPTO-ADL-17).
+    // Fixed 32-byte (256-bit) long-key discipline:
+    //   - mlKemSs32: 32 bytes, MUST be non-zero (forbids classical-only downgrade).
+    //     Callers invoking this low-level entrypoint MUST bind mlKemSs32 to mlKemCt1088 (e.g., from
+    //     fresh MlKem.encapsInternal); decapsulating peers should prefer deriveWireGuardHybridSessionDecaps
+    //     which executes ML-KEM-768 decapsulation and X25519 DH directly inside the combiner.
+    //   - x25519Ss32: 32 bytes, MUST be non-zero (forbids low-order/non-contributory DH).
+    //   - anchorPsk: either empty (0 bytes, bootstrap without prior anchor) OR fixed 32 bytes (256-bit);
+    //                any intermediate or overlong anchor (1..31 or >32) is rejected with InvalidLength.
+    //   - All peer keys, ML-KEM-768 ek (modulus-checked), ML-KEM-768 ct, and non-empty ceremonyId
+    //     are bound into transcriptHash32 = BLAKE2s-256(...) before HKDF-SHA256 extraction and
+    //     WireGuard Noise IKpsk2 BLAKE2s HMAC PSK mix-seed derivation.
+    let deriveWireGuardHybridSession
+        (mlKemSs32: ReadOnlyView<int>)
+        (x25519Ss32: ReadOnlyView<int>)
+        (anchorPsk: ReadOnlyView<int>)
+        (initiatorStaticPk32: ReadOnlyView<int>)
+        (responderStaticPk32: ReadOnlyView<int>)
+        (x25519EphPk32: ReadOnlyView<int>)
+        (mlKemPk1184: ReadOnlyView<int>)
+        (mlKemCt1088: ReadOnlyView<int>)
+        (ceremonyId: ReadOnlyView<int>) : Result<WireGuardCeremonySession, CryptoError> =
+        let anchorLen = View.length anchorPsk
+        let cidLen = View.length ceremonyId
+        if View.length mlKemSs32 <> 32
+           || View.length x25519Ss32 <> 32
+           || (anchorLen <> 0 && anchorLen <> 32)
+           || View.length initiatorStaticPk32 <> 32
+           || View.length responderStaticPk32 <> 32
+           || View.length x25519EphPk32 <> 32
+           || View.length mlKemPk1184 <> XWING_MLKEM_PK_LEN
+           || View.length mlKemCt1088 <> XWING_MLKEM_CT_LEN
+           || cidLen <= 0
+           || cidLen > WG_MAX_CEREMONY_ID_LEN then
+            Error InvalidLength
+        else
+            let b0 = Octets.findInvalidOctet mlKemSs32
+            let b1 = Octets.findInvalidOctet x25519Ss32
+            let b2 = Octets.findInvalidOctet anchorPsk
+            let b3 = Octets.findInvalidOctet initiatorStaticPk32
+            let b4 = Octets.findInvalidOctet responderStaticPk32
+            let b5 = Octets.findInvalidOctet x25519EphPk32
+            let b6 = Octets.findInvalidOctet mlKemPk1184
+            let b7 = Octets.findInvalidOctet mlKemCt1088
+            let b8 = Octets.findInvalidOctet ceremonyId
+            if b0 <> -1 then Error (InvalidOctet b0)
+            elif b1 <> -1 then Error (InvalidOctet b1)
+            elif b2 <> -1 then Error (InvalidOctet b2)
+            elif b3 <> -1 then Error (InvalidOctet b3)
+            elif b4 <> -1 then Error (InvalidOctet b4)
+            elif b5 <> -1 then Error (InvalidOctet b5)
+            elif b6 <> -1 then Error (InvalidOctet b6)
+            elif b7 <> -1 then Error (InvalidOctet b7)
+            elif b8 <> -1 then Error (InvalidOctet b8)
+            // Enforce zero classical-only downgrade and contributory non-zero inputs:
+            elif X25519.isAllZero32 mlKemSs32
+                 || X25519.isAllZero32 x25519Ss32
+                 || (anchorLen = 32 && X25519.isAllZero32 anchorPsk)
+                 || X25519.isAllZero32 initiatorStaticPk32
+                 || X25519.isAllZero32 responderStaticPk32
+                 || X25519.isAllZero32 x25519EphPk32 then
+                Error InvalidPublicInput
+            else
+                match MlKem.checkEncapsulationKey MlKem768Param mlKemPk1184 with
+                | Error ke -> Error (mapKemError ke)
+                | Ok () ->
+                    let transcriptHash : int array = Array.zeroCreate 32
+                    let prk : int array = Array.zeroCreate 32
+                    let ikm : int array = Array.zeroCreate 96
+                    let hybridPsk : int array = Array.zeroCreate 32
+                    let noiseInitCk : int array = Array.zeroCreate 32
+                    let tempKey : int array = Array.zeroCreate 32
+                    let chainingKey : int array = Array.zeroCreate 32
+                    let oneByte : int array = [ 1 ]
+                    let lenBuf : int array = [ (cidLen >>> 8) &&& 255; cidLen &&& 255 ]
+                    let emptyKey : int array = Array.zeroCreate 0
+
+                    let res : Result<WireGuardCeremonySession, CryptoError> =
+                        match Blake2s.create 32 (View.asReadOnly (View.ofArray emptyKey)) with
+                        | Error err -> Error err
+                        | Ok st ->
+                            let mutable ok = true
+                            let mutable errOpt : Option<CryptoError> = None
+                            let absorbStep (v: ReadOnlyView<int>) : unit =
+                                if ok then
+                                    match Blake2s.update st v with
+                                    | Ok () -> ()
+                                    | Error e ->
+                                        errOpt <- Some e
+                                        ok <- false
+                            absorbStep (View.asReadOnly (View.ofArray wgTranscriptPrefix))
+                            absorbStep (View.asReadOnly (View.ofArray lenBuf))
+                            absorbStep ceremonyId
+                            absorbStep initiatorStaticPk32
+                            absorbStep responderStaticPk32
+                            absorbStep x25519EphPk32
+                            absorbStep mlKemPk1184
+                            absorbStep mlKemCt1088
+                            if ok then
+                                match Blake2s.finalizeInto st (View.ofArray transcriptHash) with
+                                | Ok () -> ()
+                                | Error e ->
+                                    errOpt <- Some e
+                                    ok <- false
+                            Blake2s.zeroize st
+                            match errOpt with
+                            | Some e -> Error e
+                            | None ->
+                                // IKM = mlKemSs32 || x25519Ss32 || transcriptHash32
+                                copyRoToArray ikm 0 mlKemSs32 0 32
+                                copyRoToArray ikm 32 x25519Ss32 0 32
+                                copyArrayRange ikm 64 transcriptHash 0 32
+                                match HkdfSha256.extractInto anchorPsk (View.asReadOnly (View.ofArray ikm)) (View.ofArray prk) with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    match HkdfSha256.expandWithDomainInto
+                                            (View.asReadOnly (View.ofArray prk))
+                                            (View.asReadOnly (View.ofArray wgPskDomainTag))
+                                            (View.asReadOnly (View.ofArray transcriptHash))
+                                            (View.ofArray hybridPsk) with
+                                    | Error e -> Error e
+                                    | Ok () ->
+                                        // WireGuard Noise_IKpsk2 chaining-key mix:
+                                        // ck0 = BLAKE2s-256("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s")
+                                        // temp = HMAC-BLAKE2s(ck0, hybridPsk)
+                                        // ck1 = HMAC-BLAKE2s(temp, 0x01)
+                                        match Blake2s.hashInto (View.asReadOnly (View.ofArray wgNoiseConstruction)) (View.ofArray noiseInitCk) with
+                                        | Error e -> Error e
+                                        | Ok () ->
+                                            match Blake2s.hmacInto (View.asReadOnly (View.ofArray noiseInitCk)) (View.asReadOnly (View.ofArray hybridPsk)) (View.ofArray tempKey) with
+                                            | Error e -> Error e
+                                            | Ok () ->
+                                                match Blake2s.hmacInto (View.asReadOnly (View.ofArray tempKey)) (View.asReadOnly (View.ofArray oneByte)) (View.ofArray chainingKey) with
+                                                | Error e -> Error e
+                                                | Ok () ->
+                                                    let activeFlag : int array = Array.zeroCreate 1
+                                                    activeFlag.[0] <- 1
+                                                    Ok {
+                                                        HybridPsk32 = hybridPsk
+                                                        PskMixSeed32 = chainingKey
+                                                        TranscriptHash32 = transcriptHash
+                                                        ActiveFlag = activeFlag
+                                                    }
+
+                    Octets.zeroize (View.ofArray ikm)
+                    Octets.zeroize (View.ofArray prk)
+                    Octets.zeroize (View.ofArray noiseInitCk)
+                    Octets.zeroize (View.ofArray tempKey)
+                    match res with
+                    | Ok sess -> Ok sess
+                    | Error e ->
+                        Octets.zeroize (View.ofArray hybridPsk)
+                        Octets.zeroize (View.ofArray chainingKey)
+                        Octets.zeroize (View.ofArray transcriptHash)
+                        Error e
+
+    // Bound responder-side WireGuard IKpsk2 hybrid derivation:
+    // Executes ML-KEM-768 decapsulation over mlKemCt1088 and contributory X25519 DH over x25519EphPk32
+    // inside the combiner so mlKemSs32/x25519Ss32 cannot be decoupled or forged by the caller.
+    let deriveWireGuardHybridSessionDecaps
+        (mlKemDk2400: ReadOnlyView<int>)
+        (x25519StaticSk32: ReadOnlyView<int>)
+        (anchorPsk: ReadOnlyView<int>)
+        (initiatorStaticPk32: ReadOnlyView<int>)
+        (responderStaticPk32: ReadOnlyView<int>)
+        (x25519EphPk32: ReadOnlyView<int>)
+        (mlKemPk1184: ReadOnlyView<int>)
+        (mlKemCt1088: ReadOnlyView<int>)
+        (ceremonyId: ReadOnlyView<int>) : Result<WireGuardCeremonySession, CryptoError> =
+        if View.length mlKemDk2400 <> XWING_MLKEM_DK_LEN
+           || View.length x25519StaticSk32 <> XWING_X25519_LEN
+           || View.length x25519EphPk32 <> XWING_X25519_LEN
+           || View.length mlKemCt1088 <> XWING_MLKEM_CT_LEN then
+            Error InvalidLength
+        else
+            let mlKemSs : int array = Array.zeroCreate 32
+            let x25519Ss : int array = Array.zeroCreate 32
+            let res : Result<WireGuardCeremonySession, CryptoError> =
+                match MlKem.decapsInternal MlKem768Param mlKemDk2400 mlKemCt1088 (View.ofArray mlKemSs) with
+                | Error ke -> Error (mapKemError ke)
+                | Ok () ->
+                    match X25519.scalarMultInto x25519StaticSk32 x25519EphPk32 (View.ofArray x25519Ss) with
+                    | Error xe -> Error xe
+                    | Ok () ->
+                        deriveWireGuardHybridSession
+                            (View.asReadOnly (View.ofArray mlKemSs))
+                            (View.asReadOnly (View.ofArray x25519Ss))
+                            anchorPsk
+                            initiatorStaticPk32
+                            responderStaticPk32
+                            x25519EphPk32
+                            mlKemPk1184
+                            mlKemCt1088
+                            ceremonyId
+            Octets.zeroize (View.ofArray mlKemSs)
+            Octets.zeroize (View.ofArray x25519Ss)
+            res
+
+    let isSessionActive (session: WireGuardCeremonySession) : bool =
+        session.ActiveFlag.[0] = 1
+
+    let readSessionPskInto (session: WireGuardCeremonySession) (outPsk32: View<int>) : Result<unit, CryptoError> =
+        if View.length outPsk32 <> 32 then
+            Octets.zeroize outPsk32
+            Error InvalidLength
+        elif session.ActiveFlag.[0] <> 1 then
+            Octets.zeroize outPsk32
+            Error StaleKeyReference
+        else
+            copyArrayToView outPsk32 0 session.HybridPsk32 0 32
+            Ok ()
+
+    let readSessionPskMixSeedInto (session: WireGuardCeremonySession) (outSeed32: View<int>) : Result<unit, CryptoError> =
+        if View.length outSeed32 <> 32 then
+            Octets.zeroize outSeed32
+            Error InvalidLength
+        elif session.ActiveFlag.[0] <> 1 then
+            Octets.zeroize outSeed32
+            Error StaleKeyReference
+        else
+            copyArrayToView outSeed32 0 session.PskMixSeed32 0 32
+            Ok ()
+
+    // Fold active session's 256-bit HybridPsk32 into a live WireGuard Noise IKpsk2 post-DH chaining key:
+    //   temp = HMAC-BLAKE2s(handshakeCk32, HybridPsk32)
+    //   outNewCk32 = HMAC-BLAKE2s(temp, 0x01)
+    let mixPskIntoChainingKeyInto
+        (handshakeCk32: ReadOnlyView<int>)
+        (session: WireGuardCeremonySession)
+        (outNewCk32: View<int>) : Result<unit, CryptoError> =
+        if View.length handshakeCk32 <> 32 || View.length outNewCk32 <> 32 then
+            Octets.zeroize outNewCk32
+            Error InvalidLength
+        elif session.ActiveFlag.[0] <> 1 then
+            Octets.zeroize outNewCk32
+            Error StaleKeyReference
+        else
+            let badCk = Octets.findInvalidOctet handshakeCk32
+            if badCk <> -1 then
+                Octets.zeroize outNewCk32
+                Error (InvalidOctet badCk)
+            else
+                let tempKey : int array = Array.zeroCreate 32
+                let oneByte : int array = [ 1 ]
+                let res : Result<unit, CryptoError> =
+                    match Blake2s.hmacInto handshakeCk32 (View.asReadOnly (View.ofArray session.HybridPsk32)) (View.ofArray tempKey) with
+                    | Error e ->
+                        Octets.zeroize outNewCk32
+                        Error e
+                    | Ok () ->
+                        match Blake2s.hmacInto (View.asReadOnly (View.ofArray tempKey)) (View.asReadOnly (View.ofArray oneByte)) outNewCk32 with
+                        | Error e ->
+                            Octets.zeroize outNewCk32
+                            Error e
+                        | Ok () -> Ok ()
+                Octets.zeroize (View.ofArray tempKey)
+                res
+
+    let readSessionTranscriptHashInto (session: WireGuardCeremonySession) (outHash32: View<int>) : Result<unit, CryptoError> =
+        if View.length outHash32 <> 32 then
+            Octets.zeroize outHash32
+            Error InvalidLength
+        elif session.ActiveFlag.[0] <> 1 then
+            Octets.zeroize outHash32
+            Error StaleKeyReference
+        else
+            copyArrayToView outHash32 0 session.TranscriptHash32 0 32
+            Ok ()
+
+    let teardownSession (session: WireGuardCeremonySession) : unit =
+        session.ActiveFlag.[0] <- 0
+        Octets.zeroize (View.ofArray session.HybridPsk32)
+        Octets.zeroize (View.ofArray session.PskMixSeed32)
+        Octets.zeroize (View.ofArray session.TranscriptHash32)

@@ -5,7 +5,8 @@
       "CRYPTO-ADL-02",
       "CRYPTO-ADL-05",
       "CRYPTO-ADL-15",
-      "CRYPTO-ADL-16"
+      "CRYPTO-ADL-16",
+      "CRYPTO-ADL-17"
     ],
     "rejectLegacyPreStandardAlgorithms": [
       "kyber",
@@ -389,6 +390,12 @@
           "bytes": 42092,
           "sha256": "49256ae1fbb2e7117b5e739e5406907ae5a67d3900f5781c4897219502ad3937",
           "localPath": null
+        },
+        {
+          "path": "tests/manifests/xwing-draft09-kats.json",
+          "bytes": 15330,
+          "sha256": "8482a128272c8fa0d8ce4e6a9d6ceb01690657ee338024af9b90d3dd4d361721",
+          "localPath": "tests/manifests/xwing-draft09-kats.json"
         }
       ]
     },
@@ -459,19 +466,25 @@
           "bytes": 5743,
           "sha256": "db5d0648ef6f0628b0e088fa5395548a9e39ddc60045010bb6d66351b804b080",
           "localPath": null
+        },
+        {
+          "path": "src/_blake.ts",
+          "bytes": 2497,
+          "sha256": "82e8f60b70fab63b8f51f7ac095a94018af279a242e0918d6c037d30ad642050",
+          "localPath": null
         }
       ]
     },
     {
       "id": "noble-curves",
       "category": "NobleOracle",
-      "standard": "RFC-7748/RFC-8032/FIPS-186-5",
-      "algorithms": ["X25519", "Ed25519", "P-256"],
+      "standard": "RFC-7748",
+      "algorithms": ["X25519"],
       "repositoryUrl": "https://github.com/paulmillr/noble-curves",
       "commitSha": "1c5358ee0ed9191bac080475bbb47d8973ad149a",
       "releaseTag": "2.5.0",
       "license": "MIT",
-      "auditReference": "Independently audited zero-dependency curve suite",
+      "auditReference": "Independently audited zero-dependency curve suite (X25519 wire-slot oracle only per CRYPTO-ADL-17)",
       "errataDisposition": "noble-curves-2.5.0-differential-oracle-only",
       "usagePolicy": "DifferentialOracleOnly",
       "forbidsCOrJsirBinding": true,
@@ -480,6 +493,30 @@
           "path": "package.json",
           "bytes": 2695,
           "sha256": "2b2383c9b18674341d4f77bd1fd28379a3da6bb191b732b5009d4ea7b52402aa",
+          "localPath": null
+        },
+        {
+          "path": "src/utils.ts",
+          "bytes": 32963,
+          "sha256": "683ecda7b431842b1083cb1eac8e062ed61eb5d6a8be4599d12cf762a4b9b382",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/curve.ts",
+          "bytes": 46483,
+          "sha256": "f3fb228f6d20defce254776115ab6a5cd25814569c5f1ec5520e8ea28b95000f",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/modular.ts",
+          "bytes": 47671,
+          "sha256": "9f387f05142b7c601f5c5702521a6ec73394622460d1b2f226724f4b57f48e96",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/montgomery.ts",
+          "bytes": 18677,
+          "sha256": "1e8f143fa8890e2fc5f366ccf54c38b25576244f6fc9dc578c12783a07efe007",
           "localPath": null
         }
       ]

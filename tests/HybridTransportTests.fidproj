@@ -1,0 +1,25 @@
+[package]
+name = "Fidelity.Cryptography.HybridTransportTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef validation harness for BLAKE2s, wire-slot-only X25519, X-Wing (X25519 + ML-KEM-768), and WireGuard IKpsk2 hybrid PSK combiner (#28, CRYPTO-ADL-17)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Kdf = { path = "../src/Kdf/Fidelity.Cryptography.Kdf.fidproj" }
+Fidelity.Cryptography.Kem = { path = "../src/Kem/Fidelity.Cryptography.Kem.fidproj" }
+
+[build]
+output = "HybridTransportTests"
+output_kind = "executable"
+sources = [
+    "HybridTransportTests.clef"
+]

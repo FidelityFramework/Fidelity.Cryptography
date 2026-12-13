@@ -1,0 +1,42 @@
+{
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "source": ["src/Hash/Blake2s.clef", "src/Kem/X25519.clef"],
+  "issue": "#28",
+  "standards": ["RFC 7693", "RFC 7748", "CRYPTO-ADL-17"],
+  "ownership": "CCS derives program facts and records joint applications in the PHG; FSharp.Data.Rocq theorem bindings discharge Tier 4 relational lemmas.",
+  "obligations": [
+    {
+      "id": "blake2s.rfc7693-equivalence",
+      "status": "Open",
+      "participants": ["h[8]", "v[16]", "m[16]", "buf[64]", "key (0..32B)", "digestLen (1..32B)"],
+      "required": ["exact 10-round G quarter-round rotations (16, 12, 8, 7) and SIGMA permutation", "0 <= word < 2^32 via bitmask without hardware division", "keyed first-block zero-padding to 64 bytes", "exact HMAC-BLAKE2s construction for WireGuard Noise IKpsk2", "deterministic state zeroization on finalize/error/zeroize"],
+      "reasoning": ["DTS ranges", "block streaming invariant", "RFC 7693 relational correspondence"]
+    },
+    {
+      "id": "x25519.rfc7748-montgomery-ladder",
+      "status": "Open",
+      "participants": ["16-limb radix-2^16 field elements", "clamped scalar32", "uCoord32", "outShared32"],
+      "required": ["exact RFC 7748 scalar clamping (clear bits 0..2, clear bit 255, set bit 254)", "MSB bit 255 masked on u-coordinate decode", "constant-time branchless cswap over 255 ladder iterations", "max intermediate < 2^42 << 2^62 (zero signed overflow, zero div/idiv)", "exact canonical packing mod (2^255 - 19)", "strict contributory rejection of all-zero / low-order shared secret in scalarMultInto"],
+      "reasoning": ["DTS limb range bounds", "branchless cswap cRHL non-interference", "GF(2^255 - 19) algebraic correspondence"]
+    },
+    {
+      "id": "x25519.wire-slot-only-policy",
+      "status": "Open",
+      "participants": ["X25519.scalarMultInto", "Hybrid.xWingEncapsulateInternal", "Hybrid.deriveWireGuardHybridSession"],
+      "required": ["X25519 used strictly as wire-slot component paired with ML-KEM-768 per CRYPTO-ADL-17", "all secret/ladder buffers zeroized on every exit path"],
+      "reasoning": ["CRYPTO-ADL-17 policy invariant", "ELF objdump zeroize gate"]
+    }
+  ],
+  "falsifiedControls": [
+    "Wycheproof x25519_test.json (518/518 vectors): raw exact match + strict contributory InvalidPublicInput rejection on all 31 ZeroSharedSecret/LowOrderPublic vectors",
+    "RFC 7693 BLAKE2s invalid key length (> 32B) and invalid digest length (0, 33) rejected with InvalidLength",
+    "All-zero and low-order u-coordinates rejected in X25519.scalarMultInto with InvalidPublicInput"
+  ],
+  "restsOn": [
+    "BLAKE2s 256-bit symmetric security margin under Grover's quadratic bound (CRYPTO-ADL-17)",
+    "ML-KEM-768 IND-CCA2 hardness carries post-quantum confidentiality in hybrid combiners even under total classical ECC compromise",
+    "CPU constant-time execution of bitwise XOR/AND/shift/add/mul instructions"
+  ],
+  "admission": "Each law requires a checked FSharp.Data.Rocq theorem binding and Composer SourceProofReceipt. This file is an honest inventory scaffold and supplies no proof certificate."
+}

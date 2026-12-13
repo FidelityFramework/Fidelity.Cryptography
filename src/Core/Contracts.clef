@@ -15,13 +15,17 @@ type HashAlgorithm =
     | Blake2s
     | Md5NonCryptographic
 
+// Post-quantum and PQ-hybrid KEM portfolio (CRYPTO-ADL-17).
+// X25519 is strictly a wire-slot component inside XWing and WireGuardHybridPsk, never a standalone KEM.
 type KemAlgorithm =
     | MlKem512
     | MlKem768
     | MlKem1024
-    | X25519
     | XWing
+    | WireGuardHybridPsk
 
+// Strictly post-quantum signature portfolio (CRYPTO-ADL-17, CRYPTO-ADL-S02).
+// Classical ECC signatures (P-256, Ed25519) are excluded from Fidelity.Cryptography.
 type SignatureAlgorithm =
     | MlDsa44
     | MlDsa65
@@ -32,8 +36,6 @@ type SignatureAlgorithm =
     | SlhDsaSha2_128f
     | FnDsa512
     | FnDsa1024
-    | Ed25519
-    | EcdsaP256
 
 type FheScheme =
     | Bfv

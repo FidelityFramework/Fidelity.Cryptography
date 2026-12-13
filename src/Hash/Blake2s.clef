@@ -1,0 +1,314 @@
+///{ First-party Pure-NTU Clef BLAKE2s (RFC 7693, #28).
+     Supports unkeyed and keyed hashing (key length 0..32 bytes, digest length 1..32 bytes)
+     for WireGuard Noise IKpsk2 handshakes (CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-12).
+     Zero hardware division, zero floating point, deterministic zeroization on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Hash.Blake2s
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+signature
+    type Blake2sState
+    val create (digestLen: int) (key: ReadOnlyView<int>) : Result<Blake2sState, CryptoError>
+    val update (st: Blake2sState) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val finalizeInto (st: Blake2sState) (outDigest: View<int>) : Result<unit, CryptoError>
+    val zeroize (st: Blake2sState) : unit
+    val hashInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
+    val keyedHashInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
+    val hmacInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac32: View<int>) : Result<unit, CryptoError>
+end
+module Blake2s : gradeZero =
+    let literal W32 = 4294967295
+    let literal BLOCK_LEN = 64
+    let literal MAX_KEY_LEN = 32
+    let literal MAX_DIGEST_LEN = 32
+
+    // RFC 7693 §2.6 BLAKE2s IV constants (same as SHA-256 initial state).
+    let ivTable : int array =
+        [ 1779033703; 3144134277; 1013904242; 2773480762
+          1359893119; 2600822924; 528734635; 1541459225 ]
+
+    // RFC 7693 §2.7 10-round message schedule permutation SIGMA (10 * 16 = 160 ints).
+    let sigmaTable : int array =
+        [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15
+          14; 10; 4; 8; 9; 15; 13; 6; 1; 12; 0; 2; 11; 7; 5; 3
+          11; 8; 12; 0; 5; 2; 15; 13; 10; 14; 3; 6; 7; 1; 9; 4
+          7; 9; 3; 1; 13; 12; 11; 14; 2; 6; 5; 10; 4; 0; 15; 8
+          9; 0; 5; 7; 2; 4; 10; 15; 14; 1; 11; 12; 6; 8; 3; 13
+          2; 12; 6; 10; 0; 11; 8; 3; 4; 13; 7; 5; 15; 14; 1; 9
+          12; 5; 1; 15; 14; 13; 4; 10; 0; 7; 6; 3; 9; 2; 8; 11
+          13; 11; 7; 14; 12; 1; 3; 9; 5; 0; 15; 4; 8; 6; 2; 10
+          6; 15; 14; 9; 11; 3; 0; 8; 12; 2; 13; 7; 1; 4; 10; 5
+          10; 2; 8; 4; 7; 6; 1; 5; 15; 11; 9; 14; 3; 12; 13; 0 ]
+
+    type Blake2sState = {
+        H: int array
+        Buf: int array
+        DigestLen: int
+        mutable BufPos: int
+        mutable TotalLo: int
+        mutable TotalHi: int
+        mutable Finalized: bool
+    }
+
+    let rotr32 (x: int) (n: int) : int =
+        ((x >>> n) ||| (x <<< (32 - n))) &&& W32
+
+    let loadU32Le (src: int array) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let storeU32Le (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- w &&& 255
+        dst.[off + 1] <- (w >>> 8) &&& 255
+        dst.[off + 2] <- (w >>> 16) &&& 255
+        dst.[off + 3] <- (w >>> 24) &&& 255
+
+    let mixG (v: int array) (a: int) (b: int) (c: int) (d: int) (x: int) (y: int) : unit =
+        let mutable va = (v.[a] + v.[b] + x) &&& W32
+        let mutable vd = rotr32 (v.[d] ^^^ va) 16
+        let mutable vc = (v.[c] + vd) &&& W32
+        let mutable vb = rotr32 (v.[b] ^^^ vc) 12
+        va <- (va + vb + y) &&& W32
+        vd <- rotr32 (vd ^^^ va) 8
+        vc <- (vc + vd) &&& W32
+        vb <- rotr32 (vb ^^^ vc) 7
+        v.[a] <- va
+        v.[b] <- vb
+        v.[c] <- vc
+        v.[d] <- vd
+
+    let compress (st: Blake2sState) (isLast: bool) : unit =
+        let v : int array = Array.zeroCreate 16
+        let m : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < 8 do
+            v.[i] <- st.H.[i]
+            v.[8 + i] <- ivTable.[i]
+            i <- i + 1
+        v.[12] <- v.[12] ^^^ st.TotalLo
+        v.[13] <- v.[13] ^^^ st.TotalHi
+        if isLast then
+            v.[14] <- v.[14] ^^^ W32
+        i <- 0
+        while i < 16 do
+            m.[i] <- loadU32Le st.Buf (i * 4)
+            i <- i + 1
+        let mutable r = 0
+        while r < 10 do
+            let sOff = r * 16
+            mixG v 0 4 8 12 m.[sigmaTable.[sOff]] m.[sigmaTable.[sOff + 1]]
+            mixG v 1 5 9 13 m.[sigmaTable.[sOff + 2]] m.[sigmaTable.[sOff + 3]]
+            mixG v 2 6 10 14 m.[sigmaTable.[sOff + 4]] m.[sigmaTable.[sOff + 5]]
+            mixG v 3 7 11 15 m.[sigmaTable.[sOff + 6]] m.[sigmaTable.[sOff + 7]]
+            mixG v 0 5 10 15 m.[sigmaTable.[sOff + 8]] m.[sigmaTable.[sOff + 9]]
+            mixG v 1 6 11 12 m.[sigmaTable.[sOff + 10]] m.[sigmaTable.[sOff + 11]]
+            mixG v 2 7 8 13 m.[sigmaTable.[sOff + 12]] m.[sigmaTable.[sOff + 13]]
+            mixG v 3 4 9 14 m.[sigmaTable.[sOff + 14]] m.[sigmaTable.[sOff + 15]]
+            r <- r + 1
+        i <- 0
+        while i < 8 do
+            st.H.[i] <- st.H.[i] ^^^ v.[i] ^^^ v.[8 + i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray v)
+        Octets.zeroize (View.ofArray m)
+
+    let addCounter (st: Blake2sState) (inc: int) : unit =
+        let nextLo = st.TotalLo + inc
+        st.TotalLo <- nextLo &&& W32
+        st.TotalHi <- (st.TotalHi + (nextLo >>> 32)) &&& W32
+
+    let zeroize (st: Blake2sState) : unit =
+        Octets.zeroize (View.ofArray st.H)
+        Octets.zeroize (View.ofArray st.Buf)
+        st.BufPos <- 0
+        st.TotalLo <- 0
+        st.TotalHi <- 0
+        st.Finalized <- true
+
+    let create (digestLen: int) (key: ReadOnlyView<int>) : Result<Blake2sState, CryptoError> =
+        let keyLen = View.length key
+        if digestLen < 1 || digestLen > MAX_DIGEST_LEN || keyLen > MAX_KEY_LEN then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            if badK <> -1 then
+                Error (InvalidOctet badK)
+            else
+                let h : int array = Array.zeroCreate 8
+                let mutable i = 0
+                while i < 8 do
+                    h.[i] <- ivTable.[i]
+                    i <- i + 1
+                // Parameter block word 0: digest_len | (key_len << 8) | (fanout=1 << 16) | (depth=1 << 24)
+                h.[0] <- h.[0] ^^^ (16842752 ||| (keyLen <<< 8) ||| digestLen)
+                let buf : int array = Array.zeroCreate BLOCK_LEN
+                let st : Blake2sState = {
+                    H = h
+                    Buf = buf
+                    DigestLen = digestLen
+                    BufPos = 0
+                    TotalLo = 0
+                    TotalHi = 0
+                    Finalized = false
+                }
+                if keyLen > 0 then
+                    i <- 0
+                    while i < keyLen do
+                        st.Buf.[i] <- key.[i]
+                        i <- i + 1
+                    st.BufPos <- BLOCK_LEN
+                Ok st
+
+    let update (st: Blake2sState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if st.Finalized then
+            Error InvalidPublicInput
+        else
+            let badIn = Octets.findInvalidOctet input
+            if badIn <> -1 then
+                Error (InvalidOctet badIn)
+            else
+                let n = View.length input
+                let mutable i = 0
+                while i < n do
+                    if st.BufPos = BLOCK_LEN then
+                        addCounter st BLOCK_LEN
+                        compress st false
+                        st.BufPos <- 0
+                    st.Buf.[st.BufPos] <- input.[i]
+                    st.BufPos <- st.BufPos + 1
+                    i <- i + 1
+                Ok ()
+
+    let finalizeInto (st: Blake2sState) (outDigest: View<int>) : Result<unit, CryptoError> =
+        if st.Finalized then
+            Octets.zeroize outDigest
+            Error InvalidPublicInput
+        elif View.length outDigest <> st.DigestLen then
+            Octets.zeroize outDigest
+            Error InvalidLength
+        else
+            addCounter st st.BufPos
+            let mutable i = st.BufPos
+            while i < BLOCK_LEN do
+                st.Buf.[i] <- 0
+                i <- i + 1
+            compress st true
+            let out32 : int array = Array.zeroCreate 32
+            i <- 0
+            while i < 8 do
+                storeU32Le out32 (i * 4) st.H.[i]
+                i <- i + 1
+            i <- 0
+            while i < st.DigestLen do
+                outDigest.[i] <- out32.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray out32)
+            zeroize st
+            Ok ()
+
+    let keyedHashInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        let outLen = View.length outDigest
+        match create outLen key with
+        | Error err ->
+            Octets.zeroize outDigest
+            Error err
+        | Ok st ->
+            match update st msg with
+            | Error err ->
+                zeroize st
+                Octets.zeroize outDigest
+                Error err
+            | Ok () ->
+                finalizeInto st outDigest
+
+    let hashInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        let empty : int array = Array.zeroCreate 0
+        keyedHashInto (View.asReadOnly (View.ofArray empty)) msg outDigest
+
+    // WireGuard Noise HMAC-BLAKE2s (RFC 2104 over BLAKE2s-256, 64-byte block, 32-byte digest).
+    let hmacInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac32: View<int>) : Result<unit, CryptoError> =
+        if View.length outMac32 <> 32 then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            let badM = Octets.findInvalidOctet msg
+            if badK <> -1 then
+                Octets.zeroize outMac32
+                Error (InvalidOctet badK)
+            elif badM <> -1 then
+                Octets.zeroize outMac32
+                Error (InvalidOctet badM)
+            else
+                let kBlock : int array = Array.zeroCreate BLOCK_LEN
+                let padBlock : int array = Array.zeroCreate BLOCK_LEN
+                let inner32 : int array = Array.zeroCreate 32
+                let kLen = View.length key
+                let keyPrepOk =
+                    if kLen > BLOCK_LEN then
+                        match hashInto key (View.ofArray inner32) with
+                        | Ok () ->
+                            let mutable i = 0
+                            while i < 32 do
+                                kBlock.[i] <- inner32.[i]
+                                i <- i + 1
+                            true
+                        | Error _ -> false
+                    else
+                        let mutable i = 0
+                        while i < kLen do
+                            kBlock.[i] <- key.[i]
+                            i <- i + 1
+                        true
+                if not keyPrepOk then
+                    Octets.zeroize (View.ofArray kBlock)
+                    Octets.zeroize (View.ofArray inner32)
+                    Octets.zeroize outMac32
+                    Error InvalidPublicInput
+                else
+                    let mutable i = 0
+                    while i < BLOCK_LEN do
+                        padBlock.[i] <- kBlock.[i] ^^^ 54
+                        i <- i + 1
+                    let empty : int array = Array.zeroCreate 0
+                    let emptyView = View.asReadOnly (View.ofArray empty)
+                    let innerOk =
+                        match create 32 emptyView with
+                        | Error _ -> false
+                        | Ok st ->
+                            match update st (View.asReadOnly (View.ofArray padBlock)) with
+                            | Error _ -> zeroize st; false
+                            | Ok () ->
+                                match update st msg with
+                                | Error _ -> zeroize st; false
+                                | Ok () ->
+                                    match finalizeInto st (View.ofArray inner32) with
+                                    | Ok () -> true
+                                    | Error _ -> false
+                    let outerOk =
+                        if not innerOk then false
+                        else
+                            i <- 0
+                            while i < BLOCK_LEN do
+                                padBlock.[i] <- kBlock.[i] ^^^ 92
+                                i <- i + 1
+                            match create 32 emptyView with
+                            | Error _ -> false
+                            | Ok st ->
+                                match update st (View.asReadOnly (View.ofArray padBlock)) with
+                                | Error _ -> zeroize st; false
+                                | Ok () ->
+                                    match update st (View.asReadOnly (View.ofArray inner32)) with
+                                    | Error _ -> zeroize st; false
+                                    | Ok () ->
+                                        match finalizeInto st outMac32 with
+                                        | Ok () -> true
+                                        | Error _ -> false
+                    Octets.zeroize (View.ofArray kBlock)
+                    Octets.zeroize (View.ofArray padBlock)
+                    Octets.zeroize (View.ofArray inner32)
+                    if outerOk then Ok ()
+                    else
+                        Octets.zeroize outMac32
+                        Error InvalidPublicInput

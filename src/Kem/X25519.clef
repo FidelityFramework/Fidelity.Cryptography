@@ -1,0 +1,299 @@
+///{ First-party Pure-NTU Clef X25519 (RFC 7748, #28, CRYPTO-ADL-17).
+     Wire-slot-only classical transport component strictly for authenticated PQ-hybrid combiners
+     (`X-Wing` = `X25519 + ML-KEM-768` and WireGuard `IKpsk2` hybrid PSK); NEVER a standalone
+     post-quantum trust root or downgrade fallback (`CRYPTO-ADL-17`).
+     Implements constant-time Montgomery ladder over GF(2^255 - 19) using 16-limb radix-2^16
+     exact integer arithmetic (max intermediate < 2^42 << 2^62), branchless conditional swaps,
+     exact canonical packing mod (2^255 - 19), strict all-zero / low-order point rejection
+     in contributory ECDH (`scalarMultInto`), zero hardware division, zero floating point,
+     and deterministic zeroization on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-12, CRYPTO-ADL-17).
+}///
+module Fidelity.Cryptography.Kem.X25519
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+signature
+    val scalarMultRawInto (scalar32: ReadOnlyView<int>) (uCoord32: ReadOnlyView<int>) (outShared32: View<int>) : Result<unit, CryptoError>
+    val scalarMultInto (scalar32: ReadOnlyView<int>) (peerPublic32: ReadOnlyView<int>) (outShared32: View<int>) : Result<unit, CryptoError>
+    val publicKeyInto (secret32: ReadOnlyView<int>) (outPublic32: View<int>) : Result<unit, CryptoError>
+    val isAllZero32 (bytes32: ReadOnlyView<int>) : bool
+end
+module X25519 : gradeZero =
+    let literal KEY_LEN = 32
+    let literal LIMBS = 16
+    let literal MASK16 = 65535
+
+    let feSetZero (o: int array) : unit =
+        let mutable i = 0
+        while i < LIMBS do
+            o.[i] <- 0
+            i <- i + 1
+
+    let feCopy (dst: int array) (src: int array) : unit =
+        let mutable i = 0
+        while i < LIMBS do
+            dst.[i] <- src.[i]
+            i <- i + 1
+
+    let feAdd (o: int array) (a: int array) (b: int array) : unit =
+        let mutable i = 0
+        while i < LIMBS do
+            o.[i] <- a.[i] + b.[i]
+            i <- i + 1
+
+    let feSub (o: int array) (a: int array) (b: int array) : unit =
+        let mutable i = 0
+        while i < LIMBS do
+            o.[i] <- a.[i] - b.[i]
+            i <- i + 1
+
+    // Constant-time conditional swap of two 16-limb field elements when bit = 1 (bit in {0, 1}).
+    let feCswap (p: int array) (q: int array) (bit: int) : unit =
+        let mask = 0 - (bit &&& 1)
+        let mutable i = 0
+        while i < LIMBS do
+            let t = mask &&& (p.[i] ^^^ q.[i])
+            p.[i] <- p.[i] ^^^ t
+            q.[i] <- q.[i] ^^^ t
+            i <- i + 1
+
+    // Carry propagation mod (2^255 - 19): 2^256 == 38 (mod 2^255 - 19).
+    let feCarry (o: int array) : unit =
+        let mutable i = 0
+        while i < LIMBS do
+            let v = o.[i] + 65536
+            let c = v >>> 16
+            if i < 15 then
+                o.[i + 1] <- o.[i + 1] + c - 1
+            else
+                o.[0] <- o.[0] + (c - 1) * 38
+            o.[i] <- v - (c <<< 16)
+            i <- i + 1
+
+    // Unpack 32 little-endian bytes into 16 radix-2^16 limbs, clearing MSB bit 255 per RFC 7748 §5.
+    let feUnpack (o: int array) (src: ReadOnlyView<int>) : unit =
+        let mutable i = 0
+        while i < LIMBS do
+            o.[i] <- src.[2 * i] + (src.[2 * i + 1] <<< 8)
+            i <- i + 1
+        o.[15] <- o.[15] &&& 32767
+
+    // Constant-time canonical pack mod (2^255 - 19) into 32 little-endian octets.
+    let fePack (out32: int array) (n: int array) : unit =
+        let t : int array = Array.zeroCreate LIMBS
+        let m : int array = Array.zeroCreate LIMBS
+        feCopy t n
+        feCarry t
+        feCarry t
+        feCarry t
+        let mutable pass = 0
+        while pass < 2 do
+            let d0 = t.[0] - 65517
+            let mutable borrow = (d0 >>> 16) &&& 1
+            m.[0] <- d0 &&& MASK16
+            let mutable i = 1
+            while i < 15 do
+                let di = t.[i] - 65535 - borrow
+                borrow <- (di >>> 16) &&& 1
+                m.[i] <- di &&& MASK16
+                i <- i + 1
+            let d15 = t.[15] - 32767 - borrow
+            let finalBorrow = (d15 >>> 16) &&& 1
+            m.[15] <- d15 &&& MASK16
+            feCswap t m (1 - finalBorrow)
+            pass <- pass + 1
+        let mutable i = 0
+        while i < LIMBS do
+            out32.[2 * i] <- t.[i] &&& 255
+            out32.[2 * i + 1] <- (t.[i] >>> 8) &&& 255
+            i <- i + 1
+        Octets.zeroize (View.ofArray t)
+        Octets.zeroize (View.ofArray m)
+
+    // Field multiplication in GF(2^255 - 19) using pre-allocated 31-limb product scratch `prod31`.
+    let feMul (o: int array) (a: int array) (b: int array) (prod31: int array) : unit =
+        let mutable k = 0
+        while k < 31 do
+            prod31.[k] <- 0
+            k <- k + 1
+        let mutable i = 0
+        while i < LIMBS do
+            let ai = a.[i]
+            let mutable j = 0
+            while j < LIMBS do
+                prod31.[i + j] <- prod31.[i + j] + ai * b.[j]
+                j <- j + 1
+            i <- i + 1
+        i <- 0
+        while i < 15 do
+            prod31.[i] <- prod31.[i] + 38 * prod31.[i + 16]
+            i <- i + 1
+        i <- 0
+        while i < LIMBS do
+            o.[i] <- prod31.[i]
+            i <- i + 1
+        feCarry o
+        feCarry o
+
+    let feSq (o: int array) (a: int array) (prod31: int array) : unit =
+        feMul o a a prod31
+
+    // Constant-time inversion via Fermat's Little Theorem: z^(2^255 - 21) mod (2^255 - 19).
+    let feInv (o: int array) (z: int array) (prod31: int array) : unit =
+        let c : int array = Array.zeroCreate LIMBS
+        feCopy c z
+        let mutable bit = 253
+        while bit >= 0 do
+            feSq c c prod31
+            if bit <> 2 && bit <> 4 then
+                feMul c c z prod31
+            bit <- bit - 1
+        feCopy o c
+        Octets.zeroize (View.ofArray c)
+
+    // Constant-time check whether all 32 bytes are zero (returns true iff every byte is 0).
+    let isAllZero32 (bytes32: ReadOnlyView<int>) : bool =
+        if View.length bytes32 <> KEY_LEN then
+            false
+        else
+            let mutable acc = 0
+            let mutable i = 0
+            while i < KEY_LEN do
+                acc <- acc ||| bytes32.[i]
+                i <- i + 1
+            acc = 0
+
+    // RFC 7748 §5 constant-time Montgomery ladder scalar multiplication (raw output, including all-zero for low-order points).
+    let scalarMultRawInto (scalar32: ReadOnlyView<int>) (uCoord32: ReadOnlyView<int>) (outShared32: View<int>) : Result<unit, CryptoError> =
+        if View.length scalar32 <> KEY_LEN || View.length uCoord32 <> KEY_LEN || View.length outShared32 <> KEY_LEN then
+            Error InvalidLength
+        else
+            let badS = Octets.findInvalidOctet scalar32
+            let badU = Octets.findInvalidOctet uCoord32
+            if badS <> -1 then
+                Octets.zeroize outShared32
+                Error (InvalidOctet badS)
+            elif badU <> -1 then
+                Octets.zeroize outShared32
+                Error (InvalidOctet badU)
+            else
+                // Clamp scalar per RFC 7748 §5: k[0] &= 248, k[31] = (k[31] & 127) | 64.
+                let k : int array = Array.zeroCreate KEY_LEN
+                let mutable i = 0
+                while i < KEY_LEN do
+                    k.[i] <- scalar32.[i]
+                    i <- i + 1
+                k.[0] <- k.[0] &&& 248
+                k.[31] <- (k.[31] &&& 127) ||| 64
+
+                let x1 : int array = Array.zeroCreate LIMBS
+                let x2 : int array = Array.zeroCreate LIMBS
+                let z2 : int array = Array.zeroCreate LIMBS
+                let x3 : int array = Array.zeroCreate LIMBS
+                let z3 : int array = Array.zeroCreate LIMBS
+                let a : int array = Array.zeroCreate LIMBS
+                let aa : int array = Array.zeroCreate LIMBS
+                let b : int array = Array.zeroCreate LIMBS
+                let bb : int array = Array.zeroCreate LIMBS
+                let e : int array = Array.zeroCreate LIMBS
+                let c : int array = Array.zeroCreate LIMBS
+                let d : int array = Array.zeroCreate LIMBS
+                let da : int array = Array.zeroCreate LIMBS
+                let cb : int array = Array.zeroCreate LIMBS
+                let t1 : int array = Array.zeroCreate LIMBS
+                let t2 : int array = Array.zeroCreate LIMBS
+                let a24 : int array = Array.zeroCreate LIMBS
+                let prod31 : int array = Array.zeroCreate 31
+                let outArr : int array = Array.zeroCreate KEY_LEN
+
+                feUnpack x1 uCoord32
+                x2.[0] <- 1
+                feCopy x3 x1
+                z3.[0] <- 1
+                // a24 = (486662 - 2) / 4 = 121665 = 1 * 65536 + 56129.
+                a24.[0] <- 56129
+                a24.[1] <- 1
+
+                let mutable swap = 0
+                let mutable pos = 254
+                while pos >= 0 do
+                    let kt = (k.[pos >>> 3] >>> (pos &&& 7)) &&& 1
+                    swap <- swap ^^^ kt
+                    feCswap x2 x3 swap
+                    feCswap z2 z3 swap
+                    swap <- kt
+
+                    feAdd a x2 z2
+                    feSq aa a prod31
+                    feSub b x2 z2
+                    feSq bb b prod31
+                    feSub e aa bb
+                    feAdd c x3 z3
+                    feSub d x3 z3
+                    feMul da d a prod31
+                    feMul cb c b prod31
+
+                    feAdd t1 da cb
+                    feSq x3 t1 prod31
+                    feSub t2 da cb
+                    feSq t1 t2 prod31
+                    feMul z3 x1 t1 prod31
+
+                    feMul x2 aa bb prod31
+                    feMul t1 a24 e prod31
+                    feAdd t2 aa t1
+                    feMul z2 e t2 prod31
+                    pos <- pos - 1
+
+                feCswap x2 x3 swap
+                feCswap z2 z3 swap
+
+                feInv t1 z2 prod31
+                feMul x2 x2 t1 prod31
+                fePack outArr x2
+
+                i <- 0
+                while i < KEY_LEN do
+                    outShared32.[i] <- outArr.[i]
+                    i <- i + 1
+
+                Octets.zeroize (View.ofArray k)
+                Octets.zeroize (View.ofArray x1)
+                Octets.zeroize (View.ofArray x2)
+                Octets.zeroize (View.ofArray z2)
+                Octets.zeroize (View.ofArray x3)
+                Octets.zeroize (View.ofArray z3)
+                Octets.zeroize (View.ofArray a)
+                Octets.zeroize (View.ofArray aa)
+                Octets.zeroize (View.ofArray b)
+                Octets.zeroize (View.ofArray bb)
+                Octets.zeroize (View.ofArray e)
+                Octets.zeroize (View.ofArray c)
+                Octets.zeroize (View.ofArray d)
+                Octets.zeroize (View.ofArray da)
+                Octets.zeroize (View.ofArray cb)
+                Octets.zeroize (View.ofArray t1)
+                Octets.zeroize (View.ofArray t2)
+                Octets.zeroize (View.ofArray prod31)
+                Octets.zeroize (View.ofArray outArr)
+                Ok ()
+
+    // Strict contributory X25519 ECDH: rejects all-zero shared secret (low-order / invalid peer point)
+    // per RFC 7748 §6.1, zeroing outShared32 on rejection.
+    let scalarMultInto (scalar32: ReadOnlyView<int>) (peerPublic32: ReadOnlyView<int>) (outShared32: View<int>) : Result<unit, CryptoError> =
+        match scalarMultRawInto scalar32 peerPublic32 outShared32 with
+        | Error err -> Error err
+        | Ok () ->
+            if isAllZero32 (View.asReadOnly outShared32) then
+                Octets.zeroize outShared32
+                Error InvalidPublicInput
+            else
+                Ok ()
+
+    // Derive X25519 public key from 32-byte private key using RFC 7748 basepoint u = 9.
+    let publicKeyInto (secret32: ReadOnlyView<int>) (outPublic32: View<int>) : Result<unit, CryptoError> =
+        let basepoint : int array = Array.zeroCreate KEY_LEN
+        basepoint.[0] <- 9
+        scalarMultRawInto secret32 (View.asReadOnly (View.ofArray basepoint)) outPublic32

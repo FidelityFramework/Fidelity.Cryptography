@@ -22,6 +22,7 @@
     <Compile Include="SlhDsaAcvpSuite.fs" />
     <Compile Include="FnDsaKatSuite.fs" />
     <Compile Include="SymmetricMbsSuite.fs" />
+    <Compile Include="HybridTransportSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
