@@ -1,33 +1,18 @@
-# Clef source scaffold
+# Composable Pure-NTU Clef packages
 
-The first source modules establish a scalar hash implementation and candidate-provider policy. A native hash smoke passed, with range findings still open. Complete native validation, composable package splitting (`#5`), and Tier 1-4 Substantiation Dossiers (`#2`) are tracked on the [Implementation Roadmap](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Implementation-Roadmap). None of these modules is an accepted cryptographic provider.
+`Fidelity.Cryptography` is split into independently linkable `.fidproj` sub-packages per `CRYPTO-ADL-11` and `CRYPTO-ADL-12` (replacing the retired `Fidelity.Cryptography.Scaffold.fidproj` under [#5](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/5)). Public octet-slice APIs use Clef's native zero-copy `ReadOnlyView<int>` and `View<int>` contracts (`spec/access-kinds.md`, `spec/memory-regions.md`) with explicit `[0, 255]` checks (`Core.Octets`).
 
-| Source | Purpose |
-| --- | --- |
-| [Core/Contracts.clef](Core/Contracts.clef) | AEAD suite, key-custody requirement, environment and staging facts |
-| [Providers/Admission.clef](Providers/Admission.clef) | Filter candidates without changing the requested suite or exporting a protected key |
-| [Hash/Sha256.clef](Hash/Sha256.clef) | First scalar arithmetic implementation and its own validation record |
+| Package (`.fidproj`) | Modules | Status |
+| --- | --- | --- |
+| [Core/Fidelity.Cryptography.Core.fidproj](Core/Fidelity.Cryptography.Core.fidproj) | `Contracts.clef`, `RandomSource.clef`, `Octets.clef` | Active (`CRYPTO-ADL-11`, `CRYPTO-ADL-12`) |
+| [Hash/Fidelity.Cryptography.Hash.fidproj](Hash/Fidelity.Cryptography.Hash.fidproj) | `Sha256.clef`, `Blake3.clef`, `Md5.clef`, `HashViews.clef` | Active (`#32`, `#5`; Keccak/SHA-3/SHAKE in `#6`) |
+| [Lattice/Fidelity.Cryptography.Lattice.fidproj](Lattice/Fidelity.Cryptography.Lattice.fidproj) | `Contracts.clef` | Ring/reduction contracts only (kernels in M2 `#8`) |
+| [Kem/Fidelity.Cryptography.Kem.fidproj](Kem/Fidelity.Cryptography.Kem.fidproj) | `Contracts.clef` | FIPS 203 size/error contracts only (ML-KEM in M3 `#10`-`#12`) |
+| [Signature/Fidelity.Cryptography.Signature.Verify.fidproj](Signature/Fidelity.Cryptography.Signature.Verify.fidproj) | `VerifyContracts.clef` | Verify-only contracts for constrained targets (M4/M5) |
+| [Signature/Fidelity.Cryptography.Signature.fidproj](Signature/Fidelity.Cryptography.Signature.fidproj) | `SignContracts.clef` | Full signature/custody contracts (M4/M5) |
+| [Fhe/Fidelity.Cryptography.Fhe.fidproj](Fhe/Fidelity.Cryptography.Fhe.fidproj) | `Contracts.clef` | BFV evaluator contracts for `HelloFHE` (M6 `#24`-`#25`) |
+| [Providers/Fidelity.Cryptography.Providers.fidproj](Providers/Fidelity.Cryptography.Providers.fidproj) | `Capabilities.clef`, `Admission.clef` | Pure policy admission and capability schema |
 
-`selectCandidate` is a pure policy function. Its input records are synthetic or supplied by a future trusted provider registry. Constructing a record does not establish hardware support or verification evidence. Production admission must bind those facts to Platform declarations and the accepted implementation. Key generation/slot identity, resource ownership and nonce consumption require the actual operation layer.
+Unfinished cryptographic operations carry zero placeholder success paths. Constrained targets (such as a minimal hash verifier in `tests/MinimalHashVerifier.fidproj`) link only `Core` + `Hash` with zero keygen, AEAD, signature, lattice, or FHE symbols linked.
 
-Source quantities use Clef `int`. Algorithmic reduction and wire widths belong to the operation semantics and boundary declarations. A host F# execution is useful only for a subset whose host representation preserves those semantics. In particular, F#'s default 32-bit integer is not Clef's inferred integer representation.
-
-The following directory divisions are reserved in the roadmap, with code added as each operation is implemented:
-
-```text
-src/
-  Core/             operation identities, custody, RandomSource, and errors
-  Hash/             SHA-2, Keccak/SHA-3/SHAKE, BLAKE2s
-  Lattice/          shared Pure-NTU modular arithmetic, Barrett/Montgomery limbs
-  Mac/              HMAC and Poly1305
-  Kdf/              HKDF profiles
-  Random/           SP 800-90A DRBG state, entropy-source interface
-  Symmetric/        AES-256-GCM (MBS) and ChaCha20-Poly1305 (WireGuard)
-  Kem/              ML-KEM (FIPS 203), X25519, X-Wing hybrid KEM
-  Signature/        ML-DSA (FIPS 204), SLH-DSA (FIPS 205), FN-DSA (verify & fixed-point sign), classical Ed25519/P-256
-  Merkle/           PLANTS MTC and KeyStation offline delegation proofs
-  Fhe/              first-party BFV kernels for HelloFHE
-  Providers/        admitted software, ISA, and native Fidelity.Platform peripheral adapters
-```
-
-`Mac` is a separate division because HMAC and Poly1305 are reused by several constructions. Hardware drivers remain in Fidelity.Platform. The Cryptography adapter owns the cryptographic operation contract.
+Additional roadmap divisions (`Mac`, `Kdf`, `Random`, `Symmetric`, `Merkle`) will be added as their owning milestones land. Hardware drivers remain in `Fidelity.Platform`.

@@ -35,6 +35,9 @@ let private (<<<) (value: bigint) (count: bigint) =
 let private lineCommentRegex = Regex(@"//[^\n]*", RegexOptions.Compiled)
 let private widthOrFloatLiteralRegex = Regex(@"\b\d+(?:[A-Za-z]|\.)", RegexOptions.Compiled)
 let private bareIntegerRegex = Regex(@"\b\d+\b", RegexOptions.Compiled)
+let private indexExprRegex = Regex(@"\.\[([^\[\]]+)\]", RegexOptions.Compiled)
+let private lengthPropRegex = Regex(@"\b([A-Za-z_][A-Za-z0-9_]*)\.Length\b", RegexOptions.Compiled)
+let private rfc0008ConstArrayRegex = Regex(@"(:\s*int\s+array\s*=\s*)\[([^\[\]]+)\]", RegexOptions.Compiled)
 
 /// Adapt Pure-NTU Clef source (where `int` is arbitrary-precision mathematical integer)
 /// to an exact-integer `bigint` host F# module, failing closed if unsupported token forms appear.
@@ -51,7 +54,13 @@ let adaptClefSource (source: string) : Result<string, string> =
         elif widthOrFloatLiteralRegex.IsMatch(codeTokens) then
             Error "Source token forms changed (width-suffixed or floating numeric token detected); review the exact-integer host adapter."
         else
-            let adapted = bareIntegerRegex.Replace(body, MatchEvaluator(fun m -> m.Value + "I"))
+            let withBigIntLiterals = bareIntegerRegex.Replace(body, MatchEvaluator(fun m -> m.Value + "I"))
+            let withFSharpArrays =
+                rfc0008ConstArrayRegex.Replace(withBigIntLiterals, MatchEvaluator(fun m -> m.Groups.[1].Value + "[|\n      " + m.Groups.[2].Value.Trim() + "\n    |]"))
+            let withBigIntLengths =
+                lengthPropRegex.Replace(withFSharpArrays, MatchEvaluator(fun m -> $"(bigint {m.Groups.[1].Value}.Length)"))
+            let adapted =
+                indexExprRegex.Replace(withBigIntLengths, MatchEvaluator(fun m -> $".[int32 ({m.Groups.[1].Value})]"))
             Ok (moduleHeader + "\n" + hostBridge + adapted)
 
 let private toLowerHex (bytes: byte array) : string =

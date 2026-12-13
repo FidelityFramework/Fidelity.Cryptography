@@ -1,0 +1,33 @@
+module Fidelity.Cryptography.Signature.VerifyContracts
+
+open Fidelity.Cryptography.Core.Contracts
+
+// Verify-only signature contracts (CRYPTO-ADL-11, CRYPTO-ADL-15).
+// Constrained targets (e.g., EK-RA6M5 Cortex-M33 running FN-DSA.Verify) link only
+// Core + Hash + Lattice + Signature.Verify, keeping keygen and signing out of firmware.
+
+type VerifyOutcome =
+    | SignatureValid
+    | SignatureInvalid
+    | MalformedPublicKey
+    | MalformedSignature
+    | InvalidContextLength
+    | VerifyUnavailable
+
+type SignatureMode =
+    | PureSignature
+    | PreHashSignature of HashAlgorithm
+
+type SignatureVerifySpec = {
+    Algorithm: SignatureAlgorithm
+    PublicKeyBytes: int
+    MaxSignatureBytes: int
+    MaxContextBytes: int
+}
+
+let mlDsaVerifySpec (alg: SignatureAlgorithm) : Option<SignatureVerifySpec> =
+    match alg with
+    | MlDsa44 -> Some { Algorithm = MlDsa44; PublicKeyBytes = 1312; MaxSignatureBytes = 2420; MaxContextBytes = 255 }
+    | MlDsa65 -> Some { Algorithm = MlDsa65; PublicKeyBytes = 1952; MaxSignatureBytes = 3309; MaxContextBytes = 255 }
+    | MlDsa87 -> Some { Algorithm = MlDsa87; PublicKeyBytes = 2592; MaxSignatureBytes = 4627; MaxContextBytes = 255 }
+    | _ -> None

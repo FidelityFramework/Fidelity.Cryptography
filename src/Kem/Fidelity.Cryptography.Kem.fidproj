@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.Kem"
+version = "0.2.0"
+description = "Key Encapsulation Mechanism contracts (ML-KEM FIPS 203, X25519, X-Wing hybrid; CRYPTO-ADL-04, CRYPTO-ADL-11)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+
+[build]
+output = "fidelity_cryptography_kem"
+output_kind = "library"
+sources = [
+    "Contracts.clef"
+]

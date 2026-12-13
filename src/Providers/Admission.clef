@@ -5,12 +5,16 @@ open Fidelity.Cryptography.Core.Contracts
 // Candidate filtering only. An admitted implementation, actual key handle,
 // nonce reservation and buffer ownership are still required before execution.
 
-let rec private hasSuite wanted suites =
-    match suites with
-    | [] -> false
-    | head :: tail -> head = wanted || hasSuite wanted tail
+let hasSuite (wanted: AeadSuite) (suites: AeadSuite array) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while i < suites.Length && not found do
+        if suites.[i] = wanted then
+            found <- true
+        i <- i + 1
+    found
 
-let private matchesKey requirement (provider: ProviderFacts) =
+let matchesKey (requirement: KeyRequirement) (provider: ProviderFacts) : bool =
     match requirement with
     | SoftwareKey -> provider.AcceptsSoftwareKeys
     | ProtectedKey domain ->
@@ -18,12 +22,12 @@ let private matchesKey requirement (provider: ProviderFacts) =
         | Some offered -> offered = domain
         | None -> false
 
-let private canStage (request: AeadRequirement) (provider: ProviderFacts) =
+let canStage (request: AeadRequirement) (provider: ProviderFacts) : bool =
     match provider.PlaintextRelease with
     | AfterAuthentication -> true
     | RequiresPrivateStaging -> request.PrivateStagingCapacity >= request.MessageLength
 
-let private matches (request: AeadRequirement) (provider: ProviderFacts) =
+let matches (request: AeadRequirement) (provider: ProviderFacts) : bool =
     provider.Environment = request.Environment
     && hasSuite request.Suite provider.Suites
     && matchesKey request.Key provider
@@ -31,17 +35,19 @@ let private matches (request: AeadRequirement) (provider: ProviderFacts) =
     && request.AssociatedDataLength <= provider.MaxAssociatedDataLength
     && canStage request provider
 
-let selectCandidate (request: AeadRequirement) (candidates: ProviderFacts list) =
-    let rec choose remaining =
-        match remaining with
-        | [] -> Error NoMatchingCandidate
-        | candidate :: rest ->
-            if matches request candidate then Ok candidate
-            else choose rest
-
+let selectCandidate (request: AeadRequirement) (candidates: ProviderFacts array) : Result<ProviderFacts, SelectionError> =
     if request.MessageLength < 0
        || request.AssociatedDataLength < 0
        || request.PrivateStagingCapacity < 0 then
         Error InvalidLengths
     else
-        choose candidates
+        let mutable foundIdx = -1
+        let mutable i = 0
+        while i < candidates.Length && foundIdx = -1 do
+            if matches request candidates.[i] then
+                foundIdx <- i
+            i <- i + 1
+        if foundIdx <> -1 then
+            Ok candidates.[foundIdx]
+        else
+            Error NoMatchingCandidate

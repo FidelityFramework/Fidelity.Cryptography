@@ -1,0 +1,71 @@
+///{ Native Clef ReadOnlyView<int> / View<int> octet-slice utilities (CRYPTO-ADL-12).
+     Enforces explicit [0, 255] octet range validation, constant-time equality,
+     atomic fail-closed copy, and deterministic secret-buffer zeroization.
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Core.Octets
+
+open Fidelity.Cryptography.Core.Contracts
+
+signature
+    val findInvalidOctet (src: ReadOnlyView<int>) : int
+    val allOctetsValid (src: ReadOnlyView<int>) : bool
+    val constantTimeEqual (left: ReadOnlyView<int>) (right: ReadOnlyView<int>) : bool
+    val copyOctets (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, CryptoError>
+    val zeroize (dst: View<int>) : unit
+end
+module Octets : gradeZero =
+    /// Return the first index outside [0, 255], or -1 if every element is a valid octet.
+    let findInvalidOctet (src: ReadOnlyView<int>) : int =
+        let n = View.length src
+        let mutable i = 0
+        let mutable bad = -1
+        while i < n && bad = -1 do
+            let v = src.[i]
+            if v < 0 || v > 255 then
+                bad <- i
+            i <- i + 1
+        bad
+
+    /// True iff every element in the read-only view lies in [0, 255].
+    let allOctetsValid (src: ReadOnlyView<int>) : bool =
+        findInvalidOctet src = -1
+
+    /// Constant-time element-by-element equality over two equal-length octet views.
+    /// Does not short-circuit on the first differing byte when lengths match.
+    let constantTimeEqual (left: ReadOnlyView<int>) (right: ReadOnlyView<int>) : bool =
+        let n = View.length left
+        if n <> View.length right then
+            false
+        else
+            let mutable diff = 0
+            let mutable i = 0
+            while i < n do
+                diff <- diff ||| (left.[i] ^^^ right.[i])
+                i <- i + 1
+            diff = 0
+
+    /// Copy octets from `src` to `dst` after validating exact length and [0, 255] range.
+    /// Leaves `dst` untouched if validation fails.
+    let copyOctets (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, CryptoError> =
+        let n = View.length src
+        if View.length dst <> n then
+            Error InvalidLength
+        else
+            let bad = findInvalidOctet src
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let mutable i = 0
+                while i < n do
+                    dst.[i] <- src.[i]
+                    i <- i + 1
+                Ok ()
+
+    /// Deterministically overwrite every slot in a writable view with zero.
+    let zeroize (dst: View<int>) : unit =
+        let n = View.length dst
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- 0
+            i <- i + 1

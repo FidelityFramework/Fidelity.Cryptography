@@ -1,15 +1,87 @@
 module Fidelity.Cryptography.Core.Contracts
 
-// Source scaffold. These public records describe candidate selection, not
-// evidence admission, device discovery or possession of a cryptographic key.
+// Core Pure-NTU algebraic contracts: algorithm identities, key custody,
+// provider-selection policy records, and the 7-class cryptographic error taxonomy.
+// Pure records and discriminated unions only (zero board or platform dependencies).
+
+type HashAlgorithm =
+    | Sha256
+    | Sha3_256
+    | Sha3_512
+    | Shake128
+    | Shake256
+    | Blake3
+    | Blake2s
+    | Md5NonCryptographic
+
+type KemAlgorithm =
+    | MlKem512
+    | MlKem768
+    | MlKem1024
+    | X25519
+    | XWing
+
+type SignatureAlgorithm =
+    | MlDsa44
+    | MlDsa65
+    | MlDsa87
+    | SlhDsaShake128s
+    | SlhDsaShake128f
+    | SlhDsaSha2_128s
+    | SlhDsaSha2_128f
+    | FnDsa512
+    | FnDsa1024
+    | Ed25519
+    | EcdsaP256
+
+type FheScheme =
+    | Bfv
 
 type AeadSuite =
     | Aes256Gcm
     | ChaCha20Poly1305
 
+type AlgorithmId =
+    | HashAlg of HashAlgorithm
+    | KemAlg of KemAlgorithm
+    | SignatureAlg of SignatureAlgorithm
+    | AeadAlg of AeadSuite
+    | FheAlg of FheScheme
+
+type KeyPurpose =
+    | PublicVerificationKey
+    | SigningKey
+    | KemEncapsulationKey
+    | KemDecapsulationKey
+    | SharedSecretKey
+    | AeadSymmetricKey
+    | KdfRootKey
+    | FhePublicEvaluationKey
+
 type KeyRequirement =
     | SoftwareKey
-    | ProtectedKey of domain: string
+    | ProtectedKey of string
+
+type KeyReference = {
+    Algorithm: AlgorithmId
+    Purpose: KeyPurpose
+    Custody: KeyRequirement
+    ProviderGeneration: int
+    KeySlotId: int
+}
+
+// Explicit 7-class cryptographic error taxonomy (Architecture and Package Ownership).
+// Secret-dependent internal state must never enter errors or audit records.
+type CryptoError =
+    | InvalidPublicInput
+    | InvalidOctet of int
+    | InvalidLength
+    | AuthenticationFailed
+    | StaleKeyReference
+    | UnavailableCapability
+    | ExhaustedRandomness
+    | ResourceExhausted
+    | DeviceFault
 
 type PlaintextRelease =
     | AfterAuthentication
@@ -18,9 +90,9 @@ type PlaintextRelease =
 type ProviderFacts = {
     Name: string
     Environment: string
-    Suites: AeadSuite list
+    Suites: AeadSuite array
     AcceptsSoftwareKeys: bool
-    ProtectedKeyDomain: string option
+    ProtectedKeyDomain: Option<string>
     MaxMessageLength: int
     MaxAssociatedDataLength: int
     PlaintextRelease: PlaintextRelease

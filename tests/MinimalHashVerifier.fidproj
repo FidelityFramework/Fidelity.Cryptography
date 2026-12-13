@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.MinimalHashVerifier"
+version = "0.2.0"
+description = "Minimal verifier binary linking ONLY Core and Hash to verify package isolation and native ReadOnlyView/View contracts (#5, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+
+[build]
+output = "MinimalHashVerifier"
+output_kind = "executable"
+sources = [
+    "MinimalHashVerifier.clef"
+]

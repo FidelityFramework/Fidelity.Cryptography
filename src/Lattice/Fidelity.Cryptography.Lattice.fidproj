@@ -1,0 +1,20 @@
+[package]
+name = "Fidelity.Cryptography.Lattice"
+version = "0.2.0"
+description = "Shared Pure-NTU lattice ring descriptors and modular/Barrett/Montgomery contracts (CRYPTO-ADL-03, CRYPTO-ADL-06, CRYPTO-ADL-11)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+
+[build]
+output = "fidelity_cryptography_lattice"
+output_kind = "library"
+sources = [
+    "Contracts.clef"
+]

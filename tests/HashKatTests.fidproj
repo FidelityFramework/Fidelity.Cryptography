@@ -10,6 +10,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
 Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
 
 [build]

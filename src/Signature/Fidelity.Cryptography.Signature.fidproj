@@ -1,0 +1,23 @@
+[package]
+name = "Fidelity.Cryptography.Signature"
+version = "0.2.0"
+description = "Full signature contracts combining Signature.Verify with signing and key custody contracts (CRYPTO-ADL-08, CRYPTO-ADL-11, CRYPTO-ADL-15)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Signature.Verify = { path = "Fidelity.Cryptography.Signature.Verify.fidproj" }
+
+[build]
+output = "fidelity_cryptography_signature"
+output_kind = "library"
+sources = [
+    "SignContracts.clef"
+]

@@ -1,0 +1,67 @@
+module Fidelity.Cryptography.Kem.Contracts
+
+open Fidelity.Cryptography.Core.Contracts
+
+// ML-KEM (FIPS 203) parameter-set contracts and deterministic/public separation (CRYPTO-ADL-04).
+// Implementations land in M3 (#10, #11, #12); zero placeholder success paths here.
+
+type MlKemParameterSet =
+    | MlKem512Param
+    | MlKem768Param
+    | MlKem1024Param
+
+type MlKemByteSizes = {
+    ParameterSet: MlKemParameterSet
+    ModuleRankK: int
+    EncapsulationKeyBytes: int
+    DecapsulationKeyBytes: int
+    CiphertextBytes: int
+    SharedSecretBytes: int
+    KeyGenSeedBytes: int
+    EncapsSeedBytes: int
+}
+
+type KemError =
+    | InvalidEncapsulationKeyLength
+    | EncapsulationKeyModulusCheckFailed
+    | InvalidDecapsulationKeyLength
+    | DecapsulationKeyHashMismatch
+    | InvalidCiphertextLength
+    | InvalidSharedSecretLength
+    | InvalidSeedLength
+    | InvalidOctetInput of int
+    | KemUnavailable
+
+// Exact FIPS 203 Table 2 sizes.
+let mlKemSizes (param: MlKemParameterSet) : MlKemByteSizes =
+    match param with
+    | MlKem512Param -> {
+        ParameterSet = MlKem512Param
+        ModuleRankK = 2
+        EncapsulationKeyBytes = 800
+        DecapsulationKeyBytes = 1632
+        CiphertextBytes = 768
+        SharedSecretBytes = 32
+        KeyGenSeedBytes = 64
+        EncapsSeedBytes = 32
+      }
+    | MlKem768Param -> {
+        ParameterSet = MlKem768Param
+        ModuleRankK = 3
+        EncapsulationKeyBytes = 1184
+        DecapsulationKeyBytes = 2400
+        CiphertextBytes = 1088
+        SharedSecretBytes = 32
+        KeyGenSeedBytes = 64
+        EncapsSeedBytes = 32
+      }
+    | MlKem1024Param -> {
+        ParameterSet = MlKem1024Param
+        ModuleRankK = 4
+        EncapsulationKeyBytes = 1568
+        DecapsulationKeyBytes = 3168
+        CiphertextBytes = 1568
+        SharedSecretBytes = 32
+        KeyGenSeedBytes = 64
+        EncapsSeedBytes = 32
+      }

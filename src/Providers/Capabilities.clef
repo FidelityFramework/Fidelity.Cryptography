@@ -1,0 +1,39 @@
+module Fidelity.Cryptography.Providers.Capabilities
+
+open Fidelity.Cryptography.Core.Contracts
+
+// Hardware and software provider capability declarations (Architecture and Package Ownership).
+// Native Fidelity.Platform peripheral drivers bind through these contracts; zero C/Farscape bindings.
+
+type ProviderForm =
+    | PureClefSoftware
+    | CpuIsaAccelerated
+    | NativePlatformPeripheral
+    | HostedCryptoService
+    | ExternalSecureElement
+
+type HardwareOperationFlags = {
+    SupportsAesBlock: bool
+    SupportsGhash: bool
+    SupportsSha256: bool
+    SupportsShake: bool
+    SupportsTrng: bool
+    SupportsNtt3329: bool
+    SupportsNtt8380417: bool
+    SupportsNtt12289: bool
+}
+
+type ProviderCapabilityRecord = {
+    ProviderName: string
+    Form: ProviderForm
+    SiliconRevision: string
+    ErrataTag: string
+    Operations: HardwareOperationFlags
+    MaxQueueDepth: int
+    SupportsProtectedSlots: bool
+}
+
+// Explicit rule from Architecture and Package Ownership:
+// An AES block engine does not imply AES-GCM without GHASH support.
+let supportsHardwareAesGcm (cap: ProviderCapabilityRecord) : bool =
+    cap.Operations.SupportsAesBlock && cap.Operations.SupportsGhash

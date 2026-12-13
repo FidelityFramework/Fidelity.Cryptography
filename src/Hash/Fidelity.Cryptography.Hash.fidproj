@@ -1,7 +1,7 @@
 [package]
 name = "Fidelity.Cryptography.Hash"
 version = "0.2.0"
-description = "Pure-NTU Clef, signature-sealed, gradeZero BLAKE3 and non-cryptographic R2 ETag MD5 hash primitives (RFC 0008)"
+description = "Pure-NTU Clef hash primitives: SHA-256 (FIPS 180-4), BLAKE3, non-cryptographic R2 ETag MD5, and native ReadOnlyView/View entrypoints (CRYPTO-ADL-11, CRYPTO-ADL-12)"
 
 [compilation]
 target = "library"
@@ -9,10 +9,15 @@ target = "library"
 [platform]
 word_size = 64
 
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+
 [build]
 output = "fidelity_cryptography_hash"
 output_kind = "library"
 sources = [
+    "Sha256.clef",
     "Blake3.clef",
-    "Md5.clef"
+    "Md5.clef",
+    "HashViews.clef"
 ]

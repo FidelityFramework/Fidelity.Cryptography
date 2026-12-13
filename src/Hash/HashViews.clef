@@ -1,0 +1,150 @@
+///{ Native Clef ReadOnlyView<int> / View<int> entrypoints for Hash primitives (CRYPTO-ADL-12).
+     Provides zero-copy read-only input views and compiler-enforced access kinds (CCS8020/CCS8022)
+     across SHA-256, BLAKE3, and non-cryptographic MD5 while preserving existing array APIs.
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Hash.HashViews
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Blake3
+open Fidelity.Cryptography.Hash.Md5
+
+signature
+    val sha256ViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError>
+    val blake3ViewInto (st: Blake3State) (input: ReadOnlyView<int>) (digest: View<int>) : Blake3Status
+    val md5ViewInto (st: Md5State) (input: ReadOnlyView<int>) (digest: View<int>) : Md5Status
+end
+module HashViews : gradeZero =
+    /// Compute SHA-256 directly over a native ReadOnlyView<int> into a 32-octet View<int>.
+    /// Validates destination length and every input octet [0, 255] before writing `digest`.
+    let sha256ViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError> =
+        let length = View.length input
+        if View.length digest <> 32 then
+            Error InvalidDigestLength
+        elif length >= 2305843009213693952 then
+            Error InputTooLong
+        else
+            let bad = Octets.findInvalidOctet input
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let state = initialState ()
+                let schedule : int array = Array.zeroCreate 64
+                let block : int array = Array.zeroCreate 64
+                let mutable offset : int = 0
+                while length - offset >= 64 do
+                    let mutable j = 0
+                    while j < 64 do
+                        block.[j] <- input.[offset + j]
+                        j <- j + 1
+                    compress state schedule block 0
+                    offset <- offset + 64
+
+                let remaining = length - offset
+                let mutable i = 0
+                while i < 64 do
+                    block.[i] <- 0
+                    i <- i + 1
+                i <- 0
+                while i < remaining do
+                    block.[i] <- input.[offset + i]
+                    i <- i + 1
+                block.[remaining] <- 128
+                if remaining >= 56 then
+                    compress state schedule block 0
+                    i <- 0
+                    while i < 64 do
+                        block.[i] <- 0
+                        i <- i + 1
+                let lengthHigh = length / 536870912
+                let lengthLow = (length % 536870912) * 8
+                writeWord block 56 lengthHigh
+                writeWord block 60 lengthLow
+                compress state schedule block 0
+
+                let outTmp : int array = Array.zeroCreate 32
+                i <- 0
+                while i < 8 do
+                    writeWord outTmp (i * 4) state.[i]
+                    i <- i + 1
+                i <- 0
+                while i < 32 do
+                    digest.[i] <- outTmp.[i]
+                    i <- i + 1
+                Ok ()
+
+    /// Compute BLAKE3 over a ReadOnlyView<int> into a 32-octet View<int>, streaming in
+    /// 1024-byte chunks without allocating a full copy of the input.
+    let blake3ViewInto (st: Blake3State) (input: ReadOnlyView<int>) (digest: View<int>) : Blake3Status =
+        if View.length digest <> 32 then
+            Blake3Status.InvalidDigestLength
+        else
+            let bad = Octets.findInvalidOctet input
+            if bad <> -1 then
+                Blake3Status.InvalidOctet
+            else
+                Blake3.reset st
+                let n = View.length input
+                let chunkBuf : int array = Array.zeroCreate 1024
+                let mutable off = 0
+                let mutable status = Blake3Status.Ok
+                while off < n && status = Blake3Status.Ok do
+                    let rem = n - off
+                    let take = if rem < 1024 then rem else 1024
+                    let mutable i = 0
+                    while i < take do
+                        chunkBuf.[i] <- input.[off + i]
+                        i <- i + 1
+                    status <- Blake3.updateSlice st chunkBuf 0 take
+                    off <- off + take
+                if status <> Blake3Status.Ok then
+                    status
+                else
+                    let outTmp : int array = Array.zeroCreate 32
+                    let fStatus = Blake3.finalizeInto st outTmp
+                    if fStatus <> Blake3Status.Ok then
+                        fStatus
+                    else
+                        let mutable i = 0
+                        while i < 32 do
+                            digest.[i] <- outTmp.[i]
+                            i <- i + 1
+                        Blake3Status.Ok
+
+    /// Compute non-cryptographic MD5 (R2 ETag) over a ReadOnlyView<int> into a 16-octet View<int>.
+    let md5ViewInto (st: Md5State) (input: ReadOnlyView<int>) (digest: View<int>) : Md5Status =
+        if View.length digest <> 16 then
+            Md5Status.InvalidDigestLength
+        else
+            let bad = Octets.findInvalidOctet input
+            if bad <> -1 then
+                Md5Status.InvalidOctet
+            else
+                Md5.reset st
+                let n = View.length input
+                let chunkBuf : int array = Array.zeroCreate 1024
+                let mutable off = 0
+                let mutable status = Md5Status.Ok
+                while off < n && status = Md5Status.Ok do
+                    let rem = n - off
+                    let take = if rem < 1024 then rem else 1024
+                    let mutable i = 0
+                    while i < take do
+                        chunkBuf.[i] <- input.[off + i]
+                        i <- i + 1
+                    status <- Md5.updateSlice st chunkBuf 0 take
+                    off <- off + take
+                if status <> Md5Status.Ok then
+                    status
+                else
+                    let outTmp : int array = Array.zeroCreate 16
+                    let fStatus = Md5.finalizeInto st outTmp
+                    if fStatus <> Md5Status.Ok then
+                        fStatus
+                    else
+                        let mutable i = 0
+                        while i < 16 do
+                            digest.[i] <- outTmp.[i]
+                            i <- i + 1
+                        Md5Status.Ok

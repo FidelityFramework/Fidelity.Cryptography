@@ -1,0 +1,32 @@
+module Fidelity.Cryptography.Fhe.Contracts
+
+open Fidelity.Cryptography.Core.Contracts
+
+// First-party BFV contracts for HelloFHE (CRYPTO-ADL-06).
+// Worker evaluators hold EvaluatorOnly contracts with no decryption capability.
+// Implementations land in M6 (#24, #25); zero placeholder success paths here.
+
+type FheEvaluationRole =
+    | EvaluatorOnly
+    | KeyHolderClient
+
+type BfvParameterProfile = {
+    PolyDegreeN: int
+    PlaintextModulusT: int
+    CiphertextLimbCount: int
+    MaxMultiplicativeDepth: int
+}
+
+type FheError =
+    | IncompatibleCiphertextProfile
+    | ComponentCountMismatch
+    | NoiseBudgetExceeded
+    | DecryptNotPermittedOnEvaluator
+    | FheUnavailable
+
+let helloFheBaselineProfile : BfvParameterProfile = {
+    PolyDegreeN = 8192
+    PlaintextModulusT = 65537
+    CiphertextLimbCount = 2
+    MaxMultiplicativeDepth = 1
+}

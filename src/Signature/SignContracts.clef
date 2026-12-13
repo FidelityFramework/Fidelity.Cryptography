@@ -1,0 +1,25 @@
+module Fidelity.Cryptography.Signature.SignContracts
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Signature.VerifyContracts
+
+// Signing and key-custody contracts separated from Signature.Verify (CRYPTO-ADL-08, CRYPTO-ADL-11).
+// Implementations land in M4 (#13-#17) and M5 (#20-#22); zero placeholder success paths here.
+
+type FnDsaKeyCustodyForm =
+    | SealedExpandedKey of string
+
+type SignError =
+    | InvalidSecretKeyLength
+    | InvalidSignatureOutputLength
+    | InvalidSignContextLength
+    | InvalidSignOctet of int
+    | RejectionLimitExceeded
+    | EntropyFailure
+    | SignUnavailable
+
+type SignRequestHeader = {
+    Algorithm: SignatureAlgorithm
+    Mode: SignatureMode
+    ContextLength: int
+}

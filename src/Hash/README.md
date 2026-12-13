@@ -43,7 +43,7 @@ The next proof work has concrete premises:
 
 Clef must establish its own correspondence to an admitted FIPS 180-4 specification in managed Rocq and carry the applicable premises into the program hypergraph (see [Clef Proof Plan and Substantiation Dossiers](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)).
 
-## Focused checks (typed F# / `.NET` validation harness — `#1`)
+## Focused checks (typed F# / `.NET` validation harness -- `#1`)
 
 The typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`, run via `dotnet run --project tests/Fidelity.Cryptography.Validation -- --sha256` under a Bozzetto lease) replaces the retired Python script (`#1`) and verifies official FIPS 180-4 SHA-256 KATs, boundary lengths, seeded differential inputs against `.NET` SHA-256, exact-reason rejection cases, an aliased destination case, and fault-injection negative controls under exact-integer semantics (`bigint`). Full NIST ACVP / Substantiation Dossier coverage is tracked in `#2` and `#4`.
 

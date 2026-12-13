@@ -1,0 +1,67 @@
+module Fidelity.Cryptography.Lattice.Contracts
+
+// Separate NTT and modular-reduction ring contracts (CRYPTO-ADL-03, CRYPTO-ADL-06).
+// Never reuse a transform whose modulus, root order, or reduction range differs.
+// Arithmetic kernels land in M2 (#8, #9); zero placeholder success functions here.
+
+type LatticeRingId =
+    | MlKemQ3329
+    | MlDsaQ8380417
+    | FnDsaQ12289N512
+    | FnDsaQ12289N1024
+    | BfvRnsLimb
+
+type LatticeRingDescriptor = {
+    RingId: LatticeRingId
+    ModulusQ: int
+    DegreeN: int
+    PrimitiveRootZeta: int
+}
+
+type BarrettLimbContract = {
+    RingId: LatticeRingId
+    ModulusQ: int
+    ShiftK: int
+    MultiplierMu: int
+    MaxInputExclusive: int
+}
+
+type MontgomeryLimbContract = {
+    RingId: LatticeRingId
+    ModulusQ: int
+    RadixR: int
+    NegQInvModR: int
+}
+
+type ModError =
+    | NonCanonicalElement of int
+    | InvalidPolynomialLength
+    | RingMismatch
+
+let mlKemRing : LatticeRingDescriptor = {
+    RingId = MlKemQ3329
+    ModulusQ = 3329
+    DegreeN = 256
+    PrimitiveRootZeta = 17
+}
+
+let mlDsaRing : LatticeRingDescriptor = {
+    RingId = MlDsaQ8380417
+    ModulusQ = 8380417
+    DegreeN = 256
+    PrimitiveRootZeta = 1753
+}
+
+let fnDsa512Ring : LatticeRingDescriptor = {
+    RingId = FnDsaQ12289N512
+    ModulusQ = 12289
+    DegreeN = 512
+    PrimitiveRootZeta = 49
+}
+
+let fnDsa1024Ring : LatticeRingDescriptor = {
+    RingId = FnDsaQ12289N1024
+    ModulusQ = 12289
+    DegreeN = 1024
+    PrimitiveRootZeta = 49
+}

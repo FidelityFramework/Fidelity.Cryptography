@@ -37,6 +37,6 @@ All architecture, standards, proof plans, and open decisions live on the Forgejo
 ## Current Repository Status (`main`)
 
 No cryptographic provider is accepted yet. Present today:
-- [Clef source scaffold](src/README.md): scalar `Sha256.clef`, Pure-NTU `Blake3.clef` + `Md5.clef` (`Fidelity.Cryptography.Hash.fidproj`, `#32`), `Core/Contracts.clef`, `Providers/Admission.clef`, and [SHA-256 example](examples/hash/Main.clef).
-- [Provider-selection policy example](examples/provider-selection/README.md) and [SHA-256 obligation inventory](proofs/README.md).
-- Typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`) and native Clef KAT harness (`tests/HashKatTests.fidproj`); legacy Python runners and HACL*/Farscape C pilots are retired under [#1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1) (`CRYPTO-ADL-16`).
+- [Composable Pure-NTU Clef packages](src/README.md) (`#5`, `CRYPTO-ADL-11`, `CRYPTO-ADL-12`): `Core` (`Contracts`, `RandomSource`, native `ReadOnlyView<int>`/`View<int>` `Octets`), `Hash` (`Sha256`, `Blake3`, `Md5`, `HashViews`), `Lattice`, `Kem`, `Signature.Verify`, `Signature`, `Fhe`, and `Providers`.
+- Native Clef verification binaries (`tests/MinimalHashVerifier.fidproj`, `tests/HashKatTests.fidproj`, `examples/hash/Sha256Example.fidproj`), [provider-selection policy example](examples/provider-selection/README.md), and [SHA-256 obligation inventory](proofs/README.md).
+- Typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`); legacy Python runners and HACL*/Farscape C pilots retired under [#1](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/1) (`CRYPTO-ADL-16`).

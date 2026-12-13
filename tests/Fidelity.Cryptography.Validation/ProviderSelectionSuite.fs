@@ -2,6 +2,7 @@ module Fidelity.Cryptography.Validation.ProviderSelectionSuite
 
 open System
 open System.IO
+open System.Text.RegularExpressions
 open Fidelity.Cryptography.Validation.FsiRunner
 
 type SuiteOutcome = {
@@ -16,6 +17,11 @@ let private requiredSources = [
     ("src/Providers/Admission.clef", "Admission.fs")
     ("examples/provider-selection/Selection.clef", "Selection.fs")
 ]
+
+let private rfc0008ArrayLiteralRegex = Regex(@"\[([^\[\]|]+)\]", RegexOptions.Compiled)
+
+let private adaptSelectionForHostFSharp (source: string) : string =
+    rfc0008ArrayLiteralRegex.Replace(source, MatchEvaluator(fun m -> "[|" + m.Groups.[1].Value + "|]"))
 
 let private positiveAndNegativeScript = """#load "Contracts.fs"
 #load "Admission.fs"
@@ -36,16 +42,16 @@ let check name condition =
 check "protected domain selected" (selected = Ok protectedCandidate)
 check "no export fallback" (noKeyExportFallback = Error NoMatchingCandidate)
 check "private staging capacity" (noUnauthenticatedRelease = Error NoMatchingCandidate)
-check "suite unchanged" (selectCandidate { request with Suite = ChaCha20Poly1305 } [ protectedCandidate ] = Error NoMatchingCandidate)
-check "domain unchanged" (selectCandidate { request with Key = ProtectedKey "device-B" } [ protectedCandidate ] = Error NoMatchingCandidate)
-check "environment unchanged" (selectCandidate { request with Environment = "another-target" } [ protectedCandidate ] = Error NoMatchingCandidate)
-check "message limit" (selectCandidate { request with MessageLength = 4097; PrivateStagingCapacity = 4097 } [ protectedCandidate ] = Error NoMatchingCandidate)
-check "associated data limit" (selectCandidate { request with AssociatedDataLength = 257 } [ protectedCandidate ] = Error NoMatchingCandidate)
-check "negative message length" (selectCandidate { request with MessageLength = -1 } [ protectedCandidate ] = Error InvalidLengths)
-check "negative associated data length" (selectCandidate { request with AssociatedDataLength = -1 } [ protectedCandidate ] = Error InvalidLengths)
-check "negative private staging capacity" (selectCandidate { request with PrivateStagingCapacity = -1 } [ protectedCandidate ] = Error InvalidLengths)
-check "empty candidate list" (selectCandidate request [] = Error NoMatchingCandidate)
-check "software key permitted" (selectCandidate { request with Key = SoftwareKey; PrivateStagingCapacity = 0 } [ softwareCandidate ] = Ok softwareCandidate)
+check "suite unchanged" (selectCandidate { request with Suite = ChaCha20Poly1305 } [| protectedCandidate |] = Error NoMatchingCandidate)
+check "domain unchanged" (selectCandidate { request with Key = ProtectedKey "device-B" } [| protectedCandidate |] = Error NoMatchingCandidate)
+check "environment unchanged" (selectCandidate { request with Environment = "another-target" } [| protectedCandidate |] = Error NoMatchingCandidate)
+check "message limit" (selectCandidate { request with MessageLength = 4097; PrivateStagingCapacity = 4097 } [| protectedCandidate |] = Error NoMatchingCandidate)
+check "associated data limit" (selectCandidate { request with AssociatedDataLength = 257 } [| protectedCandidate |] = Error NoMatchingCandidate)
+check "negative message length" (selectCandidate { request with MessageLength = -1 } [| protectedCandidate |] = Error InvalidLengths)
+check "negative associated data length" (selectCandidate { request with AssociatedDataLength = -1 } [| protectedCandidate |] = Error InvalidLengths)
+check "negative private staging capacity" (selectCandidate { request with PrivateStagingCapacity = -1 } [| protectedCandidate |] = Error InvalidLengths)
+check "empty candidate list" (selectCandidate request [||] = Error NoMatchingCandidate)
+check "software key permitted" (selectCandidate { request with Key = SoftwareKey; PrivateStagingCapacity = 0 } [| softwareCandidate |] = Ok softwareCandidate)
 
 printfn "PROVIDER_SELECTION_PASSED=%d" passed
 """
@@ -80,7 +86,11 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
     else
         withTempDirectory "fidelity-provider-policy-" (fun workDir ->
             for (rel, destName) in requiredSources do
-                File.Copy(Path.Combine(repoRoot, rel), Path.Combine(workDir, destName), true)
+                let srcText = File.ReadAllText(Path.Combine(repoRoot, rel))
+                let adapted =
+                    if destName = "Selection.fs" then adaptSelectionForHostFSharp srcText
+                    else srcText
+                File.WriteAllText(Path.Combine(workDir, destName), adapted)
 
             let mainScript = Path.Combine(workDir, "check_provider_selection.fsx")
             File.WriteAllText(mainScript, positiveAndNegativeScript)

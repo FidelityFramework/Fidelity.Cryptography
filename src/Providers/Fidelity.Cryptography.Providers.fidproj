@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.Providers"
+version = "0.2.0"
+description = "Cryptographic provider admission policy and hardware/software capability descriptors (CRYPTO-ADL-11, CRYPTO-ADL-16)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+
+[build]
+output = "fidelity_cryptography_providers"
+output_kind = "library"
+sources = [
+    "Capabilities.clef",
+    "Admission.clef"
+]

@@ -1,0 +1,50 @@
+module Fidelity.Cryptography.Core.RandomSource
+
+// Entropy-source and deterministic-seed separation contracts (CRYPTO-ADL-04).
+// Deterministic *Internal entrypoints accept explicit seed views strictly for
+// NIST KATs and proofs; test seeds are never admitted as production RandomSource.
+
+type EntropySourceKind =
+    | HardwareTrng
+    | OsCsprng
+    | Sp800_90aDrbg
+
+type RandomError =
+    | InvalidRequestLength
+    | SourceExhausted
+    | HealthTestFailed
+    | SourceUnavailable
+
+type RandomFillStatus =
+    | Ok = 0
+    | InvalidRequestLength = 1
+    | SourceExhausted = 2
+    | HealthTestFailed = 3
+    | SourceUnavailable = 4
+
+type RandomRequest = {
+    ByteCount: int
+    RequirePredictionResistance: bool
+}
+
+type RandomSourceDescriptor = {
+    Kind: EntropySourceKind
+    MaxBytesPerRequest: int
+    MaxRequestsBeforeReseed: int
+    SupportsPredictionResistance: bool
+}
+
+// Pure validation of a random fill request against a source descriptor.
+// No fallback on exhaustion or excessive request length.
+let validateRandomRequest
+    (desc: RandomSourceDescriptor)
+    (requestsIssued: int)
+    (req: RandomRequest) : Result<unit, RandomError> =
+    if req.ByteCount <= 0 || req.ByteCount > desc.MaxBytesPerRequest then
+        Error InvalidRequestLength
+    elif req.RequirePredictionResistance && not desc.SupportsPredictionResistance then
+        Error SourceUnavailable
+    elif requestsIssued < 0 || requestsIssued >= desc.MaxRequestsBeforeReseed then
+        Error SourceExhausted
+    else
+        Ok ()
