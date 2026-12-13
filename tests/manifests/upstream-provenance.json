@@ -437,6 +437,12 @@
           "localPath": null
         },
         {
+          "path": "src/hkdf.ts",
+          "bytes": 7205,
+          "sha256": "b4374625ac1c3b210ddf166064cbb78b3eb9ef7f2c063144e17bb44826bf9eea",
+          "localPath": null
+        },
+        {
           "path": "src/sha2.ts",
           "bytes": 24141,
           "sha256": "e6190ced9f17e4e6b933d279b44684182126cec4ac413d0c195bf892c19cc910",
@@ -496,6 +502,42 @@
           "path": "package.json",
           "bytes": 1946,
           "sha256": "57bfda9f52fffd9fe27ba03ce249b466704a641c12e7febf3cd0f71461622f18",
+          "localPath": null
+        },
+        {
+          "path": "src/aes.ts",
+          "bytes": 117288,
+          "sha256": "b17f1ad185ec2a43db068e24502ff407a0beebf39644519ad0d8e4bd1601e34c",
+          "localPath": null
+        },
+        {
+          "path": "src/chacha.ts",
+          "bytes": 26151,
+          "sha256": "2e24fc542a388b93f1d64a2b6ac1d791cfa5757ba2a6bdf953dc4bbeaec57148",
+          "localPath": null
+        },
+        {
+          "path": "src/_polyval.ts",
+          "bytes": 25158,
+          "sha256": "468bcf191bb5d9c50251bd15733b9287e96415bc03266065f419d2c9790e6fe9",
+          "localPath": null
+        },
+        {
+          "path": "src/_poly1305.ts",
+          "bytes": 15847,
+          "sha256": "ac4878e34caa239eba841d480166818e4d17008fc8202d392ccbb6fa74e2d70d",
+          "localPath": null
+        },
+        {
+          "path": "src/_arx.ts",
+          "bytes": 20703,
+          "sha256": "4fd9e855366350b60ceed2d0fe0958217275b4d307a04959cb5ca466097c7e26",
+          "localPath": null
+        },
+        {
+          "path": "src/utils.ts",
+          "bytes": 52491,
+          "sha256": "19f1407687d9a4159cf4644e6c20b9b8893e19aade079f61d64f0d0b02436a79",
           "localPath": null
         }
       ]

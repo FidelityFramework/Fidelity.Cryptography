@@ -1,0 +1,41 @@
+{
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "source": ["src/Mac/HmacSha256.clef", "src/Kdf/HkdfSha256.clef"],
+  "issue": "#27",
+  "standards": ["RFC 2104", "RFC 4231", "RFC 5869"],
+  "ownership": "CCS derives program facts and records joint applications in the PHG; FSharp.Data.Rocq theorem bindings discharge Tier 4 relational lemmas.",
+  "obligations": [
+    {
+      "id": "hmac-sha256.rfc2104-equivalence",
+      "status": "Open",
+      "participants": ["key view", "4-part message views", "kBlock", "ipad/opad", "SHA-256 state", "outMac32"],
+      "required": ["key length > 64 hashed to 32 bytes then zero-padded to 64", "exact inner/outer SHA-256 streaming equivalence", "0 <= word < 2^32 via bitmask without hardware division", "constant-time tag comparison in verify"],
+      "reasoning": ["DTS ranges", "block streaming invariant", "RFC 2104 relational correspondence", "Octets.constantTimeEqual non-short-circuiting"]
+    },
+    {
+      "id": "hmac-sha256.zeroization",
+      "status": "Open",
+      "participants": ["kBlock", "padBlock", "innerDigest", "outerDigest", "state", "w", "buf"],
+      "required": ["every key-derived working buffer zeroized on both Ok and Error paths", "compiled ELF preserves zeroize calls"],
+      "reasoning": ["ownership & region lifetime", "ELF objdump gate"]
+    },
+    {
+      "id": "hkdf-sha256.extract-expand-separation",
+      "status": "Open",
+      "participants": ["salt", "ikm", "prk32", "info", "domainTag", "outOkm"],
+      "required": ["empty salt maps to 32 zero octets", "1 <= okmLen <= 255 * 32 = 8160 strictly enforced", "exact chaining T(i) = HMAC(PRK, T(i-1) || info || byte(i))", "length-prefixed domain separation prevents cross-purpose key aliasing", "PRK and T(i) intermediates zeroized on every exit path"],
+      "reasoning": ["boundary contract", "loop invariant over blockIdx in 1..255", "RFC 5869 correspondence"]
+    }
+  ],
+  "falsifiedControls": [
+    "Wycheproof hmac_sha256_test.json invalid/truncated tags rejected",
+    "Wycheproof hkdf_sha256_test.json okmLen=0 and okmLen=8161 (> 255*32) rejected with InvalidLength",
+    "Cross-domain HKDF expandWithDomainInto collision resistance for split boundaries ('ab','c' vs 'a','bc')"
+  ],
+  "restsOn": [
+    "SHA-256 collision/PRF hardness assumption",
+    "CPU constant-time execution of bitwise XOR/AND/shift instructions"
+  ],
+  "admission": "Each law requires a checked FSharp.Data.Rocq theorem binding and Composer SourceProofReceipt. This file is an honest inventory scaffold and supplies no proof certificate."
+}

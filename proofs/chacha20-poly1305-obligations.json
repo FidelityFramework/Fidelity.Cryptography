@@ -1,0 +1,42 @@
+{
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "source": ["src/Symmetric/ChaCha20Poly1305.clef"],
+  "issue": "#27",
+  "standards": ["RFC 8439"],
+  "ownership": "CCS derives program facts and records joint applications in the PHG; FSharp.Data.Rocq theorem bindings discharge 26-bit limb Poly1305 and AEAD authentication-before-release lemmas.",
+  "obligations": [
+    {
+      "id": "chacha20.rfc8439-core",
+      "status": "Open",
+      "participants": ["key32", "counter", "nonce12", "state[16]", "keystream block64"],
+      "required": ["exact 20-round quarter-round column/diagonal schedule mod 2^32", "counter overflow > 2^32-1 fails closed with ExhaustedRandomness", "working state and keystream zeroized on exit"],
+      "reasoning": ["DTS 32-bit masked word bounds", "RFC 8439 §2.3 correspondence"]
+    },
+    {
+      "id": "poly1305.five-limb-mod-2p130m5",
+      "status": "Open",
+      "participants": ["clamped r0..r4", "h0..h4", "pad0..3", "tag16"],
+      "required": ["exact RFC 8439 §2.5 clamping masks", "no signed 64-bit overflow in 5-limb schoolbook multiply (< 2^56 < 2^62)", "branchless final conditional subtraction mod (2^130 - 5) produces canonical result before mod 2^128 pad addition", "zero hardware division"],
+      "reasoning": ["limb bound invariant", "radix-2^26 polynomial equivalence mod 2^130-5", "branchless constant-time mask law"]
+    },
+    {
+      "id": "chacha20-poly1305.auth-before-release",
+      "status": "Open",
+      "participants": ["aad", "ciphertext", "tag16", "outPlaintext"],
+      "required": ["Poly1305 tag verified in constant time BEFORE any decryption write to outPlaintext", "outPlaintext remains byte-for-byte unchanged on AuthenticationFailed"],
+      "reasoning": ["control-flow ordering invariant", "Octets.constantTimeEqual"]
+    }
+  ],
+  "falsifiedControls": [
+    "Wycheproof chacha20_poly1305_test.json invalid tags/modified AAD/modified ciphertext/bad nonce lengths rejected",
+    "openInto leaves sentinel plaintext buffer 100% unchanged on tag mismatch",
+    "Counter overflow at 2^32-1 rejected with ExhaustedRandomness"
+  ],
+  "restsOn": [
+    "ChaCha20 PRF security and Poly1305 epsilon-almost-delta-universal hash bound",
+    "Unique (key, nonce) per seal invocation",
+    "CPU constant-time execution of integer multiply/shift/bitwise ops"
+  ],
+  "admission": "Each law requires a checked FSharp.Data.Rocq theorem binding and Composer SourceProofReceipt. This file is an honest inventory scaffold and supplies no proof certificate."
+}

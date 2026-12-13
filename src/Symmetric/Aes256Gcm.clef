@@ -1,0 +1,801 @@
+///{ First-party Pure-NTU Clef software AES-256 + GHASH + GCM (FIPS 197 / SP 800-38D, #27).
+     Uses 16-lane bitsliced constant-time Boyar-Peralta AES-256 (ZERO S-box lookup tables,
+     ZERO secret-indexed memory accesses) and constant-time bitwise GF(2^128) GHASH
+     with zero hardware division and zero floating point.
+     Enforces authentication-before-release (outPlaintext untouched on tag failure),
+     MBS canonical versioned sealing envelope with trusted-store AAD, and explicit
+     per-epoch nonce exhaustion tracking (zero silent fallback).
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Symmetric.Aes256Gcm
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+type MbsEpochNonceBudget = {
+    KeyEpoch: int
+    MaxInvocations: int
+    mutable IssuedCount: int
+}
+
+type MbsRecordIdentity = {
+    StoreId: int
+    RecordId: int
+    Generation: int
+    KeyEpoch: int
+}
+
+signature
+    val aes256EncryptBlockInto (key32: ReadOnlyView<int>) (block16: ReadOnlyView<int>) (outBlock16: View<int>) : Result<unit, CryptoError>
+    val sealInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val openInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val createMbsNonceBudget (keyEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError>
+    val reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError>
+    val buildMbsTrustedAadInto (id: MbsRecordIdentity) (outAad34: View<int>) : Result<unit, CryptoError>
+    val sealMbsEnvelopeInto (key32: ReadOnlyView<int>) (budget: MbsEpochNonceBudget) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
+    val openMbsEnvelopeInto (key32: ReadOnlyView<int>) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+end
+module Aes256Gcm : gradeZero =
+    let literal W32 = 4294967295
+    let literal MASK16 = 65535
+    let literal KEY_LEN = 32
+    let literal BLOCK_LEN = 16
+    let literal TAG_LEN = 16
+    let literal MBS_NONCE_LEN = 12
+    let literal MBS_VERSION = 1
+    let literal MBS_SUITE_AES256_GCM = 1
+    // MBS envelope overhead: 1B version + 1B suite + 4B epoch + 12B nonce + 16B tag = 34 bytes.
+    let literal MBS_HEADER_LEN = 18
+    let literal MBS_OVERHEAD = 34
+    let literal MBS_AAD_LEN = 34
+    // SP 800-38D §8.3: at most 2^32 - 2 blocks (~64 GiB) per key/IV; deterministic counter budget <= 2^32 - 1.
+    let literal MAX_MBS_INVOCATIONS = 4294967295
+
+    let rconTable : int array = [ 1; 2; 4; 8; 16; 32; 64 ]
+
+    // Constant-time Boyar-Peralta (2012) 16-lane bitsliced AES S-box over q[0..7] (q[0]=LSB .. q[7]=MSB).
+    // ZERO lookup tables, ZERO secret-indexed loads, ZERO branches.
+    let bitsliceSboxInPlace (q: int array) : unit =
+        let u0 = q.[7]
+        let u1 = q.[6]
+        let u2 = q.[5]
+        let u3 = q.[4]
+        let u4 = q.[3]
+        let u5 = q.[2]
+        let u6 = q.[1]
+        let u7 = q.[0]
+
+        let y14 = u3 ^^^ u5
+        let y13 = u0 ^^^ u6
+        let y9 = u0 ^^^ u3
+        let y8 = u0 ^^^ u5
+        let t0 = u1 ^^^ u2
+        let y1 = t0 ^^^ u7
+        let y4 = y1 ^^^ u3
+        let y12 = y13 ^^^ y14
+        let y2 = y1 ^^^ u0
+        let y5 = y1 ^^^ u6
+        let y3 = y5 ^^^ y8
+        let t1 = u4 ^^^ y12
+        let y15 = t1 ^^^ u5
+        let y20 = t1 ^^^ u1
+        let y6 = y15 ^^^ u7
+        let y10 = y15 ^^^ t0
+        let y11 = y20 ^^^ y9
+        let y7 = u7 ^^^ y11
+        let y17 = y10 ^^^ y11
+        let y19 = y10 ^^^ y8
+        let y16 = t0 ^^^ y11
+        let y21 = y13 ^^^ y16
+        let y18 = u0 ^^^ y16
+
+        let t2 = y12 &&& y15
+        let t3 = y3 &&& y6
+        let t4 = t3 ^^^ t2
+        let t5 = y4 &&& u7
+        let t6 = t5 ^^^ t2
+        let t7 = y13 &&& y16
+        let t8 = y5 &&& y1
+        let t9 = t8 ^^^ t7
+        let t10 = y2 &&& y7
+        let t11 = t10 ^^^ t7
+        let t12 = y9 &&& y11
+        let t13 = y14 &&& y17
+        let t14 = t13 ^^^ t12
+        let t15 = y8 &&& y10
+        let t16 = t15 ^^^ t12
+        let t17 = t4 ^^^ t14
+        let t18 = t6 ^^^ t16
+        let t19 = t9 ^^^ t14
+        let t20 = t11 ^^^ t16
+        let t21 = t17 ^^^ y20
+        let t22 = t18 ^^^ y19
+        let t23 = t19 ^^^ y21
+        let t24 = t20 ^^^ y18
+
+        let t25 = t21 ^^^ t22
+        let t26 = t21 &&& t23
+        let t27 = t24 ^^^ t26
+        let t28 = t25 &&& t27
+        let t29 = t28 ^^^ t22
+        let t30 = t23 ^^^ t24
+        let t31 = t22 ^^^ t26
+        let t32 = t31 &&& t30
+        let t33 = t32 ^^^ t24
+        let t34 = t23 ^^^ t33
+        let t35 = t27 ^^^ t33
+        let t36 = t24 &&& t35
+        let t37 = t36 ^^^ t34
+        let t38 = t27 ^^^ t36
+        let t39 = t29 &&& t38
+        let t40 = t25 ^^^ t39
+        let t41 = t40 ^^^ t37
+        let t42 = t29 ^^^ t33
+        let t43 = t29 ^^^ t40
+        let t44 = t33 ^^^ t37
+        let t45 = t42 ^^^ t41
+
+        let z0 = t44 &&& y15
+        let z1 = t37 &&& y6
+        let z2 = t33 &&& u7
+        let z3 = t43 &&& y16
+        let z4 = t40 &&& y1
+        let z5 = t29 &&& y7
+        let z6 = t42 &&& y11
+        let z7 = t45 &&& y17
+        let z8 = t41 &&& y10
+        let z9 = t44 &&& y12
+        let z10 = t37 &&& y3
+        let z11 = t33 &&& y4
+        let z12 = t43 &&& y13
+        let z13 = t40 &&& y5
+        let z14 = t29 &&& y2
+        let z15 = t42 &&& y9
+        let z16 = t45 &&& y14
+        let z17 = t41 &&& y8
+
+        let t46 = z15 ^^^ z16
+        let t47 = z10 ^^^ z11
+        let t48 = z5 ^^^ z13
+        let t49 = z9 ^^^ z10
+        let t50 = z2 ^^^ z12
+        let t51 = z2 ^^^ z5
+        let t52 = z7 ^^^ z8
+        let t53 = z0 ^^^ z3
+        let t54 = z6 ^^^ z7
+        let t55 = z16 ^^^ z17
+        let t56 = z12 ^^^ t48
+        let t57 = t50 ^^^ t53
+        let t58 = z4 ^^^ t46
+        let t59 = z3 ^^^ t54
+        let t60 = t46 ^^^ t57
+        let t61 = z14 ^^^ t57
+        let t62 = t52 ^^^ t58
+        let t63 = t49 ^^^ t58
+        let t64 = z4 ^^^ t59
+        let t65 = t61 ^^^ t62
+        let t66 = z1 ^^^ t63
+
+        let s0 = (t59 ^^^ t63) &&& MASK16
+        let s6 = ((t56 ^^^ t62) ^^^ MASK16) &&& MASK16
+        let s7 = ((t48 ^^^ t60) ^^^ MASK16) &&& MASK16
+        let t67 = t64 ^^^ t65
+        let s3 = (t53 ^^^ t66) &&& MASK16
+        let s4 = (t51 ^^^ t66) &&& MASK16
+        let s5 = (t47 ^^^ t65) &&& MASK16
+        let s1 = ((t64 ^^^ s3) ^^^ MASK16) &&& MASK16
+        let s2 = ((t55 ^^^ t67) ^^^ MASK16) &&& MASK16
+
+        q.[0] <- s7
+        q.[1] <- s6
+        q.[2] <- s5
+        q.[3] <- s4
+        q.[4] <- s3
+        q.[5] <- s2
+        q.[6] <- s1
+        q.[7] <- s0
+
+    // Pack 16 bytes into 8 bit-planes q[0..7] (each 16-bit lane mask).
+    let pack16Bytes (src: int array) (off: int) (q: int array) : unit =
+        let mutable b = 0
+        while b < 8 do
+            q.[b] <- 0
+            b <- b + 1
+        let mutable i = 0
+        while i < 16 do
+            let v = src.[off + i]
+            let bitMask = 1 <<< i
+            q.[0] <- q.[0] ||| (bitMask &&& (0 - (v &&& 1)))
+            q.[1] <- q.[1] ||| (bitMask &&& (0 - ((v >>> 1) &&& 1)))
+            q.[2] <- q.[2] ||| (bitMask &&& (0 - ((v >>> 2) &&& 1)))
+            q.[3] <- q.[3] ||| (bitMask &&& (0 - ((v >>> 3) &&& 1)))
+            q.[4] <- q.[4] ||| (bitMask &&& (0 - ((v >>> 4) &&& 1)))
+            q.[5] <- q.[5] ||| (bitMask &&& (0 - ((v >>> 5) &&& 1)))
+            q.[6] <- q.[6] ||| (bitMask &&& (0 - ((v >>> 6) &&& 1)))
+            q.[7] <- q.[7] ||| (bitMask &&& (0 - ((v >>> 7) &&& 1)))
+            i <- i + 1
+
+    let unpack16Bytes (q: int array) (dst: int array) : unit =
+        let mutable i = 0
+        while i < 16 do
+            let b0 = (q.[0] >>> i) &&& 1
+            let b1 = (q.[1] >>> i) &&& 1
+            let b2 = (q.[2] >>> i) &&& 1
+            let b3 = (q.[3] >>> i) &&& 1
+            let b4 = (q.[4] >>> i) &&& 1
+            let b5 = (q.[5] >>> i) &&& 1
+            let b6 = (q.[6] >>> i) &&& 1
+            let b7 = (q.[7] >>> i) &&& 1
+            dst.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
+            i <- i + 1
+
+    // Constant-time SubWord over 4 bytes using the same bitsliced Boyar-Peralta S-box (zero lookup tables).
+    let subWord4InPlace (tmp4: int array) (qTmp: int array) : unit =
+        let mutable b = 0
+        while b < 8 do
+            qTmp.[b] <- 0
+            b <- b + 1
+        let mutable i = 0
+        while i < 4 do
+            let v = tmp4.[i]
+            let bitMask = 1 <<< i
+            qTmp.[0] <- qTmp.[0] ||| (bitMask &&& (0 - (v &&& 1)))
+            qTmp.[1] <- qTmp.[1] ||| (bitMask &&& (0 - ((v >>> 1) &&& 1)))
+            qTmp.[2] <- qTmp.[2] ||| (bitMask &&& (0 - ((v >>> 2) &&& 1)))
+            qTmp.[3] <- qTmp.[3] ||| (bitMask &&& (0 - ((v >>> 3) &&& 1)))
+            qTmp.[4] <- qTmp.[4] ||| (bitMask &&& (0 - ((v >>> 4) &&& 1)))
+            qTmp.[5] <- qTmp.[5] ||| (bitMask &&& (0 - ((v >>> 5) &&& 1)))
+            qTmp.[6] <- qTmp.[6] ||| (bitMask &&& (0 - ((v >>> 6) &&& 1)))
+            qTmp.[7] <- qTmp.[7] ||| (bitMask &&& (0 - ((v >>> 7) &&& 1)))
+            i <- i + 1
+        bitsliceSboxInPlace qTmp
+        i <- 0
+        while i < 4 do
+            let b0 = (qTmp.[0] >>> i) &&& 1
+            let b1 = (qTmp.[1] >>> i) &&& 1
+            let b2 = (qTmp.[2] >>> i) &&& 1
+            let b3 = (qTmp.[3] >>> i) &&& 1
+            let b4 = (qTmp.[4] >>> i) &&& 1
+            let b5 = (qTmp.[5] >>> i) &&& 1
+            let b6 = (qTmp.[6] >>> i) &&& 1
+            let b7 = (qTmp.[7] >>> i) &&& 1
+            tmp4.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
+            i <- i + 1
+
+    // Expand 32-byte AES-256 key into 15 bitsliced round keys (15 * 8 = 120 ints in rks).
+    let expandAes256Bitsliced (key32: ReadOnlyView<int>) (rks: int array) : unit =
+        let wBytes : int array = Array.zeroCreate 240
+        let tmp4 : int array = Array.zeroCreate 4
+        let qTmp : int array = Array.zeroCreate 8
+        let mutable i = 0
+        while i < 32 do
+            wBytes.[i] <- key32.[i]
+            i <- i + 1
+        let mutable wordIdx = 8
+        while wordIdx < 60 do
+            let prevOff = (wordIdx - 1) * 4
+            tmp4.[0] <- wBytes.[prevOff]
+            tmp4.[1] <- wBytes.[prevOff + 1]
+            tmp4.[2] <- wBytes.[prevOff + 2]
+            tmp4.[3] <- wBytes.[prevOff + 3]
+            let mod8 = wordIdx &&& 7
+            if mod8 = 0 then
+                let t0 = tmp4.[0]
+                tmp4.[0] <- tmp4.[1]
+                tmp4.[1] <- tmp4.[2]
+                tmp4.[2] <- tmp4.[3]
+                tmp4.[3] <- t0
+                subWord4InPlace tmp4 qTmp
+                tmp4.[0] <- tmp4.[0] ^^^ rconTable.[(wordIdx >>> 3) - 1]
+            elif mod8 = 4 then
+                subWord4InPlace tmp4 qTmp
+            let curOff = wordIdx * 4
+            let backOff = (wordIdx - 8) * 4
+            wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
+            wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
+            wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
+            wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
+            wordIdx <- wordIdx + 1
+        let mutable r = 0
+        while r < 15 do
+            pack16Bytes wBytes (r * 16) qTmp
+            let rkOff = r * 8
+            let mutable b = 0
+            while b < 8 do
+                rks.[rkOff + b] <- qTmp.[b]
+                b <- b + 1
+            r <- r + 1
+        Octets.zeroize (View.ofArray wBytes)
+        Octets.zeroize (View.ofArray tmp4)
+        Octets.zeroize (View.ofArray qTmp)
+
+    let shiftRowsInPlace (q: int array) : unit =
+        let mutable b = 0
+        while b < 8 do
+            let x = q.[b]
+            q.[b] <-
+                (x &&& 4369)
+                ||| ((x &&& 8736) >>> 4) ||| ((x &&& 2) <<< 12)
+                ||| ((x &&& 17408) >>> 8) ||| ((x &&& 68) <<< 8)
+                ||| ((x &&& 32768) >>> 12) ||| ((x &&& 2184) <<< 4)
+            b <- b + 1
+
+    let mixColumnsInPlace (q: int array) : unit =
+        let q0 = q.[0]
+        let q1 = q.[1]
+        let q2 = q.[2]
+        let q3 = q.[3]
+        let q4 = q.[4]
+        let q5 = q.[5]
+        let q6 = q.[6]
+        let q7 = q.[7]
+
+        let r1_0 = ((q0 &&& 61166) >>> 1) ||| ((q0 &&& 4369) <<< 3)
+        let r1_1 = ((q1 &&& 61166) >>> 1) ||| ((q1 &&& 4369) <<< 3)
+        let r1_2 = ((q2 &&& 61166) >>> 1) ||| ((q2 &&& 4369) <<< 3)
+        let r1_3 = ((q3 &&& 61166) >>> 1) ||| ((q3 &&& 4369) <<< 3)
+        let r1_4 = ((q4 &&& 61166) >>> 1) ||| ((q4 &&& 4369) <<< 3)
+        let r1_5 = ((q5 &&& 61166) >>> 1) ||| ((q5 &&& 4369) <<< 3)
+        let r1_6 = ((q6 &&& 61166) >>> 1) ||| ((q6 &&& 4369) <<< 3)
+        let r1_7 = ((q7 &&& 61166) >>> 1) ||| ((q7 &&& 4369) <<< 3)
+
+        let r2_0 = ((q0 &&& 52428) >>> 2) ||| ((q0 &&& 13107) <<< 2)
+        let r2_1 = ((q1 &&& 52428) >>> 2) ||| ((q1 &&& 13107) <<< 2)
+        let r2_2 = ((q2 &&& 52428) >>> 2) ||| ((q2 &&& 13107) <<< 2)
+        let r2_3 = ((q3 &&& 52428) >>> 2) ||| ((q3 &&& 13107) <<< 2)
+        let r2_4 = ((q4 &&& 52428) >>> 2) ||| ((q4 &&& 13107) <<< 2)
+        let r2_5 = ((q5 &&& 52428) >>> 2) ||| ((q5 &&& 13107) <<< 2)
+        let r2_6 = ((q6 &&& 52428) >>> 2) ||| ((q6 &&& 13107) <<< 2)
+        let r2_7 = ((q7 &&& 52428) >>> 2) ||| ((q7 &&& 13107) <<< 2)
+
+        let r3_0 = ((q0 &&& 34952) >>> 3) ||| ((q0 &&& 30583) <<< 1)
+        let r3_1 = ((q1 &&& 34952) >>> 3) ||| ((q1 &&& 30583) <<< 1)
+        let r3_2 = ((q2 &&& 34952) >>> 3) ||| ((q2 &&& 30583) <<< 1)
+        let r3_3 = ((q3 &&& 34952) >>> 3) ||| ((q3 &&& 30583) <<< 1)
+        let r3_4 = ((q4 &&& 34952) >>> 3) ||| ((q4 &&& 30583) <<< 1)
+        let r3_5 = ((q5 &&& 34952) >>> 3) ||| ((q5 &&& 30583) <<< 1)
+        let r3_6 = ((q6 &&& 34952) >>> 3) ||| ((q6 &&& 30583) <<< 1)
+        let r3_7 = ((q7 &&& 34952) >>> 3) ||| ((q7 &&& 30583) <<< 1)
+
+        let d0 = q0 ^^^ r1_0
+        let d1 = q1 ^^^ r1_1
+        let d2 = q2 ^^^ r1_2
+        let d3 = q3 ^^^ r1_3
+        let d4 = q4 ^^^ r1_4
+        let d5 = q5 ^^^ r1_5
+        let d6 = q6 ^^^ r1_6
+        let d7 = q7 ^^^ r1_7
+
+        q.[0] <- d7 ^^^ r1_0 ^^^ r2_0 ^^^ r3_0
+        q.[1] <- (d0 ^^^ d7) ^^^ r1_1 ^^^ r2_1 ^^^ r3_1
+        q.[2] <- d1 ^^^ r1_2 ^^^ r2_2 ^^^ r3_2
+        q.[3] <- (d2 ^^^ d7) ^^^ r1_3 ^^^ r2_3 ^^^ r3_3
+        q.[4] <- (d3 ^^^ d7) ^^^ r1_4 ^^^ r2_4 ^^^ r3_4
+        q.[5] <- d4 ^^^ r1_5 ^^^ r2_5 ^^^ r3_5
+        q.[6] <- d5 ^^^ r1_6 ^^^ r2_6 ^^^ r3_6
+        q.[7] <- d6 ^^^ r1_7 ^^^ r2_7 ^^^ r3_7
+
+    let addRoundKeyInPlace (q: int array) (rks: int array) (round: int) : unit =
+        let off = round * 8
+        q.[0] <- q.[0] ^^^ rks.[off]
+        q.[1] <- q.[1] ^^^ rks.[off + 1]
+        q.[2] <- q.[2] ^^^ rks.[off + 2]
+        q.[3] <- q.[3] ^^^ rks.[off + 3]
+        q.[4] <- q.[4] ^^^ rks.[off + 4]
+        q.[5] <- q.[5] ^^^ rks.[off + 5]
+        q.[6] <- q.[6] ^^^ rks.[off + 6]
+        q.[7] <- q.[7] ^^^ rks.[off + 7]
+
+    let aes256EncryptBlockWithRks (rks: int array) (q: int array) (inBlock16: int array) (outBlock16: int array) : unit =
+        pack16Bytes inBlock16 0 q
+        addRoundKeyInPlace q rks 0
+        let mutable r = 1
+        while r < 14 do
+            bitsliceSboxInPlace q
+            shiftRowsInPlace q
+            mixColumnsInPlace q
+            addRoundKeyInPlace q rks r
+            r <- r + 1
+        bitsliceSboxInPlace q
+        shiftRowsInPlace q
+        addRoundKeyInPlace q rks 14
+        unpack16Bytes q outBlock16
+
+    let aes256EncryptBlockInto (key32: ReadOnlyView<int>) (block16: ReadOnlyView<int>) (outBlock16: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length block16 <> BLOCK_LEN || View.length outBlock16 <> BLOCK_LEN then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badB = Octets.findInvalidOctet block16
+            if badK <> -1 then
+                Octets.zeroize outBlock16
+                Error (InvalidOctet badK)
+            elif badB <> -1 then
+                Octets.zeroize outBlock16
+                Error (InvalidOctet badB)
+            else
+                let rks : int array = Array.zeroCreate 120
+                let q : int array = Array.zeroCreate 8
+                let inArr : int array = Array.zeroCreate 16
+                let outArr : int array = Array.zeroCreate 16
+                let mutable i = 0
+                while i < 16 do
+                    inArr.[i] <- block16.[i]
+                    i <- i + 1
+                expandAes256Bitsliced key32 rks
+                aes256EncryptBlockWithRks rks q inArr outArr
+                i <- 0
+                while i < 16 do
+                    outBlock16.[i] <- outArr.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray rks)
+                Octets.zeroize (View.ofArray q)
+                Octets.zeroize (View.ofArray inArr)
+                Octets.zeroize (View.ofArray outArr)
+                Ok ()
+
+    // Constant-time GF(2^128) multiplication (SP 800-38D Algorithm 1) using four nonnegative 32-bit words.
+    // X = (x0, x1, x2, x3) big-endian; polynomial R = 0xE1000000 in top word.
+    // ZERO branches on secret bits, ZERO table lookups, 32-bit/64-bit safe.
+    let loadU32BeArray (src: int array) (off: int) : int =
+        (src.[off] <<< 24) ||| (src.[off + 1] <<< 16) ||| (src.[off + 2] <<< 8) ||| src.[off + 3]
+
+    let storeU32BeArray (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- (w >>> 24) &&& 255
+        dst.[off + 1] <- (w >>> 16) &&& 255
+        dst.[off + 2] <- (w >>> 8) &&& 255
+        dst.[off + 3] <- w &&& 255
+
+    let storeU64BeArray (dst: int array) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 56) &&& 255
+        dst.[off + 1] <- (v >>> 48) &&& 255
+        dst.[off + 2] <- (v >>> 40) &&& 255
+        dst.[off + 3] <- (v >>> 32) &&& 255
+        dst.[off + 4] <- (v >>> 24) &&& 255
+        dst.[off + 5] <- (v >>> 16) &&& 255
+        dst.[off + 6] <- (v >>> 8) &&& 255
+        dst.[off + 7] <- v &&& 255
+
+    let ghashMulInPlace (yW: int array) (hW: int array) : unit =
+        let mutable z0 = 0
+        let mutable z1 = 0
+        let mutable z2 = 0
+        let mutable z3 = 0
+        let mutable v0 = hW.[0]
+        let mutable v1 = hW.[1]
+        let mutable v2 = hW.[2]
+        let mutable v3 = hW.[3]
+        let mutable wordIdx = 0
+        while wordIdx < 4 do
+            let xw = yW.[wordIdx]
+            let mutable bit = 31
+            while bit >= 0 do
+                let mask = 0 - ((xw >>> bit) &&& 1)
+                z0 <- z0 ^^^ (v0 &&& mask)
+                z1 <- z1 ^^^ (v1 &&& mask)
+                z2 <- z2 ^^^ (v2 &&& mask)
+                z3 <- z3 ^^^ (v3 &&& mask)
+                let lsbMask = 0 - (v3 &&& 1)
+                let c2 = (v2 &&& 1) <<< 31
+                let c1 = (v1 &&& 1) <<< 31
+                let c0 = (v0 &&& 1) <<< 31
+                v3 <- (v3 >>> 1) ||| c2
+                v2 <- (v2 >>> 1) ||| c1
+                v1 <- (v1 >>> 1) ||| c0
+                v0 <- (v0 >>> 1) ^^^ (3774873600 &&& lsbMask)
+                bit <- bit - 1
+            wordIdx <- wordIdx + 1
+        yW.[0] <- z0
+        yW.[1] <- z1
+        yW.[2] <- z2
+        yW.[3] <- z3
+
+    let ghashBlockBytes (yW: int array) (hW: int array) (blk16: int array) : unit =
+        yW.[0] <- yW.[0] ^^^ loadU32BeArray blk16 0
+        yW.[1] <- yW.[1] ^^^ loadU32BeArray blk16 4
+        yW.[2] <- yW.[2] ^^^ loadU32BeArray blk16 8
+        yW.[3] <- yW.[3] ^^^ loadU32BeArray blk16 12
+        ghashMulInPlace yW hW
+
+    let ghashUpdateView (yW: int array) (hW: int array) (blk16: int array) (src: ReadOnlyView<int>) : unit =
+        let len = View.length src
+        let mutable off = 0
+        while len - off >= 16 do
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- src.[off + i]
+                i <- i + 1
+            ghashBlockBytes yW hW blk16
+            off <- off + 16
+        let rem = len - off
+        if rem > 0 then
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- 0
+                i <- i + 1
+            i <- 0
+            while i < rem do
+                blk16.[i] <- src.[off + i]
+                i <- i + 1
+            ghashBlockBytes yW hW blk16
+
+    // Increment low 32-bit big-endian counter (SP 800-38D inc_32).
+    let inc32InPlace (cb16: int array) : unit =
+        let w = (loadU32BeArray cb16 12 + 1) &&& W32
+        storeU32BeArray cb16 12 w
+
+    // Compute J0 per SP 800-38D §7.1 (supports standard 96-bit IV fast path and general non-empty IV).
+    let computeJ0 (hW: int array) (iv: ReadOnlyView<int>) (j0Out16: int array) : unit =
+        let ivLen = View.length iv
+        if ivLen = 12 then
+            let mutable i = 0
+            while i < 12 do
+                j0Out16.[i] <- iv.[i]
+                i <- i + 1
+            j0Out16.[12] <- 0
+            j0Out16.[13] <- 0
+            j0Out16.[14] <- 0
+            j0Out16.[15] <- 1
+        else
+            let yW : int array = Array.zeroCreate 4
+            let blk16 : int array = Array.zeroCreate 16
+            ghashUpdateView yW hW blk16 iv
+            let mutable i = 0
+            while i < 8 do
+                blk16.[i] <- 0
+                i <- i + 1
+            storeU64BeArray blk16 8 (ivLen <<< 3)
+            ghashBlockBytes yW hW blk16
+            storeU32BeArray j0Out16 0 yW.[0]
+            storeU32BeArray j0Out16 4 yW.[1]
+            storeU32BeArray j0Out16 8 yW.[2]
+            storeU32BeArray j0Out16 12 yW.[3]
+            Octets.zeroize (View.ofArray yW)
+            Octets.zeroize (View.ofArray blk16)
+
+    // GCTR encryption/decryption starting at inc_32(J0).
+    let gctrXorInto (rks: int array) (q: int array) (j0: int array) (input: ReadOnlyView<int>) (output: View<int>) : unit =
+        let len = View.length input
+        let ctr : int array = Array.zeroCreate 16
+        let ks : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < 16 do
+            ctr.[i] <- j0.[i]
+            i <- i + 1
+        let mutable off = 0
+        while off < len do
+            inc32InPlace ctr
+            aes256EncryptBlockWithRks rks q ctr ks
+            let rem = len - off
+            let take = if rem < 16 then rem else 16
+            let mutable k = 0
+            while k < take do
+                output.[off + k] <- input.[off + k] ^^^ ks.[k]
+                k <- k + 1
+            off <- off + take
+        Octets.zeroize (View.ofArray ctr)
+        Octets.zeroize (View.ofArray ks)
+
+    let computeGcmTagIntoArray (rks: int array) (q: int array) (hW: int array) (j0: int array) (aad: ReadOnlyView<int>) (ct: ReadOnlyView<int>) (tagOut16: int array) : unit =
+        let yW : int array = Array.zeroCreate 4
+        let blk16 : int array = Array.zeroCreate 16
+        let eJ0 : int array = Array.zeroCreate 16
+        ghashUpdateView yW hW blk16 aad
+        ghashUpdateView yW hW blk16 ct
+        storeU64BeArray blk16 0 ((View.length aad) <<< 3)
+        storeU64BeArray blk16 8 ((View.length ct) <<< 3)
+        ghashBlockBytes yW hW blk16
+        aes256EncryptBlockWithRks rks q j0 eJ0
+        storeU32BeArray blk16 0 yW.[0]
+        storeU32BeArray blk16 4 yW.[1]
+        storeU32BeArray blk16 8 yW.[2]
+        storeU32BeArray blk16 12 yW.[3]
+        let mutable i = 0
+        while i < 16 do
+            tagOut16.[i] <- blk16.[i] ^^^ eJ0.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray yW)
+        Octets.zeroize (View.ofArray blk16)
+        Octets.zeroize (View.ofArray eJ0)
+
+    let initGcmSubkey (rks: int array) (q: int array) (hW: int array) : unit =
+        let zero16 : int array = Array.zeroCreate 16
+        let hBytes : int array = Array.zeroCreate 16
+        aes256EncryptBlockWithRks rks q zero16 hBytes
+        hW.[0] <- loadU32BeArray hBytes 0
+        hW.[1] <- loadU32BeArray hBytes 4
+        hW.[2] <- loadU32BeArray hBytes 8
+        hW.[3] <- loadU32BeArray hBytes 12
+        Octets.zeroize (View.ofArray hBytes)
+
+    // SP 800-38D AES-256-GCM Seal.
+    let sealInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length outTag16 <> TAG_LEN || View.length plaintext <> View.length outCiphertext then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badIv = Octets.findInvalidOctet iv
+            let badA = Octets.findInvalidOctet aad
+            let badP = Octets.findInvalidOctet plaintext
+            if badK <> -1 then Error (InvalidOctet badK)
+            elif badIv <> -1 then Error (InvalidOctet badIv)
+            elif badA <> -1 then Error (InvalidOctet badA)
+            elif badP <> -1 then Error (InvalidOctet badP)
+            else
+                let rks : int array = Array.zeroCreate 120
+                let q : int array = Array.zeroCreate 8
+                let hW : int array = Array.zeroCreate 4
+                let j0 : int array = Array.zeroCreate 16
+                let tagArr : int array = Array.zeroCreate 16
+                expandAes256Bitsliced key32 rks
+                initGcmSubkey rks q hW
+                computeJ0 hW iv j0
+                gctrXorInto rks q j0 plaintext outCiphertext
+                computeGcmTagIntoArray rks q hW j0 aad (View.asReadOnly outCiphertext) tagArr
+                let mutable i = 0
+                while i < 16 do
+                    outTag16.[i] <- tagArr.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray rks)
+                Octets.zeroize (View.ofArray q)
+                Octets.zeroize (View.ofArray hW)
+                Octets.zeroize (View.ofArray j0)
+                Octets.zeroize (View.ofArray tagArr)
+                Ok ()
+
+    // SP 800-38D AES-256-GCM Open (authentication-before-release: outPlaintext is untouched on tag failure).
+    let openInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length tag16 <> TAG_LEN || View.length ciphertext <> View.length outPlaintext then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badIv = Octets.findInvalidOctet iv
+            let badA = Octets.findInvalidOctet aad
+            let badC = Octets.findInvalidOctet ciphertext
+            let badT = Octets.findInvalidOctet tag16
+            if badK <> -1 then Error (InvalidOctet badK)
+            elif badIv <> -1 then Error (InvalidOctet badIv)
+            elif badA <> -1 then Error (InvalidOctet badA)
+            elif badC <> -1 then Error (InvalidOctet badC)
+            elif badT <> -1 then Error (InvalidOctet badT)
+            else
+                let rks : int array = Array.zeroCreate 120
+                let q : int array = Array.zeroCreate 8
+                let hW : int array = Array.zeroCreate 4
+                let j0 : int array = Array.zeroCreate 16
+                let computedTag : int array = Array.zeroCreate 16
+                expandAes256Bitsliced key32 rks
+                initGcmSubkey rks q hW
+                computeJ0 hW iv j0
+                computeGcmTagIntoArray rks q hW j0 aad ciphertext computedTag
+                let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedTag)) tag16
+                if tagOk then
+                    gctrXorInto rks q j0 ciphertext outPlaintext
+                Octets.zeroize (View.ofArray rks)
+                Octets.zeroize (View.ofArray q)
+                Octets.zeroize (View.ofArray hW)
+                Octets.zeroize (View.ofArray j0)
+                Octets.zeroize (View.ofArray computedTag)
+                if tagOk then Ok () else Error AuthenticationFailed
+
+    // MBS Epoch Nonce Budget & Canonical Sealing Envelope (Key-Custody-Entropy-and-Sealing).
+    let createMbsNonceBudget (keyEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError> =
+        if keyEpoch < 0 || keyEpoch > W32 || maxInvocations <= 0 || maxInvocations > MAX_MBS_INVOCATIONS then
+            Error InvalidPublicInput
+        else
+            Ok { KeyEpoch = keyEpoch; MaxInvocations = maxInvocations; IssuedCount = 0 }
+
+    // Deterministic unique 96-bit MBS nonce = epoch_u32_be || counter_u64_be; fails closed on exhaustion (zero fallback).
+    let reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError> =
+        if View.length outNonce12 <> MBS_NONCE_LEN then
+            Error InvalidLength
+        elif budget.IssuedCount < 0 || budget.IssuedCount >= budget.MaxInvocations then
+            Octets.zeroize outNonce12
+            Error ExhaustedRandomness
+        else
+            let ctr = budget.IssuedCount
+            budget.IssuedCount <- ctr + 1
+            let buf : int array = Array.zeroCreate 12
+            storeU32BeArray buf 0 budget.KeyEpoch
+            storeU64BeArray buf 4 ctr
+            let mutable i = 0
+            while i < 12 do
+                outNonce12.[i] <- buf.[i]
+                i <- i + 1
+            Ok ()
+
+    // Trusted-store AAD = version(1) || suite(1) || storeId_u64_be(8) || recordId_u64_be(8) || generation_u64_be(8) || epoch_u64_be(8) = 34 bytes.
+    let buildMbsTrustedAadInto (id: MbsRecordIdentity) (outAad34: View<int>) : Result<unit, CryptoError> =
+        if View.length outAad34 <> MBS_AAD_LEN then
+            Error InvalidLength
+        elif id.StoreId < 0 || id.RecordId < 0 || id.Generation < 0 || id.KeyEpoch < 0 || id.KeyEpoch > W32 then
+            Error InvalidPublicInput
+        else
+            let buf : int array = Array.zeroCreate 34
+            buf.[0] <- MBS_VERSION
+            buf.[1] <- MBS_SUITE_AES256_GCM
+            storeU64BeArray buf 2 id.StoreId
+            storeU64BeArray buf 10 id.RecordId
+            storeU64BeArray buf 18 id.Generation
+            storeU64BeArray buf 26 id.KeyEpoch
+            let mutable i = 0
+            while i < 34 do
+                outAad34.[i] <- buf.[i]
+                i <- i + 1
+            Ok ()
+
+    // Canonical MBS envelope: version(1) || suite(1) || epoch_u32_be(4) || nonce(12) || ciphertext(N) || tag(16).
+    let sealMbsEnvelopeInto (key32: ReadOnlyView<int>) (budget: MbsEpochNonceBudget) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length plaintext
+        if View.length outEnvelope <> ptLen + MBS_OVERHEAD then
+            Error InvalidLength
+        elif budget.KeyEpoch <> id.KeyEpoch then
+            Error StaleKeyReference
+        else
+            let aadArr : int array = Array.zeroCreate MBS_AAD_LEN
+            match buildMbsTrustedAadInto id (View.ofArray aadArr) with
+            | Error err -> Error err
+            | Ok () ->
+                let nonceArr : int array = Array.zeroCreate MBS_NONCE_LEN
+                match reserveMbsNonceInto budget (View.ofArray nonceArr) with
+                | Error err ->
+                    Octets.zeroize outEnvelope
+                    Error err
+                | Ok () ->
+                    let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) outEnvelope
+                    let sealRes =
+                        if ptLen = 0 then
+                            let emptyCt : int array = Array.zeroCreate 0
+                            sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext (View.ofArray emptyCt) tagView
+                        else
+                            let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
+                            sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext ctView tagView
+                    match sealRes with
+                    | Error err ->
+                        Octets.zeroize outEnvelope
+                        Error err
+                    | Ok () ->
+                        let epochBuf : int array = Array.zeroCreate 4
+                        storeU32BeArray epochBuf 0 id.KeyEpoch
+                        outEnvelope.[0] <- MBS_VERSION
+                        outEnvelope.[1] <- MBS_SUITE_AES256_GCM
+                        outEnvelope.[2] <- epochBuf.[0]
+                        outEnvelope.[3] <- epochBuf.[1]
+                        outEnvelope.[4] <- epochBuf.[2]
+                        outEnvelope.[5] <- epochBuf.[3]
+                        let mutable i = 0
+                        while i < MBS_NONCE_LEN do
+                            outEnvelope.[6 + i] <- nonceArr.[i]
+                            i <- i + 1
+                        Ok ()
+
+    // Open canonical MBS envelope, enforcing version/suite/epoch against trusted store identity BEFORE release.
+    let openMbsEnvelopeInto (key32: ReadOnlyView<int>) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let envLen = View.length envelope
+        let ptLen = View.length outPlaintext
+        if envLen < MBS_OVERHEAD || envLen - MBS_OVERHEAD <> ptLen then
+            Error InvalidLength
+        else
+            let badEnv = Octets.findInvalidOctet envelope
+            if badEnv <> -1 then
+                Error (InvalidOctet badEnv)
+            elif envelope.[0] <> MBS_VERSION || envelope.[1] <> MBS_SUITE_AES256_GCM then
+                Error AuthenticationFailed
+            else
+                let envEpoch =
+                    (envelope.[2] <<< 24) ||| (envelope.[3] <<< 16) ||| (envelope.[4] <<< 8) ||| envelope.[5]
+                if envEpoch <> id.KeyEpoch then
+                    Error StaleKeyReference
+                else
+                    let aadArr : int array = Array.zeroCreate MBS_AAD_LEN
+                    match buildMbsTrustedAadInto id (View.ofArray aadArr) with
+                    | Error err -> Error err
+                    | Ok () ->
+                        let nonceView = View.slice 6 (6 + MBS_NONCE_LEN - 1) envelope
+                        let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) envelope
+                        if ptLen = 0 then
+                            let emptyCt : int array = Array.zeroCreate 0
+                            openInto key32 nonceView (View.asReadOnly (View.ofArray aadArr)) (View.asReadOnly (View.ofArray emptyCt)) tagView outPlaintext
+                        else
+                            let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
+                            openInto key32 nonceView (View.asReadOnly (View.ofArray aadArr)) ctView tagView outPlaintext

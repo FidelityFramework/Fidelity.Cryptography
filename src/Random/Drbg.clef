@@ -1,0 +1,670 @@
+///{ First-party Pure-NTU Clef SP 800-90A Rev. 1 DRBG suite (#27).
+     Implements both HMAC_DRBG (SHA-256) and CTR_DRBG (AES-256, with and without derivation
+     function per §10.2.1 & §10.3.2), plus SP 800-90B RCT/APT entropy health tripwires.
+     Single-owner mutable state, explicit reseed counter enforcement, zero silent fallback,
+     strict RandomError propagation, and deterministic zeroization on teardown/fault.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-04, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Random.Drbg
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+
+signature
+    type HmacDrbgState
+    type CtrDrbgState
+    val checkRepetitionCountTest (samples: ReadOnlyView<int>) (cutoffC: int) : Result<unit, RandomError>
+    val checkAdaptiveProportionTest (samples: ReadOnlyView<int>) (windowSize: int) (cutoffC: int) : Result<unit, RandomError>
+    val hmacDrbgInstantiate (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<HmacDrbgState, RandomError>
+    val hmacDrbgReseed (st: HmacDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError>
+    val hmacDrbgGenerateInto (st: HmacDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
+    val hmacDrbgGenerateCheckedInto (st: HmacDrbgState) (sourceDesc: RandomSourceDescriptor) (sourceRequestsIssued: int) (sourceHealthy: bool) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
+    val hmacDrbgReseedCounter (st: HmacDrbgState) : int
+    val hmacDrbgZeroize (st: HmacDrbgState) : unit
+    val ctrDrbgInstantiate (useDerivationFunction: bool) (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<CtrDrbgState, RandomError>
+    val ctrDrbgReseed (st: CtrDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError>
+    val ctrDrbgGenerateInto (st: CtrDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
+    val ctrDrbgGenerateCheckedInto (st: CtrDrbgState) (sourceDesc: RandomSourceDescriptor) (sourceRequestsIssued: int) (sourceHealthy: bool) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
+    val ctrDrbgReseedCounter (st: CtrDrbgState) : int
+    val ctrDrbgZeroize (st: CtrDrbgState) : unit
+end
+module Drbg : gradeZero =
+    let literal HMAC_OUT_LEN = 32
+    let literal CTR_KEY_LEN = 32
+    let literal CTR_BLOCK_LEN = 16
+    let literal CTR_SEED_LEN = 48
+    let literal MIN_ENTROPY_BYTES = 32
+    let literal MAX_SP800_90A_REQ_BYTES = 65536
+
+    type HmacDrbgState = {
+        K: int array
+        V: int array
+        MaxReseedInterval: int
+        MaxBytesPerRequest: int
+        mutable ReseedCounter: int
+        mutable Zeroized: bool
+    }
+
+    type CtrDrbgState = {
+        Key: int array
+        V: int array
+        UseDerivationFunction: bool
+        MaxReseedInterval: int
+        MaxBytesPerRequest: int
+        mutable ReseedCounter: int
+        mutable Zeroized: bool
+    }
+
+    // SP 800-90B §4.4.1 Repetition Count Test (RCT): fails closed with HealthTestFailed if any sample repeats >= cutoffC times consecutively.
+    let checkRepetitionCountTest (samples: ReadOnlyView<int>) (cutoffC: int) : Result<unit, RandomError> =
+        let n = View.length samples
+        if cutoffC < 2 || n <= 0 then
+            Error InvalidRequestLength
+        else
+            let mutable prev = samples.[0]
+            let mutable run = 1
+            let mutable failed = false
+            let mutable i = 1
+            while i < n && not failed do
+                let cur = samples.[i]
+                if cur = prev then
+                    run <- run + 1
+                    if run >= cutoffC then
+                        failed <- true
+                else
+                    prev <- cur
+                    run <- 1
+                i <- i + 1
+            if failed then Error HealthTestFailed else Ok ()
+
+    // SP 800-90B §4.4.2 Adaptive Proportion Test (APT): fails closed with HealthTestFailed if the first sample in any window appears >= cutoffC times.
+    let checkAdaptiveProportionTest (samples: ReadOnlyView<int>) (windowSize: int) (cutoffC: int) : Result<unit, RandomError> =
+        let n = View.length samples
+        if windowSize < 2 || cutoffC < 2 || n < windowSize then
+            Error InvalidRequestLength
+        else
+            let mutable off = 0
+            let mutable failed = false
+            while off + windowSize <= n && not failed do
+                let target = samples.[off]
+                let mutable count = 1
+                let mutable j = 1
+                while j < windowSize && not failed do
+                    if samples.[off + j] = target then
+                        count <- count + 1
+                        if count >= cutoffC then
+                            failed <- true
+                    j <- j + 1
+                off <- off + windowSize
+            if failed then Error HealthTestFailed else Ok ()
+
+    let validateOctetsOk (v: ReadOnlyView<int>) : bool =
+        Octets.findInvalidOctet v = -1
+
+    // =========================================================================
+    // SP 800-90A Rev. 1 §10.1.2 HMAC_DRBG (SHA-256)
+    // =========================================================================
+
+    let hmacDrbgUpdate3 (st: HmacDrbgState) (p1: ReadOnlyView<int>) (p2: ReadOnlyView<int>) (p3: ReadOnlyView<int>) : Result<unit, RandomError> =
+        let sep : int array = Array.zeroCreate 1
+        let kView = View.asReadOnly (View.ofArray st.K)
+        let vView = View.asReadOnly (View.ofArray st.V)
+        let hasData = (View.length p1 + View.length p2 + View.length p3) > 0
+
+        sep.[0] <- 0
+        // K = HMAC(K, V || 0x00 || p1 || p2 || p3) -- use 4-part streaming when p3 empty or pack p2||p3
+        let r1 =
+            if View.length p3 = 0 then
+                HmacSha256.compute4Into kView vView (View.asReadOnly (View.ofArray sep)) p1 p2 (View.ofArray st.K)
+            else
+                let len2 = View.length p2
+                let len3 = View.length p3
+                let comb : int array = Array.zeroCreate (len2 + len3)
+                let mutable i = 0
+                while i < len2 do
+                    comb.[i] <- p2.[i]
+                    i <- i + 1
+                i <- 0
+                while i < len3 do
+                    comb.[len2 + i] <- p3.[i]
+                    i <- i + 1
+                let res = HmacSha256.compute4Into kView vView (View.asReadOnly (View.ofArray sep)) p1 (View.asReadOnly (View.ofArray comb)) (View.ofArray st.K)
+                Octets.zeroize (View.ofArray comb)
+                res
+        match r1 with
+        | Error _ -> Error HealthTestFailed
+        | Ok () ->
+            match HmacSha256.computeInto (View.asReadOnly (View.ofArray st.K)) (View.asReadOnly (View.ofArray st.V)) (View.ofArray st.V) with
+            | Error _ -> Error HealthTestFailed
+            | Ok () ->
+                if not hasData then
+                    Ok ()
+                else
+                    sep.[0] <- 1
+                    let r3 =
+                        if View.length p3 = 0 then
+                            HmacSha256.compute4Into (View.asReadOnly (View.ofArray st.K)) (View.asReadOnly (View.ofArray st.V)) (View.asReadOnly (View.ofArray sep)) p1 p2 (View.ofArray st.K)
+                        else
+                            let len2 = View.length p2
+                            let len3 = View.length p3
+                            let comb : int array = Array.zeroCreate (len2 + len3)
+                            let mutable i = 0
+                            while i < len2 do
+                                comb.[i] <- p2.[i]
+                                i <- i + 1
+                            i <- 0
+                            while i < len3 do
+                                comb.[len2 + i] <- p3.[i]
+                                i <- i + 1
+                            let res = HmacSha256.compute4Into (View.asReadOnly (View.ofArray st.K)) (View.asReadOnly (View.ofArray st.V)) (View.asReadOnly (View.ofArray sep)) p1 (View.asReadOnly (View.ofArray comb)) (View.ofArray st.K)
+                            Octets.zeroize (View.ofArray comb)
+                            res
+                    match r3 with
+                    | Error _ -> Error HealthTestFailed
+                    | Ok () ->
+                        match HmacSha256.computeInto (View.asReadOnly (View.ofArray st.K)) (View.asReadOnly (View.ofArray st.V)) (View.ofArray st.V) with
+                        | Error _ -> Error HealthTestFailed
+                        | Ok () -> Ok ()
+
+    let hmacDrbgZeroize (st: HmacDrbgState) : unit =
+        Octets.zeroize (View.ofArray st.K)
+        Octets.zeroize (View.ofArray st.V)
+        st.ReseedCounter <- st.MaxReseedInterval + 1
+        st.Zeroized <- true
+
+    let hmacDrbgReseedCounter (st: HmacDrbgState) : int =
+        st.ReseedCounter
+
+    let hmacDrbgInstantiate (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<HmacDrbgState, RandomError> =
+        if View.length entropy < MIN_ENTROPY_BYTES || maxReseedInterval <= 0 || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
+            Error InvalidRequestLength
+        elif not (validateOctetsOk entropy) || not (validateOctetsOk nonce) || not (validateOctetsOk personalization) then
+            Error HealthTestFailed
+        else
+            let kArr : int array = Array.zeroCreate HMAC_OUT_LEN
+            let vArr : int array = Array.zeroCreate HMAC_OUT_LEN
+            let mutable i = 0
+            while i < HMAC_OUT_LEN do
+                vArr.[i] <- 1
+                i <- i + 1
+            let st : HmacDrbgState = {
+                K = kArr
+                V = vArr
+                MaxReseedInterval = maxReseedInterval
+                MaxBytesPerRequest = maxBytesPerRequest
+                ReseedCounter = 1
+                Zeroized = false
+            }
+            match hmacDrbgUpdate3 st entropy nonce personalization with
+            | Error err ->
+                hmacDrbgZeroize st
+                Error err
+            | Ok () -> Ok st
+
+    let hmacDrbgReseed (st: HmacDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError> =
+        if st.Zeroized then
+            Error SourceUnavailable
+        elif View.length entropy < MIN_ENTROPY_BYTES then
+            Error InvalidRequestLength
+        elif not (validateOctetsOk entropy) || not (validateOctetsOk additionalInput) then
+            Error HealthTestFailed
+        else
+            let empty : int array = Array.zeroCreate 0
+            match hmacDrbgUpdate3 st entropy additionalInput (View.asReadOnly (View.ofArray empty)) with
+            | Error err ->
+                hmacDrbgZeroize st
+                Error err
+            | Ok () ->
+                st.ReseedCounter <- 1
+                Ok ()
+
+    let hmacDrbgGenerateInto (st: HmacDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError> =
+        let reqLen = View.length outBytes
+        if st.Zeroized then
+            Octets.zeroize outBytes
+            Error SourceUnavailable
+        elif st.ReseedCounter <= 0 || st.ReseedCounter > st.MaxReseedInterval then
+            Octets.zeroize outBytes
+            Error SourceExhausted
+        elif reqLen <= 0 || reqLen > st.MaxBytesPerRequest then
+            Octets.zeroize outBytes
+            Error InvalidRequestLength
+        elif not (validateOctetsOk additionalInput) then
+            Octets.zeroize outBytes
+            Error HealthTestFailed
+        else
+            let empty : int array = Array.zeroCreate 0
+            let emptyView = View.asReadOnly (View.ofArray empty)
+            let preRes =
+                if View.length additionalInput > 0 then
+                    hmacDrbgUpdate3 st additionalInput emptyView emptyView
+                else
+                    Ok ()
+            match preRes with
+            | Error err ->
+                Octets.zeroize outBytes
+                hmacDrbgZeroize st
+                Error err
+            | Ok () ->
+                let mutable written = 0
+                let mutable stepOk = true
+                let mutable stepErr : Option<RandomError> = None
+                while written < reqLen && stepOk do
+                    match HmacSha256.computeInto (View.asReadOnly (View.ofArray st.K)) (View.asReadOnly (View.ofArray st.V)) (View.ofArray st.V) with
+                    | Error _ ->
+                        stepErr <- Some HealthTestFailed
+                        stepOk <- false
+                    | Ok () ->
+                        let rem = reqLen - written
+                        let take = if rem < HMAC_OUT_LEN then rem else HMAC_OUT_LEN
+                        let mutable i = 0
+                        while i < take do
+                            outBytes.[written + i] <- st.V.[i]
+                            i <- i + 1
+                        written <- written + take
+                match stepErr with
+                | Some err ->
+                    Octets.zeroize outBytes
+                    hmacDrbgZeroize st
+                    Error err
+                | None ->
+                    match hmacDrbgUpdate3 st additionalInput emptyView emptyView with
+                    | Error err ->
+                        Octets.zeroize outBytes
+                        hmacDrbgZeroize st
+                        Error err
+                    | Ok () ->
+                        st.ReseedCounter <- st.ReseedCounter + 1
+                        Ok ()
+
+    let hmacDrbgGenerateCheckedInto
+        (st: HmacDrbgState)
+        (sourceDesc: RandomSourceDescriptor)
+        (sourceRequestsIssued: int)
+        (sourceHealthy: bool)
+        (additionalInput: ReadOnlyView<int>)
+        (outBytes: View<int>) : Result<unit, RandomError> =
+        if not sourceHealthy then
+            Octets.zeroize outBytes
+            Error HealthTestFailed
+        else
+            let req : RandomRequest = { ByteCount = View.length outBytes; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc sourceRequestsIssued req with
+            | Error err ->
+                Octets.zeroize outBytes
+                Error err
+            | Ok () ->
+                hmacDrbgGenerateInto st additionalInput outBytes
+
+    // =========================================================================
+    // SP 800-90A Rev. 1 §10.2.1 CTR_DRBG (AES-256) + §10.3.2 Block_Cipher_df
+    // =========================================================================
+
+    // Full 128-bit big-endian counter increment: V = (V + 1) mod 2^128.
+    let inc128BeInPlace (v16: int array) : unit =
+        let mutable i = 15
+        let mutable carry = 1
+        while i >= 0 do
+            let sum = v16.[i] + carry
+            v16.[i] <- sum &&& 255
+            carry <- sum >>> 8
+            i <- i - 1
+
+    let storeU32BeArr (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- (w >>> 24) &&& 255
+        dst.[off + 1] <- (w >>> 16) &&& 255
+        dst.[off + 2] <- (w >>> 8) &&& 255
+        dst.[off + 3] <- w &&& 255
+
+    // SP 800-90A §10.3.3 BCC(Key, data) where len(data) is a positive multiple of 16 bytes.
+    let bccInto (key32: ReadOnlyView<int>) (data: int array) (dataLen: int) (out16: int array) : Result<unit, RandomError> =
+        let chain : int array = Array.zeroCreate 16
+        let blk : int array = Array.zeroCreate 16
+        let mutable off = 0
+        let mutable stepOk = true
+        let mutable errOpt : Option<RandomError> = None
+        while off < dataLen && stepOk do
+            let mutable i = 0
+            while i < 16 do
+                blk.[i] <- chain.[i] ^^^ data.[off + i]
+                i <- i + 1
+            match Aes256Gcm.aes256EncryptBlockInto key32 (View.asReadOnly (View.ofArray blk)) (View.ofArray chain) with
+            | Error _ ->
+                errOpt <- Some HealthTestFailed
+                stepOk <- false
+            | Ok () -> ()
+            off <- off + 16
+        let mutable i = 0
+        while i < 16 do
+            out16.[i] <- chain.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray chain)
+        Octets.zeroize (View.ofArray blk)
+        match errOpt with
+        | Some err -> Error err
+        | None -> Ok ()
+
+    // SP 800-90A §10.3.2 Block_Cipher_df for AES-256 producing exact 48-byte seed material.
+    let blockCipherDf48 (p1: ReadOnlyView<int>) (p2: ReadOnlyView<int>) (p3: ReadOnlyView<int>) (out48: int array) : Result<unit, RandomError> =
+        let l1 = View.length p1
+        let l2 = View.length p2
+        let l3 = View.length p3
+        let inputLen = l1 + l2 + l3
+        // S = L(4) || N(4) || input_string || 0x80 || 0x00* padded to multiple of 16 bytes.
+        let rawLen = 8 + inputLen + 1
+        let sLen = ((rawLen + 15) >>> 4) <<< 4
+        // Buffer = IV(16) || S(sLen)
+        let ivAndS : int array = Array.zeroCreate (16 + sLen)
+        storeU32BeArr ivAndS 16 inputLen
+        storeU32BeArr ivAndS 20 CTR_SEED_LEN
+        let mutable pos = 24
+        let mutable i = 0
+        while i < l1 do
+            ivAndS.[pos] <- p1.[i]
+            pos <- pos + 1
+            i <- i + 1
+        i <- 0
+        while i < l2 do
+            ivAndS.[pos] <- p2.[i]
+            pos <- pos + 1
+            i <- i + 1
+        i <- 0
+        while i < l3 do
+            ivAndS.[pos] <- p3.[i]
+            pos <- pos + 1
+            i <- i + 1
+        ivAndS.[pos] <- 128
+
+        let keyDf : int array = Array.zeroCreate 32
+        i <- 0
+        while i < 32 do
+            keyDf.[i] <- i
+            i <- i + 1
+        let temp48 : int array = Array.zeroCreate 48
+        let bccOut : int array = Array.zeroCreate 16
+        let mutable blkIdx = 0
+        let mutable stepOk = true
+        let mutable errOpt : Option<RandomError> = None
+        while blkIdx < 3 && stepOk do
+            storeU32BeArr ivAndS 0 blkIdx
+            match bccInto (View.asReadOnly (View.ofArray keyDf)) ivAndS (16 + sLen) bccOut with
+            | Error err ->
+                errOpt <- Some err
+                stepOk <- false
+            | Ok () ->
+                let mutable j = 0
+                while j < 16 do
+                    temp48.[blkIdx * 16 + j] <- bccOut.[j]
+                    j <- j + 1
+            blkIdx <- blkIdx + 1
+
+        match errOpt with
+        | Some err ->
+            Octets.zeroize (View.ofArray ivAndS)
+            Octets.zeroize (View.ofArray temp48)
+            Octets.zeroize (View.ofArray bccOut)
+            Error err
+        | None ->
+            let kArr : int array = Array.zeroCreate 32
+            let xArr : int array = Array.zeroCreate 16
+            i <- 0
+            while i < 32 do
+                kArr.[i] <- temp48.[i]
+                i <- i + 1
+            i <- 0
+            while i < 16 do
+                xArr.[i] <- temp48.[32 + i]
+                i <- i + 1
+            let mutable outBlk = 0
+            let mutable outOk = true
+            while outBlk < 3 && outOk do
+                match Aes256Gcm.aes256EncryptBlockInto (View.asReadOnly (View.ofArray kArr)) (View.asReadOnly (View.ofArray xArr)) (View.ofArray xArr) with
+                | Error _ ->
+                    errOpt <- Some HealthTestFailed
+                    outOk <- false
+                | Ok () ->
+                    let mutable j = 0
+                    while j < 16 do
+                        out48.[outBlk * 16 + j] <- xArr.[j]
+                        j <- j + 1
+                outBlk <- outBlk + 1
+            Octets.zeroize (View.ofArray ivAndS)
+            Octets.zeroize (View.ofArray temp48)
+            Octets.zeroize (View.ofArray bccOut)
+            Octets.zeroize (View.ofArray kArr)
+            Octets.zeroize (View.ofArray xArr)
+            match errOpt with
+            | Some err -> Error err
+            | None -> Ok ()
+
+    // SP 800-90A §10.2.1.2 CTR_DRBG_Update(provided_data_48, Key, V).
+    let ctrDrbgUpdate (st: CtrDrbgState) (provided48: int array) : Result<unit, RandomError> =
+        let temp48 : int array = Array.zeroCreate CTR_SEED_LEN
+        let blk16 : int array = Array.zeroCreate CTR_BLOCK_LEN
+        let mutable blkIdx = 0
+        let mutable stepOk = true
+        let mutable errOpt : Option<RandomError> = None
+        while blkIdx < 3 && stepOk do
+            inc128BeInPlace st.V
+            match Aes256Gcm.aes256EncryptBlockInto (View.asReadOnly (View.ofArray st.Key)) (View.asReadOnly (View.ofArray st.V)) (View.ofArray blk16) with
+            | Error _ ->
+                errOpt <- Some HealthTestFailed
+                stepOk <- false
+            | Ok () ->
+                let mutable j = 0
+                while j < 16 do
+                    temp48.[blkIdx * 16 + j] <- blk16.[j] ^^^ provided48.[blkIdx * 16 + j]
+                    j <- j + 1
+            blkIdx <- blkIdx + 1
+        match errOpt with
+        | Some err ->
+            Octets.zeroize (View.ofArray temp48)
+            Octets.zeroize (View.ofArray blk16)
+            Error err
+        | None ->
+            let mutable i = 0
+            while i < 32 do
+                st.Key.[i] <- temp48.[i]
+                i <- i + 1
+            i <- 0
+            while i < 16 do
+                st.V.[i] <- temp48.[32 + i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray temp48)
+            Octets.zeroize (View.ofArray blk16)
+            Ok ()
+
+    let ctrDrbgZeroize (st: CtrDrbgState) : unit =
+        Octets.zeroize (View.ofArray st.Key)
+        Octets.zeroize (View.ofArray st.V)
+        st.ReseedCounter <- st.MaxReseedInterval + 1
+        st.Zeroized <- true
+
+    let ctrDrbgReseedCounter (st: CtrDrbgState) : int =
+        st.ReseedCounter
+
+    let ctrDrbgInstantiate (useDerivationFunction: bool) (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<CtrDrbgState, RandomError> =
+        if maxReseedInterval <= 0 || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
+            Error InvalidRequestLength
+        elif not (validateOctetsOk entropy) || not (validateOctetsOk nonce) || not (validateOctetsOk personalization) then
+            Error HealthTestFailed
+        elif useDerivationFunction && View.length entropy < MIN_ENTROPY_BYTES then
+            Error InvalidRequestLength
+        elif (not useDerivationFunction) && (View.length entropy <> CTR_SEED_LEN || View.length personalization > CTR_SEED_LEN || View.length nonce <> 0) then
+            Error InvalidRequestLength
+        else
+            let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
+            let seedRes =
+                if useDerivationFunction then
+                    blockCipherDf48 entropy nonce personalization seed48
+                else
+                    let persLen = View.length personalization
+                    let mutable i = 0
+                    while i < CTR_SEED_LEN do
+                        let pByte = if i < persLen then personalization.[i] else 0
+                        seed48.[i] <- entropy.[i] ^^^ pByte
+                        i <- i + 1
+                    Ok ()
+            match seedRes with
+            | Error err ->
+                Octets.zeroize (View.ofArray seed48)
+                Error err
+            | Ok () ->
+                let st : CtrDrbgState = {
+                    Key = Array.zeroCreate CTR_KEY_LEN
+                    V = Array.zeroCreate CTR_BLOCK_LEN
+                    UseDerivationFunction = useDerivationFunction
+                    MaxReseedInterval = maxReseedInterval
+                    MaxBytesPerRequest = maxBytesPerRequest
+                    ReseedCounter = 1
+                    Zeroized = false
+                }
+                let uRes = ctrDrbgUpdate st seed48
+                Octets.zeroize (View.ofArray seed48)
+                match uRes with
+                | Error err ->
+                    ctrDrbgZeroize st
+                    Error err
+                | Ok () -> Ok st
+
+    let ctrDrbgReseed (st: CtrDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError> =
+        if st.Zeroized then
+            Error SourceUnavailable
+        elif not (validateOctetsOk entropy) || not (validateOctetsOk additionalInput) then
+            Error HealthTestFailed
+        elif st.UseDerivationFunction && View.length entropy < MIN_ENTROPY_BYTES then
+            Error InvalidRequestLength
+        elif (not st.UseDerivationFunction) && (View.length entropy <> CTR_SEED_LEN || View.length additionalInput > CTR_SEED_LEN) then
+            Error InvalidRequestLength
+        else
+            let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
+            let seedRes =
+                if st.UseDerivationFunction then
+                    let empty : int array = Array.zeroCreate 0
+                    blockCipherDf48 entropy additionalInput (View.asReadOnly (View.ofArray empty)) seed48
+                else
+                    let addLen = View.length additionalInput
+                    let mutable i = 0
+                    while i < CTR_SEED_LEN do
+                        let aByte = if i < addLen then additionalInput.[i] else 0
+                        seed48.[i] <- entropy.[i] ^^^ aByte
+                        i <- i + 1
+                    Ok ()
+            match seedRes with
+            | Error err ->
+                Octets.zeroize (View.ofArray seed48)
+                Error err
+            | Ok () ->
+                let uRes = ctrDrbgUpdate st seed48
+                Octets.zeroize (View.ofArray seed48)
+                match uRes with
+                | Error err ->
+                    ctrDrbgZeroize st
+                    Error err
+                | Ok () ->
+                    st.ReseedCounter <- 1
+                    Ok ()
+
+    let ctrDrbgGenerateInto (st: CtrDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError> =
+        let reqLen = View.length outBytes
+        if st.Zeroized then
+            Octets.zeroize outBytes
+            Error SourceUnavailable
+        elif st.ReseedCounter <= 0 || st.ReseedCounter > st.MaxReseedInterval then
+            Octets.zeroize outBytes
+            Error SourceExhausted
+        elif reqLen <= 0 || reqLen > st.MaxBytesPerRequest then
+            Octets.zeroize outBytes
+            Error InvalidRequestLength
+        elif not (validateOctetsOk additionalInput) then
+            Octets.zeroize outBytes
+            Error HealthTestFailed
+        elif (not st.UseDerivationFunction) && View.length additionalInput > CTR_SEED_LEN then
+            Octets.zeroize outBytes
+            Error InvalidRequestLength
+        else
+            let add48 : int array = Array.zeroCreate CTR_SEED_LEN
+            let addLen = View.length additionalInput
+            let preRes : Result<unit, RandomError> =
+                if addLen > 0 then
+                    let prepRes : Result<unit, RandomError> =
+                        if st.UseDerivationFunction then
+                            let empty : int array = Array.zeroCreate 0
+                            let ev = View.asReadOnly (View.ofArray empty)
+                            blockCipherDf48 additionalInput ev ev add48
+                        else
+                            let mutable i = 0
+                            while i < addLen do
+                                add48.[i] <- additionalInput.[i]
+                                i <- i + 1
+                            Ok ()
+                    match prepRes with
+                    | Ok () -> ctrDrbgUpdate st add48
+                    | Error err -> Error err
+                else
+                    Ok ()
+            match preRes with
+            | Error err ->
+                Octets.zeroize (View.ofArray add48)
+                Octets.zeroize outBytes
+                ctrDrbgZeroize st
+                Error err
+            | Ok () ->
+                let blk16 : int array = Array.zeroCreate CTR_BLOCK_LEN
+                let mutable written = 0
+                let mutable stepOk = true
+                let mutable stepErr : Option<RandomError> = None
+                while written < reqLen && stepOk do
+                    inc128BeInPlace st.V
+                    match Aes256Gcm.aes256EncryptBlockInto (View.asReadOnly (View.ofArray st.Key)) (View.asReadOnly (View.ofArray st.V)) (View.ofArray blk16) with
+                    | Error _ ->
+                        stepErr <- Some HealthTestFailed
+                        stepOk <- false
+                    | Ok () ->
+                        let rem = reqLen - written
+                        let take = if rem < CTR_BLOCK_LEN then rem else CTR_BLOCK_LEN
+                        let mutable i = 0
+                        while i < take do
+                            outBytes.[written + i] <- blk16.[i]
+                            i <- i + 1
+                        written <- written + take
+                Octets.zeroize (View.ofArray blk16)
+                match stepErr with
+                | Some err ->
+                    Octets.zeroize (View.ofArray add48)
+                    Octets.zeroize outBytes
+                    ctrDrbgZeroize st
+                    Error err
+                | None ->
+                    let postRes = ctrDrbgUpdate st add48
+                    Octets.zeroize (View.ofArray add48)
+                    match postRes with
+                    | Error err ->
+                        Octets.zeroize outBytes
+                        ctrDrbgZeroize st
+                        Error err
+                    | Ok () ->
+                        st.ReseedCounter <- st.ReseedCounter + 1
+                        Ok ()
+
+    let ctrDrbgGenerateCheckedInto
+        (st: CtrDrbgState)
+        (sourceDesc: RandomSourceDescriptor)
+        (sourceRequestsIssued: int)
+        (sourceHealthy: bool)
+        (additionalInput: ReadOnlyView<int>)
+        (outBytes: View<int>) : Result<unit, RandomError> =
+        if not sourceHealthy then
+            Octets.zeroize outBytes
+            Error HealthTestFailed
+        else
+            let req : RandomRequest = { ByteCount = View.length outBytes; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc sourceRequestsIssued req with
+            | Error err ->
+                Octets.zeroize outBytes
+                Error err
+            | Ok () ->
+                ctrDrbgGenerateInto st additionalInput outBytes

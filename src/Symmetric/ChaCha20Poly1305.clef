@@ -1,0 +1,459 @@
+///{ First-party Pure-NTU Clef ChaCha20-Poly1305 AEAD (RFC 8439, #27).
+     Implements RFC 8439 ChaCha20 (20 rounds, 32-byte key, 12-byte nonce, 32-bit block counter),
+     constant-time 26-bit 5-limb Poly1305 mod (2^130 - 5) with zero hardware division,
+     authentication-before-release (output plaintext buffer is untouched on tag failure),
+     and deterministic zeroization of all keystream/Poly1305 working state on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+signature
+    val chacha20BlockInto (key32: ReadOnlyView<int>) (counter: int) (nonce12: ReadOnlyView<int>) (outBlock64: View<int>) : Result<unit, CryptoError>
+    val chacha20XorInto (key32: ReadOnlyView<int>) (initialCounter: int) (nonce12: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val poly1305MacInto (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val sealInto (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val openInto (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+end
+module ChaCha20Poly1305 : gradeZero =
+    let literal W32 = 4294967295
+    let literal MASK26 = 67108863
+    let literal MAX_COUNTER = 4294967295
+    let literal KEY_LEN = 32
+    let literal NONCE_LEN = 12
+    let literal TAG_LEN = 16
+    let literal BLOCK_LEN = 64
+
+    // RFC 8439 "expand 32-byte k" constants in little-endian 32-bit words.
+    let literal C0 = 1634760805
+    let literal C1 = 857760878
+    let literal C2 = 2036477234
+    let literal C3 = 1797285236
+
+    let rotl32 (x: int) (n: int) : int =
+        ((x <<< n) ||| (x >>> (32 - n))) &&& W32
+
+    let loadU32LeView (src: ReadOnlyView<int>) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let loadU32LeArray (src: int array) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let storeU32LeArray (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- w &&& 255
+        dst.[off + 1] <- (w >>> 8) &&& 255
+        dst.[off + 2] <- (w >>> 16) &&& 255
+        dst.[off + 3] <- (w >>> 24) &&& 255
+
+    let storeU64LeArray (dst: int array) (off: int) (v: int) : unit =
+        dst.[off] <- v &&& 255
+        dst.[off + 1] <- (v >>> 8) &&& 255
+        dst.[off + 2] <- (v >>> 16) &&& 255
+        dst.[off + 3] <- (v >>> 24) &&& 255
+        dst.[off + 4] <- (v >>> 32) &&& 255
+        dst.[off + 5] <- (v >>> 40) &&& 255
+        dst.[off + 6] <- (v >>> 48) &&& 255
+        dst.[off + 7] <- (v >>> 56) &&& 255
+
+    let quarterRound (st: int array) (a: int) (b: int) (c: int) (d: int) : unit =
+        let mutable va = st.[a]
+        let mutable vb = st.[b]
+        let mutable vc = st.[c]
+        let mutable vd = st.[d]
+        va <- (va + vb) &&& W32
+        vd <- rotl32 (vd ^^^ va) 16
+        vc <- (vc + vd) &&& W32
+        vb <- rotl32 (vb ^^^ vc) 12
+        va <- (va + vb) &&& W32
+        vd <- rotl32 (vd ^^^ va) 8
+        vc <- (vc + vd) &&& W32
+        vb <- rotl32 (vb ^^^ vc) 7
+        st.[a] <- va
+        st.[b] <- vb
+        st.[c] <- vc
+        st.[d] <- vd
+
+    let chacha20BlockRaw (key32: ReadOnlyView<int>) (counter: int) (nonce12: ReadOnlyView<int>) (initSt: int array) (workSt: int array) (out64: int array) : unit =
+        initSt.[0] <- C0
+        initSt.[1] <- C1
+        initSt.[2] <- C2
+        initSt.[3] <- C3
+        let mutable i = 0
+        while i < 8 do
+            initSt.[4 + i] <- loadU32LeView key32 (i * 4)
+            i <- i + 1
+        initSt.[12] <- counter &&& W32
+        initSt.[13] <- loadU32LeView nonce12 0
+        initSt.[14] <- loadU32LeView nonce12 4
+        initSt.[15] <- loadU32LeView nonce12 8
+
+        i <- 0
+        while i < 16 do
+            workSt.[i] <- initSt.[i]
+            i <- i + 1
+
+        let mutable round = 0
+        while round < 10 do
+            quarterRound workSt 0 4 8 12
+            quarterRound workSt 1 5 9 13
+            quarterRound workSt 2 6 10 14
+            quarterRound workSt 3 7 11 15
+            quarterRound workSt 0 5 10 15
+            quarterRound workSt 1 6 11 12
+            quarterRound workSt 2 7 8 13
+            quarterRound workSt 3 4 9 14
+            round <- round + 1
+
+        i <- 0
+        while i < 16 do
+            storeU32LeArray out64 (i * 4) ((workSt.[i] + initSt.[i]) &&& W32)
+            i <- i + 1
+
+    let chacha20BlockInto (key32: ReadOnlyView<int>) (counter: int) (nonce12: ReadOnlyView<int>) (outBlock64: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length nonce12 <> NONCE_LEN || View.length outBlock64 <> BLOCK_LEN then
+            Error InvalidLength
+        elif counter < 0 || counter > MAX_COUNTER then
+            Error InvalidPublicInput
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badN = Octets.findInvalidOctet nonce12
+            if badK <> -1 then
+                Octets.zeroize outBlock64
+                Error (InvalidOctet badK)
+            elif badN <> -1 then
+                Octets.zeroize outBlock64
+                Error (InvalidOctet badN)
+            else
+                let initSt : int array = Array.zeroCreate 16
+                let workSt : int array = Array.zeroCreate 16
+                let block64 : int array = Array.zeroCreate 64
+                chacha20BlockRaw key32 counter nonce12 initSt workSt block64
+                let mutable i = 0
+                while i < 64 do
+                    outBlock64.[i] <- block64.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray initSt)
+                Octets.zeroize (View.ofArray workSt)
+                Octets.zeroize (View.ofArray block64)
+                Ok ()
+
+    let chacha20XorRaw (key32: ReadOnlyView<int>) (initialCounter: int) (nonce12: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        let len = View.length input
+        let nBlocks = if len = 0 then 0 else ((len - 1) >>> 6) + 1
+        if initialCounter < 0 || initialCounter + nBlocks - 1 > MAX_COUNTER then
+            Error ExhaustedRandomness
+        else
+            let initSt : int array = Array.zeroCreate 16
+            let workSt : int array = Array.zeroCreate 16
+            let block64 : int array = Array.zeroCreate 64
+            let mutable off = 0
+            let mutable ctr = initialCounter
+            while off < len do
+                chacha20BlockRaw key32 ctr nonce12 initSt workSt block64
+                let rem = len - off
+                let take = if rem < BLOCK_LEN then rem else BLOCK_LEN
+                let mutable i = 0
+                while i < take do
+                    output.[off + i] <- input.[off + i] ^^^ block64.[i]
+                    i <- i + 1
+                off <- off + take
+                ctr <- ctr + 1
+            Octets.zeroize (View.ofArray initSt)
+            Octets.zeroize (View.ofArray workSt)
+            Octets.zeroize (View.ofArray block64)
+            Ok ()
+
+    let chacha20XorInto (key32: ReadOnlyView<int>) (initialCounter: int) (nonce12: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length nonce12 <> NONCE_LEN || View.length input <> View.length output then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badN = Octets.findInvalidOctet nonce12
+            let badIn = Octets.findInvalidOctet input
+            if badK <> -1 then
+                Error (InvalidOctet badK)
+            elif badN <> -1 then
+                Error (InvalidOctet badN)
+            elif badIn <> -1 then
+                Error (InvalidOctet badIn)
+            else
+                chacha20XorRaw key32 initialCounter nonce12 input output
+
+    // Constant-time Poly1305 (RFC 8439 §2.5) using 5x 26-bit limbs mod (2^130 - 5).
+    // State layout in pSt[19]:
+    //   r0..r4  = pSt.[0..4]   (clamped r in 26-bit limbs)
+    //   s1..s4  = pSt.[5..8]   (5 * r1..r4)
+    //   h0..h4  = pSt.[9..13]  (accumulator)
+    //   pad0..3 = pSt.[14..17] (s = key[16..31] in 32-bit LE words)
+    let polyInit (pSt: int array) (key32: int array) : unit =
+        let t0 = loadU32LeArray key32 0
+        let t1 = loadU32LeArray key32 4
+        let t2 = loadU32LeArray key32 8
+        let t3 = loadU32LeArray key32 12
+        // RFC 8439 §2.5 clamping masks on 26-bit limbs:
+        // r &= 0x0ffffffc0ffffffc0ffffffc0fffffff
+        let r0 = t0 &&& 67108863
+        let r1 = ((t0 >>> 26) ||| (t1 <<< 6)) &&& 67108611
+        let r2 = ((t1 >>> 20) ||| (t2 <<< 12)) &&& 67092735
+        let r3 = ((t2 >>> 14) ||| (t3 <<< 18)) &&& 66076671
+        let r4 = (t3 >>> 8) &&& 1048575
+        pSt.[0] <- r0
+        pSt.[1] <- r1
+        pSt.[2] <- r2
+        pSt.[3] <- r3
+        pSt.[4] <- r4
+        pSt.[5] <- r1 * 5
+        pSt.[6] <- r2 * 5
+        pSt.[7] <- r3 * 5
+        pSt.[8] <- r4 * 5
+        pSt.[9] <- 0
+        pSt.[10] <- 0
+        pSt.[11] <- 0
+        pSt.[12] <- 0
+        pSt.[13] <- 0
+        pSt.[14] <- loadU32LeArray key32 16
+        pSt.[15] <- loadU32LeArray key32 20
+        pSt.[16] <- loadU32LeArray key32 24
+        pSt.[17] <- loadU32LeArray key32 28
+
+    // Process one 16-byte block (with hibit = 1 <<< 24 for full 16B blocks, 0 for padded final partial block).
+    let polyBlock (pSt: int array) (blk16: int array) (hibit: int) : unit =
+        let t0 = loadU32LeArray blk16 0
+        let t1 = loadU32LeArray blk16 4
+        let t2 = loadU32LeArray blk16 8
+        let t3 = loadU32LeArray blk16 12
+        let h0 = pSt.[9] + (t0 &&& MASK26)
+        let h1 = pSt.[10] + (((t0 >>> 26) ||| (t1 <<< 6)) &&& MASK26)
+        let h2 = pSt.[11] + (((t1 >>> 20) ||| (t2 <<< 12)) &&& MASK26)
+        let h3 = pSt.[12] + (((t2 >>> 14) ||| (t3 <<< 18)) &&& MASK26)
+        let h4 = pSt.[13] + ((t3 >>> 8) ||| hibit)
+
+        let r0 = pSt.[0]
+        let r1 = pSt.[1]
+        let r2 = pSt.[2]
+        let r3 = pSt.[3]
+        let r4 = pSt.[4]
+        let s1 = pSt.[5]
+        let s2 = pSt.[6]
+        let s3 = pSt.[7]
+        let s4 = pSt.[8]
+
+        // Max term < 5 * 2^27 * 2^26 * 5 < 2^56 << 2^62 (exact signed 64-bit integer).
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+        let c0 = d0 >>> 26
+        let nh0 = d0 &&& MASK26
+        let d1c = d1 + c0
+        let c1 = d1c >>> 26
+        let nh1 = d1c &&& MASK26
+        let d2c = d2 + c1
+        let c2 = d2c >>> 26
+        let nh2 = d2c &&& MASK26
+        let d3c = d3 + c2
+        let c3 = d3c >>> 26
+        let nh3 = d3c &&& MASK26
+        let d4c = d4 + c3
+        let c4 = d4c >>> 26
+        let nh4 = d4c &&& MASK26
+        let nh0b = nh0 + c4 * 5
+        let c5 = nh0b >>> 26
+        pSt.[9] <- nh0b &&& MASK26
+        pSt.[10] <- nh1 + c5
+        pSt.[11] <- nh2
+        pSt.[12] <- nh3
+        pSt.[13] <- nh4
+
+    // Feed a view into Poly1305, padding with zeros to a 16-byte boundary if pad16 = true (AEAD construction)
+    // or using RFC 8439 §2.5.1 0x01 sentinel byte if pad16 = false (raw Poly1305).
+    let polyUpdateView (pSt: int array) (blk16: int array) (src: ReadOnlyView<int>) (pad16Zero: bool) : unit =
+        let len = View.length src
+        let mutable off = 0
+        while len - off >= 16 do
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- src.[off + i]
+                i <- i + 1
+            polyBlock pSt blk16 16777216
+            off <- off + 16
+        let rem = len - off
+        if rem > 0 then
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- 0
+                i <- i + 1
+            i <- 0
+            while i < rem do
+                blk16.[i] <- src.[off + i]
+                i <- i + 1
+            if pad16Zero then
+                polyBlock pSt blk16 16777216
+            else
+                blk16.[rem] <- 1
+                polyBlock pSt blk16 0
+
+    let polyFinishIntoArray (pSt: int array) (outTag16: int array) : unit =
+        let mutable h0 = pSt.[9]
+        let mutable h1 = pSt.[10]
+        let mutable h2 = pSt.[11]
+        let mutable h3 = pSt.[12]
+        let mutable h4 = pSt.[13]
+
+        let mutable c = h1 >>> 26
+        h1 <- h1 &&& MASK26
+        h2 <- h2 + c; c <- h2 >>> 26; h2 <- h2 &&& MASK26
+        h3 <- h3 + c; c <- h3 >>> 26; h3 <- h3 &&& MASK26
+        h4 <- h4 + c; c <- h4 >>> 26; h4 <- h4 &&& MASK26
+        h0 <- h0 + c * 5; c <- h0 >>> 26; h0 <- h0 &&& MASK26
+        h1 <- h1 + c
+
+        // Compute g = h + 5 - 2^130; if g >= 0 (i.e. carry out of bit 26 of g4 is 1), select g else h branchlessly.
+        let mutable g0 = h0 + 5
+        c <- g0 >>> 26; g0 <- g0 &&& MASK26
+        let mutable g1 = h1 + c
+        c <- g1 >>> 26; g1 <- g1 &&& MASK26
+        let mutable g2 = h2 + c
+        c <- g2 >>> 26; g2 <- g2 &&& MASK26
+        let mutable g3 = h3 + c
+        c <- g3 >>> 26; g3 <- g3 &&& MASK26
+        let g4 = h4 + c - 67108864
+
+        // If g4 < 0 then mask = 0 (keep h); if g4 >= 0 then mask = -1 (select g).
+        let negMask = g4 >>> 63
+        let selG = negMask ^^^ (-1)
+        let selH = negMask
+        h0 <- (h0 &&& selH) ||| (g0 &&& selG)
+        h1 <- (h1 &&& selH) ||| (g1 &&& selG)
+        h2 <- (h2 &&& selH) ||| (g2 &&& selG)
+        h3 <- (h3 &&& selH) ||| (g3 &&& selG)
+        h4 <- (h4 &&& selH) ||| ((g4 &&& MASK26) &&& selG)
+
+        // Assemble 128-bit h into four 32-bit LE words and add pad (mod 2^128).
+        let w0 = (h0 ||| (h1 <<< 26)) &&& W32
+        let w1 = ((h1 >>> 6) ||| (h2 <<< 20)) &&& W32
+        let w2 = ((h2 >>> 12) ||| (h3 <<< 14)) &&& W32
+        let w3 = ((h3 >>> 18) ||| (h4 <<< 8)) &&& W32
+
+        let f0 = w0 + pSt.[14]
+        let f1 = w1 + pSt.[15] + (f0 >>> 32)
+        let f2 = w2 + pSt.[16] + (f1 >>> 32)
+        let f3 = w3 + pSt.[17] + (f2 >>> 32)
+        storeU32LeArray outTag16 0 (f0 &&& W32)
+        storeU32LeArray outTag16 4 (f1 &&& W32)
+        storeU32LeArray outTag16 8 (f2 &&& W32)
+        storeU32LeArray outTag16 12 (f3 &&& W32)
+
+    let poly1305MacInto (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length outTag16 <> TAG_LEN then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badM = Octets.findInvalidOctet msg
+            if badK <> -1 then
+                Octets.zeroize outTag16
+                Error (InvalidOctet badK)
+            elif badM <> -1 then
+                Octets.zeroize outTag16
+                Error (InvalidOctet badM)
+            else
+                let kArr : int array = Array.zeroCreate 32
+                let mutable i = 0
+                while i < 32 do
+                    kArr.[i] <- key32.[i]
+                    i <- i + 1
+                let pSt : int array = Array.zeroCreate 18
+                let blk16 : int array = Array.zeroCreate 16
+                let tag16 : int array = Array.zeroCreate 16
+                polyInit pSt kArr
+                polyUpdateView pSt blk16 msg false
+                polyFinishIntoArray pSt tag16
+                i <- 0
+                while i < 16 do
+                    outTag16.[i] <- tag16.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray kArr)
+                Octets.zeroize (View.ofArray pSt)
+                Octets.zeroize (View.ofArray blk16)
+                Octets.zeroize (View.ofArray tag16)
+                Ok ()
+
+    // Compute RFC 8439 §2.8 AEAD Poly1305 tag over AAD and ciphertext.
+    let computeAeadTagIntoArray (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ct: ReadOnlyView<int>) (tagOut16: int array) : unit =
+        let initSt : int array = Array.zeroCreate 16
+        let workSt : int array = Array.zeroCreate 16
+        let otkBlock : int array = Array.zeroCreate 64
+        chacha20BlockRaw key32 0 nonce12 initSt workSt otkBlock
+        let pSt : int array = Array.zeroCreate 18
+        let blk16 : int array = Array.zeroCreate 16
+        polyInit pSt otkBlock
+        polyUpdateView pSt blk16 aad true
+        polyUpdateView pSt blk16 ct true
+        storeU64LeArray blk16 0 (View.length aad)
+        storeU64LeArray blk16 8 (View.length ct)
+        polyBlock pSt blk16 16777216
+        polyFinishIntoArray pSt tagOut16
+        Octets.zeroize (View.ofArray initSt)
+        Octets.zeroize (View.ofArray workSt)
+        Octets.zeroize (View.ofArray otkBlock)
+        Octets.zeroize (View.ofArray pSt)
+        Octets.zeroize (View.ofArray blk16)
+
+    // RFC 8439 §2.8 AEAD Seal.
+    let sealInto (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length nonce12 <> NONCE_LEN || View.length outTag16 <> TAG_LEN || View.length plaintext <> View.length outCiphertext then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badN = Octets.findInvalidOctet nonce12
+            let badA = Octets.findInvalidOctet aad
+            let badP = Octets.findInvalidOctet plaintext
+            if badK <> -1 then Error (InvalidOctet badK)
+            elif badN <> -1 then Error (InvalidOctet badN)
+            elif badA <> -1 then Error (InvalidOctet badA)
+            elif badP <> -1 then Error (InvalidOctet badP)
+            else
+                match chacha20XorRaw key32 1 nonce12 plaintext outCiphertext with
+                | Error err ->
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag16
+                    Error err
+                | Ok () ->
+                    let tagArr : int array = Array.zeroCreate 16
+                    computeAeadTagIntoArray key32 nonce12 aad (View.asReadOnly outCiphertext) tagArr
+                    let mutable i = 0
+                    while i < 16 do
+                        outTag16.[i] <- tagArr.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tagArr)
+                    Ok ()
+
+    // RFC 8439 §2.8 AEAD Open (authentication-before-release: outPlaintext is untouched on tag failure).
+    let openInto (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> KEY_LEN || View.length nonce12 <> NONCE_LEN || View.length tag16 <> TAG_LEN || View.length ciphertext <> View.length outPlaintext then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badN = Octets.findInvalidOctet nonce12
+            let badA = Octets.findInvalidOctet aad
+            let badC = Octets.findInvalidOctet ciphertext
+            let badT = Octets.findInvalidOctet tag16
+            if badK <> -1 then Error (InvalidOctet badK)
+            elif badN <> -1 then Error (InvalidOctet badN)
+            elif badA <> -1 then Error (InvalidOctet badA)
+            elif badC <> -1 then Error (InvalidOctet badC)
+            elif badT <> -1 then Error (InvalidOctet badT)
+            else
+                let computedTag : int array = Array.zeroCreate 16
+                computeAeadTagIntoArray key32 nonce12 aad ciphertext computedTag
+                let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedTag)) tag16
+                Octets.zeroize (View.ofArray computedTag)
+                if not tagOk then
+                    // Output plaintext buffer remains strictly unchanged on authentication failure (#27).
+                    Error AuthenticationFailed
+                else
+                    chacha20XorRaw key32 1 nonce12 ciphertext outPlaintext

@@ -1,0 +1,22 @@
+[package]
+name = "Fidelity.Cryptography.Kdf"
+version = "0.2.0"
+description = "First-party Pure-NTU Clef key derivation functions (HKDF-SHA256 per RFC 5869 with explicit extract/expand separation and domain context binding; CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../Mac/Fidelity.Cryptography.Mac.fidproj" }
+
+[build]
+output = "fidelity_cryptography_kdf"
+output_kind = "library"
+sources = [
+    "HkdfSha256.clef"
+]

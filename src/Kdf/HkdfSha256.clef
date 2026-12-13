@@ -1,0 +1,137 @@
+///{ First-party Pure-NTU Clef HKDF-SHA256 (RFC 5869, #27).
+     Enforces explicit Extract/Expand separation, RFC 5869 max output length (255 * 32 = 8160 octets),
+     explicit domain-context separation for derived working keys (MBS, KeyStation, WireGuard),
+     zero hardware division, and deterministic zeroization of PRK and chaining blocks on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Kdf.HkdfSha256
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Mac.HmacSha256
+
+signature
+    val extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk32: View<int>) : Result<unit, CryptoError>
+    val expandInto (prk32: ReadOnlyView<int>) (info: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError>
+    val deriveInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (info: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError>
+    val expandWithDomainInto (prk32: ReadOnlyView<int>) (domainTag: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError>
+end
+module HkdfSha256 : gradeZero =
+    let literal HASH_LEN = 32
+    let literal MAX_OKM_LEN = 8160
+
+    // RFC 5869 §2.2: PRK = HMAC-Hash(salt, IKM). Empty salt uses HashLen (32) zero octets.
+    let extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk32: View<int>) : Result<unit, CryptoError> =
+        if View.length outPrk32 <> HASH_LEN then
+            Error InvalidLength
+        else
+            let badSalt = Octets.findInvalidOctet salt
+            let badIkm = Octets.findInvalidOctet ikm
+            if badSalt <> -1 then
+                Octets.zeroize outPrk32
+                Error (InvalidOctet badSalt)
+            elif badIkm <> -1 then
+                Octets.zeroize outPrk32
+                Error (InvalidOctet badIkm)
+            elif View.length salt = 0 then
+                let zeroSalt : int array = Array.zeroCreate HASH_LEN
+                HmacSha256.computeInto (View.asReadOnly (View.ofArray zeroSalt)) ikm outPrk32
+            else
+                HmacSha256.computeInto salt ikm outPrk32
+
+    // RFC 5869 §2.3: T(0) = empty; T(i) = HMAC-Hash(PRK, T(i-1) || info || byte(i)) for i = 1..N.
+    // Strict length bounds: 1 <= outOkm.Length <= 255 * 32 = 8160; PRK must be >= 32 bytes (standard 32).
+    let expandInto (prk32: ReadOnlyView<int>) (info: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError> =
+        let okmLen = View.length outOkm
+        if View.length prk32 <> HASH_LEN || okmLen <= 0 || okmLen > MAX_OKM_LEN then
+            Octets.zeroize outOkm
+            Error InvalidLength
+        else
+            let badPrk = Octets.findInvalidOctet prk32
+            let badInfo = Octets.findInvalidOctet info
+            if badPrk <> -1 then
+                Octets.zeroize outOkm
+                Error (InvalidOctet badPrk)
+            elif badInfo <> -1 then
+                Octets.zeroize outOkm
+                Error (InvalidOctet badInfo)
+            else
+                // ceil(okmLen / 32) without hardware division: (okmLen + 31) >>> 5.
+                let nBlocks = (okmLen + 31) >>> 5
+                let empty : int array = Array.zeroCreate 0
+                let tBlock : int array = Array.zeroCreate HASH_LEN
+                let ctrByte : int array = Array.zeroCreate 1
+                let mutable written = 0
+                let mutable blockIdx = 1
+                let mutable stepOk = true
+                let mutable errOpt : Option<CryptoError> = None
+                while blockIdx <= nBlocks && stepOk do
+                    ctrByte.[0] <- blockIdx
+                    let prevView =
+                        if blockIdx = 1 then View.asReadOnly (View.ofArray empty)
+                        else View.asReadOnly (View.ofArray tBlock)
+                    let r = HmacSha256.compute3Into prk32 prevView info (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock)
+                    match r with
+                    | Error err ->
+                        errOpt <- Some err
+                        stepOk <- false
+                    | Ok () ->
+                        let rem = okmLen - written
+                        let take = if rem < HASH_LEN then rem else HASH_LEN
+                        let mutable j = 0
+                        while j < take do
+                            outOkm.[written + j] <- tBlock.[j]
+                            j <- j + 1
+                        written <- written + take
+                    blockIdx <- blockIdx + 1
+                Octets.zeroize (View.ofArray tBlock)
+                match errOpt with
+                | Some err ->
+                    Octets.zeroize outOkm
+                    Error err
+                | None -> Ok ()
+
+    let deriveInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (info: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError> =
+        let prk : int array = Array.zeroCreate HASH_LEN
+        match extractInto salt ikm (View.ofArray prk) with
+        | Error err ->
+            Octets.zeroize (View.ofArray prk)
+            Octets.zeroize outOkm
+            Error err
+        | Ok () ->
+            let r = expandInto (View.asReadOnly (View.ofArray prk)) info outOkm
+            Octets.zeroize (View.ofArray prk)
+            r
+
+    // Length-prefixed explicit domain separation: info = len_u16_be(domainTag) || domainTag || context.
+    // Prevents cross-purpose key aliasing between MBS, KeyStation, and WireGuard working keys.
+    let expandWithDomainInto (prk32: ReadOnlyView<int>) (domainTag: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError> =
+        let domLen = View.length domainTag
+        let ctxLen = View.length context
+        if domLen <= 0 || domLen > 255 then
+            Octets.zeroize outOkm
+            Error InvalidLength
+        else
+            let badDom = Octets.findInvalidOctet domainTag
+            let badCtx = Octets.findInvalidOctet context
+            if badDom <> -1 then
+                Octets.zeroize outOkm
+                Error (InvalidOctet badDom)
+            elif badCtx <> -1 then
+                Octets.zeroize outOkm
+                Error (InvalidOctet badCtx)
+            else
+                let infoBuf : int array = Array.zeroCreate (2 + domLen + ctxLen)
+                infoBuf.[0] <- (domLen >>> 8) &&& 255
+                infoBuf.[1] <- domLen &&& 255
+                let mutable i = 0
+                while i < domLen do
+                    infoBuf.[2 + i] <- domainTag.[i]
+                    i <- i + 1
+                i <- 0
+                while i < ctxLen do
+                    infoBuf.[2 + domLen + i] <- context.[i]
+                    i <- i + 1
+                let r = expandInto prk32 (View.asReadOnly (View.ofArray infoBuf)) outOkm
+                Octets.zeroize (View.ofArray infoBuf)
+                r

@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.Mac"
+version = "0.2.0"
+description = "First-party Pure-NTU Clef message authentication codes (HMAC-SHA256 per RFC 2104 / RFC 4231; CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+
+[build]
+output = "fidelity_cryptography_mac"
+output_kind = "library"
+sources = [
+    "HmacSha256.clef"
+]

@@ -1,0 +1,25 @@
+[package]
+name = "Fidelity.Cryptography.SymmetricMbsTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef validation harness for HMAC-SHA256, HKDF-SHA256, SP 800-90A DRBG, ChaCha20-Poly1305, and software AES-256-GCM / MBS sealing (#27)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Kdf = { path = "../src/Kdf/Fidelity.Cryptography.Kdf.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "../src/Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
+Fidelity.Cryptography.Random = { path = "../src/Random/Fidelity.Cryptography.Random.fidproj" }
+
+[build]
+output = "SymmetricMbsTests"
+output_kind = "executable"
+sources = [
+    "SymmetricMbsTests.clef"
+]

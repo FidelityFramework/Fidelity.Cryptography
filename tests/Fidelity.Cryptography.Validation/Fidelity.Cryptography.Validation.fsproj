@@ -21,6 +21,7 @@
     <Compile Include="MlDsaAcvpSuite.fs" />
     <Compile Include="SlhDsaAcvpSuite.fs" />
     <Compile Include="FnDsaKatSuite.fs" />
+    <Compile Include="SymmetricMbsSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

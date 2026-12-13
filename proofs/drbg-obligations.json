@@ -1,0 +1,42 @@
+{
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "source": ["src/Random/Drbg.clef"],
+  "issue": "#27",
+  "standards": ["NIST SP 800-90A Rev. 1", "NIST SP 800-90B"],
+  "ownership": "CCS derives program facts and records joint applications in the PHG; FSharp.Data.Rocq theorem bindings discharge state-machine and backtracking-resistance lemmas.",
+  "obligations": [
+    {
+      "id": "drbg.hmac-drbg-sp800-90a",
+      "status": "Open",
+      "participants": ["K", "V", "reseedCounter", "entropy", "nonce", "personalization", "additionalInput", "outBytes"],
+      "required": ["exact SP 800-90A §10.1.2.2 Update/Instantiate/Reseed/Generate transitions", "reseedCounter > maxReseedInterval fails closed with SourceExhausted", "zeroized state fails closed with SourceUnavailable", "post-generate Update ensures backtracking resistance"],
+      "reasoning": ["state-machine invariant", "HMAC-SHA256 correspondence", "monotone counter bound"]
+    },
+    {
+      "id": "drbg.ctr-drbg-sp800-90a",
+      "status": "Open",
+      "participants": ["Key", "V", "UseDerivationFunction", "reseedCounter", "outBytes"],
+      "required": ["exact 128-bit big-endian counter increment mod 2^128", "exact §10.3.2 Block_Cipher_df and §10.3.3 BCC when UseDerivationFunction=true", "exact 48-byte seed_len enforcement when UseDerivationFunction=false", "zero fallback on exhaustion or health-test failure"],
+      "reasoning": ["carry-chain invariant over 16 octets", "AES-256 block correspondence", "fail-closed error propagation"]
+    },
+    {
+      "id": "drbg.health-and-fault-propagation",
+      "status": "Open",
+      "participants": ["RandomSourceDescriptor", "sourceHealthy", "samples", "RCT cutoffC", "APT window/cutoffC"],
+      "required": ["SP 800-90B RCT rejects >= cutoffC consecutive identical samples with HealthTestFailed", "SP 800-90B APT rejects >= cutoffC matches in window with HealthTestFailed", "RandomSource faults propagate verbatim as Error and zero outBytes"],
+      "reasoning": ["boundary contract", "zero silent fallback invariant"]
+    }
+  ],
+  "falsifiedControls": [
+    "Reseed counter exhaustion returns SourceExhausted and zeros output",
+    "Unhealthy source or RCT/APT tripwire returns HealthTestFailed",
+    "Zeroized DRBG state refuses subsequent generate/reseed with SourceUnavailable",
+    "Undersized entropy (< 32B or != 48B for no-df) rejected with InvalidRequestLength"
+  ],
+  "restsOn": [
+    "Physical entropy source min-entropy floor validated offline per SP 800-90B",
+    "HMAC-SHA256 and AES-256 PRF/PRP assumptions"
+  ],
+  "admission": "Each law requires a checked FSharp.Data.Rocq theorem binding and Composer SourceProofReceipt. This file is an honest inventory scaffold and supplies no proof certificate."
+}

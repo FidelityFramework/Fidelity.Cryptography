@@ -1,0 +1,43 @@
+{
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "source": ["src/Symmetric/Aes256Gcm.clef"],
+  "issue": "#27",
+  "standards": ["FIPS 197", "NIST SP 800-38D", "MBS Sealing Contract"],
+  "ownership": "CCS derives program facts and records joint applications in the PHG; FSharp.Data.Rocq theorem bindings discharge bitsliced S-box equivalence, GF(2^128) GHASH, and MBS envelope/nonce-budget invariants.",
+  "obligations": [
+    {
+      "id": "aes256.bitsliced-boyar-peralta-ct",
+      "status": "Open",
+      "participants": ["key32", "15 bitsliced round keys", "8 bit planes q[0..7]", "block16"],
+      "required": ["16-lane Boyar-Peralta boolean circuit matches FIPS 197 GF(2^8) affine-inverse S-box on all 256 inputs", "zero S-box lookup tables and zero secret-indexed memory reads", "exact ShiftRows/MixColumns/AddRoundKey correspondence to FIPS 197 AES-256 (14 rounds)", "round keys and bit planes zeroized on exit"],
+      "reasoning": ["exhaustive 256-value boolean-circuit equivalence", "bit-plane transposition isomorphism", "ELF objdump gate"]
+    },
+    {
+      "id": "gcm.ghash-gf2p128-ct",
+      "status": "Open",
+      "participants": ["subkey H", "accumulator Y", "AAD/CT blocks", "bit-length block"],
+      "required": ["exact SP 800-38D Algorithm 1 multiplication mod (x^128 + x^7 + x^2 + x + 1)", "128 fixed branchless iterations over 4x 32-bit nonnegative words", "exact J0 derivation for both 96-bit and non-96-bit IVs"],
+      "reasoning": ["GF(2^128) bit-reflected polynomial law", "branchless mask invariant"]
+    },
+    {
+      "id": "mbs.sealing-envelope-and-nonce-budget",
+      "status": "Open",
+      "participants": ["MbsEpochNonceBudget", "MbsRecordIdentity", "trusted AAD", "envelope", "outPlaintext"],
+      "required": ["authentication-before-release leaves outPlaintext untouched on AuthenticationFailed", "trusted store identity (storeId, recordId, generation, epoch) authenticated via AAD preventing slot-swap/replay", "epoch mismatch returns StaleKeyReference", "exhausted MbsEpochNonceBudget fails closed with ExhaustedRandomness (zero fallback)"],
+      "reasoning": ["monotone nonce reservation invariant", "AAD binding law", "control-flow ordering"]
+    }
+  ],
+  "falsifiedControls": [
+    "Wycheproof aes_gcm_test.json (all 256-bit key groups incl. non-96-bit IVs, invalid tags, tampered AAD/CT) pass/reject accurately",
+    "openInto / openMbsEnvelopeInto leave sentinel plaintext buffer 100% unchanged on tag failure",
+    "MBS slot-swap (altered storeId/recordId/generation) rejected with AuthenticationFailed; epoch mismatch rejected with StaleKeyReference",
+    "MbsEpochNonceBudget exhaustion rejected with ExhaustedRandomness"
+  ],
+  "restsOn": [
+    "AES-256 PRP assumption and GHASH polynomial MAC bound under unique nonce per epoch",
+    "Durable reservation persistence of MbsEpochNonceBudget across restarts by MBS storage layer",
+    "CPU constant-time execution of bitwise/shift instructions"
+  ],
+  "admission": "Each law requires a checked FSharp.Data.Rocq theorem binding and Composer SourceProofReceipt. This file is an honest inventory scaffold and supplies no proof certificate."
+}

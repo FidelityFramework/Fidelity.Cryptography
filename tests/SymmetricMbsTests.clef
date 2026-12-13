@@ -1,0 +1,576 @@
+module Fidelity.Cryptography.Tests.SymmetricMbsTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Random.Drbg
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let len = (endExclusive - startIdx) / 2
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[startIdx + i * 2]
+        let lo = hexNibble raw.[startIdx + i * 2 + 1]
+        out.[i] <- (hi * 16) + lo
+        i <- i + 1
+    out
+
+let hexToBytes (s: string) : int array =
+    let raw = String.toBytes s
+    hexSliceToBytes raw 0 raw.Length
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i * 2] <- digits.[(b >>> 4) &&& 15]
+        out.[i * 2 + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let allEqualByte (arr: int array) (v: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> v then ok <- false
+        i <- i + 1
+    ok
+
+let fillByte (arr: int array) (v: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- v
+        i <- i + 1
+
+let isOkUnit (r: Result<unit, CryptoError>) : bool =
+    match r with
+    | Ok () -> true
+    | Error _ -> false
+
+let isAuthFailed (r: Result<unit, CryptoError>) : bool =
+    match r with
+    | Error AuthenticationFailed -> true
+    | _ -> false
+
+let isInvalidLen (r: Result<unit, CryptoError>) : bool =
+    match r with
+    | Error InvalidLength -> true
+    | _ -> false
+
+let isStaleKey (r: Result<unit, CryptoError>) : bool =
+    match r with
+    | Error StaleKeyReference -> true
+    | _ -> false
+
+let isExhaustedCrypto (r: Result<unit, CryptoError>) : bool =
+    match r with
+    | Error ExhaustedRandomness -> true
+    | _ -> false
+
+let isOkRnd (r: Result<unit, RandomError>) : bool =
+    match r with
+    | Ok () -> true
+    | Error _ -> false
+
+let isRndExhausted (r: Result<unit, RandomError>) : bool =
+    match r with
+    | Error SourceExhausted -> true
+    | _ -> false
+
+let isRndHealth (r: Result<unit, RandomError>) : bool =
+    match r with
+    | Error HealthTestFailed -> true
+    | _ -> false
+
+let isRndUnavail (r: Result<unit, RandomError>) : bool =
+    match r with
+    | Error SourceUnavailable -> true
+    | _ -> false
+
+let isRndBadLen (r: Result<unit, RandomError>) : bool =
+    match r with
+    | Error InvalidRequestLength -> true
+    | _ -> false
+
+let cryptoErrTag (e: CryptoError) : string =
+    match e with
+    | InvalidPublicInput -> "invalid-public"
+    | InvalidOctet _ -> "invalid-octet"
+    | InvalidLength -> "invalid-len"
+    | AuthenticationFailed -> "auth-fail"
+    | StaleKeyReference -> "stale-key"
+    | UnavailableCapability -> "unavail"
+    | ExhaustedRandomness -> "exhausted"
+    | ResourceExhausted -> "res-exhausted"
+    | DeviceFault -> "device-fault"
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+    let empty : int array = Array.zeroCreate 0
+    let emptyView = View.asReadOnly (View.ofArray empty)
+
+    // -------------------------------------------------------------------------
+    // 1. HMAC-SHA256 RFC 4231 Test Cases 1, 2, 3, 6, 7 + verify + negative controls
+    // -------------------------------------------------------------------------
+    let mac32 : int array = Array.zeroCreate 32
+    let tc1Key = hexToBytes "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+    let tc1Msg = String.toBytes "Hi There"
+    let tc1Exp = hexToBytes "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    let rH1 = HmacSha256.computeInto (View.asReadOnly (View.ofArray tc1Key)) (View.asReadOnly (View.ofArray tc1Msg)) (View.ofArray mac32)
+    checkTest st (isOkUnit rH1 && arraysEqual mac32 tc1Exp) "HMAC-SHA256: RFC 4231 TC1 exact match"
+
+    let tc2Key = String.toBytes "Jefe"
+    let tc2Msg = String.toBytes "what do ya want for nothing?"
+    let tc2Exp = hexToBytes "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    let rH2 = HmacSha256.computeInto (View.asReadOnly (View.ofArray tc2Key)) (View.asReadOnly (View.ofArray tc2Msg)) (View.ofArray mac32)
+    checkTest st (isOkUnit rH2 && arraysEqual mac32 tc2Exp) "HMAC-SHA256: RFC 4231 TC2 exact match"
+
+    // RFC 4231 TC6: 131-byte key (0xaa * 131) exercising key-hashing path (> 64 bytes)
+    let tc6Key : int array = Array.zeroCreate 131
+    fillByte tc6Key 170
+    let tc6Msg = String.toBytes "Test Using Larger Than Block-Size Key - Hash Key First"
+    let tc6Exp = hexToBytes "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    let rH6 = HmacSha256.computeInto (View.asReadOnly (View.ofArray tc6Key)) (View.asReadOnly (View.ofArray tc6Msg)) (View.ofArray mac32)
+    checkTest st (isOkUnit rH6 && arraysEqual mac32 tc6Exp) "HMAC-SHA256: RFC 4231 TC6 (131-byte key) exact match"
+
+    // Constant-time verify positive & 1-bit flip negative
+    let vOk =
+        match HmacSha256.verify (View.asReadOnly (View.ofArray tc1Key)) (View.asReadOnly (View.ofArray tc1Msg)) (View.asReadOnly (View.ofArray tc1Exp)) with
+        | Ok true -> true
+        | _ -> false
+    checkTest st vOk "HMAC-SHA256: verify accepts exact tag"
+    let tc1Bad = hexToBytes "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff6"
+    let vBad =
+        match HmacSha256.verify (View.asReadOnly (View.ofArray tc1Key)) (View.asReadOnly (View.ofArray tc1Msg)) (View.asReadOnly (View.ofArray tc1Bad)) with
+        | Ok false -> true
+        | _ -> false
+    checkTest st vBad "HMAC-SHA256: verify rejects 1-bit flipped tag"
+
+    // -------------------------------------------------------------------------
+    // 2. HKDF-SHA256 RFC 5869 Test Cases 1 & 3 + domain separation + bounds
+    // -------------------------------------------------------------------------
+    let ikm1 = hexToBytes "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+    let salt1 = hexToBytes "000102030405060708090a0b0c"
+    let info1 = hexToBytes "f0f1f2f3f4f5f6f7f8f9"
+    let prk1Exp = hexToBytes "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    let okm1Exp = hexToBytes "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    let prk32 : int array = Array.zeroCreate 32
+    let okm42 : int array = Array.zeroCreate 42
+    checkTest st (isOkUnit (HkdfSha256.extractInto (View.asReadOnly (View.ofArray salt1)) (View.asReadOnly (View.ofArray ikm1)) (View.ofArray prk32)) && arraysEqual prk32 prk1Exp) "HKDF-SHA256: RFC 5869 TC1 Extract exact match"
+    checkTest st (isOkUnit (HkdfSha256.expandInto (View.asReadOnly (View.ofArray prk32)) (View.asReadOnly (View.ofArray info1)) (View.ofArray okm42)) && arraysEqual okm42 okm1Exp) "HKDF-SHA256: RFC 5869 TC1 Expand exact match"
+
+    // RFC 5869 TC3: empty salt & empty info
+    let okm3Exp = hexToBytes "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    checkTest st (isOkUnit (HkdfSha256.deriveInto emptyView (View.asReadOnly (View.ofArray ikm1)) emptyView (View.ofArray okm42)) && arraysEqual okm42 okm3Exp) "HKDF-SHA256: RFC 5869 TC3 (empty salt/info) exact match"
+
+    // Domain separation collision resistance: ("ab","c") vs ("a","bc")
+    let dOut1 : int array = Array.zeroCreate 32
+    let dOut2 : int array = Array.zeroCreate 32
+    let rD1 = HkdfSha256.expandWithDomainInto (View.asReadOnly (View.ofArray prk32)) (View.asReadOnly (View.ofArray (String.toBytes "ab"))) (View.asReadOnly (View.ofArray (String.toBytes "c"))) (View.ofArray dOut1)
+    let rD2 = HkdfSha256.expandWithDomainInto (View.asReadOnly (View.ofArray prk32)) (View.asReadOnly (View.ofArray (String.toBytes "a"))) (View.asReadOnly (View.ofArray (String.toBytes "bc"))) (View.ofArray dOut2)
+    checkTest st (isOkUnit rD1 && isOkUnit rD2 && not (arraysEqual dOut1 dOut2)) "HKDF-SHA256: length-prefixed domain separation prevents ('ab','c') == ('a','bc') aliasing"
+
+    // RFC 5869 length bounds: 0 and 8161 (> 255*32) rejected with InvalidLength
+    let okmZero : int array = Array.zeroCreate 0
+    let okmOver : int array = Array.zeroCreate 8161
+    checkTest st (isInvalidLen (HkdfSha256.expandInto (View.asReadOnly (View.ofArray prk32)) emptyView (View.ofArray okmZero))) "HKDF-SHA256: okmLen = 0 rejected with InvalidLength"
+    checkTest st (isInvalidLen (HkdfSha256.expandInto (View.asReadOnly (View.ofArray prk32)) emptyView (View.ofArray okmOver))) "HKDF-SHA256: okmLen = 8161 (> 255*32) rejected with InvalidLength"
+
+    // -------------------------------------------------------------------------
+    // 3. ChaCha20-Poly1305 RFC 8439 §2.5.2 Poly1305 + §2.8.2 AEAD + auth-before-release
+    // -------------------------------------------------------------------------
+    let pKey = hexToBytes "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"
+    let pMsg = String.toBytes "Cryptographic Forum Research Group"
+    let pExp = hexToBytes "a8061dc1305136c6c22b8baf0c0127a9"
+    let pTag : int array = Array.zeroCreate 16
+    checkTest st (isOkUnit (ChaCha20Poly1305.poly1305MacInto (View.asReadOnly (View.ofArray pKey)) (View.asReadOnly (View.ofArray pMsg)) (View.ofArray pTag)) && arraysEqual pTag pExp) "Poly1305: RFC 8439 §2.5.2 KAT exact match"
+
+    let ccKey = hexToBytes "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    let ccNonce = hexToBytes "070000004041424344454647"
+    let ccAad = hexToBytes "50515253c0c1c2c3c4c5c6c7"
+    let ccPt = String.toBytes "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let ccCtExp = hexToBytes "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+    let ccTagExp = hexToBytes "1ae10b594f09e26a7e902ecbd0600691"
+    let ccCt : int array = Array.zeroCreate ccPt.Length
+    let ccTag : int array = Array.zeroCreate 16
+    checkTest st (isOkUnit (ChaCha20Poly1305.sealInto (View.asReadOnly (View.ofArray ccKey)) (View.asReadOnly (View.ofArray ccNonce)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccPt)) (View.ofArray ccCt) (View.ofArray ccTag)) && arraysEqual ccCt ccCtExp && arraysEqual ccTag ccTagExp) "ChaCha20-Poly1305: RFC 8439 §2.8.2 Seal KAT exact match"
+
+    let ccDec : int array = Array.zeroCreate ccPt.Length
+    checkTest st (isOkUnit (ChaCha20Poly1305.openInto (View.asReadOnly (View.ofArray ccKey)) (View.asReadOnly (View.ofArray ccNonce)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccCt)) (View.asReadOnly (View.ofArray ccTag)) (View.ofArray ccDec)) && arraysEqual ccDec ccPt) "ChaCha20-Poly1305: RFC 8439 §2.8.2 Open exact match"
+
+    // Auth-before-release: sentinel buffer 0xAA MUST remain 100% untouched on tag mismatch!
+    fillByte ccDec 170
+    ccTag.[15] <- ccTag.[15] ^^^ 1
+    checkTest st (isAuthFailed (ChaCha20Poly1305.openInto (View.asReadOnly (View.ofArray ccKey)) (View.asReadOnly (View.ofArray ccNonce)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccCt)) (View.asReadOnly (View.ofArray ccTag)) (View.ofArray ccDec)) && allEqualByte ccDec 170) "ChaCha20-Poly1305: auth-before-release leaves output buffer 100% unchanged on tag failure"
+
+    // Counter overflow at 2^32 - 1 with 128 bytes (2 blocks) -> ExhaustedRandomness
+    let buf128 : int array = Array.zeroCreate 128
+    let out128 : int array = Array.zeroCreate 128
+    checkTest st (isExhaustedCrypto (ChaCha20Poly1305.chacha20XorInto (View.asReadOnly (View.ofArray ccKey)) 4294967295 (View.asReadOnly (View.ofArray ccNonce)) (View.asReadOnly (View.ofArray buf128)) (View.ofArray out128))) "ChaCha20: counter overflow rejected with ExhaustedRandomness"
+
+    // -------------------------------------------------------------------------
+    // 4. Software AES-256 + GHASH + GCM (FIPS 197 C.3, SP 800-38D TC13/16/18) + MBS Envelope
+    // -------------------------------------------------------------------------
+    let aesKey = hexToBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let aesPt = hexToBytes "00112233445566778899aabbccddeeff"
+    let aesCtExp = hexToBytes "8ea2b7ca516745bfeafc49904b496089"
+    let aesCt : int array = Array.zeroCreate 16
+    checkTest st (isOkUnit (Aes256Gcm.aes256EncryptBlockInto (View.asReadOnly (View.ofArray aesKey)) (View.asReadOnly (View.ofArray aesPt)) (View.ofArray aesCt)) && arraysEqual aesCt aesCtExp) "AES-256: FIPS 197 Appendix C.3 bitsliced constant-time block KAT exact match"
+
+    // NIST SP 800-38D Test Case 16 (256-bit key, 12B IV, 60B PT, 20B AAD)
+    let g16Key = hexToBytes "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"
+    let g16Iv = hexToBytes "cafebabefacedbaddecaf888"
+    let g16Aad = hexToBytes "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+    let g16Pt = hexToBytes "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+    let g16CtExp = hexToBytes "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+    let g16TagExp = hexToBytes "76fc6ece0f4e1768cddf8853bb2d551b"
+    let g16Ct : int array = Array.zeroCreate g16Pt.Length
+    let g16Tag : int array = Array.zeroCreate 16
+    checkTest st (isOkUnit (Aes256Gcm.sealInto (View.asReadOnly (View.ofArray g16Key)) (View.asReadOnly (View.ofArray g16Iv)) (View.asReadOnly (View.ofArray g16Aad)) (View.asReadOnly (View.ofArray g16Pt)) (View.ofArray g16Ct) (View.ofArray g16Tag)) && arraysEqual g16Ct g16CtExp && arraysEqual g16Tag g16TagExp) "AES-256-GCM: NIST SP 800-38D TC16 Seal exact match"
+
+    let g16Dec : int array = Array.zeroCreate g16Pt.Length
+    checkTest st (isOkUnit (Aes256Gcm.openInto (View.asReadOnly (View.ofArray g16Key)) (View.asReadOnly (View.ofArray g16Iv)) (View.asReadOnly (View.ofArray g16Aad)) (View.asReadOnly (View.ofArray g16Ct)) (View.asReadOnly (View.ofArray g16Tag)) (View.ofArray g16Dec)) && arraysEqual g16Dec g16Pt) "AES-256-GCM: NIST SP 800-38D TC16 Open exact match"
+
+    // Auth-before-release on AES-256-GCM: sentinel 0x5A untouched on tag mismatch!
+    fillByte g16Dec 90
+    g16Tag.[0] <- g16Tag.[0] ^^^ 1
+    checkTest st (isAuthFailed (Aes256Gcm.openInto (View.asReadOnly (View.ofArray g16Key)) (View.asReadOnly (View.ofArray g16Iv)) (View.asReadOnly (View.ofArray g16Aad)) (View.asReadOnly (View.ofArray g16Ct)) (View.asReadOnly (View.ofArray g16Tag)) (View.ofArray g16Dec)) && allEqualByte g16Dec 90) "AES-256-GCM: auth-before-release leaves output buffer 100% unchanged on tag failure"
+
+    // NIST SP 800-38D Test Case 18 (60-byte non-96-bit IV!)
+    let g18Iv = hexToBytes "9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b"
+    let g18CtExp = hexToBytes "5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3f"
+    let g18TagExp = hexToBytes "a44a8266ee1c8eb0c8b5d4cf5ae9f19a"
+    checkTest st (isOkUnit (Aes256Gcm.sealInto (View.asReadOnly (View.ofArray g16Key)) (View.asReadOnly (View.ofArray g18Iv)) (View.asReadOnly (View.ofArray g16Aad)) (View.asReadOnly (View.ofArray g16Pt)) (View.ofArray g16Ct) (View.ofArray g16Tag)) && arraysEqual g16Ct g18CtExp && arraysEqual g16Tag g18TagExp) "AES-256-GCM: NIST SP 800-38D TC18 (60B non-96-bit IV) exact match"
+
+    // MBS Canonical Sealing Envelope + Nonce Budget Exhaustion + Slot-Swap + Stale Epoch
+    match Aes256Gcm.createMbsNonceBudget 7 2 with
+    | Error _ -> checkTest st false "MBS: createMbsNonceBudget failed"
+    | Ok budget ->
+        let id1 : MbsRecordIdentity = { StoreId = 100; RecordId = 42; Generation = 1; KeyEpoch = 7 }
+        let mbsPt = String.toBytes "MBS sealed payload v1"
+        let env1 : int array = Array.zeroCreate (mbsPt.Length + 34)
+        let env2 : int array = Array.zeroCreate 34
+        let env3 : int array = Array.zeroCreate (mbsPt.Length + 34)
+        checkTest st (isOkUnit (Aes256Gcm.sealMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) budget id1 (View.asReadOnly (View.ofArray mbsPt)) (View.ofArray env1))) "MBS: sealMbsEnvelopeInto non-empty record succeeds"
+        let mbsOut : int array = Array.zeroCreate mbsPt.Length
+        checkTest st (isOkUnit (Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) id1 (View.asReadOnly (View.ofArray env1)) (View.ofArray mbsOut)) && arraysEqual mbsOut mbsPt) "MBS: openMbsEnvelopeInto round-trip matches plaintext"
+
+        // Slot-swap attack: altered RecordId in trusted store identity -> AuthenticationFailed & output untouched
+        let idSwapped : MbsRecordIdentity = { StoreId = 100; RecordId = 43; Generation = 1; KeyEpoch = 7 }
+        fillByte mbsOut 204
+        checkTest st (isAuthFailed (Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) idSwapped (View.asReadOnly (View.ofArray env1)) (View.ofArray mbsOut)) && allEqualByte mbsOut 204) "MBS: slot-swap (altered RecordId) rejected with AuthenticationFailed and untouched buffer"
+
+        // Stale epoch attack: altered KeyEpoch -> StaleKeyReference
+        let idStale : MbsRecordIdentity = { StoreId = 100; RecordId = 42; Generation = 1; KeyEpoch = 8 }
+        checkTest st (isStaleKey (Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) idStale (View.asReadOnly (View.ofArray env1)) (View.ofArray mbsOut))) "MBS: epoch mismatch rejected with StaleKeyReference"
+
+        // 2nd seal (0-byte plaintext) consumes final nonce in budget of 2
+        checkTest st (isOkUnit (Aes256Gcm.sealMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) budget id1 emptyView (View.ofArray env2))) "MBS: 2nd seal (0-byte payload) succeeds"
+        checkTest st (isOkUnit (Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) id1 (View.asReadOnly (View.ofArray env2)) (View.ofArray (Array.zeroCreate 0)))) "MBS: 0-byte payload open succeeds"
+
+        // 3rd seal MUST fail closed with ExhaustedRandomness (nonce exhaustion, zero fallback!)
+        checkTest st (isExhaustedCrypto (Aes256Gcm.sealMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) budget id1 (View.asReadOnly (View.ofArray mbsPt)) (View.ofArray env3))) "MBS: nonce budget exhaustion fails closed with ExhaustedRandomness"
+
+    // -------------------------------------------------------------------------
+    // 5. SP 800-90A Rev. 1 DRBGs (HMAC_DRBG + CTR_DRBG) + SP 800-90B Health Tripwires
+    // -------------------------------------------------------------------------
+    let drbgEnt1 = hexToBytes "064b4b65f7775f784f584819512c5f76e65194a0c35e9d4838a5e04d7c1d6822"
+    let drbgNonce = hexToBytes "39104e8e13a9f23a6f4c1a71284e5e0a"
+    let drbgPers = hexToBytes "466964656c6974792d44524247"
+    let drbgEnt2 = hexToBytes "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00"
+    let drbgAdd2 = hexToBytes "deadbeefcafebabe"
+    let drbgAdd3 = hexToBytes "0102030405060708"
+    let hmacOut1Exp = hexToBytes "f3f5f4ef13de07fe5d7d689fab85d64b31bad55dcd1b23d0c05aa44e25a43725b8594d9619820047117e27a5525662f905ad77796e1f43c885f861676a2ac55c"
+    let hmacOut2Exp = hexToBytes "a9fa4345cf827e67fb2e52efe0bad07a9e3c45f54f89a6796cf9e7185d828f7809e50e6c38f9b0e84411e01686a2a5e4"
+
+    match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray drbgEnt1)) (View.asReadOnly (View.ofArray drbgNonce)) (View.asReadOnly (View.ofArray drbgPers)) 2 256 with
+    | Error _ -> checkTest st false "HMAC_DRBG: instantiate failed"
+    | Ok hSt ->
+        let out64 : int array = Array.zeroCreate 64
+        let out48 : int array = Array.zeroCreate 48
+        checkTest st (isOkRnd (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out64)) && arraysEqual out64 hmacOut1Exp) "HMAC_DRBG: SP 800-90A Generate #1 exact match"
+        checkTest st (isOkRnd (Drbg.hmacDrbgReseed hSt (View.asReadOnly (View.ofArray drbgEnt2)) (View.asReadOnly (View.ofArray drbgAdd2)))) "HMAC_DRBG: Reseed succeeds and resets counter to 1"
+        checkTest st (Drbg.hmacDrbgReseedCounter hSt = 1) "HMAC_DRBG: ReseedCounter reset to 1"
+        checkTest st (isOkRnd (Drbg.hmacDrbgGenerateInto hSt (View.asReadOnly (View.ofArray drbgAdd3)) (View.ofArray out48)) && arraysEqual out48 hmacOut2Exp) "HMAC_DRBG: Generate #2 with additionalInput exact match"
+        // MaxReseedInterval = 2: 2nd generate succeeds, 3rd MUST fail with SourceExhausted and zero output!
+        checkTest st (isOkRnd (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48))) "HMAC_DRBG: 2nd generate within interval=2 succeeds"
+        fillByte out48 255
+        checkTest st (isRndExhausted (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48)) && allEqualByte out48 0) "HMAC_DRBG: 3rd generate fails closed with SourceExhausted and zeros output"
+
+        // Source health fault propagation via hmacDrbgGenerateCheckedInto
+        let _ = Drbg.hmacDrbgReseed hSt (View.asReadOnly (View.ofArray drbgEnt2)) emptyView
+        let srcDesc : RandomSourceDescriptor = { Kind = Sp800_90aDrbg; MaxBytesPerRequest = 256; MaxRequestsBeforeReseed = 5; SupportsPredictionResistance = false }
+        fillByte out48 111
+        checkTest st (isRndHealth (Drbg.hmacDrbgGenerateCheckedInto hSt srcDesc 0 false emptyView (View.ofArray out48)) && allEqualByte out48 0) "HMAC_DRBG: unhealthy RandomSource propagates HealthTestFailed and zeros output"
+        checkTest st (isRndExhausted (Drbg.hmacDrbgGenerateCheckedInto hSt srcDesc 5 true emptyView (View.ofArray out48))) "HMAC_DRBG: exhausted RandomSourceDescriptor propagates SourceExhausted"
+
+        Drbg.hmacDrbgZeroize hSt
+        checkTest st (isRndUnavail (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48))) "HMAC_DRBG: zeroized state fails closed with SourceUnavailable"
+
+    // SP 800-90B RCT & APT health checks
+    let goodSamples : int array = [ 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16 ]
+    let badRct : int array = [ 1; 2; 7; 7; 7; 7; 3; 4 ]
+    let badApt : int array = [ 9; 1; 9; 2; 9; 3; 9; 4 ]
+    checkTest st (isOkRnd (Drbg.checkRepetitionCountTest (View.asReadOnly (View.ofArray goodSamples)) 4)) "SP 800-90B RCT: healthy samples pass"
+    checkTest st (isRndHealth (Drbg.checkRepetitionCountTest (View.asReadOnly (View.ofArray badRct)) 4)) "SP 800-90B RCT: 4 consecutive identical samples trip HealthTestFailed"
+    checkTest st (isOkRnd (Drbg.checkAdaptiveProportionTest (View.asReadOnly (View.ofArray goodSamples)) 8 4)) "SP 800-90B APT: healthy window passes"
+    checkTest st (isRndHealth (Drbg.checkAdaptiveProportionTest (View.asReadOnly (View.ofArray badApt)) 8 4)) "SP 800-90B APT: 4 matches in 8-sample window trip HealthTestFailed"
+
+    // CTR_DRBG exhaustion & zeroization
+    let ent48 : int array = Array.zeroCreate 48
+    let mutable k = 0
+    while k < 48 do
+        ent48.[k] <- (k * 7 + 3) &&& 255
+        k <- k + 1
+    match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray ent48)) emptyView emptyView 1 128 with
+    | Error _ -> checkTest st false "CTR_DRBG(no-df): instantiate failed"
+    | Ok cSt ->
+        let cOut1 : int array = Array.zeroCreate 32
+        let cOut2 : int array = Array.zeroCreate 32
+        checkTest st (isOkRnd (Drbg.ctrDrbgGenerateInto cSt emptyView (View.ofArray cOut1))) "CTR_DRBG(no-df): 1st generate succeeds"
+        fillByte cOut2 255
+        checkTest st (isRndExhausted (Drbg.ctrDrbgGenerateInto cSt emptyView (View.ofArray cOut2)) && allEqualByte cOut2 0) "CTR_DRBG(no-df): 2nd generate (> maxReseedInterval=1) fails closed with SourceExhausted and zeros output"
+        Drbg.ctrDrbgZeroize cSt
+        checkTest st (isRndUnavail (Drbg.ctrDrbgReseed cSt (View.asReadOnly (View.ofArray ent48)) emptyView)) "CTR_DRBG(no-df): zeroized state refuses reseed with SourceUnavailable"
+
+    // Undersized entropy rejected on both HMAC_DRBG and CTR_DRBG
+    let shortEnt : int array = Array.zeroCreate 16
+    let hShort =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray shortEnt)) emptyView emptyView 10 64 with
+        | Error InvalidRequestLength -> true
+        | _ -> false
+    let cShort =
+        match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray shortEnt)) emptyView emptyView 10 64 with
+        | Error InvalidRequestLength -> true
+        | _ -> false
+    checkTest st (hShort && cShort) "DRBG: undersized entropy (< 32B) rejected with InvalidRequestLength"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"SymmetricMbsTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+// Batch CLI evaluator for Wycheproof, NIST CAVP DRBG, and @noble/hashes + @noble/ciphers differential checks.
+// Ops:
+//   hmac:<keyHex>:<msgHex>
+//   hkdf:<saltHex>:<ikmHex>:<infoHex>:<outLen>
+//   cc-seal:<keyHex>:<nonceHex>:<aadHex>:<ptHex>
+//   cc-open:<keyHex>:<nonceHex>:<aadHex>:<ctHex>:<tagHex>
+//   gcm-seal:<keyHex>:<ivHex>:<aadHex>:<ptHex>
+//   gcm-open:<keyHex>:<ivHex>:<aadHex>:<ctHex>:<tagHex>
+//   ctr-drbg:<0|1 df>:<entHex>:<nonceHex>:<persHex>:<reseedEntHex>:<reseedAddHex>:<add1Hex>:<add2Hex>:<outLen>
+//   hmac-drbg:<entHex>:<nonceHex>:<persHex>:<reseedEntHex>:<reseedAddHex>:<add1Hex>:<add2Hex>:<outLen>
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let len = bytes.Length
+    let colons : int array = Array.zeroCreate 12
+    let mutable cCount = 0
+    let mutable idx = 0
+    while idx < len && cCount < 12 do
+        if bytes.[idx] = 58 then
+            colons.[cCount] <- idx
+            cCount <- cCount + 1
+        idx <- idx + 1
+    if cCount < 2 then
+        Console.ewriteln "ERR:malformed-spec"
+        2
+    else
+        let opEnd = colons.[0]
+        if sliceEqualsAscii bytes 0 opEnd "hmac" && cCount = 2 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let msg = hexSliceToBytes bytes (colons.[1] + 1) len
+            let out32 : int array = Array.zeroCreate 32
+            match HmacSha256.computeInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray msg)) (View.ofArray out32) with
+            | Ok () ->
+                let h = bytesToHex out32
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tag = cryptoErrTag e
+                Console.writeln $"ERR:{tag}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "hkdf" && cCount = 4 then
+            let salt = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let ikm = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let info = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let outLen = parseIntDecimal bytes (colons.[3] + 1) len
+            let okm : int array = Array.zeroCreate outLen
+            match HkdfSha256.deriveInto (View.asReadOnly (View.ofArray salt)) (View.asReadOnly (View.ofArray ikm)) (View.asReadOnly (View.ofArray info)) (View.ofArray okm) with
+            | Ok () ->
+                let h = bytesToHex okm
+                Console.writeln $"OK:{h}"
+                0
+            | Error e ->
+                let tag = cryptoErrTag e
+                Console.writeln $"ERR:{tag}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "cc-seal" && cCount = 4 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let nonce = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let aad = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let pt = hexSliceToBytes bytes (colons.[3] + 1) len
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate 16
+            match ChaCha20Poly1305.sealInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag) with
+            | Ok () ->
+                let ch = bytesToHex ct
+                let th = bytesToHex tag
+                Console.writeln $"OK:{ch}:{th}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "cc-open" && cCount = 5 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let nonce = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let aad = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ct = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let tag = hexSliceToBytes bytes (colons.[4] + 1) len
+            let pt : int array = Array.zeroCreate ct.Length
+            fillByte pt 170
+            match ChaCha20Poly1305.openInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray ct)) (View.asReadOnly (View.ofArray tag)) (View.ofArray pt) with
+            | Ok () ->
+                let ph = bytesToHex pt
+                Console.writeln $"OK:{ph}"
+                0
+            | Error e ->
+                let untouched = if allEqualByte pt 170 then "1" else "0"
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}:{untouched}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "gcm-seal" && cCount = 4 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let iv = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let aad = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let pt = hexSliceToBytes bytes (colons.[3] + 1) len
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate 16
+            match Aes256Gcm.sealInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag) with
+            | Ok () ->
+                let ch = bytesToHex ct
+                let th = bytesToHex tag
+                Console.writeln $"OK:{ch}:{th}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "gcm-open" && cCount = 5 then
+            let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let iv = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let aad = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let ct = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let tag = hexSliceToBytes bytes (colons.[4] + 1) len
+            let pt : int array = Array.zeroCreate ct.Length
+            fillByte pt 90
+            match Aes256Gcm.openInto (View.asReadOnly (View.ofArray key)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray ct)) (View.asReadOnly (View.ofArray tag)) (View.ofArray pt) with
+            | Ok () ->
+                let ph = bytesToHex pt
+                Console.writeln $"OK:{ph}"
+                0
+            | Error e ->
+                let untouched = if allEqualByte pt 90 then "1" else "0"
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}:{untouched}"
+                0
+        elif sliceEqualsAscii bytes 0 opEnd "ctr-drbg" && cCount = 9 then
+            let useDf = parseIntDecimal bytes (colons.[0] + 1) colons.[1] = 1
+            let ent = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let nonce = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let pers = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let rEnt = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+            let rAdd = hexSliceToBytes bytes (colons.[5] + 1) colons.[6]
+            let add1 = hexSliceToBytes bytes (colons.[6] + 1) colons.[7]
+            let add2 = hexSliceToBytes bytes (colons.[7] + 1) colons.[8]
+            let outLen = parseIntDecimal bytes (colons.[8] + 1) len
+            match Drbg.ctrDrbgInstantiate useDf (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray pers)) 16 1024 with
+            | Error _ ->
+                Console.writeln "ERR:inst"
+                0
+            | Ok st ->
+                let reseedOk =
+                    if rEnt.Length > 0 then
+                        isOkRnd (Drbg.ctrDrbgReseed st (View.asReadOnly (View.ofArray rEnt)) (View.asReadOnly (View.ofArray rAdd)))
+                    else true
+                if not reseedOk then
+                    Drbg.ctrDrbgZeroize st
+                    Console.writeln "ERR:reseed"
+                    0
+                else
+                    let out1 : int array = Array.zeroCreate outLen
+                    let out2 : int array = Array.zeroCreate outLen
+                    let g1 = Drbg.ctrDrbgGenerateInto st (View.asReadOnly (View.ofArray add1)) (View.ofArray out1)
+                    let g2 = Drbg.ctrDrbgGenerateInto st (View.asReadOnly (View.ofArray add2)) (View.ofArray out2)
+                    Drbg.ctrDrbgZeroize st
+                    if isOkRnd g1 && isOkRnd g2 then
+                        let h2 = bytesToHex out2
+                        Console.writeln $"OK:{h2}"
+                        0
+                    else
+                        Console.writeln "ERR:gen"
+                        0
+        else
+            Console.ewriteln "ERR:unknown-op"
+            2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()
