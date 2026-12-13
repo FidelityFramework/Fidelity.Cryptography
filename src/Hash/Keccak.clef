@@ -1,0 +1,350 @@
+///{ First-party Pure-NTU Clef Keccak-f[1600] sponge core for FIPS 202 (SHA-3 and SHAKE).
+     Uses explicit 25-lane working regions split into nonnegative 32-bit half-lanes (lo, hi in [0, 2^32 - 1])
+     for exact arithmetic across 64-bit hosts and 32-bit MCUs without signed shift hazards.
+     Zero heap allocation during absorb, snapshotDigestInto, and squeezeInto.
+     Explicitly separates non-consuming snapshotDigestInto from advancing XOF squeezeInto cursor.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Hash.Keccak
+
+open Fidelity.Cryptography.Core.Octets
+
+type KeccakMode =
+    | ModeSha3_256
+    | ModeSha3_512
+    | ModeShake128
+    | ModeShake256
+
+type KeccakError =
+    | InvalidDigestLength
+    | InvalidOctet of int
+    | AlreadySqueezing
+    | NotXofMode
+    | WrongMode
+
+signature
+    type KeccakState
+    val createSha3_256 () : KeccakState
+    val createSha3_512 () : KeccakState
+    val createShake128 () : KeccakState
+    val createShake256 () : KeccakState
+    val reset (st: KeccakState) : unit
+    val zeroize (st: KeccakState) : unit
+    val modeOf (st: KeccakState) : KeccakMode
+    val rateBytesOf (st: KeccakState) : int
+    val isSqueezing (st: KeccakState) : bool
+    val absorb (st: KeccakState) (input: ReadOnlyView<int>) : Result<unit, KeccakError>
+    val snapshotDigestInto (st: KeccakState) (digest: View<int>) : Result<unit, KeccakError>
+    val squeezeInto (st: KeccakState) (output: View<int>) : Result<unit, KeccakError>
+end
+module Keccak : gradeZero =
+    let literal K_MASK32 = 4294967295
+    let literal K_LANES = 25
+    let literal K_ROUNDS = 24
+    let literal K_DOMAIN_SHA3 = 6
+    let literal K_DOMAIN_SHAKE = 31
+    let literal K_PAD_FINAL = 128
+
+    // Exact FIPS 202 Algorithm 5 round constants split into nonnegative 32-bit (lo, hi) halves.
+    let rcLo : int array =
+        [ 1; 32898; 32906; 2147516416; 32907; 2147483649
+          2147516545; 32777; 138; 136; 2147516425; 2147483658
+          2147516555; 139; 32905; 32771; 32770; 128
+          32778; 2147483658; 2147516545; 32896; 2147483649; 2147516424 ]
+
+    let rcHi : int array =
+        [ 0; 0; 2147483648; 2147483648; 0; 0
+          2147483648; 2147483648; 0; 0; 0; 0
+          0; 2147483648; 2147483648; 2147483648; 2147483648; 2147483648
+          0; 2147483648; 2147483648; 2147483648; 0; 2147483648 ]
+
+    // Exact FIPS 202 Table 2 rho rotation offsets indexed by lane = x + 5 * y.
+    let rhoOffsets : int array =
+        [ 0; 1; 62; 28; 27
+          36; 44; 6; 55; 20
+          3; 10; 43; 25; 39
+          41; 45; 15; 21; 8
+          18; 2; 61; 56; 14 ]
+
+    // Exact FIPS 202 pi destination indices: piDest[x + 5*y] = y + 5 * ((2*x + 3*y) % 5).
+    let piDest : int array =
+        [ 0; 10; 20; 5; 15
+          16; 1; 11; 21; 6
+          7; 17; 2; 12; 22
+          23; 8; 18; 3; 13
+          14; 24; 9; 19; 4 ]
+
+    type KeccakState = {
+        Mode: KeccakMode
+        RateBytes: int
+        DomainSep: int
+        FixedDigestBytes: int
+        IsXof: bool
+        Lo: int array
+        Hi: int array
+        BLo: int array
+        BHi: int array
+        CLo: int array
+        CHi: int array
+        DLo: int array
+        DHi: int array
+        SnapLo: int array
+        SnapHi: int array
+        mutable AbsorbPos: int
+        mutable SqueezePos: int
+        mutable Squeezing: bool
+    }
+
+    let clearArray (a: int array) : unit =
+        let mutable i = 0
+        while i < a.Length do
+            a.[i] <- 0
+            i <- i + 1
+
+    let clearScratch (st: KeccakState) : unit =
+        clearArray st.BLo
+        clearArray st.BHi
+        clearArray st.CLo
+        clearArray st.CHi
+        clearArray st.DLo
+        clearArray st.DHi
+
+    let createState (mode: KeccakMode) (rateBytes: int) (domainSep: int) (fixedDigestBytes: int) (isXof: bool) : KeccakState =
+        {
+            Mode = mode
+            RateBytes = rateBytes
+            DomainSep = domainSep
+            FixedDigestBytes = fixedDigestBytes
+            IsXof = isXof
+            Lo = Array.zeroCreate K_LANES
+            Hi = Array.zeroCreate K_LANES
+            BLo = Array.zeroCreate K_LANES
+            BHi = Array.zeroCreate K_LANES
+            CLo = Array.zeroCreate 5
+            CHi = Array.zeroCreate 5
+            DLo = Array.zeroCreate 5
+            DHi = Array.zeroCreate 5
+            SnapLo = Array.zeroCreate K_LANES
+            SnapHi = Array.zeroCreate K_LANES
+            AbsorbPos = 0
+            SqueezePos = 0
+            Squeezing = false
+        }
+
+    let createSha3_256 () : KeccakState =
+        createState ModeSha3_256 136 K_DOMAIN_SHA3 32 false
+
+    let createSha3_512 () : KeccakState =
+        createState ModeSha3_512 72 K_DOMAIN_SHA3 64 false
+
+    let createShake128 () : KeccakState =
+        createState ModeShake128 168 K_DOMAIN_SHAKE 0 true
+
+    let createShake256 () : KeccakState =
+        createState ModeShake256 136 K_DOMAIN_SHAKE 0 true
+
+    let reset (st: KeccakState) : unit =
+        clearArray st.Lo
+        clearArray st.Hi
+        clearArray st.SnapLo
+        clearArray st.SnapHi
+        clearScratch st
+        st.AbsorbPos <- 0
+        st.SqueezePos <- 0
+        st.Squeezing <- false
+
+    let zeroize (st: KeccakState) : unit =
+        reset st
+
+    let modeOf (st: KeccakState) : KeccakMode = st.Mode
+    let rateBytesOf (st: KeccakState) : int = st.RateBytes
+    let isSqueezing (st: KeccakState) : bool = st.Squeezing
+
+    // Exact 64-bit left rotation on nonnegative 32-bit half-lanes (lo, hi in [0, 2^32 - 1]).
+    let rotl64Lo (lo: int) (hi: int) (r: int) : int =
+        if r = 0 then lo
+        elif r < 32 then ((lo <<< r) &&& K_MASK32) ||| (hi >>> (32 - r))
+        elif r = 32 then hi
+        else
+            let s = r - 32
+            ((hi <<< s) &&& K_MASK32) ||| (lo >>> (32 - s))
+
+    let rotl64Hi (lo: int) (hi: int) (r: int) : int =
+        if r = 0 then hi
+        elif r < 32 then ((hi <<< r) &&& K_MASK32) ||| (lo >>> (32 - r))
+        elif r = 32 then lo
+        else
+            let s = r - 32
+            ((lo <<< s) &&& K_MASK32) ||| (hi >>> (32 - s))
+
+    // Zero-allocation FIPS 202 Keccak-f[1600] 24-round permutation over (aLo, aHi).
+    let permuteInPlace (st: KeccakState) (aLo: int array) (aHi: int array) : unit =
+        let bLo = st.BLo
+        let bHi = st.BHi
+        let cLo = st.CLo
+        let cHi = st.CHi
+        let dLo = st.DLo
+        let dHi = st.DHi
+
+        let mutable round = 0
+        while round < K_ROUNDS do
+            // Step 1: Theta
+            let mutable x = 0
+            while x < 5 do
+                cLo.[x] <- aLo.[x] ^^^ aLo.[x + 5] ^^^ aLo.[x + 10] ^^^ aLo.[x + 15] ^^^ aLo.[x + 20]
+                cHi.[x] <- aHi.[x] ^^^ aHi.[x + 5] ^^^ aHi.[x + 10] ^^^ aHi.[x + 15] ^^^ aHi.[x + 20]
+                x <- x + 1
+
+            x <- 0
+            while x < 5 do
+                let prev = (x + 4) % 5
+                let next = (x + 1) % 5
+                let rLo = rotl64Lo cLo.[next] cHi.[next] 1
+                let rHi = rotl64Hi cLo.[next] cHi.[next] 1
+                dLo.[x] <- cLo.[prev] ^^^ rLo
+                dHi.[x] <- cHi.[prev] ^^^ rHi
+                x <- x + 1
+
+            let mutable y = 0
+            while y < 5 do
+                let row = y * 5
+                x <- 0
+                while x < 5 do
+                    let idx = row + x
+                    aLo.[idx] <- aLo.[idx] ^^^ dLo.[x]
+                    aHi.[idx] <- aHi.[idx] ^^^ dHi.[x]
+                    x <- x + 1
+                y <- y + 1
+
+            // Steps 2 & 3: Rho and Pi
+            let mutable i = 0
+            while i < K_LANES do
+                let r = rhoOffsets.[i]
+                let dest = piDest.[i]
+                let lo = aLo.[i]
+                let hi = aHi.[i]
+                bLo.[dest] <- rotl64Lo lo hi r
+                bHi.[dest] <- rotl64Hi lo hi r
+                i <- i + 1
+
+            // Step 4: Chi
+            y <- 0
+            while y < 5 do
+                let row = y * 5
+                x <- 0
+                while x < 5 do
+                    let i0 = row + x
+                    let i1 = row + ((x + 1) % 5)
+                    let i2 = row + ((x + 2) % 5)
+                    aLo.[i0] <- bLo.[i0] ^^^ ((K_MASK32 ^^^ bLo.[i1]) &&& bLo.[i2])
+                    aHi.[i0] <- bHi.[i0] ^^^ ((K_MASK32 ^^^ bHi.[i1]) &&& bHi.[i2])
+                    x <- x + 1
+                y <- y + 1
+
+            // Step 5: Iota
+            aLo.[0] <- aLo.[0] ^^^ rcLo.[round]
+            aHi.[0] <- aHi.[0] ^^^ rcHi.[round]
+            round <- round + 1
+
+        clearScratch st
+
+    let xorByteAt (aLo: int array) (aHi: int array) (pos: int) (octet: int) : unit =
+        let lane = pos / 8
+        let byteInLane = pos % 8
+        if byteInLane < 4 then
+            aLo.[lane] <- aLo.[lane] ^^^ (octet <<< (byteInLane * 8))
+        else
+            aHi.[lane] <- aHi.[lane] ^^^ (octet <<< ((byteInLane - 4) * 8))
+
+    let readByteAt (aLo: int array) (aHi: int array) (pos: int) : int =
+        let lane = pos / 8
+        let byteInLane = pos % 8
+        if byteInLane < 4 then
+            (aLo.[lane] >>> (byteInLane * 8)) &&& 255
+        else
+            (aHi.[lane] >>> ((byteInLane - 4) * 8)) &&& 255
+
+    let applyPad101 (aLo: int array) (aHi: int array) (absorbPos: int) (rateBytes: int) (domainSep: int) : unit =
+        xorByteAt aLo aHi absorbPos domainSep
+        xorByteAt aLo aHi (rateBytes - 1) K_PAD_FINAL
+
+    /// Atomically validate and absorb octets from a ReadOnlyView<int> into the sponge.
+    /// Zero heap allocation. Rejects AlreadySqueezing or InvalidOctet without mutating state.
+    let absorb (st: KeccakState) (input: ReadOnlyView<int>) : Result<unit, KeccakError> =
+        if st.Squeezing then
+            Error AlreadySqueezing
+        else
+            let bad = Octets.findInvalidOctet input
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let n = View.length input
+                let rate = st.RateBytes
+                let mutable i = 0
+                while i < n do
+                    xorByteAt st.Lo st.Hi st.AbsorbPos input.[i]
+                    st.AbsorbPos <- st.AbsorbPos + 1
+                    if st.AbsorbPos = rate then
+                        permuteInPlace st st.Lo st.Hi
+                        st.AbsorbPos <- 0
+                    i <- i + 1
+                Ok ()
+
+    /// Non-consuming digest snapshot: copies the sponge into its pre-allocated snapshot region,
+    /// pads, permutes, extracts `View.length digest` bytes, and wipes the snapshot region.
+    /// Leaves the live sponge state and AbsorbPos untouched so further `absorb` calls may follow.
+    let snapshotDigestInto (st: KeccakState) (digest: View<int>) : Result<unit, KeccakError> =
+        if st.Squeezing then
+            Error AlreadySqueezing
+        else
+            let outLen = View.length digest
+            if not st.IsXof && outLen <> st.FixedDigestBytes then
+                Error InvalidDigestLength
+            else
+                let mutable i = 0
+                while i < K_LANES do
+                    st.SnapLo.[i] <- st.Lo.[i]
+                    st.SnapHi.[i] <- st.Hi.[i]
+                    i <- i + 1
+                applyPad101 st.SnapLo st.SnapHi st.AbsorbPos st.RateBytes st.DomainSep
+                permuteInPlace st st.SnapLo st.SnapHi
+
+                let rate = st.RateBytes
+                let mutable outIdx = 0
+                let mutable lanePos = 0
+                while outIdx < outLen do
+                    if lanePos = rate then
+                        permuteInPlace st st.SnapLo st.SnapHi
+                        lanePos <- 0
+                    digest.[outIdx] <- readByteAt st.SnapLo st.SnapHi lanePos
+                    lanePos <- lanePos + 1
+                    outIdx <- outIdx + 1
+
+                clearArray st.SnapLo
+                clearArray st.SnapHi
+                Ok ()
+
+    /// Advancing XOF squeeze cursor (SHAKE128 / SHAKE256 only).
+    /// Transitions the sponge to squeezing on the first call, then advances SqueezePos across
+    /// arbitrary rate boundaries (168 B for SHAKE128, 136 B for SHAKE256) with zero heap allocation.
+    let squeezeInto (st: KeccakState) (output: View<int>) : Result<unit, KeccakError> =
+        if not st.IsXof then
+            Error NotXofMode
+        else
+            if not st.Squeezing then
+                applyPad101 st.Lo st.Hi st.AbsorbPos st.RateBytes st.DomainSep
+                permuteInPlace st st.Lo st.Hi
+                st.Squeezing <- true
+                st.SqueezePos <- 0
+
+            let outLen = View.length output
+            let rate = st.RateBytes
+            let mutable i = 0
+            while i < outLen do
+                if st.SqueezePos = rate then
+                    permuteInPlace st st.Lo st.Hi
+                    st.SqueezePos <- 0
+                output.[i] <- readByteAt st.Lo st.Hi st.SqueezePos
+                st.SqueezePos <- st.SqueezePos + 1
+                i <- i + 1
+            Ok ()

@@ -1,0 +1,103 @@
+///{ High-level FIPS 202 SHA-3 and SHAKE128/SHAKE256 entrypoints and advancing XOF cursor
+     built over Pure-NTU Clef Keccak-f[1600] and native ReadOnlyView<int> / View<int> (CRYPTO-ADL-12).
+     Signature-sealed, gradeZero, deterministic state zeroization on one-shot paths.
+}///
+module Fidelity.Cryptography.Hash.Shake
+
+open Fidelity.Cryptography.Hash.Keccak
+
+signature
+    val sha3_256WithState (st: KeccakState) (input: ReadOnlyView<int>) (digest32: View<int>) : Result<unit, KeccakError>
+    val sha3_512WithState (st: KeccakState) (input: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, KeccakError>
+    val shake128WithState (st: KeccakState) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError>
+    val shake256WithState (st: KeccakState) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError>
+    val sha3_256Into (input: ReadOnlyView<int>) (digest32: View<int>) : Result<unit, KeccakError>
+    val sha3_512Into (input: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, KeccakError>
+    val shake128Into (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError>
+    val shake256Into (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError>
+    val openShake128 () : KeccakState
+    val openShake256 () : KeccakState
+    val absorbXof (xof: KeccakState) (input: ReadOnlyView<int>) : Result<unit, KeccakError>
+    val squeezeXofInto (xof: KeccakState) (output: View<int>) : Result<unit, KeccakError>
+    val closeXof (xof: KeccakState) : unit
+end
+module Shake : gradeZero =
+    let sha3_256WithState (st: KeccakState) (input: ReadOnlyView<int>) (digest32: View<int>) : Result<unit, KeccakError> =
+        if Keccak.modeOf st <> ModeSha3_256 then
+            Error WrongMode
+        elif View.length digest32 <> 32 then
+            Error InvalidDigestLength
+        else
+            Keccak.reset st
+            match Keccak.absorb st input with
+            | Error e -> Error e
+            | Ok _ ->
+                let res = Keccak.snapshotDigestInto st digest32
+                Keccak.zeroize st
+                res
+
+    let sha3_512WithState (st: KeccakState) (input: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, KeccakError> =
+        if Keccak.modeOf st <> ModeSha3_512 then
+            Error WrongMode
+        elif View.length digest64 <> 64 then
+            Error InvalidDigestLength
+        else
+            Keccak.reset st
+            match Keccak.absorb st input with
+            | Error e -> Error e
+            | Ok _ ->
+                let res = Keccak.snapshotDigestInto st digest64
+                Keccak.zeroize st
+                res
+
+    let shake128WithState (st: KeccakState) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError> =
+        if Keccak.modeOf st <> ModeShake128 then
+            Error WrongMode
+        else
+            Keccak.reset st
+            match Keccak.absorb st input with
+            | Error e -> Error e
+            | Ok _ ->
+                let res = Keccak.squeezeInto st output
+                Keccak.zeroize st
+                res
+
+    let shake256WithState (st: KeccakState) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError> =
+        if Keccak.modeOf st <> ModeShake256 then
+            Error WrongMode
+        else
+            Keccak.reset st
+            match Keccak.absorb st input with
+            | Error e -> Error e
+            | Ok _ ->
+                let res = Keccak.squeezeInto st output
+                Keccak.zeroize st
+                res
+
+    let sha3_256Into (input: ReadOnlyView<int>) (digest32: View<int>) : Result<unit, KeccakError> =
+        let st = Keccak.createSha3_256 ()
+        sha3_256WithState st input digest32
+
+    let sha3_512Into (input: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, KeccakError> =
+        let st = Keccak.createSha3_512 ()
+        sha3_512WithState st input digest64
+
+    let shake128Into (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError> =
+        let st = Keccak.createShake128 ()
+        shake128WithState st input output
+
+    let shake256Into (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, KeccakError> =
+        let st = Keccak.createShake256 ()
+        shake256WithState st input output
+
+    let openShake128 () : KeccakState = Keccak.createShake128 ()
+    let openShake256 () : KeccakState = Keccak.createShake256 ()
+
+    let absorbXof (xof: KeccakState) (input: ReadOnlyView<int>) : Result<unit, KeccakError> =
+        Keccak.absorb xof input
+
+    let squeezeXofInto (xof: KeccakState) (output: View<int>) : Result<unit, KeccakError> =
+        Keccak.squeezeInto xof output
+
+    let closeXof (xof: KeccakState) : unit =
+        Keccak.zeroize xof

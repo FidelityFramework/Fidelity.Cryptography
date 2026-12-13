@@ -5,7 +5,7 @@
 | Package (`.fidproj`) | Modules | Status |
 | --- | --- | --- |
 | [Core/Fidelity.Cryptography.Core.fidproj](Core/Fidelity.Cryptography.Core.fidproj) | `Contracts.clef`, `RandomSource.clef`, `Octets.clef` | Active (`CRYPTO-ADL-11`, `CRYPTO-ADL-12`) |
-| [Hash/Fidelity.Cryptography.Hash.fidproj](Hash/Fidelity.Cryptography.Hash.fidproj) | `Sha256.clef`, `Blake3.clef`, `Md5.clef`, `HashViews.clef` | Active (`#32`, `#5`; Keccak/SHA-3/SHAKE in `#6`) |
+| [Hash/Fidelity.Cryptography.Hash.fidproj](Hash/Fidelity.Cryptography.Hash.fidproj) | `Sha256.clef`, `Blake3.clef`, `Md5.clef`, `Keccak.clef`, `Shake.clef`, `HashViews.clef` | Active (`#32`, `#5`, `#6`: FIPS 180-4, BLAKE3, MD5, FIPS 202 SHA-3/SHAKE) |
 | [Lattice/Fidelity.Cryptography.Lattice.fidproj](Lattice/Fidelity.Cryptography.Lattice.fidproj) | `Contracts.clef` | Ring/reduction contracts only (kernels in M2 `#8`) |
 | [Kem/Fidelity.Cryptography.Kem.fidproj](Kem/Fidelity.Cryptography.Kem.fidproj) | `Contracts.clef` | FIPS 203 size/error contracts only (ML-KEM in M3 `#10`-`#12`) |
 | [Signature/Fidelity.Cryptography.Signature.Verify.fidproj](Signature/Fidelity.Cryptography.Signature.Verify.fidproj) | `VerifyContracts.clef` | Verify-only contracts for constrained targets (M4/M5) |

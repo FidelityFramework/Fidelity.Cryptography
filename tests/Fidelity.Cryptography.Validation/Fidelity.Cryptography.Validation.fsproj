@@ -15,6 +15,7 @@
     <Compile Include="ProviderSelectionSuite.fs" />
     <Compile Include="Sha256ArithmeticSuite.fs" />
     <Compile Include="ManifestVerifierSuite.fs" />
+    <Compile Include="Fips202DifferentialSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

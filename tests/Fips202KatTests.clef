@@ -1,0 +1,387 @@
+module Fidelity.Cryptography.Tests.Fips202KatTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Hash.Shake
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let allEqual (arr: int array) (v: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> v then ok <- false
+        i <- i + 1
+    ok
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexToBytes (hex: string) : int array =
+    let raw = String.toBytes hex
+    let outLen = raw.Length / 2
+    let out : int array = Array.zeroCreate outLen
+    let mutable i = 0
+    while i < outLen do
+        let hi = hexNibble raw.[i * 2]
+        let lo = hexNibble raw.[i * 2 + 1]
+        out.[i] <- (hi * 16) + lo
+        i <- i + 1
+    out
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i * 2] <- digits.[(b >>> 4) &&& 15]
+        out.[i * 2 + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let makePattern (len: int) : int array =
+    let a : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        a.[i] <- (i * 37 + 11) % 256
+        i <- i + 1
+    a
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let absorbChunked (state: KeccakState) (data: int array) (stride: int) : Result<unit, KeccakError> =
+    if data.Length = 0 then
+        let empty : int array = Array.zeroCreate 0
+        Keccak.absorb state (View.asReadOnly (View.ofArray empty))
+    elif stride <= 0 || stride >= data.Length then
+        Keccak.absorb state (View.asReadOnly (View.ofArray data))
+    else
+        let fullRo = View.asReadOnly (View.ofArray data)
+        let mutable pos = 0
+        let mutable res : Result<unit, KeccakError> = Ok ()
+        while pos < data.Length do
+            match res with
+            | Error _ -> pos <- data.Length
+            | Ok _ ->
+                let rem = data.Length - pos
+                let take = if stride < rem then stride else rem
+                let sub = View.slice pos (pos + take - 1) fullRo
+                res <- Keccak.absorb state sub
+                pos <- pos + take
+        res
+
+let squeezeChunked (state: KeccakState) (outBuf: int array) (stride: int) : Result<unit, KeccakError> =
+    if outBuf.Length = 0 then
+        Keccak.squeezeInto state (View.ofArray outBuf)
+    elif stride <= 0 || stride >= outBuf.Length then
+        Keccak.squeezeInto state (View.ofArray outBuf)
+    else
+        let fullV = View.ofArray outBuf
+        let mutable pos = 0
+        let mutable res : Result<unit, KeccakError> = Ok ()
+        while pos < outBuf.Length do
+            match res with
+            | Error _ -> pos <- outBuf.Length
+            | Ok _ ->
+                let rem = outBuf.Length - pos
+                let take = if stride < rem then stride else rem
+                let sub = View.slice pos (pos + take - 1) fullV
+                res <- Keccak.squeezeInto state sub
+                pos <- pos + take
+        res
+
+// Evaluate one batch spec: "<modeCode>:<outLen>:<stride>:<msgHex>"
+// modeCode: 0 = sha3-256, 1 = sha3-512, 2 = shake128, 3 = shake256
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let mutable c1 = -1
+    let mutable c2 = -1
+    let mutable c3 = -1
+    let mutable i = 0
+    while i < bytes.Length do
+        if bytes.[i] = 58 then
+            if c1 = -1 then c1 <- i
+            elif c2 = -1 then c2 <- i
+            elif c3 = -1 then c3 <- i
+        i <- i + 1
+    if c1 = -1 || c2 = -1 || c3 = -1 then
+        Console.ewriteln "ERR:malformed-spec"
+        1
+    else
+        let modeCode = parseIntDecimal bytes 0 c1
+        let outLen = parseIntDecimal bytes (c1 + 1) c2
+        let stride = parseIntDecimal bytes (c2 + 1) c3
+        let hexLen = bytes.Length - (c3 + 1)
+        let msgLen = hexLen / 2
+        let msg : int array = Array.zeroCreate msgLen
+        i <- 0
+        while i < msgLen do
+            let hi = hexNibble bytes.[c3 + 1 + i * 2]
+            let lo = hexNibble bytes.[c3 + 1 + i * 2 + 1]
+            msg.[i] <- (hi * 16) + lo
+            i <- i + 1
+        let outBuf : int array = Array.zeroCreate outLen
+        let res : Result<unit, KeccakError> =
+            if modeCode = 0 then
+                let st = Keccak.createSha3_256 ()
+                match absorbChunked st msg stride with
+                | Error e ->
+                    Keccak.zeroize st
+                    Error e
+                | Ok _ ->
+                    let r = Keccak.snapshotDigestInto st (View.ofArray outBuf)
+                    Keccak.zeroize st
+                    r
+            elif modeCode = 1 then
+                let st = Keccak.createSha3_512 ()
+                match absorbChunked st msg stride with
+                | Error e ->
+                    Keccak.zeroize st
+                    Error e
+                | Ok _ ->
+                    let r = Keccak.snapshotDigestInto st (View.ofArray outBuf)
+                    Keccak.zeroize st
+                    r
+            elif modeCode = 2 then
+                let st = Shake.openShake128 ()
+                match absorbChunked st msg stride with
+                | Error e ->
+                    Shake.closeXof st
+                    Error e
+                | Ok _ ->
+                    let r = squeezeChunked st outBuf stride
+                    Shake.closeXof st
+                    r
+            elif modeCode = 3 then
+                let st = Shake.openShake256 ()
+                match absorbChunked st msg stride with
+                | Error e ->
+                    Shake.closeXof st
+                    Error e
+                | Ok _ ->
+                    let r = squeezeChunked st outBuf stride
+                    Shake.closeXof st
+                    r
+            else
+                Error WrongMode
+        match res with
+        | Ok _ ->
+            Console.writeln (bytesToHex outBuf)
+            0
+        | Error _ ->
+            Console.ewriteln "ERR:keccak-failed"
+            2
+
+let testSplitXofEquivalence (st: int array) (isShake128: bool) (msgLen: int) (outLen: int) (absorbStride: int) (squeezeStride: int) : unit =
+    let msg = makePattern msgLen
+    let singleOut : int array = Array.zeroCreate outLen
+    let splitOut : int array = Array.zeroCreate outLen
+    let rSingle =
+        if isShake128 then Shake.shake128Into (View.asReadOnly (View.ofArray msg)) (View.ofArray singleOut)
+        else Shake.shake256Into (View.asReadOnly (View.ofArray msg)) (View.ofArray singleOut)
+    let xof = if isShake128 then Shake.openShake128 () else Shake.openShake256 ()
+    let rAbs = absorbChunked xof msg absorbStride
+    let rSq = squeezeChunked xof splitOut squeezeStride
+    Shake.closeXof xof
+    let eq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray singleOut)) (View.asReadOnly (View.ofArray splitOut))
+    let name = if isShake128 then "SHAKE128" else "SHAKE256"
+    match rSingle, rAbs, rSq with
+    | Ok _, Ok _, Ok _ ->
+        checkTest st eq $"{name} split equivalence msg={msgLen} out={outLen} aStride={absorbStride} sStride={squeezeStride}"
+    | _, _, _ ->
+        checkTest st false $"{name} split equivalence returned Error"
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Official FIPS 202 KATs: empty and "abc"
+    let emptyArr : int array = Array.zeroCreate 0
+    let abcArr : int array = String.toBytes "abc"
+    let d32 : int array = Array.zeroCreate 32
+    let d64 : int array = Array.zeroCreate 64
+
+    match Shake.sha3_256Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray d32) with
+    | Ok _ -> checkTest st (bytesToHex d32 = "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a") "SHA3-256 empty matches FIPS 202"
+    | Error _ -> checkTest st false "SHA3-256 empty error"
+
+    match Shake.sha3_256Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray d32) with
+    | Ok _ -> checkTest st (bytesToHex d32 = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532") "SHA3-256 'abc' matches FIPS 202"
+    | Error _ -> checkTest st false "SHA3-256 'abc' error"
+
+    match Shake.sha3_512Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray d64) with
+    | Ok _ -> checkTest st (bytesToHex d64 = "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26") "SHA3-512 empty matches FIPS 202"
+    | Error _ -> checkTest st false "SHA3-512 empty error"
+
+    match Shake.sha3_512Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray d64) with
+    | Ok _ -> checkTest st (bytesToHex d64 = "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0") "SHA3-512 'abc' matches FIPS 202"
+    | Error _ -> checkTest st false "SHA3-512 'abc' error"
+
+    match Shake.shake128Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray d32) with
+    | Ok _ -> checkTest st (bytesToHex d32 = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26") "SHAKE128 empty (32B) matches FIPS 202"
+    | Error _ -> checkTest st false "SHAKE128 empty error"
+
+    match Shake.shake128Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray d32) with
+    | Ok _ -> checkTest st (bytesToHex d32 = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8") "SHAKE128 'abc' (32B) matches FIPS 202"
+    | Error _ -> checkTest st false "SHAKE128 'abc' error"
+
+    match Shake.shake256Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray d64) with
+    | Ok _ -> checkTest st (bytesToHex d64 = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be") "SHAKE256 empty (64B) matches FIPS 202"
+    | Error _ -> checkTest st false "SHAKE256 empty error"
+
+    match Shake.shake256Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray d64) with
+    | Ok _ -> checkTest st (bytesToHex d64 = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4") "SHAKE256 'abc' (64B) matches FIPS 202"
+    | Error _ -> checkTest st false "SHAKE256 'abc' error"
+
+    // 2. Non-consuming snapshot digest vs advancing XOF squeeze cursor
+    let abArr : int array = [ 97; 98 ]
+    let cArr : int array = [ 99 ]
+    let snapState = Keccak.createSha3_256 ()
+    let _ = Keccak.absorb snapState (View.asReadOnly (View.ofArray abArr))
+    let snap1 : int array = Array.zeroCreate 32
+    let snap2 : int array = Array.zeroCreate 32
+    let _ = Keccak.snapshotDigestInto snapState (View.ofArray snap1)
+    let _ = Keccak.snapshotDigestInto snapState (View.ofArray snap2)
+    checkTest st (bytesToHex snap1 = "5c828b33397f4762922e39a60c35699d2550466a52dd15ed44da37eb0bdc61e6" && bytesToHex snap2 = bytesToHex snap1) "SHA3-256 snapshotDigestInto is idempotent and non-consuming ('ab')"
+    let _ = Keccak.absorb snapState (View.asReadOnly (View.ofArray cArr))
+    let snapFull : int array = Array.zeroCreate 32
+    let _ = Keccak.snapshotDigestInto snapState (View.ofArray snapFull)
+    checkTest st (bytesToHex snapFull = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532") "SHA3-256 continues absorbing cleanly after snapshot ('ab'+'c' = 'abc')"
+    Keccak.zeroize snapState
+
+    // XOF: non-consuming snapshot BEFORE transitioning to advancing squeeze cursor
+    let xofSnap = Shake.openShake256 ()
+    let _ = Shake.absorbXof xofSnap (View.asReadOnly (View.ofArray abArr))
+    let xSnap32 : int array = Array.zeroCreate 32
+    let xSnapExpected : int array = Array.zeroCreate 32
+    let _ = Keccak.snapshotDigestInto xofSnap (View.ofArray xSnap32)
+    let _ = Shake.shake256Into (View.asReadOnly (View.ofArray abArr)) (View.ofArray xSnapExpected)
+    checkTest st (not (Keccak.isSqueezing xofSnap) && Octets.constantTimeEqual (View.asReadOnly (View.ofArray xSnap32)) (View.asReadOnly (View.ofArray xSnapExpected))) "SHAKE256 snapshotDigestInto does not enter squeezing mode"
+    let _ = Shake.absorbXof xofSnap (View.asReadOnly (View.ofArray cArr))
+    let xOutA : int array = Array.zeroCreate 17
+    let xOutB : int array = Array.zeroCreate 136
+    let xOutC : int array = Array.zeroCreate 152
+    let _ = Shake.squeezeXofInto xofSnap (View.ofArray xOutA)
+    let _ = Shake.squeezeXofInto xofSnap (View.ofArray xOutB)
+    let _ = Shake.squeezeXofInto xofSnap (View.ofArray xOutC)
+    checkTest st (Keccak.isSqueezing xofSnap) "SHAKE256 squeezeXofInto transitions to advancing squeezing cursor"
+    let xRef305 : int array = Array.zeroCreate 305
+    let _ = Shake.shake256Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray xRef305)
+    let xJoined : int array = Array.zeroCreate 305
+    Array.blit xOutA 0 xJoined 0 17
+    Array.blit xOutB 0 xJoined 17 136
+    Array.blit xOutC 0 xJoined 153 152
+    checkTest st (Octets.constantTimeEqual (View.asReadOnly (View.ofArray xJoined)) (View.asReadOnly (View.ofArray xRef305))) "SHAKE256 advancing XOF cursor across 136B rate boundary matches single-shot 305B"
+    Shake.closeXof xofSnap
+
+    // 3. Split-cursor equivalence across 168 B (SHAKE128) and 136 B (SHAKE256) rate boundaries
+    testSplitXofEquivalence st true 0 512 1 3
+    testSplitXofEquivalence st true 167 400 7 1
+    testSplitXofEquivalence st true 168 504 168 3
+    testSplitXofEquivalence st true 169 505 13 167
+    testSplitXofEquivalence st true 337 600 17 168
+    testSplitXofEquivalence st true 505 600 169 169
+    testSplitXofEquivalence st false 0 512 1 3
+    testSplitXofEquivalence st false 135 400 7 1
+    testSplitXofEquivalence st false 136 408 136 3
+    testSplitXofEquivalence st false 137 409 13 135
+    testSplitXofEquivalence st false 273 544 17 136
+    testSplitXofEquivalence st false 410 544 137 137
+
+    // 4. Zero-copy View.slice subslice isolation + aliased in-place one-shot safety
+    let guarded : int array = [ 999; 97; 98; 99; -5 ]
+    let subRo = View.slice 1 3 (View.asReadOnly (View.ofArray guarded))
+    match Shake.sha3_256Into subRo (View.ofArray d32) with
+    | Ok _ -> checkTest st (bytesToHex d32 = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532") "SHA3-256 View.slice [1..3] ignores out-of-slice sentinels"
+    | Error _ -> checkTest st false "SHA3-256 View.slice [1..3] error"
+
+    let aliased : int array = makePattern 32
+    let aliasRef : int array = Array.zeroCreate 32
+    let _ = Shake.sha3_256Into (View.asReadOnly (View.ofArray aliased)) (View.ofArray aliasRef)
+    let _ = Shake.sha3_256Into (View.asReadOnly (View.ofArray aliased)) (View.ofArray aliased)
+    checkTest st (Octets.constantTimeEqual (View.asReadOnly (View.ofArray aliased)) (View.asReadOnly (View.ofArray aliasRef))) "SHA3-256 aliased in-place input/output matches non-aliased reference"
+
+    // 5. Exact-reason fail-closed negative controls (all verify destination/state untouched)
+    let bad31 : int array = Array.create 31 66
+    let bad33 : int array = Array.create 33 66
+    let bad63 : int array = Array.create 63 77
+    let bad65 : int array = Array.create 65 77
+    match Shake.sha3_256Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray bad31) with
+    | Error InvalidDigestLength -> checkTest st (allEqual bad31 66) "SHA3-256 rejects 31B digest untouched"
+    | _ -> checkTest st false "SHA3-256 failed to reject 31B digest"
+    match Shake.sha3_256Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray bad33) with
+    | Error InvalidDigestLength -> checkTest st (allEqual bad33 66) "SHA3-256 rejects 33B digest untouched"
+    | _ -> checkTest st false "SHA3-256 failed to reject 33B digest"
+    match Shake.sha3_512Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray bad63) with
+    | Error InvalidDigestLength -> checkTest st (allEqual bad63 77) "SHA3-512 rejects 63B digest untouched"
+    | _ -> checkTest st false "SHA3-512 failed to reject 63B digest"
+    match Shake.sha3_512Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray bad65) with
+    | Error InvalidDigestLength -> checkTest st (allEqual bad65 77) "SHA3-512 rejects 65B digest untouched"
+    | _ -> checkTest st false "SHA3-512 failed to reject 65B digest"
+
+    // Atomic state preservation on InvalidOctet during streaming absorb
+    let badOct : int array = [ 10; 256; 20 ]
+    let atomicSt = Keccak.createSha3_256 ()
+    let _ = Keccak.absorb atomicSt (View.asReadOnly (View.ofArray abcArr))
+    match Keccak.absorb atomicSt (View.asReadOnly (View.ofArray badOct)) with
+    | Error (InvalidOctet idx) ->
+        let checkD : int array = Array.zeroCreate 32
+        let _ = Keccak.snapshotDigestInto atomicSt (View.ofArray checkD)
+        checkTest st (idx = 1 && bytesToHex checkD = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532") "Keccak.absorb rejects octet 256 at idx 1 leaving sponge state untouched"
+    | _ -> checkTest st false "Keccak.absorb failed to reject octet 256"
+
+    // NotXofMode on fixed SHA3-256 / SHA3-512
+    let untouched32 : int array = Array.create 32 91
+    match Keccak.squeezeInto atomicSt (View.ofArray untouched32) with
+    | Error NotXofMode -> checkTest st (allEqual untouched32 91) "Keccak.squeezeInto rejects SHA3-256 with NotXofMode untouched"
+    | _ -> checkTest st false "Keccak.squeezeInto failed to reject SHA3-256"
+    Keccak.zeroize atomicSt
+
+    // AlreadySqueezing rejects absorb and snapshotDigestInto after XOF squeeze
+    let sqSt = Shake.openShake128 ()
+    let _ = Shake.absorbXof sqSt (View.asReadOnly (View.ofArray abcArr))
+    let first16 : int array = Array.zeroCreate 16
+    let _ = Shake.squeezeXofInto sqSt (View.ofArray first16)
+    match Shake.absorbXof sqSt (View.asReadOnly (View.ofArray abcArr)) with
+    | Error AlreadySqueezing -> checkTest st true "Keccak.absorb rejects AlreadySqueezing after XOF squeeze"
+    | _ -> checkTest st false "Keccak.absorb failed to reject AlreadySqueezing"
+    let snapAfter : int array = Array.create 16 55
+    match Keccak.snapshotDigestInto sqSt (View.ofArray snapAfter) with
+    | Error AlreadySqueezing -> checkTest st (allEqual snapAfter 55) "Keccak.snapshotDigestInto rejects AlreadySqueezing untouched"
+    | _ -> checkTest st false "Keccak.snapshotDigestInto failed to reject AlreadySqueezing"
+
+    // WrongMode on reusable-state helpers
+    let wrongOut : int array = Array.create 64 44
+    match Shake.sha3_512WithState sqSt (View.asReadOnly (View.ofArray abcArr)) (View.ofArray wrongOut) with
+    | Error WrongMode -> checkTest st (allEqual wrongOut 44) "Shake.sha3_512WithState rejects Shake128 state with WrongMode untouched"
+    | _ -> checkTest st false "Shake.sha3_512WithState failed to reject wrong mode"
+    Shake.closeXof sqSt
+
+    Console.writeln $"Fips202KatTests: passed={st.[0]}, failed={st.[1]}"
+    if st.[1] = 0 then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable i = 1
+        let mutable rc = 0
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()
