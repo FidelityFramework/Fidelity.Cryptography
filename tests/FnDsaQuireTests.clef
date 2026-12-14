@@ -1,0 +1,308 @@
+///{ Pure-NTU Clef Comparative Harness for Bounded Posit/Quire Exact Accumulation vs Stepwise 64.64 (#23).
+     Supports:
+       - Default built-in mode: cancellation/truncation-drift control, 4-way & reversed partition/merge
+         invariance (§10.3.2), discrete rounding-boundary flip negative control (CRYPTO-ADL-09),
+         and exact-product smoke checks.
+       - `--eval-dot <n> <aHex> <bHex> <reps>`: evaluates Falcon-512 / Falcon-1024 DFT inner-product vectors
+         written as 64.64 hex limbs and outputs exact stepwise fxMulAt-rounded 64.64 vs Quire256 (trunc + RNE +
+         4-way all-limb merged) outputs for exact .NET BigInteger cross-checking.
+       - `--bench-step <n> <aHex> <bHex> <reps>` / `--bench-quire <n> <aHex> <bHex> <reps>`: separate live timing.
+}///
+module Fidelity.Cryptography.Tests.FnDsaQuireTests
+
+open Fidelity.Cryptography.Signature.FnDsaQuireComparison
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hex16ToI64 (raw: int array) (off: int) : int =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < 16 do
+        let nib = hexNibble raw.[off + i]
+        acc <- (acc <<< 4) ||| (nib &&& 15)
+        i <- i + 1
+    acc
+
+let i64ToHex16 (x: int) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate 16
+    let mutable i = 0
+    while i < 16 do
+        let shift = (15 - i) * 4
+        let nib = (x >>> shift) &&& 15
+        out.[i] <- digits.[nib]
+        i <- i + 1
+    String.fromBytes out
+
+let checkCond (cnt: int array) (ok: bool) (label: string) : unit =
+    if ok then
+        cnt.[0] <- cnt.[0] + 1
+    else
+        cnt.[1] <- cnt.[1] + 1
+        Console.ewriteln $"[FAIL] {label}"
+
+let runBuiltInControls () : int =
+    let cnt : int array = Array.zeroCreate 2
+    let outHi : int array = Array.zeroCreate 4
+    let outLo : int array = Array.zeroCreate 4
+
+    // 1. Sub-half-ULP accumulation drift control under Falcon's actual fxMulAt nearest-rounding:
+    //    512 terms each = 2^-32 * (2^-33 - 2^-64) = 2^-65 - 2^-96 < 0.5 * 2^-64 (bit 63 = 0).
+    //    Exact sum = 512 * (2^-65 - 2^-96) = (256 - 2^-23) * 2^-64.
+    //    Stepwise fxMulAt nearest-rounding rounds EVERY product down to 0 -> sum = 0 (error ~ 256 ULP).
+    //    Quire256 accumulates exact 2^-128 products -> RNE finalization = 256 ULP (error = 2^-23 ULP!).
+    let n512 = 512
+    let subAHi : int array = Array.zeroCreate n512
+    let subALo : int array = Array.zeroCreate n512
+    let subBHi : int array = Array.zeroCreate n512
+    let subBLo : int array = Array.zeroCreate n512
+    let mutable i = 0
+    while i < n512 do
+        subALo.[i] <- 1 <<< 32        // 2^-32
+        subBLo.[i] <- (1 <<< 31) - 1  // 2^-33 - 2^-64
+        i <- i + 1
+    dotStepwise64_64Into subAHi subALo subBHi subBLo 0 n512 outHi outLo 0
+    let qSub = createQuire ()
+    dotQuireRangeInto qSub subAHi subALo subBHi subBLo 0 n512
+    quireFinalizeRoundNearest64_64 qSub outHi outLo 1
+    checkCond cnt (outHi.[0] = 0 && outLo.[0] = 0) "sub_half_ulp_stepwise_fxmul_rounds_all_512_terms_to_zero"
+    checkCond cnt (outHi.[1] = 0 && outLo.[1] = 256) "sub_half_ulp_quire_recovers_exact_256_ulp"
+    zeroizeQuire qSub
+
+    // 2. Signed cancellation + 4-way parallel partition & reversed-order merge invariance (spec §10.3.2):
+    //    Mixed signed Falcon-range operands (|a_i|, |b_i| up to ~100,000 < 2^21) across 512 terms.
+    let cAHi : int array = Array.zeroCreate n512
+    let cALo : int array = Array.zeroCreate n512
+    let cBHi : int array = Array.zeroCreate n512
+    let cBLo : int array = Array.zeroCreate n512
+    let mutable k = 0
+    while k < n512 do
+        let sgnA = if (k &&& 1) = 0 then 1 else -1
+        let sgnB = if (k &&& 2) = 0 then 1 else -1
+        cAHi.[k] <- sgnA * (17 + (k * 31) &&& 4095)
+        cALo.[k] <- (k * 104729 + 13) <<< 20
+        cBHi.[k] <- sgnB * (11 + (k * 19) &&& 4095)
+        cBLo.[k] <- (k * 130003 + 7) <<< 20
+        k <- k + 1
+
+    // Full sequential quire
+    let qSeq = createQuire ()
+    dotQuireRangeInto qSeq cAHi cALo cBHi cBLo 0 n512
+    quireFinalizeRoundNearest64_64 qSeq outHi outLo 0
+
+    // 4 independent partition quires merged in non-sequential tree order ((q2 + q0) + (q3 + q1))
+    let q0 = createQuire ()
+    let q1 = createQuire ()
+    let q2 = createQuire ()
+    let q3 = createQuire ()
+    dotQuireRangeInto q0 cAHi cALo cBHi cBLo 0 128
+    dotQuireRangeInto q1 cAHi cALo cBHi cBLo 128 128
+    dotQuireRangeInto q2 cAHi cALo cBHi cBLo 256 128
+    dotQuireRangeInto q3 cAHi cALo cBHi cBLo 384 128
+    quireMerge q2 q0
+    quireMerge q3 q1
+    quireMerge q2 q3
+    quireFinalizeRoundNearest64_64 q2 outHi outLo 1
+
+    // Reversed accumulation order (511 down to 0)
+    let qRev = createQuire ()
+    let mutable r = n512 - 1
+    while r >= 0 do
+        quireAccumulateProduct qRev cAHi.[r] cALo.[r] cBHi.[r] cBLo.[r]
+        r <- r - 1
+    quireFinalizeRoundNearest64_64 qRev outHi outLo 2
+
+    let partEq =
+        outHi.[0] = outHi.[1] && outLo.[0] = outLo.[1] &&
+        quireReadLimb qSeq 0 = quireReadLimb q2 0 &&
+        quireReadLimb qSeq 1 = quireReadLimb q2 1 &&
+        quireReadLimb qSeq 2 = quireReadLimb q2 2 &&
+        quireReadLimb qSeq 3 = quireReadLimb q2 3
+    let revEq =
+        outHi.[0] = outHi.[2] && outLo.[0] = outLo.[2] &&
+        quireReadLimb qSeq 0 = quireReadLimb qRev 0 &&
+        quireReadLimb qSeq 1 = quireReadLimb qRev 1 &&
+        quireReadLimb qSeq 2 = quireReadLimb qRev 2 &&
+        quireReadLimb qSeq 3 = quireReadLimb qRev 3
+    checkCond cnt partEq "quire_4way_partition_merge_bit_exact"
+    checkCond cnt revEq "quire_reverse_order_bit_exact"
+    zeroizeQuire qSeq
+    zeroizeQuire q0
+    zeroizeQuire q1
+    zeroizeQuire q2
+    zeroizeQuire q3
+    zeroizeQuire qRev
+
+    // 3. Discrete rounding-boundary shift negative control under Falcon's fxMulAt nearest-rounding (CRYPTO-ADL-09):
+    //    Construct a 5-term inner product whose EXACT sum is 0.5 + (1 - 2^-30) * 2^-64 > 0.5:
+    //      term 0: 1.0 * (0.5 - 2^-64)          = 0.5 - 2^-64
+    //      terms 1..4: 2^-32 * (2^-33 - 2^-64)  = 2^-65 - 2^-96 each (< 0.5 * 2^-64 -> bit 63 = 0)
+    //    Under Falcon's fxMulAt nearest-rounding, terms 1..4 EACH round to 0 -> stepwise sum = 0.5 - 2^-64 -> roundHalfUp = 0.
+    //    Under Quire256 exact accumulation, sum = 0.5 + (1 - 2^-30) * 2^-64 -> RNE = 0.5 + 2^-64 -> roundHalfUp = 1!
+    //    A ~2^-63 accuracy improvement FLIPS the discrete rounded integer center from 0 to 1!
+    let bAHi : int array = Array.zeroCreate 5
+    let bALo : int array = Array.zeroCreate 5
+    let bBHi : int array = Array.zeroCreate 5
+    let bBLo : int array = Array.zeroCreate 5
+    bAHi.[0] <- 1
+    bALo.[0] <- 0
+    bBHi.[0] <- 0
+    bBLo.[0] <- 9223372036854775807
+    let mutable bi = 1
+    while bi < 5 do
+        bALo.[bi] <- 1 <<< 32
+        bBLo.[bi] <- (1 <<< 31) - 1
+        bi <- bi + 1
+    dotStepwise64_64Into bAHi bALo bBHi bBLo 0 5 outHi outLo 0
+    let qBnd = createQuire ()
+    dotQuireRangeInto qBnd bAHi bALo bBHi bBLo 0 5
+    quireFinalizeRoundNearest64_64 qBnd outHi outLo 1
+    let stepRounded = roundHalfUp64_64 outHi.[0] outLo.[0]
+    let quireRounded = roundHalfUp64_64 outHi.[1] outLo.[1]
+    checkCond cnt (stepRounded = 0 && quireRounded = 1 && stepRounded <> quireRounded) "discrete_boundary_flip_demonstrates_renyi_contract_non_substitutability"
+    zeroizeQuire qBnd
+
+    // 4. Quire256 limb zeroization check
+    let qZero = createQuire ()
+    quireAccumulateProduct qZero 42 12345 (-7) 67890
+    zeroizeQuire qZero
+    let zeroOk =
+        quireReadLimb qZero 0 = 0 && quireReadLimb qZero 1 = 0 &&
+        quireReadLimb qZero 2 = 0 && quireReadLimb qZero 3 = 0
+    checkCond cnt zeroOk "quire_zeroize_clears_all_4_limbs"
+
+    Console.writeln $"FNDSA_QUIRE_BUILTIN passed={cnt.[0]} failed={cnt.[1]}"
+    if cnt.[1] = 0 then 0 else 1
+
+let runHexDotEval (n: int) (aHex: string) (bHex: string) (reps: int) : int =
+    let aRaw = String.toBytes aHex
+    let bRaw = String.toBytes bHex
+    if aRaw.Length <> n * 32 || bRaw.Length <> n * 32 then
+        Console.ewriteln "ERR:INVALID_HEX_LEN"
+        1
+    else
+        let aHi : int array = Array.zeroCreate n
+        let aLo : int array = Array.zeroCreate n
+        let bHi : int array = Array.zeroCreate n
+        let bLo : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            let off = i * 32
+            aHi.[i] <- hex16ToI64 aRaw off
+            aLo.[i] <- hex16ToI64 aRaw (off + 16)
+            bHi.[i] <- hex16ToI64 bRaw off
+            bLo.[i] <- hex16ToI64 bRaw (off + 16)
+            i <- i + 1
+        let stepHi : int array = Array.zeroCreate 1
+        let stepLo : int array = Array.zeroCreate 1
+        let qTruncHi : int array = Array.zeroCreate 1
+        let qTruncLo : int array = Array.zeroCreate 1
+        let qRneHi : int array = Array.zeroCreate 1
+        let qRneLo : int array = Array.zeroCreate 1
+        let qParHi : int array = Array.zeroCreate 1
+        let qParLo : int array = Array.zeroCreate 1
+
+        let mutable r = 0
+        while r < reps do
+            dotStepwise64_64Into aHi aLo bHi bLo 0 n stepHi stepLo 0
+            r <- r + 1
+
+        let qFull = createQuire ()
+        r <- 0
+        while r < reps do
+            zeroizeQuire qFull
+            dotQuireRangeInto qFull aHi aLo bHi bLo 0 n
+            r <- r + 1
+        quireFinalizeTrunc64_64 qFull qTruncHi qTruncLo 0
+        quireFinalizeRoundNearest64_64 qFull qRneHi qRneLo 0
+
+        // 4-way partitioned merge check on real Falcon vector
+        let qA = createQuire ()
+        let qB = createQuire ()
+        let qC = createQuire ()
+        let qD = createQuire ()
+        let qLen = n >>> 2
+        dotQuireRangeInto qA aHi aLo bHi bLo 0 qLen
+        dotQuireRangeInto qB aHi aLo bHi bLo qLen qLen
+        dotQuireRangeInto qC aHi aLo bHi bLo (qLen * 2) qLen
+        dotQuireRangeInto qD aHi aLo bHi bLo (qLen * 3) (n - qLen * 3)
+        quireMerge qC qA
+        quireMerge qD qB
+        quireMerge qC qD
+        quireFinalizeRoundNearest64_64 qC qParHi qParLo 0
+        let parMatch =
+            if qParHi.[0] = qRneHi.[0] && qParLo.[0] = qRneLo.[0]
+               && quireReadLimb qC 0 = quireReadLimb qFull 0
+               && quireReadLimb qC 1 = quireReadLimb qFull 1
+               && quireReadLimb qC 2 = quireReadLimb qFull 2
+               && quireReadLimb qC 3 = quireReadLimb qFull 3 then "1"
+            else "0"
+
+        Console.writeln $"DOT_RES:{i64ToHex16 stepHi.[0]}{i64ToHex16 stepLo.[0]}:{i64ToHex16 qTruncHi.[0]}{i64ToHex16 qTruncLo.[0]}:{i64ToHex16 qRneHi.[0]}{i64ToHex16 qRneLo.[0]}:{parMatch}:{i64ToHex16 (quireReadLimb qFull 3)}{i64ToHex16 (quireReadLimb qFull 2)}{i64ToHex16 (quireReadLimb qFull 1)}{i64ToHex16 (quireReadLimb qFull 0)}"
+        zeroizeQuire qFull
+        zeroizeQuire qA
+        zeroizeQuire qB
+        zeroizeQuire qC
+        zeroizeQuire qD
+        0
+
+let parseDec (s: string) : int =
+    let bs = String.toBytes s
+    let mutable acc = 0
+    let mutable i = 0
+    while i < bs.Length do
+        acc <- acc * 10 + (bs.[i] - 48)
+        i <- i + 1
+    acc
+
+let runSingleBench (mode: string) (n: int) (aHex: string) (bHex: string) (reps: int) : int =
+    let aRaw = String.toBytes aHex
+    let bRaw = String.toBytes bHex
+    if aRaw.Length <> n * 32 || bRaw.Length <> n * 32 then
+        Console.ewriteln "ERR:INVALID_HEX_LEN"
+        1
+    else
+        let aHi : int array = Array.zeroCreate n
+        let aLo : int array = Array.zeroCreate n
+        let bHi : int array = Array.zeroCreate n
+        let bLo : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            let off = i * 32
+            aHi.[i] <- hex16ToI64 aRaw off
+            aLo.[i] <- hex16ToI64 aRaw (off + 16)
+            bHi.[i] <- hex16ToI64 bRaw off
+            bLo.[i] <- hex16ToI64 bRaw (off + 16)
+            i <- i + 1
+        let outHi : int array = Array.zeroCreate 1
+        let outLo : int array = Array.zeroCreate 1
+        if mode = "--bench-step" then
+            let mutable r = 0
+            while r < reps do
+                dotStepwise64_64Into aHi aLo bHi bLo 0 n outHi outLo 0
+                r <- r + 1
+            Console.writeln $"BENCH_STEP:{i64ToHex16 outHi.[0]}{i64ToHex16 outLo.[0]}"
+            0
+        else
+            let q = createQuire ()
+            let mutable r = 0
+            while r < reps do
+                zeroizeQuire q
+                dotQuireRangeInto q aHi aLo bHi bLo 0 n
+                r <- r + 1
+            quireFinalizeRoundNearest64_64 q outHi outLo 0
+            zeroizeQuire q
+            Console.writeln $"BENCH_QUIRE:{i64ToHex16 outHi.[0]}{i64ToHex16 outLo.[0]}"
+            0
+
+let main (argv: string array) : int =
+    if argv.Length >= 5 && argv.[0] = "--eval-dot" then
+        runHexDotEval (parseDec argv.[1]) argv.[2] argv.[3] (parseDec argv.[4])
+    elif argv.Length >= 5 && (argv.[0] = "--bench-step" || argv.[0] = "--bench-quire") then
+        runSingleBench argv.[0] (parseDec argv.[1]) argv.[2] argv.[3] (parseDec argv.[4])
+    else
+        runBuiltInControls ()

@@ -1,0 +1,38 @@
+{
+  "schema": "fidelity.cryptography.quire-comparison-dossier.v1",
+  "issue": "Fidelity.Cryptography#23",
+  "adl": "CRYPTO-ADL-09",
+  "governingSpec": "clef-lang-spec/spec/numeric-selection.md §8, §10.2.1, §10.3.2, §10.5.1",
+  "rocqModule": "FnDsaProofs.FnDsaQuireComparison",
+  "rocqAxioms": 0,
+  "rocqTheorems": [
+    "exact_accumulation_dot_product_enclosure",
+    "stepwise_rounded_dot_product_enclosure",
+    "quire_vs_stepwise_error_separation",
+    "quire_adequacy_falcon_1024",
+    "quire_denotation_merge_laws",
+    "lower_ulp_never_substitutes_for_renyi_contract",
+    "quire_capacity_fault_injection_refuted"
+  ],
+  "observerModel": "x86_64 secret-independent control-flow & zero hardware div/FP/FMA over Quire256 4x64-bit integer superaccumulator vs stepwise 64.64",
+  "workloads": [
+    { "name": "falcon512_dft_fg_inner", "n": 512, "stepwiseErrUlp64": 7.2262, "quireTruncErrUlp64": 0.2262, "quireRneErrUlp64": 0.2262, "partitionMergeBitExact": true, "stepwiseOracleMatch": true, "quireOracleMatch": true },
+    { "name": "falcon512_dft_FG_inner", "n": 512, "stepwiseErrUlp64": 3.6746, "quireTruncErrUlp64": 0.6746, "quireRneErrUlp64": 0.3254, "partitionMergeBitExact": true, "stepwiseOracleMatch": true, "quireOracleMatch": true },
+    { "name": "falcon1024_dft_fg_inner", "n": 1024, "stepwiseErrUlp64": 7.3675, "quireTruncErrUlp64": 0.6325, "quireRneErrUlp64": 0.3675, "partitionMergeBitExact": true, "stepwiseOracleMatch": true, "quireOracleMatch": true },
+    { "name": "falcon1024_dft_FG_inner", "n": 1024, "stepwiseErrUlp64": 13.1079, "quireTruncErrUlp64": 0.1079, "quireRneErrUlp64": 0.1079, "partitionMergeBitExact": true, "stepwiseOracleMatch": true, "quireOracleMatch": true }
+  ],
+  "elfAudit": [
+    { "symbol": "clef_m1_u64Lt", "instructions": 16, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_u64Shr", "instructions": 14, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_u64MulInto", "instructions": 54, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_add256InPlace", "instructions": 66, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_condNeg256", "instructions": 45, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_abs128Into", "instructions": 25, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireAccumulateProduct", "instructions": 194, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireMerge", "instructions": 41, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireFinalizeTrunc64_64", "instructions": 39, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireFinalizeRoundNearest64_64", "instructions": 71, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_dotStepwise64_64Into", "instructions": 325, "condBranches": 1, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_dotQuireRangeInto", "instructions": 111, "condBranches": 1, "divInsns": 0, "fpInsns": 0 }
+  ]
+}

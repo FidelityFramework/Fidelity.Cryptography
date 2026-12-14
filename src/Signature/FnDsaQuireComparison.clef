@@ -1,0 +1,329 @@
+///{ Pure-NTU Clef Bounded Posit/Quire Exact-Accumulation vs. Stepwise 64.64 Fixed-Point Falcon Comparison (#23).
+     Implements both arithmetic constructions side-by-side under clef-lang-spec/spec/numeric-selection.md
+     §8, §10.2.1, §10.3.2, §10.5.1 and CRYPTO-ADL-09:
+       1. Stepwise 64.64 fixed-point dot product (`dotStepwise64_64Into`):
+            Each product (a_i * b_i) rounds/truncates its low 64 fractional bits before accumulation,
+            introducing up to n per-term rounding errors (<= n * 2^-64) on an n-term Falcon inner product.
+       2. Exact-accumulation 256-bit integer superaccumulator (`Quire256`, 4x64-bit limbs in signed 128.128):
+            Every 64.64 x 64.64 product is formed EXACTLY as a 256-bit signed 128.128 value (zero
+            intermediate truncation) and accumulated into 4x64-bit limbs [w0, w1, w2, w3] with
+            associative/commutative exact `quireMerge` (§10.3.2) and ONE finalization step
+            (`quireFinalize64_64Into`, round-to-nearest-even or truncation).
+            Adequacy (§10.2.1): for n <= 1024 and Falcon Table-4 operands |a_i|, |b_i| < 2^21,
+            every reachable partial sum and merge intermediate satisfies |S| < 1024 * 2^42 = 2^52 < 2^127.
+       3. Pure integer branchless 64x64->128-bit unsigned multiplication (`u64MulHi`, `u64AddCarry`):
+            Zero floating point, zero hardware div/idiv, constant-time operand-independent carry chains.
+}///
+module Fidelity.Cryptography.Signature.FnDsaQuireComparison
+
+signature
+    type Quire256
+    val createQuire () : Quire256
+    val zeroizeQuire (q: Quire256) : unit
+    val quireReadLimb (q: Quire256) (idx: int) : int
+    val quireAccumulateProduct (q: Quire256) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit
+    val quireMerge (dst: Quire256) (src: Quire256) : unit
+    val quireFinalizeTrunc64_64 (q: Quire256) (outHi: int array) (outLo: int array) (idx: int) : unit
+    val quireFinalizeRoundNearest64_64 (q: Quire256) (outHi: int array) (outLo: int array) (idx: int) : unit
+    val dotStepwise64_64Into
+        (aHi: int array)
+        (aLo: int array)
+        (bHi: int array)
+        (bLo: int array)
+        (startIdx: int)
+        (len: int)
+        (outHi: int array)
+        (outLo: int array)
+        (outIdx: int) : unit
+    val dotQuireRangeInto
+        (q: Quire256)
+        (aHi: int array)
+        (aLo: int array)
+        (bHi: int array)
+        (bLo: int array)
+        (startIdx: int)
+        (len: int) : unit
+    val roundHalfUp64_64 (hi: int) (lo: int) : int
+end
+
+module FnDsaQuireComparison : gradeZero =
+    let literal MASK32 = 4294967295
+    let literal SIGN_BIT = -9223372036854775807 - 1
+
+    // 4x64-bit signed two's-complement superaccumulator (little-endian limbs: w0*2^-128 + w1*2^-64 + w2*2^0 + w3*2^64).
+    type Quire256 = {
+        Limbs: int array
+    }
+
+    // Constant-time unsigned 64-bit less-than: returns 1 iff (u64)a < (u64)b, else 0.
+    let u64Lt (a: int) (b: int) : int =
+        let ax = a ^^^ SIGN_BIT
+        let bx = b ^^^ SIGN_BIT
+        // Branchless signed compare on flipped sign bit:
+        //   (ax - bx) sign adjusted for overflow: ((ax - bx) ^^^ ((ax ^^^ bx) &&& ((ax - bx) ^^^ ax))) >>> 63
+        let diff = ax - bx
+        let ovf = (ax ^^^ bx) &&& (diff ^^^ ax)
+        let s = (diff ^^^ ovf) >>> 63
+        s &&& 1
+
+    // Constant-time unsigned 64-bit right shift by s in [1..63].
+    let u64Shr (x: int) (s: int) : int =
+        let mask = (1 <<< (64 - s)) - 1
+        (x >>> s) &&& mask
+
+    // Exact unsigned 64x64 -> (hi, lo) split via 32-bit limbs (branchless, zero div, zero FP).
+    let u64MulInto (a: int) (b: int) (outPair: int array) : unit =
+        let a0 = a &&& MASK32
+        let a1 = u64Shr a 32
+        let b0 = b &&& MASK32
+        let b1 = u64Shr b 32
+        let p00 = a0 * b0
+        let p01 = a0 * b1
+        let p10 = a1 * b0
+        let p11 = a1 * b1
+        let mid0 = (u64Shr p00 32) + (p01 &&& MASK32) + (p10 &&& MASK32)
+        let lo = (p00 &&& MASK32) ||| (mid0 <<< 32)
+        let hi = p11 + (u64Shr p01 32) + (u64Shr p10 32) + (u64Shr mid0 32)
+        outPair.[0] <- lo
+        outPair.[1] <- hi
+
+    // Constant-time 256-bit two's-complement addition: dst[0..3] += add[0..3] (branchless carry propagation).
+    let add256InPlace (dst: int array) (a0: int) (a1: int) (a2: int) (a3: int) : unit =
+        let s0 = dst.[0] + a0
+        let c0 = u64Lt s0 dst.[0]
+        let t1 = dst.[1] + a1
+        let c1a = u64Lt t1 dst.[1]
+        let s1 = t1 + c0
+        let c1b = u64Lt s1 t1
+        let c1 = c1a + c1b
+        let t2 = dst.[2] + a2
+        let c2a = u64Lt t2 dst.[2]
+        let s2 = t2 + c1
+        let c2b = u64Lt s2 t2
+        let c2 = c2a + c2b
+        let s3 = dst.[3] + a3 + c2
+        dst.[0] <- s0
+        dst.[1] <- s1
+        dst.[2] <- s2
+        dst.[3] <- s3
+
+    // Constant-time 256-bit two's-complement conditional negation (negMask = 0 or -1).
+    let condNeg256 (limbs: int array) (negMask: int) : unit =
+        let x0 = limbs.[0] ^^^ negMask
+        let x1 = limbs.[1] ^^^ negMask
+        let x2 = limbs.[2] ^^^ negMask
+        let x3 = limbs.[3] ^^^ negMask
+        let inc = negMask &&& 1
+        let s0 = x0 + inc
+        let c0 = u64Lt s0 x0
+        let s1 = x1 + c0
+        let c1 = u64Lt s1 x1
+        let s2 = x2 + c1
+        let c2 = u64Lt s2 x2
+        let s3 = x3 + c2
+        limbs.[0] <- s0
+        limbs.[1] <- s1
+        limbs.[2] <- s2
+        limbs.[3] <- s3
+
+    // Constant-time 128-bit conditional absolute value into mag[0..1] (lo, hi); returns signMask (0 or -1).
+    let abs128Into (hi: int) (lo: int) (mag: int array) : int =
+        let sMask = hi >>> 63
+        let xLo = lo ^^^ sMask
+        let xHi = hi ^^^ sMask
+        let inc = sMask &&& 1
+        let aLo = xLo + inc
+        let c = u64Lt aLo xLo
+        let aHi = xHi + c
+        mag.[0] <- aLo
+        mag.[1] <- aHi
+        sMask
+
+    let createQuire () : Quire256 =
+        { Limbs = Array.zeroCreate 4 }
+
+    let zeroizeQuire (q: Quire256) : unit =
+        q.Limbs.[0] <- 0
+        q.Limbs.[1] <- 0
+        q.Limbs.[2] <- 0
+        q.Limbs.[3] <- 0
+
+    let quireReadLimb (q: Quire256) (idx: int) : int =
+        if idx >= 0 && idx < 4 then q.Limbs.[idx] else 0
+
+    // Exact signed 128x128 -> 256-bit multiply-accumulate into Quire256 (ZERO intermediate truncation!).
+    // Represents exact (a * b) at scale 2^-128 with constant-time branchless carry propagation.
+    let quireAccumulateProduct (q: Quire256) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit =
+        let magA : int array = Array.zeroCreate 2
+        let magB : int array = Array.zeroCreate 2
+        let prod : int array = Array.zeroCreate 4
+        let pair : int array = Array.zeroCreate 2
+        let signA = abs128Into aHi aLo magA
+        let signB = abs128Into bHi bLo magB
+        let negMask = signA ^^^ signB
+
+        let a0 = magA.[0]
+        let a1 = magA.[1]
+        let b0 = magB.[0]
+        let b1 = magB.[1]
+
+        // p00 = a0 * b0 -> (w0, w1_init)
+        u64MulInto a0 b0 pair
+        let p00Lo = pair.[0]
+        let p00Hi = pair.[1]
+
+        // p01 = a0 * b1 -> adds at limb 1, 2
+        u64MulInto a0 b1 pair
+        let p01Lo = pair.[0]
+        let p01Hi = pair.[1]
+
+        // p10 = a1 * b0 -> adds at limb 1, 2
+        u64MulInto a1 b0 pair
+        let p10Lo = pair.[0]
+        let p10Hi = pair.[1]
+
+        // p11 = a1 * b1 -> adds at limb 2, 3
+        u64MulInto a1 b1 pair
+        let p11Lo = pair.[0]
+        let p11Hi = pair.[1]
+
+        // Limb 0
+        prod.[0] <- p00Lo
+
+        // Limb 1 = p00Hi + p01Lo + p10Lo
+        let t1a = p00Hi + p01Lo
+        let c1a = u64Lt t1a p00Hi
+        let w1 = t1a + p10Lo
+        let c1b = u64Lt w1 t1a
+        let c1 = c1a + c1b
+        prod.[1] <- w1
+
+        // Limb 2 = p01Hi + p10Hi + p11Lo + c1
+        let t2a = p01Hi + p10Hi
+        let c2a = u64Lt t2a p01Hi
+        let t2b = t2a + p11Lo
+        let c2b = u64Lt t2b t2a
+        let w2 = t2b + c1
+        let c2c = u64Lt w2 t2b
+        let c2 = c2a + c2b + c2c
+        prod.[2] <- w2
+
+        // Limb 3 = p11Hi + c2
+        prod.[3] <- p11Hi + c2
+
+        condNeg256 prod negMask
+        add256InPlace q.Limbs prod.[0] prod.[1] prod.[2] prod.[3]
+
+    // Exact associative & commutative merge of two Quire256 states (spec/numeric-selection.md §10.3.2).
+    let quireMerge (dst: Quire256) (src: Quire256) : unit =
+        add256InPlace dst.Limbs src.Limbs.[0] src.Limbs.[1] src.Limbs.[2] src.Limbs.[3]
+
+    // Finalize 128.128 Quire256 -> 64.64 by truncating toward -inf (dropping limb 0; exact error in [0, 2^-64)).
+    let quireFinalizeTrunc64_64 (q: Quire256) (outHi: int array) (outLo: int array) (idx: int) : unit =
+        outLo.[idx] <- q.Limbs.[1]
+        outHi.[idx] <- q.Limbs.[2]
+
+    // Finalize 128.128 Quire256 -> 64.64 by round-to-nearest-even (exact error <= 2^-65!).
+    // Round up iff (w0 > 2^63) || (w0 = 2^63 && (w1 &&& 1) = 1).
+    let quireFinalizeRoundNearest64_64 (q: Quire256) (outHi: int array) (outLo: int array) (idx: int) : unit =
+        let w0 = q.Limbs.[0]
+        let w1 = q.Limbs.[1]
+        let w2 = q.Limbs.[2]
+        let gtHalf = u64Lt SIGN_BIT w0
+        let eqHalf = (u64Lt w0 SIGN_BIT ^^^ 1) &&& (gtHalf ^^^ 1)
+        let oddBit = w1 &&& 1
+        let roundUp = gtHalf ||| (eqHalf &&& oddBit)
+        let rLo = w1 + roundUp
+        let c = u64Lt rLo w1
+        let rHi = w2 + c
+        outLo.[idx] <- rLo
+        outHi.[idx] <- rHi
+
+    // Stepwise 64.64 dot product matching FnDsaFixedPointMath.fxMulAt (src/Signature/FnDsaFixedPointMath.clef:272-273):
+    // rounds EACH 128x128 product magnitude to nearest (adding bit 63 of p00Lo before sign restoration)
+    // before adding into the running 64.64 sum. Branchless 128-bit arithmetic, zero div, zero FP.
+    let dotStepwise64_64Into
+        (aHi: int array)
+        (aLo: int array)
+        (bHi: int array)
+        (bLo: int array)
+        (startIdx: int)
+        (len: int)
+        (outHi: int array)
+        (outLo: int array)
+        (outIdx: int) : unit =
+        let magA : int array = Array.zeroCreate 2
+        let magB : int array = Array.zeroCreate 2
+        let pair : int array = Array.zeroCreate 2
+        let mutable sumLo = 0
+        let mutable sumHi = 0
+        let mutable i = 0
+        while i < len do
+            let idx = startIdx + i
+            let signA = abs128Into aHi.[idx] aLo.[idx] magA
+            let signB = abs128Into bHi.[idx] bLo.[idx] magB
+            let negMask = signA ^^^ signB
+            let a0 = magA.[0]
+            let a1 = magA.[1]
+            let b0 = magB.[0]
+            let b1 = magB.[1]
+
+            u64MulInto a0 b0 pair
+            let p00Lo = pair.[0]
+            let p00Hi = pair.[1]
+            u64MulInto a0 b1 pair
+            let p01Lo = pair.[0]
+            let p01Hi = pair.[1]
+            u64MulInto a1 b0 pair
+            let p10Lo = pair.[0]
+            let p10Hi = pair.[1]
+            u64MulInto a1 b1 pair
+            let p11Lo = pair.[0]
+
+            // Round-to-nearest |a*b| at 64.64 (adds bit 63 of p00Lo, matching FnDsaFixedPointMath.fxMulAt!)
+            let roundBit = u64Shr p00Lo 63
+            let t1a = p00Hi + p01Lo
+            let c1a = u64Lt t1a p00Hi
+            let t1b = t1a + p10Lo
+            let c1b = u64Lt t1b t1a
+            let tLo = t1b + roundBit
+            let c1c = u64Lt tLo t1b
+            let c1 = c1a + c1b + c1c
+            let tHi = p01Hi + p10Hi + p11Lo + c1
+
+            // Apply sign branchlessly (two's-complement negation of 128-bit term)
+            let xLo = tLo ^^^ negMask
+            let xHi = tHi ^^^ negMask
+            let inc = negMask &&& 1
+            let sTermLo = xLo + inc
+            let cNeg = u64Lt sTermLo xLo
+            let sTermHi = xHi + cNeg
+
+            // Accumulate into 64.64 sum
+            let nextLo = sumLo + sTermLo
+            let cSum = u64Lt nextLo sumLo
+            sumLo <- nextLo
+            sumHi <- sumHi + sTermHi + cSum
+            i <- i + 1
+        outLo.[outIdx] <- sumLo
+        outHi.[outIdx] <- sumHi
+
+    let dotQuireRangeInto
+        (q: Quire256)
+        (aHi: int array)
+        (aLo: int array)
+        (bHi: int array)
+        (bLo: int array)
+        (startIdx: int)
+        (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            let idx = startIdx + i
+            quireAccumulateProduct q aHi.[idx] aLo.[idx] bHi.[idx] bLo.[idx]
+            i <- i + 1
+
+    // Discrete rounding boundary helper: round-half-up floor(x + 0.5) on 64.64 fixed-point (hi + lo * 2^-64).
+    // In two's-complement 64.64, bit 63 of lo is 1 iff fractional part >= 0.5.
+    let roundHalfUp64_64 (hi: int) (lo: int) : int =
+        let carry = u64Shr lo 63
+        hi + carry
