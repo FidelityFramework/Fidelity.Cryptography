@@ -25,7 +25,10 @@ signature
     val toMontgomery (c: MontgomeryLimbContract) (a: int) : int
     val fromMontgomery (c: MontgomeryLimbContract) (aMont: int) : int
     val montMulChecked (c: MontgomeryLimbContract) (a: int) (b: int) : Result<int, ModError>
-    val modPow (q: int) (baseVal: int) (exp: int) : int
+    val modPowChecked (q: int) (baseVal: int) (exp: int) : Result<int, ModError>
+    val barrettMatchesRing (ring: LatticeRingDescriptor) (c: BarrettLimbContract) : Result<unit, ModError>
+    val montgomeryMatchesRing (ring: LatticeRingDescriptor) (c: MontgomeryLimbContract) : Result<unit, ModError>
+    val barrettCompatible (a: BarrettLimbContract) (b: BarrettLimbContract) : Result<unit, ModError>
     val verifyRingDescriptor (desc: LatticeRingDescriptor) : Result<unit, ModError>
     val mlKemBarrett () : BarrettLimbContract
     val mlDsaBarrett () : BarrettLimbContract
@@ -112,8 +115,19 @@ module Modular : gradeZero =
     let barrettMulRaw (c: BarrettLimbContract) (a: int) (b: int) : int =
         barrettReduceRaw c (a * b)
 
+    // Validate BarrettLimbContract internal consistency before checked arithmetic (#40 item 3).
+    let isValidBarrettContract (c: BarrettLimbContract) : bool =
+        if c.LimbWidthL < 2 || c.LimbWidthL > MAX_NATIVE_LIMB_L then false
+        else
+            let loBound = 1 <<< (c.LimbWidthL - 1)
+            let hiBound = 1 <<< c.LimbWidthL
+            if c.ModulusQ <= loBound || c.ModulusQ >= hiBound then false
+            else
+                let expectedMu = (1 <<< (2 * c.LimbWidthL)) / c.ModulusQ
+                c.MultiplierMu = expectedMu && c.MaxInputExclusive = c.ModulusQ
+
     let barrettMulChecked (c: BarrettLimbContract) (a: int) (b: int) : Result<int, ModError> =
-        if c.ModulusQ <= 1 then Error InvalidRingParameters
+        if not (isValidBarrettContract c) then Error InvalidRingParameters
         elif not (isCanonical c.ModulusQ a) then Error (NonCanonicalElement a)
         elif not (isCanonical c.ModulusQ b) then Error (NonCanonicalElement b)
         else Ok (barrettMulRaw c a b)
@@ -193,8 +207,22 @@ module Modular : gradeZero =
     let fromMontgomery (c: MontgomeryLimbContract) (aMont: int) : int =
         montReduce c aMont
 
+    // Validate MontgomeryLimbContract internal consistency before checked arithmetic (#40 item 3).
+    let isValidMontgomeryContract (c: MontgomeryLimbContract) : bool =
+        if c.RadixBits < 2 || c.RadixBits > MAX_NATIVE_LIMB_L then false
+        elif c.ModulusQ <= 2 || (c.ModulusQ % 2) = 0 then false
+        else
+            let r = 1 <<< c.RadixBits
+            if c.ModulusQ >= r then false
+            else
+                let mask = r - 1
+                let qInv = computeOddInvModPow2 c.ModulusQ c.RadixBits
+                let expectedNegQInv = (r - qInv) &&& mask
+                let expectedR2 = computeR2ModQ c.ModulusQ c.RadixBits
+                c.RadixMask = mask && c.NegQInvModR = expectedNegQInv && c.R2ModQ = expectedR2
+
     let montMulChecked (c: MontgomeryLimbContract) (a: int) (b: int) : Result<int, ModError> =
-        if c.ModulusQ <= 2 || (c.ModulusQ % 2) = 0 then Error InvalidRingParameters
+        if not (isValidMontgomeryContract c) then Error InvalidRingParameters
         elif not (isCanonical c.ModulusQ a) then Error (NonCanonicalElement a)
         elif not (isCanonical c.ModulusQ b) then Error (NonCanonicalElement b)
         else
@@ -203,8 +231,10 @@ module Modular : gradeZero =
             let prodM = montMul c aM bM
             Ok (fromMontgomery c prodM)
 
-    // Exact modular exponentiation (0 <= baseVal < q, exp >= 0, q <= 2^30).
-    let modPow (q: int) (baseVal: int) (exp: int) : int =
+    // Private exact modular exponentiation for pre-validated 2 <= q <= 2^30, exp >= 0.
+    let literal MAX_MODPOW_Q = 1073741824
+
+    let modPowRaw (q: int) (baseVal: int) (exp: int) : int =
         let mutable result = 1 % q
         let mutable cur = ((baseVal % q) + q) % q
         let mutable e = exp
@@ -215,19 +245,57 @@ module Modular : gradeZero =
             e <- e >>> 1
         result
 
+    // Public checked modular exponentiation (#40 item 3): prevents q=0 div-by-zero and (q-1)^2 64-bit overflow.
+    let modPowChecked (q: int) (baseVal: int) (exp: int) : Result<int, ModError> =
+        if q < 2 || q > MAX_MODPOW_Q || exp < 0 then
+            Error InvalidRingParameters
+        else
+            Ok (modPowRaw q baseVal exp)
+
+    // Consumer compatibility checks comparing BOTH RingId AND ModulusQ (#40 item 2, CRYPTO-ADL-03).
+    // Distinguishes distinct BFV RNS limbs (e.g., q=65537 vs q=1073643521) that share BfvRnsLimb.
+    let barrettMatchesRing (ring: LatticeRingDescriptor) (c: BarrettLimbContract) : Result<unit, ModError> =
+        if not (isValidBarrettContract c) then Error InvalidRingParameters
+        elif c.RingId <> ring.RingId || c.ModulusQ <> ring.ModulusQ then Error RingMismatch
+        else Ok ()
+
+    let montgomeryMatchesRing (ring: LatticeRingDescriptor) (c: MontgomeryLimbContract) : Result<unit, ModError> =
+        if not (isValidMontgomeryContract c) then Error InvalidRingParameters
+        elif c.RingId <> ring.RingId || c.ModulusQ <> ring.ModulusQ then Error RingMismatch
+        else Ok ()
+
+    let barrettCompatible (a: BarrettLimbContract) (b: BarrettLimbContract) : Result<unit, ModError> =
+        if not (isValidBarrettContract a) || not (isValidBarrettContract b) then Error InvalidRingParameters
+        elif a.RingId <> b.RingId || a.ModulusQ <> b.ModulusQ then Error RingMismatch
+        else Ok ()
+
     let isPowerOfTwo (x: int) : bool =
         x > 0 && ((x &&& (x - 1)) = 0)
 
-    // Verify ring descriptor well-formedness and primitive power-of-2 RootOrder (#34):
+    // Per-RingId expected NTT root order (#40 item 1):
+    //   MlKemQ3329 uses FIPS 203 incomplete NTT (RootOrder = DegreeN);
+    //   ML-DSA, FN-DSA (512/1024), and BFV use complete negacyclic NTT (RootOrder = 2 * DegreeN).
+    let expectedRootOrderForRing (ringId: LatticeRingId) (degreeN: int) : int =
+        match ringId with
+        | MlKemQ3329 -> degreeN
+        | MlDsaQ8380417 -> 2 * degreeN
+        | FnDsaQ12289N512 -> 2 * degreeN
+        | FnDsaQ12289N1024 -> 2 * degreeN
+        | BfvRnsLimb -> 2 * degreeN
+
+    // Verify ring descriptor well-formedness, per-RingId RootOrder/DegreeN relationship (#40 item 1),
+    // and primitive power-of-2 RootOrder (#34):
     // Requires zeta^RootOrder = 1 (mod q) AND zeta^(RootOrder / 2) = q - 1 (mod q).
     let verifyRingDescriptor (desc: LatticeRingDescriptor) : Result<unit, ModError> =
-        if desc.ModulusQ <= 2 || desc.DegreeN <= 0 || desc.RootOrder < 2 || not (isPowerOfTwo desc.RootOrder) then
+        if desc.ModulusQ <= 2 || desc.ModulusQ > MAX_MODPOW_Q || desc.DegreeN <= 0 || not (isPowerOfTwo desc.DegreeN) || desc.RootOrder < 2 || not (isPowerOfTwo desc.RootOrder) then
             Error InvalidRingParameters
+        elif desc.RootOrder <> expectedRootOrderForRing desc.RingId desc.DegreeN then
+            Error InvalidRootOrder
         elif desc.PrimitiveRootZeta <= 0 || desc.PrimitiveRootZeta >= desc.ModulusQ then
             Error InvalidRootOrder
         else
             let halfOrder = desc.RootOrder / 2
-            let zHalf = modPow desc.ModulusQ desc.PrimitiveRootZeta halfOrder
+            let zHalf = modPowRaw desc.ModulusQ desc.PrimitiveRootZeta halfOrder
             let zFull = (zHalf * zHalf) % desc.ModulusQ
             if zFull = 1 && zHalf = desc.ModulusQ - 1 then
                 Ok ()

@@ -16,6 +16,8 @@ type SuiteOutcome = {
 
 let private hostBridge = """
 type int = bigint
+type View<'a> = 'a array
+type ReadOnlyView<'a> = 'a array
 
 module Array =
     let length (values: 'a array) = bigint values.Length
@@ -25,6 +27,25 @@ module Array =
     let zeroCreate<'a> (length: bigint) : 'a array =
         Microsoft.FSharp.Collections.Array.zeroCreate (int32 length)
 
+module View =
+    let ofArray (values: 'a array) : View<'a> = values
+    let asReadOnly (v: View<'a>) : ReadOnlyView<'a> = v
+    let length (v: 'a array) : bigint = bigint v.Length
+
+module Octets =
+    let mutable zeroizedCalls = 0
+    let findInvalidOctet (v: bigint array) : bigint =
+        let mutable i = 0
+        let mutable bad = -1
+        while i < v.Length && bad = -1 do
+            if v.[i] < 0I || v.[i] > 255I then bad <- i
+            i <- i + 1
+        bigint bad
+    let zeroize (v: bigint array) : unit =
+        zeroizedCalls <- zeroizedCalls + 1
+        for i = 0 to v.Length - 1 do
+            v.[i] <- 0I
+
 let private (>>>) (value: bigint) (count: bigint) =
     Microsoft.FSharp.Core.Operators.(>>>) value (int32 count)
 
@@ -32,7 +53,11 @@ let private (<<<) (value: bigint) (count: bigint) =
     Microsoft.FSharp.Core.Operators.(<<<) value (int32 count)
 """
 
+let private docBlockRegex = Regex(@"///\{[\s\S]*?\}///", RegexOptions.Compiled)
 let private lineCommentRegex = Regex(@"//[^\n]*", RegexOptions.Compiled)
+let private openOctetsRegex = Regex(@"(?m)^\s*open\s+Fidelity\.Cryptography\.Core\.Octets\s*\r?\n?", RegexOptions.Compiled)
+let private signatureBlockRegex = Regex(@"(?ms)^\s*signature\r?\n.*?^\s*end\r?\n?", RegexOptions.Compiled)
+let private gradeZeroModuleRegex = Regex(@"(?m)^module\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*gradeZero\s*=", RegexOptions.Compiled)
 let private widthOrFloatLiteralRegex = Regex(@"\b\d+(?:[A-Za-z]|\.)", RegexOptions.Compiled)
 let private bareIntegerRegex = Regex(@"\b\d+\b", RegexOptions.Compiled)
 let private indexExprRegex = Regex(@"\.\[([^\[\]]+)\]", RegexOptions.Compiled)
@@ -42,21 +67,32 @@ let private rfc0008ConstArrayRegex = Regex(@"(:\s*int\s+array\s*=\s*)\[([^\[\]]+
 /// Adapt Pure-NTU Clef source (where `int` is arbitrary-precision mathematical integer)
 /// to an exact-integer `bigint` host F# module, failing closed if unsupported token forms appear.
 let adaptClefSource (source: string) : Result<string, string> =
-    let newlineIdx = source.IndexOf('\n')
-    if newlineIdx < 0 then
+    let withoutDoc = docBlockRegex.Replace(source, "").TrimStart()
+    let newlineIdx = withoutDoc.IndexOf('\n')
+    if newlineIdx < 0 || not (withoutDoc.StartsWith("module ")) then
         Error "Sha256.clef is missing a module header line."
     else
-        let moduleHeader = source.Substring(0, newlineIdx)
-        let body = source.Substring(newlineIdx + 1)
-        let codeTokens = lineCommentRegex.Replace(body, "")
+        let moduleHeader = withoutDoc.Substring(0, newlineIdx)
+        let rawBody = withoutDoc.Substring(newlineIdx + 1)
+        let strippedBody =
+            rawBody
+            |> fun s -> openOctetsRegex.Replace(s, "")
+            |> fun s -> signatureBlockRegex.Replace(s, "")
+            |> fun s -> gradeZeroModuleRegex.Replace(s, "module $1 =")
+        let codeTokens = lineCommentRegex.Replace(strippedBody, "")
         if codeTokens.Contains("\"") then
             Error "Source token forms changed (string literal detected); review the exact-integer host adapter."
         elif widthOrFloatLiteralRegex.IsMatch(codeTokens) then
             Error "Source token forms changed (width-suffixed or floating numeric token detected); review the exact-integer host adapter."
         else
-            let withBigIntLiterals = bareIntegerRegex.Replace(body, MatchEvaluator(fun m -> m.Value + "I"))
+            let withBigIntLiterals = bareIntegerRegex.Replace(strippedBody, MatchEvaluator(fun m -> m.Value + "I"))
             let withFSharpArrays =
-                rfc0008ConstArrayRegex.Replace(withBigIntLiterals, MatchEvaluator(fun m -> m.Groups.[1].Value + "[|\n      " + m.Groups.[2].Value.Trim() + "\n    |]"))
+                rfc0008ConstArrayRegex.Replace(withBigIntLiterals, MatchEvaluator(fun m ->
+                    let inner =
+                        m.Groups.[2].Value.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                        |> Array.map (fun line -> line.Trim())
+                        |> String.concat "; "
+                    m.Groups.[1].Value + "[| " + inner + " |]"))
             let withBigIntLengths =
                 lengthPropRegex.Replace(withFSharpArrays, MatchEvaluator(fun m -> $"(bigint {m.Groups.[1].Value}.Length)"))
             let adapted =
@@ -153,23 +189,28 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
 
                     let sb = StringBuilder()
                     sb.AppendLine("#load \"Sha256.fs\"") |> ignore
-                    sb.AppendLine("module Subject = Fidelity.Cryptography.Hash.Sha256") |> ignore
+                    sb.AppendLine("module SMod = Fidelity.Cryptography.Hash.Sha256") |> ignore
+                    sb.AppendLine("module Subject = Fidelity.Cryptography.Hash.Sha256.Sha256") |> ignore
                     sb.AppendLine("") |> ignore
                     sb.AppendLine("let mutable passed = 0") |> ignore
                     sb.AppendLine("let check label (input: bigint array) expected =") |> ignore
                     sb.AppendLine("    let original = Array.copy input") |> ignore
                     sb.AppendLine("    let digest: bigint array = Array.zeroCreate 32") |> ignore
+                    sb.AppendLine("    let zBefore = SMod.Octets.zeroizedCalls") |> ignore
                     sb.AppendLine("    match Subject.hashInto input digest with") |> ignore
                     sb.AppendLine("    | Error error ->") |> ignore
                     sb.AppendLine("        eprintfn \"FAIL: %s returned %A\" label error") |> ignore
                     sb.AppendLine("        exit 1") |> ignore
                     sb.AppendLine("    | Ok () ->") |> ignore
-                    sb.AppendLine("        let actual = digest |> Array.map (fun value -> (int value).ToString(\"x2\")) |> String.concat \"\"") |> ignore
+                    sb.AppendLine("        let actual = digest |> Array.map (fun value -> (int32 value).ToString(\"x2\")) |> String.concat \"\"") |> ignore
                     sb.AppendLine("        if actual <> expected then") |> ignore
                     sb.AppendLine("            eprintfn \"FAIL: %s: %s <> %s\" label actual expected") |> ignore
                     sb.AppendLine("            exit 1") |> ignore
                     sb.AppendLine("        if input <> original then") |> ignore
                     sb.AppendLine("            eprintfn \"FAIL: %s mutated input\" label") |> ignore
+                    sb.AppendLine("            exit 1") |> ignore
+                    sb.AppendLine("        if SMod.Octets.zeroizedCalls - zBefore <> 3 then") |> ignore
+                    sb.AppendLine("            eprintfn \"FAIL: %s expected 3 Octets.zeroize calls, got %d\" label (SMod.Octets.zeroizedCalls - zBefore)") |> ignore
                     sb.AppendLine("            exit 1") |> ignore
                     sb.AppendLine("        passed <- passed + 1") |> ignore
                     sb.AppendLine("") |> ignore
@@ -189,15 +230,24 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         sb.AppendLine($"check \"{label}\" {formatBigIntArrayLiteral msg} \"{expectedHex}\"") |> ignore
 
                     let aliasExpected = Array.init 32 byte |> sha256Hex
-                    sb.AppendLine("checkFailure \"digest-len-31\" [| 97I |] (Array.create 31 99I) Subject.InvalidDigestLength") |> ignore
-                    sb.AppendLine("checkFailure \"digest-len-33\" [| 97I |] (Array.create 33 99I) Subject.InvalidDigestLength") |> ignore
-                    sb.AppendLine("checkFailure \"octet-negative\" [| 97I; -1I |] (Array.create 32 99I) (Subject.InvalidOctet 1I)") |> ignore
-                    sb.AppendLine("checkFailure \"octet-256\" [| 256I |] (Array.create 32 99I) (Subject.InvalidOctet 0I)") |> ignore
+                    sb.AppendLine("checkFailure \"digest-len-31\" [| 97I |] (Array.create 31 99I) SMod.InvalidDigestLength") |> ignore
+                    sb.AppendLine("checkFailure \"digest-len-33\" [| 97I |] (Array.create 33 99I) SMod.InvalidDigestLength") |> ignore
+                    sb.AppendLine("checkFailure \"octet-negative\" [| 97I; -1I |] (Array.create 32 99I) (SMod.InvalidOctet 1I)") |> ignore
+                    sb.AppendLine("checkFailure \"octet-256\" [| 256I |] (Array.create 32 99I) (SMod.InvalidOctet 0I)") |> ignore
+                    sb.AppendLine("let zViewBefore = SMod.Octets.zeroizedCalls") |> ignore
+                    sb.AppendLine("let viewDigest: bigint array = Array.zeroCreate 32") |> ignore
+                    sb.AppendLine("match Subject.hashViewInto [| 97I; 98I; 99I |] viewDigest with") |> ignore
+                    sb.AppendLine("| Ok () when (viewDigest |> Array.map (fun v -> (int32 v).ToString(\"x2\")) |> String.concat \"\") = \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\" && (SMod.Octets.zeroizedCalls - zViewBefore = 4) -> passed <- passed + 1") |> ignore
+                    sb.AppendLine("| other -> eprintfn \"FAIL: hashViewInto abc failed or zeroize mismatch: %A\" other; exit 1") |> ignore
+                    sb.AppendLine("if Subject.compressChecked (Array.zeroCreate 7) (Array.zeroCreate 64) (Array.zeroCreate 64) 0I <> Error SMod.InvalidDigestLength then eprintfn \"FAIL: compressChecked state len\"; exit 1 else passed <- passed + 1") |> ignore
+                    sb.AppendLine("if Subject.compressChecked (Array.zeroCreate 8) (Array.zeroCreate 63) (Array.zeroCreate 64) 0I <> Error SMod.InvalidDigestLength then eprintfn \"FAIL: compressChecked schedule len\"; exit 1 else passed <- passed + 1") |> ignore
+                    sb.AppendLine("if Subject.compressChecked (Array.zeroCreate 8) (Array.zeroCreate 64) (Array.zeroCreate 64) 1I <> Error SMod.InvalidDigestLength then eprintfn \"FAIL: compressChecked offset\"; exit 1 else passed <- passed + 1") |> ignore
+                    sb.AppendLine("let badBlk = Array.zeroCreate 64 in badBlk.[5] <- 256I; if Subject.compressChecked (Array.zeroCreate 8) (Array.zeroCreate 64) badBlk 0I <> Error (SMod.InvalidOctet 5I) then eprintfn \"FAIL: compressChecked invalid octet\"; exit 1 else passed <- passed + 1") |> ignore
                     sb.AppendLine("let same: bigint array = [| 0I .. 31I |]") |> ignore
                     sb.AppendLine("match Subject.hashInto same same with") |> ignore
                     sb.AppendLine("| Error e -> eprintfn \"FAIL: aliased destination returned %A\" e; exit 1") |> ignore
                     sb.AppendLine("| Ok () ->") |> ignore
-                    sb.AppendLine("    let sameHex = same |> Array.map (fun value -> (int value).ToString(\"x2\")) |> String.concat \"\"") |> ignore
+                    sb.AppendLine("    let sameHex = same |> Array.map (fun value -> (int32 value).ToString(\"x2\")) |> String.concat \"\"") |> ignore
                     sb.AppendLine($"    if sameHex <> \"{aliasExpected}\" then") |> ignore
                     sb.AppendLine("        eprintfn \"FAIL: aliased destination mismatch: %s\" sameHex") |> ignore
                     sb.AppendLine("        exit 1") |> ignore
@@ -217,12 +267,12 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         // Fault-injection negative control: flip one hex nibble in expected "abc" digest.
                         let faultScript = Path.Combine(workDir, "FaultSha256.fsx")
                         let faultBody = """#load "Sha256.fs"
-module Subject = Fidelity.Cryptography.Hash.Sha256
+module Subject = Fidelity.Cryptography.Hash.Sha256.Sha256
 let digest: bigint array = Array.zeroCreate 32
 match Subject.hashInto [| 97I; 98I; 99I |] digest with
 | Error e -> eprintfn "UNEXPECTED_ERROR: %A" e; exit 2
 | Ok () ->
-    let actual = digest |> Array.map (fun value -> (int value).ToString("x2")) |> String.concat ""
+    let actual = digest |> Array.map (fun value -> (int32 value).ToString("x2")) |> String.concat ""
     let corruptedExpected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae"
     if actual <> corruptedExpected then
         eprintfn "FAIL: fault-injected digest mismatch"
@@ -238,13 +288,13 @@ match Subject.hashInto [| 97I; 98I; 99I |] digest with
                         | Ok faultRes when not (faultRes.StdErr.Contains("FAIL: fault-injected digest mismatch")) ->
                             Error $"Sha256ArithmeticSuite: fault-injection exited {faultRes.ExitCode} without expected marker.\nStdErr:\n{faultRes.StdErr}"
                         | Ok _ ->
-                            let totalPassed = cases.Length + 4 + 1 + 2
+                            let totalPassed = cases.Length + 4 + 5 + 1 + 2
                             Ok {
                                 Name = "Sha256Arithmetic"
                                 Passed = totalPassed
                                 Failed = 0
                                 Notes = [
-                                    $"Passed {cases.Length} digest cases (4 FIPS 180-4 KATs, 14 boundary lengths, 20 seeded random cases), 4 exact-reason rejection cases, and 1 aliased destination case under the F# exact-integer adapter."
+                                    $"Passed {cases.Length} digest cases (4 FIPS 180-4 KATs, 14 boundary lengths, 20 seeded random cases, each asserting 3 Octets.zeroize calls), 4 exact-reason rejection cases, 1 hashViewInto check (4 zeroize calls), 4 compressChecked precondition checks, and 1 aliased destination case under the F# exact-integer adapter."
                                     "2 fault-injection controls passed (non-Pure-NTU token-gate rejection + corrupted digest rejection)."
                                     "Note: this host exact-integer run checks arithmetic and padding only; it does not certify native Clef lowering or proof admission."
                                 ]

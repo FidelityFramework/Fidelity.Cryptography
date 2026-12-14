@@ -247,6 +247,55 @@ let runBuiltInSuite () : int =
     | Ok _ -> checkTest st (bytesToHex d64 = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4") "SHAKE256 'abc' (64B) matches FIPS 202"
     | Error _ -> checkTest st false "SHAKE256 'abc' error"
 
+    // 1b. Fixed external multi-rate SHAKE128 (> 168B) and SHAKE256 (> 136B) KATs (#39 item 1):
+    // Catches rate-boundary squeeze cursor mutations (e.g., SqueezePos = rate - 1) directly in the native suite!
+    let expShake128Empty200 = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdefaee7eef47cb0fca9767be1fda69419dfb927e9df07348b196691abaeb580b32def58538b8d23f877"
+    let expShake128Abc200 = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2cdd066568706f509bc1bdde58295dae3f891a9a0fca5783789a41f8611214ce612394df286a62d1a2252aa94db9c538956c717dc2bed4f232a0294c857c730aa16067ac1062f1201fb0d377cfb9cde4c63599b27f3462bba4a0ed296c801f9ff7f57302bb3076ee145f97a32ae68e76ab66c48d51675bd49acc29082f5647584e6aa01b3f5af057805f973ff8ecb8b226ac32ada6f01c1fcd4818cb006aa5b4cd"
+    let expShake256Abc200 = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e41385141204f329979fd3047a13c5657724ada64d2470157b3cdc288620944d78dbcddbd912993f0913f164fb2ce95131a2d09a3e6d51cbfc622720d7a75c6334e8a2d7ec71a7cc29cf0ea610eeff1a588290a53000faa79932becec0bd3cd0b33a7e5d397fed1ada9442b99903f4dcfd8559ed3950faf40fe6f3b5d710ed3b677513771af6bfe119"
+    // Official NIST ACVP SHAKE-256 tcId=34 (5B msg -> 258B output > 136B rate)
+    let acvpShake256Msg34 = hexToBytes "3ed3ac6f01"
+    let expAcvpShake256Tc34 = "2cfa669dc2130f33e47733993838908404c4d46f6e7a5c6ce9cb73bc952b0e45982fb0618411e4ed7589217734ba268fad7ff30f62d83f78cffec21ed4b2c96d76924bc2c302b19d760e84fadb7433bec65085ad9c7a2815e29fe6606ca98916b9f107f57f024ed788433b97aeed802c207258d037a59ba27ab18496c706746a2ab1325723823ea1a56d733aee658460f367b73232dc090bb7bc5bbe478c4283d67496b721e0bfc7e55dcd63c49cc5a78c152aec0c94cfbc19247884e6249018368e30365a7271eb09811a34c707950435f09c95f6f7bda6ea7b13848df1f51656c343d904c175445bd2feb2a9615ecb5165e051e94d651f32e2b54f219d892f5bd6"
+
+    let out200 : int array = Array.zeroCreate 200
+    let out200Split : int array = Array.zeroCreate 200
+    match Shake.shake128Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray out200) with
+    | Ok _ -> checkTest st (bytesToHex out200 = expShake128Empty200) "SHAKE128 empty (200B > 168B rate) matches fixed external KAT (#39)"
+    | Error _ -> checkTest st false "SHAKE128 empty 200B error"
+    let s128e = Shake.openShake128 ()
+    let _ = absorbChunked s128e emptyArr 1
+    let _ = squeezeChunked s128e out200Split 17
+    Shake.closeXof s128e
+    checkTest st (bytesToHex out200Split = expShake128Empty200) "SHAKE128 empty split-squeeze (stride=17, 200B > 168B rate) matches fixed external KAT (#39)"
+
+    match Shake.shake128Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray out200) with
+    | Ok _ -> checkTest st (bytesToHex out200 = expShake128Abc200) "SHAKE128 'abc' (200B > 168B rate) matches fixed external KAT (#39)"
+    | Error _ -> checkTest st false "SHAKE128 'abc' 200B error"
+    let s128a = Shake.openShake128 ()
+    let _ = absorbChunked s128a abcArr 2
+    let _ = squeezeChunked s128a out200Split 17
+    Shake.closeXof s128a
+    checkTest st (bytesToHex out200Split = expShake128Abc200) "SHAKE128 'abc' split-squeeze (stride=17, 200B > 168B rate) matches fixed external KAT (#39)"
+
+    match Shake.shake256Into (View.asReadOnly (View.ofArray abcArr)) (View.ofArray out200) with
+    | Ok _ -> checkTest st (bytesToHex out200 = expShake256Abc200) "SHAKE256 'abc' (200B > 136B rate) matches fixed external KAT (#39)"
+    | Error _ -> checkTest st false "SHAKE256 'abc' 200B error"
+    let s256a = Shake.openShake256 ()
+    let _ = absorbChunked s256a abcArr 2
+    let _ = squeezeChunked s256a out200Split 19
+    Shake.closeXof s256a
+    checkTest st (bytesToHex out200Split = expShake256Abc200) "SHAKE256 'abc' split-squeeze (stride=19, 200B > 136B rate) matches fixed external KAT (#39)"
+
+    let out258 : int array = Array.zeroCreate 258
+    let out258Split : int array = Array.zeroCreate 258
+    match Shake.shake256Into (View.asReadOnly (View.ofArray acvpShake256Msg34)) (View.ofArray out258) with
+    | Ok _ -> checkTest st (bytesToHex out258 = expAcvpShake256Tc34) "SHAKE256 NIST ACVP tcId=34 (258B > 136B rate) matches fixed external KAT (#39)"
+    | Error _ -> checkTest st false "SHAKE256 ACVP tcId=34 error"
+    let s256tc = Shake.openShake256 ()
+    let _ = absorbChunked s256tc acvpShake256Msg34 2
+    let _ = squeezeChunked s256tc out258Split 23
+    Shake.closeXof s256tc
+    checkTest st (bytesToHex out258Split = expAcvpShake256Tc34) "SHAKE256 NIST ACVP tcId=34 split-squeeze (stride=23, 258B > 136B rate) matches fixed external KAT (#39)"
+
     // 2. Non-consuming snapshot digest vs advancing XOF squeeze cursor
     let abArr : int array = [ 97; 98 ]
     let cArr : int array = [ 99 ]
@@ -363,6 +412,23 @@ let runBuiltInSuite () : int =
     match Keccak.snapshotDigestInto sqSt (View.ofArray snapAfter) with
     | Error AlreadySqueezing -> checkTest st (allEqual snapAfter 55) "Keccak.snapshotDigestInto rejects AlreadySqueezing untouched"
     | _ -> checkTest st false "Keccak.snapshotDigestInto failed to reject AlreadySqueezing"
+
+    // Zero-length XOF squeeze test (#39 item 3): transitions to squeezing, rejects subsequent absorb with AlreadySqueezing,
+    // and subsequent non-empty squeeze returns exact single-shot output!
+    let zeroSt = Shake.openShake128 ()
+    let _ = Shake.absorbXof zeroSt (View.asReadOnly (View.ofArray abcArr))
+    let emptyOut : int array = Array.zeroCreate 0
+    match Shake.squeezeXofInto zeroSt (View.ofArray emptyOut) with
+    | Ok _ -> checkTest st (Keccak.isSqueezing zeroSt) "SHAKE128 zero-length squeezeInto returns Ok and enters squeezing mode (#39)"
+    | Error _ -> checkTest st false "SHAKE128 zero-length squeezeInto returned Error"
+    match Shake.absorbXof zeroSt (View.asReadOnly (View.ofArray abcArr)) with
+    | Error AlreadySqueezing -> checkTest st true "SHAKE128 rejects absorb with AlreadySqueezing after zero-length squeeze (#39)"
+    | _ -> checkTest st false "SHAKE128 failed to reject absorb after zero-length squeeze"
+    let afterZero32 : int array = Array.zeroCreate 32
+    match Shake.squeezeXofInto zeroSt (View.ofArray afterZero32) with
+    | Ok _ -> checkTest st (bytesToHex afterZero32 = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8") "SHAKE128 squeeze after zero-length squeeze matches FIPS 202 'abc' (32B) (#39)"
+    | Error _ -> checkTest st false "SHAKE128 squeeze after zero-length squeeze failed"
+    Shake.closeXof zeroSt
 
     // WrongMode on reusable-state helpers
     let wrongOut : int array = Array.create 64 44

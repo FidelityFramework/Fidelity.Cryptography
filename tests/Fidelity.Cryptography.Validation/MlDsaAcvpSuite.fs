@@ -924,7 +924,7 @@ let private verifyConstantTimeDisassembly
         let mutable totalModuleSyms = 0
         let mutable passedDiv = 0
         let mutable forbiddenSetupCalls = 0
-        let setupCallRx = Regex(@"\tcallq?\s+.*<(clef_m\d+_(?:modPow|verifyRingDescriptor))>", RegexOptions.Compiled)
+        let setupCallRx = Regex(@"\tcallq?\s+.*<(clef_m\d+_(?:modPow\w*|verifyRingDescriptor))>", RegexOptions.Compiled)
         for (modName, anchor) in fullScanModules do
             match extractModulePrefix anchor with
             | None ->

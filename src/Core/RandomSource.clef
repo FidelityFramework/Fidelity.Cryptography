@@ -16,14 +16,6 @@ type RandomError =
     | SourceUnavailable
     | InvalidInput
 
-type RandomFillStatus =
-    | Ok = 0
-    | InvalidRequestLength = 1
-    | SourceExhausted = 2
-    | HealthTestFailed = 3
-    | SourceUnavailable = 4
-    | InvalidInput = 5
-
 type RandomRequest = {
     ByteCount: int
     RequirePredictionResistance: bool

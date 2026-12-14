@@ -302,10 +302,35 @@ let runBuiltInSuite () : int =
     // Exact-reason negative control for #34: zeta=49 has order 1024 (not 2048) mod 12289
     let brokenFn1024 = { fnDsa1024Ring with PrimitiveRootZeta = 49 }
     checkTest st (isErrUnit 5 (Modular.verifyRingDescriptor brokenFn1024)) "verifyRingDescriptor rejects broken fnDsa1024 zeta=49 with InvalidRootOrder (#34)"
+    // Exact-reason negative control for #40 item 1: fnDsa1024 with zeta=49 AND RootOrder=1024 (!= 2*1024) must be rejected!
+    let brokenFn1024Order = { fnDsa1024Ring with PrimitiveRootZeta = 49; RootOrder = 1024 }
+    checkTest st (isErrUnit 5 (Modular.verifyRingDescriptor brokenFn1024Order)) "verifyRingDescriptor rejects fnDsa1024 with mismatched RootOrder=1024 (!= 2N) (#40)"
+    let brokenKemOrder = { mlKemRing with RootOrder = 512 }
+    checkTest st (isErrUnit 5 (Modular.verifyRingDescriptor brokenKemOrder)) "verifyRingDescriptor rejects mlKemRing with RootOrder=512 (!= N) (#40)"
     let brokenKemRoot = { mlKemRing with PrimitiveRootZeta = 1 }
     checkTest st (isErrUnit 5 (Modular.verifyRingDescriptor brokenKemRoot)) "verifyRingDescriptor rejects trivial root zeta=1 with InvalidRootOrder"
     let brokenNonPow2Order = { mlKemRing with RootOrder = 300 }
     checkTest st (isErrUnit 4 (Modular.verifyRingDescriptor brokenNonPow2Order)) "verifyRingDescriptor rejects non-power-of-two RootOrder with InvalidRingParameters"
+
+    // 6b. Per-ring ModulusQ + RingId compatibility checks (#40 item 2, CRYPTO-ADL-03)
+    checkTest st (isOkUnit (Modular.barrettMatchesRing bfv65537Ring bfv17B)) "barrettMatchesRing accepts bfv65537Ring + bfv65537Barrett (#40)"
+    checkTest st (isErrUnit 3 (Modular.barrettMatchesRing bfv65537Ring bfv30B)) "barrettMatchesRing rejects bfv65537Ring + bfv30BitBarrett with RingMismatch (#40)"
+    checkTest st (isErrUnit 3 (Modular.barrettCompatible bfv17B bfv30B)) "barrettCompatible rejects distinct BFV RNS moduli with RingMismatch (#40)"
+    checkTest st (isOkUnit (Modular.montgomeryMatchesRing mlKemRing kemM)) "montgomeryMatchesRing accepts mlKemRing + mlKemMontgomery (#40)"
+    checkTest st (isErrUnit 3 (Modular.montgomeryMatchesRing mlDsaRing kemM)) "montgomeryMatchesRing rejects mlDsaRing + mlKemMontgomery with RingMismatch (#40)"
+
+    // 6c. Checked modPow & tampered contract field rejections (#40 item 3)
+    let mpOk = match Modular.modPowChecked 12289 7 1024 with Ok 12288 -> true | _ -> false
+    checkTest st mpOk "modPowChecked(12289, 7, 1024) == Ok 12288 (#40)"
+    checkTest st (isErrInt 4 (Modular.modPowChecked 0 7 10)) "modPowChecked rejects q=0 with InvalidRingParameters (#40)"
+    checkTest st (isErrInt 4 (Modular.modPowChecked 1073741825 7 10)) "modPowChecked rejects q > 2^30 with InvalidRingParameters (#40)"
+    checkTest st (isErrInt 4 (Modular.modPowChecked 3329 7 (-1))) "modPowChecked rejects exp < 0 with InvalidRingParameters (#40)"
+    let badMuContract = { kemB with MultiplierMu = 5040 }
+    checkTest st (isErrInt 4 (Modular.barrettMulChecked badMuContract 10 20)) "barrettMulChecked rejects tampered MultiplierMu with InvalidRingParameters (#40)"
+    let badMontInv = { kemM with NegQInvModR = 1 }
+    checkTest st (isErrInt 4 (Modular.montMulChecked badMontInv 10 20)) "montMulChecked rejects tampered NegQInvModR with InvalidRingParameters (#40)"
+    let badMontR2 = { kemM with R2ModQ = 1 }
+    checkTest st (isErrInt 4 (Modular.montMulChecked badMontR2 10 20)) "montMulChecked rejects tampered R2ModQ with InvalidRingParameters (#40)"
 
     // 7. Lazy-reduction accumulator budget checks (k * (q - 1)^2 <= 2^W - 1)
     checkTest st (Modular.lazyReductionBudgetFits 3329 387 32) "ML-KEM q=3329 fits k=387 products in 32-bit unsigned accumulator"

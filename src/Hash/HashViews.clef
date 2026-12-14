@@ -17,62 +17,10 @@ signature
 end
 module HashViews : gradeZero =
     /// Compute SHA-256 directly over a native ReadOnlyView<int> into a 32-octet View<int>.
-    /// Validates destination length and every input octet [0, 255] before writing `digest`.
+    /// Validates destination length and every input octet [0, 255] before writing `digest`,
+    /// and deterministically zeroizes all working state on exit (#35).
     let sha256ViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError> =
-        let length = View.length input
-        if View.length digest <> 32 then
-            Error InvalidDigestLength
-        elif length >= 2305843009213693952 then
-            Error InputTooLong
-        else
-            let bad = Octets.findInvalidOctet input
-            if bad <> -1 then
-                Error (InvalidOctet bad)
-            else
-                let state = initialState ()
-                let schedule : int array = Array.zeroCreate 64
-                let block : int array = Array.zeroCreate 64
-                let mutable offset : int = 0
-                while length - offset >= 64 do
-                    let mutable j = 0
-                    while j < 64 do
-                        block.[j] <- input.[offset + j]
-                        j <- j + 1
-                    compress state schedule block 0
-                    offset <- offset + 64
-
-                let remaining = length - offset
-                let mutable i = 0
-                while i < 64 do
-                    block.[i] <- 0
-                    i <- i + 1
-                i <- 0
-                while i < remaining do
-                    block.[i] <- input.[offset + i]
-                    i <- i + 1
-                block.[remaining] <- 128
-                if remaining >= 56 then
-                    compress state schedule block 0
-                    i <- 0
-                    while i < 64 do
-                        block.[i] <- 0
-                        i <- i + 1
-                let lengthHigh = length / 536870912
-                let lengthLow = (length % 536870912) * 8
-                writeWord block 56 lengthHigh
-                writeWord block 60 lengthLow
-                compress state schedule block 0
-
-                let outTmp : int array = Array.zeroCreate 32
-                i <- 0
-                while i < 8 do
-                    writeWord outTmp (i * 4) state.[i]
-                    i <- i + 1
-                i <- 0
-                while i < 32 do
-                    digest.[i] <- outTmp.[i]
-                    i <- i + 1
-                Ok ()
+        Sha256.hashViewInto input digest
 
     /// Compute BLAKE3 over a ReadOnlyView<int> into a 32-octet View<int>, streaming in
     /// 1024-byte chunks without allocating a full copy of the input.

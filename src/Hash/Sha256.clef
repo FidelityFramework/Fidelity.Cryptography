@@ -1,186 +1,342 @@
+///{ Pure-NTU Clef scalar SHA-256 (FIPS 180-4, RFC 0008, #5, #35).
+     The word size is an algorithmic modulus (2^32), never a source representation type.
+     Signature-sealed, gradeZero, zero hardware division, deterministic Octets.zeroize on working state.
+}///
 module Fidelity.Cryptography.Hash.Sha256
 
-// Pure-NTU Clef scalar SHA-256 (FIPS 180-4, RFC 0008).
-// The word size is an algorithmic modulus (2^32), never a source representation type.
-let wordModulus : int = 4294967296
-let wordMask : int = 4294967295
+open Fidelity.Cryptography.Core.Octets
 
 type HashError =
     | InvalidDigestLength
     | InputTooLong
     | InvalidOctet of int
 
-let roundConstants : int array =
-    [ 1116352408; 1899447441; 3049323471; 3921009573
-      961987163; 1508970993; 2453635748; 2870763221
-      3624381080; 310598401; 607225278; 1426881987
-      1925078388; 2162078206; 2614888103; 3248222580
-      3835390401; 4022224774; 264347078; 604807628
-      770255983; 1249150122; 1555081692; 1996064986
-      2554220882; 2821834349; 2952996808; 3210313671
-      3336571891; 3584528711; 113926993; 338241895
-      666307205; 773529912; 1294757372; 1396182291
-      1695183700; 1986661051; 2177026350; 2456956037
-      2730485921; 2820302411; 3259730800; 3345764771
-      3516065817; 3600352804; 4094571909; 275423344
-      430227734; 506948616; 659060556; 883997877
-      958139571; 1322822218; 1537002063; 1747873779
-      1955562222; 2024104815; 2227730452; 2361852424
-      2428436474; 2756734187; 3204031479; 3329325298 ]
+signature
+    val initialState () : int array
+    val compressChecked (state: int array) (schedule: int array) (block: int array) (offset: int) : Result<unit, HashError>
+    val writeWordChecked (output: int array) (offset: int) (value: int) : Result<unit, HashError>
+    val hashInto (input: int array) (digest: int array) : Result<unit, HashError>
+    val hashViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError>
+end
+module Sha256 : gradeZero =
+    let wordModulus : int = 4294967296
+    let wordMask : int = 4294967295
 
-let initialState () : int array =
-    let s : int array = Array.zeroCreate 8
-    s.[0] <- 1779033703
-    s.[1] <- 3144134277
-    s.[2] <- 1013904242
-    s.[3] <- 2773480762
-    s.[4] <- 1359893119
-    s.[5] <- 2600822924
-    s.[6] <- 528734635
-    s.[7] <- 1541459225
-    s
+    let roundConstants : int array =
+        [ 1116352408; 1899447441; 3049323471; 3921009573
+          961987163; 1508970993; 2453635748; 2870763221
+          3624381080; 310598401; 607225278; 1426881987
+          1925078388; 2162078206; 2614888103; 3248222580
+          3835390401; 4022224774; 264347078; 604807628
+          770255983; 1249150122; 1555081692; 1996064986
+          2554220882; 2821834349; 2952996808; 3210313671
+          3336571891; 3584528711; 113926993; 338241895
+          666307205; 773529912; 1294757372; 1396182291
+          1695183700; 1986661051; 2177026350; 2456956037
+          2730485921; 2820302411; 3259730800; 3345764771
+          3516065817; 3600352804; 4094571909; 275423344
+          430227734; 506948616; 659060556; 883997877
+          958139571; 1322822218; 1537002063; 1747873779
+          1955562222; 2024104815; 2227730452; 2361852424
+          2428436474; 2756734187; 3204031479; 3329325298 ]
 
-// All call sites use a count in [1, 31] and a value in [0, wordMask].
-// Exact intermediate capacity must be retained before the explicit reduction.
-let rotateRight (value: int) (count: int) : int =
-    (value >>> count) ||| ((value <<< (32 - count)) &&& wordMask)
+    let initialState () : int array =
+        let s : int array = Array.zeroCreate 8
+        s.[0] <- 1779033703
+        s.[1] <- 3144134277
+        s.[2] <- 1013904242
+        s.[3] <- 2773480762
+        s.[4] <- 1359893119
+        s.[5] <- 2600822924
+        s.[6] <- 528734635
+        s.[7] <- 1541459225
+        s
 
-let smallSigma0 (value: int) : int =
-    (rotateRight value 7) ^^^ (rotateRight value 18) ^^^ (value >>> 3)
+    // All call sites use a count in [1, 31] and a value in [0, wordMask].
+    // Exact intermediate capacity must be retained before the explicit reduction.
+    let rotateRight (value: int) (count: int) : int =
+        (value >>> count) ||| ((value <<< (32 - count)) &&& wordMask)
 
-let smallSigma1 (value: int) : int =
-    (rotateRight value 17) ^^^ (rotateRight value 19) ^^^ (value >>> 10)
+    let smallSigma0 (value: int) : int =
+        (rotateRight value 7) ^^^ (rotateRight value 18) ^^^ (value >>> 3)
 
-let bigSigma0 (value: int) : int =
-    (rotateRight value 2) ^^^ (rotateRight value 13) ^^^ (rotateRight value 22)
+    let smallSigma1 (value: int) : int =
+        (rotateRight value 17) ^^^ (rotateRight value 19) ^^^ (value >>> 10)
 
-let bigSigma1 (value: int) : int =
-    (rotateRight value 6) ^^^ (rotateRight value 11) ^^^ (rotateRight value 25)
+    let bigSigma0 (value: int) : int =
+        (rotateRight value 2) ^^^ (rotateRight value 13) ^^^ (rotateRight value 22)
 
-let choose (x: int) (y: int) (z: int) : int =
-    (x &&& y) ^^^ ((wordMask ^^^ x) &&& z)
+    let bigSigma1 (value: int) : int =
+        (rotateRight value 6) ^^^ (rotateRight value 11) ^^^ (rotateRight value 25)
 
-let majority (x: int) (y: int) (z: int) : int =
-    (x &&& y) ^^^ (x &&& z) ^^^ (y &&& z)
+    let choose (x: int) (y: int) (z: int) : int =
+        (x &&& y) ^^^ ((wordMask ^^^ x) &&& z)
 
-let readWord (input: int array) (offset: int) : int =
-    input.[offset] * 16777216
-    + input.[offset + 1] * 65536
-    + input.[offset + 2] * 256
-    + input.[offset + 3]
+    let majority (x: int) (y: int) (z: int) : int =
+        (x &&& y) ^^^ (x &&& z) ^^^ (y &&& z)
 
-let writeWord (output: int array) (offset: int) (value: int) : unit =
-    output.[offset] <- (value >>> 24) &&& 255
-    output.[offset + 1] <- (value >>> 16) &&& 255
-    output.[offset + 2] <- (value >>> 8) &&& 255
-    output.[offset + 3] <- value &&& 255
+    let readWord (input: int array) (offset: int) : int =
+        input.[offset] * 16777216
+        + input.[offset + 1] * 65536
+        + input.[offset + 2] * 256
+        + input.[offset + 3]
 
-// Preconditions: state has 8 words, schedule has 64 words, and block
-// supplies 64 valid octets from offset. These arrays have distinct storage.
-let compress
-    (state: int array)
-    (schedule: int array)
-    (block: int array)
-    (offset: int) : unit =
-    let mutable index : int = 0
-    while index < 16 do
-        schedule.[index] <- readWord block (offset + index * 4)
-        index <- index + 1
-    while index < 64 do
-        let word =
-            smallSigma1 schedule.[index - 2]
-            + schedule.[index - 7]
-            + smallSigma0 schedule.[index - 15]
-            + schedule.[index - 16]
-        schedule.[index] <- word &&& wordMask
-        index <- index + 1
+    let writeWord (output: int array) (offset: int) (value: int) : unit =
+        output.[offset] <- (value >>> 24) &&& 255
+        output.[offset + 1] <- (value >>> 16) &&& 255
+        output.[offset + 2] <- (value >>> 8) &&& 255
+        output.[offset + 3] <- value &&& 255
 
-    let mutable a : int = state.[0]
-    let mutable b : int = state.[1]
-    let mutable c : int = state.[2]
-    let mutable d : int = state.[3]
-    let mutable e : int = state.[4]
-    let mutable f : int = state.[5]
-    let mutable g : int = state.[6]
-    let mutable h : int = state.[7]
-    index <- 0
-    while index < 64 do
-        let t1 =
-            (h + bigSigma1 e + choose e f g
-             + roundConstants.[index] + schedule.[index]) &&& wordMask
-        let t2 = (bigSigma0 a + majority a b c) &&& wordMask
-        h <- g
-        g <- f
-        f <- e
-        e <- (d + t1) &&& wordMask
-        d <- c
-        c <- b
-        b <- a
-        a <- (t1 + t2) &&& wordMask
-        index <- index + 1
-
-    state.[0] <- (state.[0] + a) &&& wordMask
-    state.[1] <- (state.[1] + b) &&& wordMask
-    state.[2] <- (state.[2] + c) &&& wordMask
-    state.[3] <- (state.[3] + d) &&& wordMask
-    state.[4] <- (state.[4] + e) &&& wordMask
-    state.[5] <- (state.[5] + f) &&& wordMask
-    state.[6] <- (state.[6] + g) &&& wordMask
-    state.[7] <- (state.[7] + h) &&& wordMask
-
-// Destination writes occur only after validation and compression.
-// Supports aliased input/digest arrays when length is 32 because all input reads
-// complete before digest serialization begins.
-let hashInto (input: int array) (digest: int array) : Result<unit, HashError> =
-    let length = input.Length
-    if digest.Length <> 32 then
-        Error InvalidDigestLength
-    elif length >= 2305843009213693952 then
-        Error InputTooLong
-    else
-        let mutable index : int = 0
-        let mutable invalidIndex : int = -1
-        while index < length && invalidIndex = -1 do
-            let value = input.[index]
-            if value < 0 || value > 255 then
-                invalidIndex <- index
-            else
-                ()
-            index <- index + 1
-        if invalidIndex <> -1 then
-            Error (InvalidOctet invalidIndex)
+    let writeWordChecked (output: int array) (offset: int) (value: int) : Result<unit, HashError> =
+        if offset < 0 || offset + 4 > output.Length then
+            Error InvalidDigestLength
         else
-            let state = initialState ()
-            let schedule : int array = Array.zeroCreate 64
-            let finalBlock : int array = Array.zeroCreate 64
-            let mutable offset : int = 0
-            while length - offset >= 64 do
-                compress state schedule input offset
-                offset <- offset + 64
-
-            let remaining = length - offset
-            index <- 0
-            while index < remaining do
-                finalBlock.[index] <- input.[offset + index]
-                index <- index + 1
-            finalBlock.[remaining] <- 128
-            if remaining >= 56 then
-                compress state schedule finalBlock 0
-                index <- 0
-                while index < 64 do
-                    finalBlock.[index] <- 0
-                    index <- index + 1
-            else
-                ()
-
-            // Encode the bit length as two mathematical words (zero hardware division).
-            let lengthHigh = (length >>> 29) &&& wordMask
-            let lengthLow = (length <<< 3) &&& wordMask
-            writeWord finalBlock 56 lengthHigh
-            writeWord finalBlock 60 lengthLow
-            compress state schedule finalBlock 0
-            index <- 0
-            while index < 8 do
-                writeWord digest (index * 4) state.[index]
-                index <- index + 1
+            writeWord output offset value
             Ok ()
+
+    // Internal block compression for validated 8-word state, 64-word schedule, and 64 valid octets.
+    let compressRaw
+        (state: int array)
+        (schedule: int array)
+        (block: int array)
+        (offset: int) : unit =
+        let mutable index : int = 0
+        while index < 16 do
+            schedule.[index] <- readWord block (offset + index * 4)
+            index <- index + 1
+        while index < 64 do
+            let word =
+                smallSigma1 schedule.[index - 2]
+                + schedule.[index - 7]
+                + smallSigma0 schedule.[index - 15]
+                + schedule.[index - 16]
+            schedule.[index] <- word &&& wordMask
+            index <- index + 1
+
+        let mutable a : int = state.[0]
+        let mutable b : int = state.[1]
+        let mutable c : int = state.[2]
+        let mutable d : int = state.[3]
+        let mutable e : int = state.[4]
+        let mutable f : int = state.[5]
+        let mutable g : int = state.[6]
+        let mutable h : int = state.[7]
+        index <- 0
+        while index < 64 do
+            let t1 =
+                (h + bigSigma1 e + choose e f g
+                 + roundConstants.[index] + schedule.[index]) &&& wordMask
+            let t2 = (bigSigma0 a + majority a b c) &&& wordMask
+            h <- g
+            g <- f
+            f <- e
+            e <- (d + t1) &&& wordMask
+            d <- c
+            c <- b
+            b <- a
+            a <- (t1 + t2) &&& wordMask
+            index <- index + 1
+
+        state.[0] <- (state.[0] + a) &&& wordMask
+        state.[1] <- (state.[1] + b) &&& wordMask
+        state.[2] <- (state.[2] + c) &&& wordMask
+        state.[3] <- (state.[3] + d) &&& wordMask
+        state.[4] <- (state.[4] + e) &&& wordMask
+        state.[5] <- (state.[5] + f) &&& wordMask
+        state.[6] <- (state.[6] + g) &&& wordMask
+        state.[7] <- (state.[7] + h) &&& wordMask
+
+    // Checked public block compression (#35): validates state/schedule/block lengths, offset bounds,
+    // and every input octet [0, 255], and reads the 16 input words before mutating schedule so
+    // aliased schedule/block buffers cannot corrupt input words.
+    let compressChecked
+        (state: int array)
+        (schedule: int array)
+        (block: int array)
+        (offset: int) : Result<unit, HashError> =
+        if state.Length <> 8 || schedule.Length <> 64 || offset < 0 || offset + 64 > block.Length then
+            Error InvalidDigestLength
+        else
+            let mutable i = 0
+            let mutable badIdx = -1
+            while i < 64 && badIdx = -1 do
+                let v = block.[offset + i]
+                if v < 0 || v > 255 then
+                    badIdx <- offset + i
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (InvalidOctet badIdx)
+            else
+                let inWords : int array = Array.zeroCreate 16
+                i <- 0
+                while i < 16 do
+                    inWords.[i] <- readWord block (offset + i * 4)
+                    i <- i + 1
+                i <- 0
+                while i < 16 do
+                    schedule.[i] <- inWords.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray inWords)
+                i <- 16
+                while i < 64 do
+                    let word =
+                        smallSigma1 schedule.[i - 2]
+                        + schedule.[i - 7]
+                        + smallSigma0 schedule.[i - 15]
+                        + schedule.[i - 16]
+                    schedule.[i] <- word &&& wordMask
+                    i <- i + 1
+                let mutable a : int = state.[0]
+                let mutable b : int = state.[1]
+                let mutable c : int = state.[2]
+                let mutable d : int = state.[3]
+                let mutable e : int = state.[4]
+                let mutable f : int = state.[5]
+                let mutable g : int = state.[6]
+                let mutable h : int = state.[7]
+                i <- 0
+                while i < 64 do
+                    let t1 =
+                        (h + bigSigma1 e + choose e f g
+                         + roundConstants.[i] + schedule.[i]) &&& wordMask
+                    let t2 = (bigSigma0 a + majority a b c) &&& wordMask
+                    h <- g
+                    g <- f
+                    f <- e
+                    e <- (d + t1) &&& wordMask
+                    d <- c
+                    c <- b
+                    b <- a
+                    a <- (t1 + t2) &&& wordMask
+                    i <- i + 1
+                state.[0] <- (state.[0] + a) &&& wordMask
+                state.[1] <- (state.[1] + b) &&& wordMask
+                state.[2] <- (state.[2] + c) &&& wordMask
+                state.[3] <- (state.[3] + d) &&& wordMask
+                state.[4] <- (state.[4] + e) &&& wordMask
+                state.[5] <- (state.[5] + f) &&& wordMask
+                state.[6] <- (state.[6] + g) &&& wordMask
+                state.[7] <- (state.[7] + h) &&& wordMask
+                Ok ()
+
+    // Destination writes occur only after validation and compression.
+    // Supports aliased input/digest arrays when length is 32 because all input reads
+    // complete before digest serialization begins. Deterministically zeroizes working buffers (#35).
+    let hashInto (input: int array) (digest: int array) : Result<unit, HashError> =
+        let length = input.Length
+        if digest.Length <> 32 then
+            Error InvalidDigestLength
+        elif length >= 2305843009213693952 then
+            Error InputTooLong
+        else
+            let mutable index : int = 0
+            let mutable invalidIndex : int = -1
+            while index < length && invalidIndex = -1 do
+                let value = input.[index]
+                if value < 0 || value > 255 then
+                    invalidIndex <- index
+                else
+                    ()
+                index <- index + 1
+            if invalidIndex <> -1 then
+                Error (InvalidOctet invalidIndex)
+            else
+                let state = initialState ()
+                let schedule : int array = Array.zeroCreate 64
+                let finalBlock : int array = Array.zeroCreate 64
+                let mutable offset : int = 0
+                while length - offset >= 64 do
+                    compressRaw state schedule input offset
+                    offset <- offset + 64
+
+                let remaining = length - offset
+                index <- 0
+                while index < remaining do
+                    finalBlock.[index] <- input.[offset + index]
+                    index <- index + 1
+                finalBlock.[remaining] <- 128
+                if remaining >= 56 then
+                    compressRaw state schedule finalBlock 0
+                    index <- 0
+                    while index < 64 do
+                        finalBlock.[index] <- 0
+                        index <- index + 1
+                else
+                    ()
+
+                // Encode the bit length as two mathematical words (zero hardware division).
+                let lengthHigh = (length >>> 29) &&& wordMask
+                let lengthLow = (length <<< 3) &&& wordMask
+                writeWord finalBlock 56 lengthHigh
+                writeWord finalBlock 60 lengthLow
+                compressRaw state schedule finalBlock 0
+                index <- 0
+                while index < 8 do
+                    writeWord digest (index * 4) state.[index]
+                    index <- index + 1
+                Octets.zeroize (View.ofArray state)
+                Octets.zeroize (View.ofArray schedule)
+                Octets.zeroize (View.ofArray finalBlock)
+                Ok ()
+
+    // Native Clef ReadOnlyView<int> / View<int> SHA-256 entrypoint (CRYPTO-ADL-12, #35).
+    // Zero hardware division, validates inputs before writing digest, zeroizes all working state on exit.
+    let hashViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError> =
+        let length = View.length input
+        if View.length digest <> 32 then
+            Error InvalidDigestLength
+        elif length >= 2305843009213693952 then
+            Error InputTooLong
+        else
+            let bad = Octets.findInvalidOctet input
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let state = initialState ()
+                let schedule : int array = Array.zeroCreate 64
+                let block : int array = Array.zeroCreate 64
+                let mutable offset : int = 0
+                while length - offset >= 64 do
+                    let mutable j = 0
+                    while j < 64 do
+                        block.[j] <- input.[offset + j]
+                        j <- j + 1
+                    compressRaw state schedule block 0
+                    offset <- offset + 64
+
+                let remaining = length - offset
+                let mutable i = 0
+                while i < 64 do
+                    block.[i] <- 0
+                    i <- i + 1
+                i <- 0
+                while i < remaining do
+                    block.[i] <- input.[offset + i]
+                    i <- i + 1
+                block.[remaining] <- 128
+                if remaining >= 56 then
+                    compressRaw state schedule block 0
+                    i <- 0
+                    while i < 64 do
+                        block.[i] <- 0
+                        i <- i + 1
+                let lengthHigh = (length >>> 29) &&& wordMask
+                let lengthLow = (length <<< 3) &&& wordMask
+                writeWord block 56 lengthHigh
+                writeWord block 60 lengthLow
+                compressRaw state schedule block 0
+
+                let outTmp : int array = Array.zeroCreate 32
+                i <- 0
+                while i < 8 do
+                    writeWord outTmp (i * 4) state.[i]
+                    i <- i + 1
+                i <- 0
+                while i < 32 do
+                    digest.[i] <- outTmp.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray state)
+                Octets.zeroize (View.ofArray schedule)
+                Octets.zeroize (View.ofArray block)
+                Octets.zeroize (View.ofArray outTmp)
+                Ok ()

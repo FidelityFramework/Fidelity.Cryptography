@@ -241,16 +241,23 @@ let private verifyElfGates
                     | None -> zeroFpPass <- zeroFpPass + 1; record true ""
                     | Some hit -> record false $"Floating-point instruction in {sym}: {hit.Trim()}"
 
-        let sha256Syms = [ "clef_compress"; "clef_writeWord"; "clef_rotateRight"; "clef_hashInto" ] |> List.filter funcs.ContainsKey
-        record (not (List.isEmpty sha256Syms)) "ELF gate: Sha256 symbols missing from MerkleTests ELF."
-        for sym in sha256Syms do
-            totalSyms <- totalSyms + 1
-            match hasHardwareDivision funcs.[sym] with
-            | None -> zeroDivPass <- zeroDivPass + 1; record true ""
-            | Some hit -> record false $"Hardware division in Sha256 symbol {sym}: {hit.Trim()}"
-            match hasFloatingPoint funcs.[sym] with
-            | None -> zeroFpPass <- zeroFpPass + 1; record true ""
-            | Some hit -> record false $"Floating-point instruction in Sha256 symbol {sym}: {hit.Trim()}"
+        let sha256Prefix =
+            extractModulePrefix "hashViewInto"
+            |> Option.orElseWith (fun () -> extractModulePrefix "hashInto")
+        match sha256Prefix with
+        | None ->
+            record false "ELF gate: sealed Sha256 anchor ('*_hashViewInto' or '*_hashInto') missing from MerkleTests ELF."
+        | Some shaPfx ->
+            let sha256Syms = funcs |> Map.toSeq |> Seq.filter (fun (k, _) -> k.StartsWith(shaPfx)) |> Seq.toList
+            record (not (List.isEmpty sha256Syms)) "ELF gate: Sha256 symbols missing from MerkleTests ELF."
+            for (sym, lines) in sha256Syms do
+                totalSyms <- totalSyms + 1
+                match hasHardwareDivision lines with
+                | None -> zeroDivPass <- zeroDivPass + 1; record true ""
+                | Some hit -> record false $"Hardware division in Sha256 symbol {sym}: {hit.Trim()}"
+                match hasFloatingPoint lines with
+                | None -> zeroFpPass <- zeroFpPass + 1; record true ""
+                | Some hit -> record false $"Floating-point instruction in Sha256 symbol {sym}: {hit.Trim()}"
 
         // 2. Exact Octets.zeroize call-count gate across MerkleTree core hashing/proof functions.
         let zeroizeExactRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)

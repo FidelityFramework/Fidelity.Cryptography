@@ -253,10 +253,10 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                     else
                         let nativePassed = Int32.Parse(m.Groups.[1].Value)
                         let nativeFailed = Int32.Parse(m.Groups.[2].Value)
-                        if nativeFailed <> 0 || nativePassed < 36 then
-                            Error $"Fips202DifferentialSuite: unexpected native KAT counts passed={nativePassed}, failed={nativeFailed}."
+                        if nativeFailed <> 0 || nativePassed <> 47 then
+                            Error $"Fips202DifferentialSuite: unexpected native KAT counts passed={nativePassed}, failed={nativeFailed} (expected exact 47)."
                         else
-                            // 2. Official NIST ACVP FIPS 202 (48 vectors + 24 split-cursor XOF replays = 72 checks)
+                            // 2. Official NIST ACVP FIPS 202 (49 vectors incl. multi-block SHA3-256 tcId=434 + 24 split-cursor XOF replays = 73 checks)
                             match loadAcvpCases acvpFixture with
                             | Error err -> Error err
                             | Ok (acvpCases, acvpExpected) ->
@@ -290,7 +290,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                                         Failed = 0
                                                         Notes = [
                                                             $"Native Clef Fips202KatTests built & passed {nativePassed} checks (KATs, non-consuming snapshot vs advancing XOF cursor, 168B/136B rate-boundary splits, View.slice, alias, 9 fail-closed negative controls)."
-                                                            $"Passed {acvpCount} official NIST ACVP FIPS 202 executions (48 byte-aligned AFT vectors + 24 split-cursor XOF replays)."
+                                                            $"Passed {acvpCount} official NIST ACVP FIPS 202 executions (49 byte-aligned AFT vectors incl. multi-block SHA3-256 tcId=434 + 24 split-cursor XOF replays)."
                                                             $"Passed {diffCount}/1000 seeded differential checks against SHA-256-verified @noble/hashes 2.5.0 (src/sha3.ts)."
                                                             "1 fault-injection control confirmed corrupted ACVP digest rejection."
                                                         ]

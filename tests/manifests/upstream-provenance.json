@@ -113,8 +113,8 @@
         },
         {
           "path": "tests/manifests/fips202-acvp-byte-kats.json",
-          "bytes": 148311,
-          "sha256": "b2e3852ddc9a68b964091332b9e5b709e95cd260632fa53622a4e8f2ed13fb60",
+          "bytes": 150652,
+          "sha256": "6a71c4e3b69fbef7630cbb6cfdd806b351640ca9561bda86d1276c621e4760f6",
           "localPath": "tests/manifests/fips202-acvp-byte-kats.json"
         }
       ]

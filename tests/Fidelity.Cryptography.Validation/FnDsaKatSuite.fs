@@ -399,7 +399,7 @@ let private verifyElfGates
         // Verify zero calls from FnDsaVerify to modPow or verifyRingDescriptor
         match extractModulePrefix "verifyAlgebraicCore" with
         | Some fnPrefix ->
-            let modPowRx = Regex(@"\tcallq?\s+.*<clef_m\d+_(modPow|verifyRingDescriptor)>", RegexOptions.Compiled)
+            let modPowRx = Regex(@"\tcallq?\s+.*<clef_m\d+_(modPow\w*|verifyRingDescriptor)>", RegexOptions.Compiled)
             let callsForbidden =
                 funcs
                 |> Map.toSeq

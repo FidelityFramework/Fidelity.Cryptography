@@ -587,17 +587,22 @@ let private verifyConstantTimeDisassembly
                         | Some hit ->
                             record false $"Constant-time violation: hardware division in {sym}: {hit.Trim()}"
 
-        // Also scan all compiled Sha256 symbols (un-prefixed top-level clef_compress/clef_writeWord/clef_rotateRight/clef_hashInto, #44 item 4).
-        let sha256Syms = [ "clef_compress"; "clef_writeWord"; "clef_rotateRight"; "clef_hashInto" ] |> List.filter funcs.ContainsKey
-        record (not (List.isEmpty sha256Syms)) "Constant-time gate: Sha256 compiled symbols missing from SlhDsaTests ELF."
-        for sym in sha256Syms do
-            totalModuleSyms <- totalModuleSyms + 1
-            match hasHardwareDivision funcs.[sym] with
-            | None ->
-                passedDiv <- passedDiv + 1
-                record true ""
-            | Some hit ->
-                record false $"Constant-time violation: hardware division in Sha256 symbol {sym}: {hit.Trim()}"
+        // Also scan all compiled symbols of the signature-sealed Sha256 module (#35, #44 item 4).
+        match extractModulePrefix "hashViewInto" with
+        | None ->
+            record false "Constant-time gate: sealed Sha256 anchor '*_hashViewInto' missing from SlhDsaTests ELF."
+        | Some shaPfx ->
+            modPrefixes.["Sha256"] <- shaPfx
+            let sha256Syms = funcs |> Map.toSeq |> Seq.filter (fun (k, _) -> k.StartsWith(shaPfx)) |> Seq.toList
+            record (not (List.isEmpty sha256Syms)) "Constant-time gate: Sha256 compiled symbols missing from SlhDsaTests ELF."
+            for (sym, lines) in sha256Syms do
+                totalModuleSyms <- totalModuleSyms + 1
+                match hasHardwareDivision lines with
+                | None ->
+                    passedDiv <- passedDiv + 1
+                    record true ""
+                | Some hit ->
+                    record false $"Constant-time violation: hardware division in Sha256 symbol {sym}: {hit.Trim()}"
 
         // 2. Exact per-function Octets.zeroize and Keccak.zeroize call-count gate (#44 items 1 & 3, zero loose >= bounds),
         //    plus verify Keccak no longer exports raw-array shake256Into3Arrays.

@@ -43,7 +43,7 @@ module HmacSha256 : gradeZero =
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
-                compress state w buf 0
+                let _ = Sha256.compressChecked state w buf 0
                 pos <- 0
             i <- i + 1
         meta.[0] <- pos
@@ -56,7 +56,7 @@ module HmacSha256 : gradeZero =
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
-                compress state w buf 0
+                let _ = Sha256.compressChecked state w buf 0
                 pos <- 0
             i <- i + 1
         meta.[0] <- pos
@@ -71,19 +71,19 @@ module HmacSha256 : gradeZero =
             while pos < BLOCK_LEN do
                 buf.[pos] <- 0
                 pos <- pos + 1
-            compress state w buf 0
+            let _ = Sha256.compressChecked state w buf 0
             pos <- 0
         while pos < 56 do
             buf.[pos] <- 0
             pos <- pos + 1
         let bitLenHi = (totalBytes >>> 29) &&& W32
         let bitLenLo = (totalBytes <<< 3) &&& W32
-        writeWord buf 56 bitLenHi
-        writeWord buf 60 bitLenLo
-        compress state w buf 0
+        let _ = Sha256.writeWordChecked buf 56 bitLenHi
+        let _ = Sha256.writeWordChecked buf 60 bitLenLo
+        let _ = Sha256.compressChecked state w buf 0
         let mutable i = 0
         while i < 8 do
-            writeWord out32 (i <<< 2) state.[i]
+            let _ = Sha256.writeWordChecked out32 (i <<< 2) state.[i]
             i <- i + 1
 
     // Core streaming 4-segment HMAC-SHA256 with deterministic zeroization of all key/pad/state buffers.

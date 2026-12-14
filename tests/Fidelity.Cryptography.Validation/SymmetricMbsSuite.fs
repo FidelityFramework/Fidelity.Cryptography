@@ -388,17 +388,22 @@ let private verifyElfGates
                         | Some hit ->
                             record false $"Hardware division violation in {sym}: {hit.Trim()}"
 
-        // Also scan unified Sha256 symbols linked by HmacSha256 (clef_compress, clef_writeWord, clef_rotateRight, #46 item 8).
-        let sha256Syms = [ "clef_compress"; "clef_writeWord"; "clef_rotateRight"; "clef_hashInto" ] |> List.filter funcs.ContainsKey
-        record (not (List.isEmpty sha256Syms)) "ELF gate: unified Sha256 symbols missing from SymmetricMbsTests ELF."
-        for sym in sha256Syms do
-            totalSyms <- totalSyms + 1
-            match hasHardwareDivision funcs.[sym] with
-            | None ->
-                zeroDivPass <- zeroDivPass + 1
-                record true ""
-            | Some hit ->
-                record false $"Hardware division violation in unified Sha256 symbol {sym}: {hit.Trim()}"
+        // Also scan signature-sealed Sha256 module symbols linked by HmacSha256 (#35, #46 item 8).
+        match extractModulePrefix "compressChecked" with
+        | None ->
+            record false "ELF gate: unified Sha256 anchor '*_compressChecked' missing from SymmetricMbsTests ELF."
+        | Some shaPfx ->
+            modPrefixes.["Sha256"] <- shaPfx
+            let sha256Syms = funcs |> Map.toSeq |> Seq.filter (fun (k, _) -> k.StartsWith(shaPfx)) |> Seq.toList
+            record (not (List.isEmpty sha256Syms)) "ELF gate: unified Sha256 symbols missing from SymmetricMbsTests ELF."
+            for (sym, lines) in sha256Syms do
+                totalSyms <- totalSyms + 1
+                match hasHardwareDivision lines with
+                | None ->
+                    zeroDivPass <- zeroDivPass + 1
+                    record true ""
+                | Some hit ->
+                    record false $"Hardware division violation in unified Sha256 symbol {sym}: {hit.Trim()}"
 
         // 2. Verify bitsliceSboxInPlace has ZERO indexed memory operands (%reg,%reg) AND ZERO conditional jumps (j*) (#46 item 2).
         let mutable sboxCtOk = false
