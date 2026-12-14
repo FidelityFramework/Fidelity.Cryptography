@@ -1,0 +1,473 @@
+module Fidelity.Cryptography.Tests.HardwareProvidersTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Providers.Capabilities
+open Fidelity.Cryptography.Providers.Admission
+open Fidelity.Cryptography.Providers.HardwareProviders
+open Fidelity.Platform.Contracts.CryptoHardware
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let arraysEqualAt (a: int array) (aOff: int) (b: int array) (bOff: int) (len: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < len && ok do
+        if a.[aOff + i] <> b.[bOff + i] then ok <- false
+        i <- i + 1
+    ok
+
+let arraysEqual (a: int array) (b: int array) (len: int) : bool =
+    arraysEqualAt a 0 b 0 len
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- ((i * 37) + seed) &&& 255
+        i <- i + 1
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Pinned silicon/manual/board provenance & capability invariants (EK-RA6M5 SCE9)
+    let raHw = CryptoHardware.ekRa6m5Sce9Hardware
+    let raCap = HardwareProviders.ekRa6m5Sce9Capability
+    let raFacts = HardwareProviders.ekRa6m5Sce9MbsFacts
+    checkTest st (raHw.PartNumber = "R7FA6M5BH3CFC" && raHw.ManualSha256Prefix = "8ed710f70cd6ec83") "ra6m5-pinned-silicon-and-manual-hash"
+    checkTest st (raHw.SupportsAes256Block && raHw.SupportsHardwareGhash && raHw.AdapterUsesSoftwareGhashComposition) "ra6m5-sce9-hw150-silicon-has-ghash-adapter-uses-sw-ghash"
+    checkTest st (CryptoHardware.canHardwareExecuteFullAesGcm raHw) "ra6m5-silicon-supports-full-hw-aes-gcm-per-hw150"
+    checkTest st (supportsHardwareAesGcm raCap) "ra6m5-capability-record-reflects-hw150-ghash"
+    checkTest st (not (CryptoHardware.allowsCpuHukExport raHw)) "ra6m5-huk-never-readable-by-cpu"
+    let raDomOk = match raFacts.ProtectedKeyDomain with | Some d -> d = "renesas-ra6m5-sce9-huk" | None -> false
+    checkTest st ((not raFacts.AcceptsSoftwareKeys) && raDomOk) "ra6m5-admission-facts-protected-domain"
+    checkTest st ((match HardwareProviders.checkSce9CustodyOp Sce9ExportRawHuk with | Error UnavailableCapability -> true | _ -> false)) "ra6m5-export-raw-huk-refused"
+    checkTest st ((match HardwareProviders.checkSce9CustodyOp Sce9HardwareGhash with | Error UnavailableCapability -> true | _ -> false)) "ra6m5-adapter-refuses-unbound-hw-ghash-path"
+    checkTest st ((match HardwareProviders.checkSce9CustodyOp Sce9Aes256BlockWithSoftwareGhash with | Ok () -> true | _ -> false)) "ra6m5-hybrid-aes256-sw-ghash-admitted"
+
+    // 2. Pinned AML-S905X-CC-V2 (Sweet Potato) Linux vs. freestanding parity & zero Mali/VPU crypto
+    let spLin = CryptoHardware.sweetPotatoLinuxHardware
+    let spFree = CryptoHardware.sweetPotatoFreestandingHardware
+    checkTest st (spLin.BoardRevision = "libretech,aml-s905x-cc-v2" && spLin.ManualSha256Prefix = "91f746b3e443c764") "s905x-pinned-board-and-dts-hash"
+    checkTest st ((not spLin.IsFreestanding) && spFree.IsFreestanding && spLin.EnvironmentId <> spFree.EnvironmentId) "s905x-linux-vs-freestanding-distinct-environments"
+    checkTest st ((not (CryptoHardware.supportsGpuOrVideoCrypto spLin)) && (not (CryptoHardware.supportsGpuOrVideoCrypto spFree))) "s905x-mali-and-vpu-supply-zero-crypto"
+    checkTest st ((match HardwareProviders.checkSweetPotatoBlock false S905xMali450GpuCrypto with | Error UnavailableCapability -> true | _ -> false)) "s905x-linux-mali-crypto-refused"
+    checkTest st ((match HardwareProviders.checkSweetPotatoBlock true S905xMali450GpuCrypto with | Error UnavailableCapability -> true | _ -> false)) "s905x-freestanding-mali-crypto-refused"
+    checkTest st ((match HardwareProviders.checkSweetPotatoBlock false S905xMesonVideoBlockCrypto with | Error UnavailableCapability -> true | _ -> false)) "s905x-video-block-crypto-refused"
+    checkTest st ((match HardwareProviders.checkSweetPotatoBlock false S905xCpuArmv8AesPmull with | Ok () -> true | _ -> false)) "s905x-cpu-armv8-aes-pmull-admitted"
+    checkTest st ((match HardwareProviders.checkSweetPotatoBlock true S905xHardwareTrng with | Error UnavailableCapability -> true | _ -> false)) "s905x-freestanding-trng-unavailable-honest"
+
+    // Admission policy: EK-RA6M5 protected request MUST NOT fall back to Sweet Potato software provider
+    let raReq : AeadRequirement = {
+        Suite = Aes256Gcm
+        Environment = raHw.EnvironmentId
+        Key = ProtectedKey raHw.ProtectedKeyDomain
+        MessageLength = 128
+        AssociatedDataLength = 34
+        PrivateStagingCapacity = 128
+    }
+    let cands : ProviderFacts array = [ HardwareProviders.sweetPotatoLinuxFacts; HardwareProviders.ekRa6m5Sce9MbsFacts ]
+    checkTest st ((match selectCandidate raReq cands with | Ok f -> f.Name = raFacts.Name | Error _ -> false)) "admission-selects-ra6m5-protected"
+    let noFallback : ProviderFacts array = [ HardwareProviders.sweetPotatoLinuxFacts; HardwareProviders.sweetPotatoFreestandingFacts ]
+    checkTest st ((match selectCandidate raReq noFallback with | Error NoMatchingCandidate -> true | _ -> false)) "admission-refuses-software-fallback-for-ra6m5-huk"
+
+    // 3. SCE9 protected-key custody, non-exportability, wrapping-exfiltration block (B1), and slot reuse block (B3)
+    let hukSeed : int array = Array.zeroCreate 32
+    let keyA : int array = Array.zeroCreate 32
+    let keyB : int array = Array.zeroCreate 32
+    let shortKey16 : int array = Array.zeroCreate 16
+    let exportBuf : int array = Array.zeroCreate 32
+    fillPattern hukSeed 11
+    fillPattern keyA 43
+    fillPattern keyB 91
+    fillPattern shortKey16 7
+    fillPattern exportBuf 99
+
+    match HardwareProviders.initSce9Device (View.asReadOnly (View.ofArray hukSeed)) with
+    | Error _ -> checkTest st false "sce9-init"
+    | Ok dev ->
+        checkTest st (HardwareProviders.sce9Generation dev = 1 && HardwareProviders.sce9ActiveSlotCount dev = 0) "sce9-initial-gen-1"
+        // Fixed long-key discipline (CRYPTO-ADL-17): 128-bit key rejected
+        checkTest st ((match HardwareProviders.sce9ImportPlaintextSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray shortKey16)) with | Error InvalidLength -> true | _ -> false)) "sce9-rejects-128bit-key"
+        // B1 negative control: importing a known plaintext key as KdfRootKey MUST fail closed (blocks wrapping exfiltration!)
+        checkTest st ((match HardwareProviders.sce9ImportPlaintextSlot dev KdfRootKey (View.asReadOnly (View.ofArray keyB)) with | Error UnavailableCapability -> true | _ -> false)) "sce9-b1-forbids-plaintext-import-as-kdf-root-key"
+
+        // Derive non-exportable HUK wrapping root and import working AEAD key
+        let wrapLbl : int array = [ 77; 66; 83; 45; 87; 82; 65; 80 ]
+        let workLbl : int array = [ 77; 66; 83; 45; 83; 69; 65; 76 ]
+        match HardwareProviders.sce9DeriveHukWorkingSlot dev KdfRootKey (View.asReadOnly (View.ofArray wrapLbl)),
+              HardwareProviders.sce9ImportPlaintextSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray keyA)) with
+        | Ok wrapRef, Ok aeadRef ->
+            // Non-exportable HUK-domain slot MUST refuse export AND zeroize caller output buffer
+            let expRes = HardwareProviders.sce9TryExportProtectedKey dev aeadRef (View.ofArray exportBuf)
+            let mutable expCleared = true
+            let mutable zi = 0
+            while zi < 32 && expCleared do
+                if exportBuf.[zi] <> 0 then expCleared <- false
+                zi <- zi + 1
+            checkTest st ((match expRes with | Error UnavailableCapability -> true | _ -> false) && expCleared) "sce9-protected-key-export-refused-and-wiped"
+
+            // Authenticated SIV-GCM wrap -> unwrap round-trip (deterministic misuse-resistant synthetic IV, #31 Cycle 3 B1)
+            let wrapped60A : int array = Array.zeroCreate 60
+            let wrapOk =
+                match HardwareProviders.sce9WrapSlotInto dev wrapRef aeadRef (View.ofArray wrapped60A) with
+                | Ok () -> true
+                | Error _ -> false
+            checkTest st wrapOk "sce9-wrap-slot-ok"
+
+            // B1 cross-boot negative control: TWO SEPARATE boots (`initSce9Device` with SAME persistent HUK and SAME root label)
+            // wrapping a known key (Boot 1) vs a secret HUK-derived key (Boot 2) MUST NEVER share a wrap nonce!
+            match HardwareProviders.initSce9Device (View.asReadOnly (View.ofArray hukSeed)),
+                  HardwareProviders.initSce9Device (View.asReadOnly (View.ofArray hukSeed)) with
+            | Ok boot1, Ok boot2 ->
+                match HardwareProviders.sce9DeriveHukWorkingSlot boot1 KdfRootKey (View.asReadOnly (View.ofArray wrapLbl)),
+                      HardwareProviders.sce9ImportPlaintextSlot boot1 AeadSymmetricKey (View.asReadOnly (View.ofArray keyA)),
+                      HardwareProviders.sce9DeriveHukWorkingSlot boot2 KdfRootKey (View.asReadOnly (View.ofArray wrapLbl)),
+                      HardwareProviders.sce9DeriveHukWorkingSlot boot2 AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)) with
+                | Ok rBoot1, Ok kKnown1, Ok rBoot2, Ok kVictim2 ->
+                    let wBoot1 : int array = Array.zeroCreate 60
+                    let wBoot2 : int array = Array.zeroCreate 60
+                    let ok1 = match HardwareProviders.sce9WrapSlotInto boot1 rBoot1 kKnown1 (View.ofArray wBoot1) with | Ok () -> true | Error _ -> false
+                    let ok2 = match HardwareProviders.sce9WrapSlotInto boot2 rBoot2 kVictim2 (View.ofArray wBoot2) with | Ok () -> true | Error _ -> false
+                    checkTest st (ok1 && ok2 && (not (arraysEqual wBoot1 wBoot2 12))) "sce9-b1-cross-boot-distinct-targets-never-reuse-nonce"
+                    // Verify XOR(ctKnown, ctVictim) XOR keyA != victimKey (blocks cross-boot XOR key-recovery attack!)
+                    let victimOracle : int array = Array.zeroCreate 32
+                    let pWork : int array = [ 83; 67; 69; 57; 45; 72; 85; 75; 45; 86; 50; 58; 6 ]
+                    let _ = HmacSha256.compute2Into (View.asReadOnly (View.ofArray hukSeed)) (View.asReadOnly (View.ofArray pWork)) (View.asReadOnly (View.ofArray workLbl)) (View.ofArray victimOracle)
+                    let recoveredAttempt : int array = Array.zeroCreate 32
+                    let mutable xi = 0
+                    while xi < 32 do
+                        recoveredAttempt.[xi] <- (wBoot1.[12 + xi] ^^^ wBoot2.[12 + xi] ^^^ keyA.[xi]) &&& 255
+                        xi <- xi + 1
+                    checkTest st (not (arraysEqual recoveredAttempt victimOracle 32)) "sce9-b1-cross-boot-xor-cannot-recover-victim-key"
+                    // Same-origin (HUK-derived), same-purpose, distinct-label keys across boots -> distinct SIV nonces;
+                    // identical key across boots -> identical deterministic 60-byte SIV wrap (#31 Cycle 4 Minor #2)
+                    let workLbl2 : int array = [ 77; 66; 83; 45; 83; 69; 65; 77 ]
+                    match HardwareProviders.sce9DeriveHukWorkingSlot boot1 AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)),
+                          HardwareProviders.sce9DeriveHukWorkingSlot boot2 AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl2)) with
+                    | Ok kSame1, Ok kDiff2 ->
+                        let wSame1 : int array = Array.zeroCreate 60
+                        let wDiff2 : int array = Array.zeroCreate 60
+                        let okS = match HardwareProviders.sce9WrapSlotInto boot1 rBoot1 kSame1 (View.ofArray wSame1) with | Ok () -> true | Error _ -> false
+                        let okD = match HardwareProviders.sce9WrapSlotInto boot2 rBoot2 kDiff2 (View.ofArray wDiff2) with | Ok () -> true | Error _ -> false
+                        checkTest st (okS && arraysEqual wSame1 wBoot2 60) "sce9-siv-deterministic-across-boots-for-same-key"
+                        checkTest st (okD && (not (arraysEqual wSame1 wDiff2 12))) "sce9-siv-same-origin-distinct-keys-distinct-nonces"
+                    | _ -> checkTest st false "sce9-siv-same-origin-setup"
+                | _ -> checkTest st false "sce9-b1-cross-boot-setup"
+                HardwareProviders.sce9ZeroizeDevice boot1
+                HardwareProviders.sce9ZeroizeDevice boot2
+            | _ -> checkTest st false "sce9-b1-cross-boot-init"
+
+            // B2 discriminating domain-separation test (#31 Cycle 3 B2):
+            // Compute K_A (purpose=6) and K_R (purpose=7) directly from hukSeed + SAME wrapLbl, verify K_A != K_R,
+            // verify sameLblAeadRef seals byte-identically to K_A, and verify wrappedVictim opens under K_R (NOT K_A)!
+            match HardwareProviders.sce9DeriveHukWorkingSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray wrapLbl)) with
+            | Error _ -> checkTest st false "sce9-b2-derive-aead-same-label"
+            | Ok sameLblAeadRef ->
+                let kAOracle : int array = Array.zeroCreate 32
+                let kROracle : int array = Array.zeroCreate 32
+                let prefA : int array = [ 83; 67; 69; 57; 45; 72; 85; 75; 45; 86; 50; 58; 6 ]
+                let prefR : int array = [ 83; 67; 69; 57; 45; 72; 85; 75; 45; 86; 50; 58; 7 ]
+                let _ = HmacSha256.compute2Into (View.asReadOnly (View.ofArray hukSeed)) (View.asReadOnly (View.ofArray prefA)) (View.asReadOnly (View.ofArray wrapLbl)) (View.ofArray kAOracle)
+                let _ = HmacSha256.compute2Into (View.asReadOnly (View.ofArray hukSeed)) (View.asReadOnly (View.ofArray prefR)) (View.asReadOnly (View.ofArray wrapLbl)) (View.ofArray kROracle)
+                checkTest st (not (arraysEqual kAOracle kROracle 32)) "sce9-b2-purpose-separated-keys-distinct"
+                // Prove sameLblAeadRef holds K_A (byte-identical MBS seal vs software Aes256Gcm keyed with K_A)
+                let domPt : int array = Array.zeroCreate 16
+                fillPattern domPt 33
+                let domEnvHw : int array = Array.zeroCreate 50
+                let domEnvSw : int array = Array.zeroCreate 50
+                let domId : MbsRecordIdentity = { StoreId = 3177; RecordId = 1; Generation = 1; KeyEpoch = 1 }
+                match Aes256Gcm.createMbsNonceBudget 1 0 100, Aes256Gcm.createMbsNonceBudget 1 0 100 with
+                | Ok db1, Ok db2 ->
+                    match Aes256Gcm.reserveMbsNonceRange db1 1, Aes256Gcm.reserveMbsNonceRange db2 1 with
+                    | Ok dr1, Ok dr2 ->
+                        let dsHw = HardwareProviders.sce9SealMbsHybridInto dev sameLblAeadRef dr1 domId (View.asReadOnly (View.ofArray domPt)) (View.ofArray domEnvHw)
+                        let dsSw = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray kAOracle)) dr2 domId (View.asReadOnly (View.ofArray domPt)) (View.ofArray domEnvSw)
+                        checkTest st ((match dsHw, dsSw with | Ok (), Ok () -> arraysEqual domEnvHw domEnvSw 50 | _ -> false)) "sce9-b2-same-label-aead-slot-matches-kA"
+                    | _ -> checkTest st false "sce9-b2-dom-ranges"
+                | _ -> checkTest st false "sce9-b2-dom-budgets"
+                // Prove wrappedVictim (under wrapRef) opens with K_R and FAILS with K_A!
+                let wrappedVictim : int array = Array.zeroCreate 60
+                let wrapVictimOk =
+                    match HardwareProviders.sce9WrapSlotInto dev wrapRef sameLblAeadRef (View.ofArray wrappedVictim) with
+                    | Ok () -> not (arraysEqual wrapped60A wrappedVictim 12)
+                    | Error _ -> false
+                checkTest st wrapVictimOk "sce9-b1-wrap-victim-distinct-nonce-blocks-xor-recovery"
+                let wrapAadV3 : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 86; 51; 6; 1 ] // "SCE9-WRAP-V3" || AeadSymmetricKey(6) || ORIGIN_HUK_DERIVED(1)
+                let lblEnc : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 75; 69; 78; 67; 45; 51 ] // "SCE9-WRAP-KENC-3"
+                let kREncOracle : int array = Array.zeroCreate 32
+                let kAEncOracle : int array = Array.zeroCreate 32
+                let _ = HmacSha256.computeInto (View.asReadOnly (View.ofArray kROracle)) (View.asReadOnly (View.ofArray lblEnc)) (View.ofArray kREncOracle)
+                let _ = HmacSha256.computeInto (View.asReadOnly (View.ofArray kAOracle)) (View.asReadOnly (View.ofArray lblEnc)) (View.ofArray kAEncOracle)
+                let openUnderKR : int array = Array.zeroCreate 32
+                let openUnderKA : int array = Array.zeroCreate 32
+                let krOk =
+                    match Aes256Gcm.openInto (View.asReadOnly (View.ofArray kREncOracle)) (View.asReadOnly (View.slice 0 11 (View.ofArray wrappedVictim))) (View.asReadOnly (View.ofArray wrapAadV3)) (View.asReadOnly (View.slice 12 43 (View.ofArray wrappedVictim))) (View.asReadOnly (View.slice 44 59 (View.ofArray wrappedVictim))) (View.ofArray openUnderKR) with
+                    | Ok () -> arraysEqual openUnderKR kAOracle 32
+                    | Error _ -> false
+                checkTest st krOk "sce9-b2-wrapped-victim-opens-under-kR-enc-to-exact-kA"
+                let kaFails =
+                    match Aes256Gcm.openInto (View.asReadOnly (View.ofArray kAEncOracle)) (View.asReadOnly (View.slice 0 11 (View.ofArray wrappedVictim))) (View.asReadOnly (View.ofArray wrapAadV3)) (View.asReadOnly (View.slice 12 43 (View.ofArray wrappedVictim))) (View.asReadOnly (View.slice 44 59 (View.ofArray wrappedVictim))) (View.ofArray openUnderKA) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st kaFails "sce9-b2-wrapped-victim-fails-under-kA-enc"
+                // Fault-injection negative for SIV-nonce recompute (#31 Cycle 4 Minor #1):
+                // Seal a valid AES-256-GCM blob under K_R's real K_enc with a NON-SIV nonce -> GCM tag passes, SIV verify MUST reject!
+                let forgedNonSiv : int array = Array.zeroCreate 60
+                let mutable fi = 0
+                while fi < 12 do
+                    forgedNonSiv.[fi] <- 170
+                    fi <- fi + 1
+                let _ = Aes256Gcm.sealInto (View.asReadOnly (View.ofArray kREncOracle)) (View.asReadOnly (View.slice 0 11 (View.ofArray forgedNonSiv))) (View.asReadOnly (View.ofArray wrapAadV3)) (View.asReadOnly (View.ofArray kAOracle)) (View.slice 12 43 (View.ofArray forgedNonSiv)) (View.slice 44 59 (View.ofArray forgedNonSiv))
+                let nonSivRejected =
+                    match HardwareProviders.sce9UnwrapIntoSlot dev wrapRef AeadSymmetricKey (View.asReadOnly (View.ofArray forgedNonSiv)) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st nonSivRejected "sce9-unwrap-rejects-gcm-valid-non-siv-nonce"
+                // Purpose-binding AAD negative control: unwrapping an AeadSymmetricKey blob as SigningKey MUST fail closed!
+                let wrongPurposeUnwrap =
+                    match HardwareProviders.sce9UnwrapIntoSlot dev wrapRef SigningKey (View.asReadOnly (View.ofArray wrappedVictim)) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st wrongPurposeUnwrap "sce9-wrap-aad-rejects-wrong-purpose-unwrap"
+                // Verify imported slot custody label is distinct from HUK-derived slot custody label
+                let distinctCustody =
+                    match aeadRef.Custody, sameLblAeadRef.Custody with
+                    | ProtectedKey d1, ProtectedKey d2 -> d1 <> d2
+                    | _ -> false
+                checkTest st distinctCustody "sce9-distinct-custody-for-imported-vs-huk-derived"
+                let _ = HardwareProviders.sce9ReleaseSlot dev sameLblAeadRef
+                ()
+
+            // Wrong purpose (using AeadSymmetricKey as wrapping KdfRootKey) MUST fail closed
+            checkTest st ((match HardwareProviders.sce9WrapSlotInto dev aeadRef aeadRef (View.ofArray wrapped60A) with | Error InvalidPublicInput -> true | _ -> false)) "sce9-wrap-wrong-purpose-rejected"
+            // B1 negative control: unwrapping as KdfRootKey MUST fail closed!
+            checkTest st ((match HardwareProviders.sce9UnwrapIntoSlot dev wrapRef KdfRootKey (View.asReadOnly (View.ofArray wrapped60A)) with | Error UnavailableCapability -> true | _ -> false)) "sce9-b1-forbids-unwrap-as-kdf-root-key"
+
+            // B3 negative control: release slot -> reallocate SAME slot index -> old handle MUST fail closed with StaleKeyReference!
+            match HardwareProviders.sce9ImportPlaintextSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray keyB)) with
+            | Error _ -> checkTest st false "sce9-b3-alloc-temp"
+            | Ok tempRef ->
+                checkTest st ((match HardwareProviders.sce9ReleaseSlot dev tempRef with | Ok () -> true | Error _ -> false)) "sce9-b3-release-temp"
+                match HardwareProviders.sce9DeriveHukWorkingSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)) with
+                | Error _ -> checkTest st false "sce9-b3-realloc-same-slot"
+                | Ok freshRef ->
+                    checkTest st ((match HardwareProviders.sce9SubmitDma dev tempRef 64 with | Error StaleKeyReference -> true | _ -> false)) "sce9-b3-released-handle-rejected-after-slot-reuse"
+                    checkTest st ((match HardwareProviders.sce9WrapSlotInto dev wrapRef tempRef (View.ofArray wrapped60A) with | Error StaleKeyReference -> true | _ -> false)) "sce9-b3-released-handle-wrap-rejected-after-slot-reuse"
+                    let _ = HardwareProviders.sce9ReleaseSlot dev freshRef
+                    ()
+
+            match HardwareProviders.sce9UnwrapIntoSlot dev wrapRef AeadSymmetricKey (View.asReadOnly (View.ofArray wrapped60A)) with
+            | Error _ -> checkTest st false "sce9-unwrap-slot-ok"
+            | Ok unwrappedRef ->
+                // 4. Software-vs-Hardware composition equivalence (0B, 16B, 47B, 128B) + B2 error parity controls
+                let sizes : int array = [ 0; 16; 47; 128 ]
+                let mutable si = 0
+                while si < sizes.Length do
+                    let ptLen = sizes.[si]
+                    let pt : int array = Array.zeroCreate ptLen
+                    if ptLen > 0 then fillPattern pt (100 + si)
+                    let ptView = View.asReadOnly (View.ofArray pt)
+                    let envHw : int array = Array.zeroCreate (ptLen + 34)
+                    let envSw : int array = Array.zeroCreate (ptLen + 34)
+                    let decHw : int array = Array.zeroCreate ptLen
+                    let id : MbsRecordIdentity = { StoreId = 3100 + si; RecordId = 7 + si; Generation = 1; KeyEpoch = 1 }
+                    match Aes256Gcm.createMbsNonceBudget 1 0 100, Aes256Gcm.createMbsNonceBudget 1 0 100 with
+                    | Ok bHw, Ok bSw ->
+                        match Aes256Gcm.reserveMbsNonceRange bHw 1, Aes256Gcm.reserveMbsNonceRange bSw 1 with
+                        | Ok rHw, Ok rSw ->
+                            let sHw = HardwareProviders.sce9SealMbsHybridInto dev unwrappedRef rHw id ptView (View.ofArray envHw)
+                            let sSw = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray keyA)) rSw id ptView (View.ofArray envSw)
+                            let sealedMatch =
+                                match sHw, sSw with
+                                | Ok (), Ok () -> arraysEqual envHw envSw (ptLen + 34)
+                                | _ -> false
+                            checkTest st sealedMatch $"sce9-sw-ghash-vs-pure-sw-mbs-byte-eq-len-{ptLen}"
+                            // Open via SCE9 hybrid (INCLUDING 0B empty envelope, #31 N5!)
+                            let oHw = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef id (View.asReadOnly (View.ofArray envHw)) (View.ofArray decHw)
+                            checkTest st ((match oHw with | Ok () -> arraysEqual decHw pt ptLen | Error _ -> false)) $"sce9-hybrid-open-len-{ptLen}"
+                            // Tamper tag -> AuthenticationFailed + caller buffer untouched
+                            let canary : int array = Array.zeroCreate ptLen
+                            if ptLen > 0 then fillPattern canary 222
+                            envHw.[18 + ptLen] <- envHw.[18 + ptLen] ^^^ 1
+                            let badOpen = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef id (View.asReadOnly (View.ofArray envHw)) (View.ofArray canary)
+                            let untouched : int array = Array.zeroCreate ptLen
+                            if ptLen > 0 then fillPattern untouched 222
+                            checkTest st ((match badOpen with | Error AuthenticationFailed -> true | _ -> false) && arraysEqual canary untouched ptLen) $"sce9-hybrid-tamper-untouched-len-{ptLen}"
+                        | _ -> checkTest st false $"sce9-equiv-range-{ptLen}"
+                    | _ -> checkTest st false $"sce9-equiv-budget-{ptLen}"
+                    si <- si + 1
+
+                // B2 exact-reason error parity controls vs Aes256Gcm:
+                // (a) Mismatched-epoch range on seal -> BOTH return StaleKeyReference AND do not consume a nonce!
+                let pt16 : int array = Array.zeroCreate 16
+                fillPattern pt16 55
+                let envTmp : int array = Array.zeroCreate 50
+                let envTmpSw : int array = Array.zeroCreate 50
+                let idEpoch2 : MbsRecordIdentity = { StoreId = 3199; RecordId = 9; Generation = 1; KeyEpoch = 2 }
+                match Aes256Gcm.createMbsNonceBudget 1 0 100, Aes256Gcm.createMbsNonceBudget 1 0 100 with
+                | Ok b1, Ok b2 ->
+                    match Aes256Gcm.reserveMbsNonceRange b1 1, Aes256Gcm.reserveMbsNonceRange b2 1 with
+                    | Ok r1, Ok r2 ->
+                        let eHw = HardwareProviders.sce9SealMbsHybridInto dev aeadRef r1 idEpoch2 (View.asReadOnly (View.ofArray pt16)) (View.ofArray envTmp)
+                        let eSw = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray keyA)) r2 idEpoch2 (View.asReadOnly (View.ofArray pt16)) (View.ofArray envTmpSw)
+                        let bothStale =
+                            match eHw, eSw with
+                            | Error StaleKeyReference, Error StaleKeyReference -> Aes256Gcm.mbsNonceRangeRemaining r1 = 1
+                            | _ -> false
+                        checkTest st bothStale "sce9-b2-seal-mismatched-epoch-matches-sw-stale-no-consume"
+                        // Seal valid epoch-1 envelope for B2 open parity checks
+                        let idEpoch1 : MbsRecordIdentity = { StoreId = 3199; RecordId = 9; Generation = 1; KeyEpoch = 1 }
+                        let _ = HardwareProviders.sce9SealMbsHybridInto dev aeadRef r1 idEpoch1 (View.asReadOnly (View.ofArray pt16)) (View.ofArray envTmp)
+                        let outTmp : int array = Array.zeroCreate 16
+                        // (b) Epoch mismatch on open -> BOTH return StaleKeyReference!
+                        let oeHw = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef idEpoch2 (View.asReadOnly (View.ofArray envTmp)) (View.ofArray outTmp)
+                        let oeSw = Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray keyA)) idEpoch2 (View.asReadOnly (View.ofArray envTmp)) (View.ofArray outTmp)
+                        checkTest st ((match oeHw, oeSw with | Error StaleKeyReference, Error StaleKeyReference -> true | _ -> false)) "sce9-b2-open-epoch-mismatch-matches-sw-stale"
+                        // (c) Out-of-range octet (257) in envelope -> BOTH return InvalidOctet 18!
+                        envTmp.[18] <- 257
+                        let oiHw = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef idEpoch1 (View.asReadOnly (View.ofArray envTmp)) (View.ofArray outTmp)
+                        let oiSw = Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray keyA)) idEpoch1 (View.asReadOnly (View.ofArray envTmp)) (View.ofArray outTmp)
+                        checkTest st ((match oiHw, oiSw with | Error (InvalidOctet 18), Error (InvalidOctet 18) -> true | _ -> false)) "sce9-b2-open-invalid-octet-257-matches-sw"
+                    | _ -> checkTest st false "sce9-b2-ranges"
+                | _ -> checkTest st false "sce9-b2-budgets"
+
+                // 5. Ariel DMA lifecycle controls: disjoint channels, early release refusal, abort/timeout states, seal-while-full
+                checkTest st ((match HardwareProviders.sce9SubmitDma dev aeadRef 3 with | Error InvalidLength -> true | _ -> false)) "ariel-dma-rejects-unaligned-length"
+                checkTest st ((match HardwareProviders.sce9SubmitDma dev aeadRef 4100 with | Error InvalidLength -> true | _ -> false)) "ariel-dma-rejects-oversized-transfer"
+                match HardwareProviders.sce9SubmitDma dev aeadRef 64 with
+                | Error _ -> checkTest st false "ariel-dma-submit-1"
+                | Ok x1 ->
+                    checkTest st (HardwareProviders.sce9DmaState dev x1 = DmaSubmitted && HardwareProviders.sce9ActiveDmaCount dev = 1) "ariel-dma-submitted-state"
+                    checkTest st ((match HardwareProviders.sce9ReleaseDmaBuffer dev x1 with | Error DeviceFault -> true | _ -> false)) "ariel-dma-refuses-early-buffer-release"
+                    checkTest st ((match HardwareProviders.sce9ReleaseSlot dev aeadRef with | Error DeviceFault -> true | _ -> false)) "ariel-dma-refuses-releasing-active-key-slot"
+                    match HardwareProviders.sce9SubmitDma dev unwrappedRef 64 with
+                    | Error _ -> checkTest st false "ariel-dma-submit-2"
+                    | Ok x2 ->
+                        checkTest st ((match HardwareProviders.sce9SubmitDma dev aeadRef 64 with | Error ResourceExhausted -> true | _ -> false)) "ariel-dma-queue-exhaustion-rejected"
+                        // Seal when all DMA channels are full -> ResourceExhausted (#31 N5)
+                        match Aes256Gcm.createMbsNonceBudget 1 0 100 with
+                        | Ok bFull ->
+                            match Aes256Gcm.reserveMbsNonceRange bFull 1 with
+                            | Ok rFull ->
+                                let idF : MbsRecordIdentity = { StoreId = 3150; RecordId = 1; Generation = 1; KeyEpoch = 1 }
+                                checkTest st ((match HardwareProviders.sce9SealMbsHybridInto dev aeadRef rFull idF (View.asReadOnly (View.ofArray pt16)) (View.ofArray envTmp) with | Error ResourceExhausted -> true | _ -> false)) "ariel-dma-seal-while-queue-full-rejected"
+                            | Error _ -> checkTest st false "ariel-dma-seal-full-range"
+                        | Error _ -> checkTest st false "ariel-dma-seal-full-budget"
+                        // Abort x1 -> DmaAborted, ch0 zeroized while ch1 stays populated (disjoint per-channel staging, #31 N2!)
+                        checkTest st ((match HardwareProviders.sce9AbortDma dev x1 with | Ok () -> true | _ -> false)) "ariel-dma-abort-ok"
+                        checkTest st (HardwareProviders.sce9DmaState dev x1 = DmaAborted && HardwareProviders.sce9ChannelStagingZeroized dev 0 && (not (HardwareProviders.sce9ChannelStagingZeroized dev 1))) "ariel-dma-abort-state-and-disjoint-ch0-zeroized"
+                        checkTest st ((match HardwareProviders.sce9ReleaseDmaBuffer dev x1 with | Ok () -> true | _ -> false)) "ariel-dma-release-after-abort-ok"
+                        // Timeout x2 -> DmaTimedOut, ch1 zeroized -> release ok
+                        checkTest st ((match HardwareProviders.sce9TimeoutDma dev x2 with | Ok () -> true | _ -> false)) "ariel-dma-timeout-ok"
+                        checkTest st (HardwareProviders.sce9DmaState dev x2 = DmaTimedOut && HardwareProviders.sce9StagingZeroized dev) "ariel-dma-timeout-state-and-zeroized"
+                        checkTest st ((match HardwareProviders.sce9ReleaseDmaBuffer dev x2 with | Ok () -> true | _ -> false)) "ariel-dma-release-after-timeout-ok"
+
+                // 6. Key-slot exhaustion negative control (8 slots total; 3 currently occupied -> 5 more succeed, 6th fails closed)
+                let mutable extraOk = 0
+                let mutable ei = 0
+                while ei < 5 do
+                    match HardwareProviders.sce9DeriveHukWorkingSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)) with
+                    | Ok _ -> extraOk <- extraOk + 1
+                    | Error _ -> ()
+                    ei <- ei + 1
+                checkTest st (extraOk = 5 && HardwareProviders.sce9ActiveSlotCount dev = 8) "sce9-fills-all-8-slots"
+                checkTest st ((match HardwareProviders.sce9DeriveHukWorkingSlot dev AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)) with | Error ResourceExhausted -> true | _ -> false)) "sce9-slot-exhaustion-rejected"
+
+                // 7. Mid-DMA device reset invalidates stale KeyReferences & drains/zeroizes in-flight DMA!
+                match HardwareProviders.sce9SubmitDma dev aeadRef 64 with
+                | Error _ -> checkTest st false "ariel-dma-submit-before-reset"
+                | Ok xReset ->
+                    HardwareProviders.sce9ResetDevice dev
+                    checkTest st (HardwareProviders.sce9Generation dev = 2 && HardwareProviders.sce9ActiveSlotCount dev = 0 && HardwareProviders.sce9ActiveDmaCount dev = 0 && HardwareProviders.sce9StagingZeroized dev) "sce9-mid-dma-reset-drains-and-bumps-gen"
+                    checkTest st (HardwareProviders.sce9DmaState dev xReset = DmaDrained) "sce9-mid-dma-reset-marks-dma-drained"
+                    checkTest st ((match HardwareProviders.sce9ReleaseDmaBuffer dev xReset with | Ok () -> true | _ -> false)) "sce9-mid-dma-reset-allows-safe-buffer-release"
+                    checkTest st ((match HardwareProviders.sce9SubmitDma dev aeadRef 64 with | Error StaleKeyReference -> true | _ -> false)) "sce9-stale-key-rejected-after-reset"
+                    checkTest st ((match HardwareProviders.sce9TryExportProtectedKey dev aeadRef (View.ofArray exportBuf) with | Error StaleKeyReference -> true | _ -> false)) "sce9-stale-key-export-reports-stale"
+
+                // 7b. B2 cross-device DMA handle ownership negative control:
+                //     DMA handle from devA MUST be rejected on devB (even when both have local seq=1!)
+                match HardwareProviders.initSce9Device (View.asReadOnly (View.ofArray keyA)),
+                      HardwareProviders.initSce9Device (View.asReadOnly (View.ofArray keyB)) with
+                | Ok devA, Ok devB ->
+                    match HardwareProviders.sce9DeriveHukWorkingSlot devA AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)),
+                          HardwareProviders.sce9DeriveHukWorkingSlot devB AeadSymmetricKey (View.asReadOnly (View.ofArray workLbl)) with
+                    | Ok kA, Ok kB ->
+                        match HardwareProviders.sce9SubmitDma devA kA 64, HardwareProviders.sce9SubmitDma devB kB 64 with
+                        | Ok xA, Ok xB ->
+                            checkTest st ((match HardwareProviders.sce9CompleteDma devB xA with | Error StaleKeyReference -> true | _ -> false)) "ariel-dma-b2-cross-device-complete-rejected"
+                            checkTest st ((match HardwareProviders.sce9AbortDma devB xA with | Error StaleKeyReference -> true | _ -> false)) "ariel-dma-b2-cross-device-abort-rejected"
+                            checkTest st ((match HardwareProviders.sce9ReleaseDmaBuffer devB xA with | Error StaleKeyReference -> true | _ -> false)) "ariel-dma-b2-cross-device-release-rejected"
+                            checkTest st (HardwareProviders.sce9DmaState devB xB = DmaSubmitted) "ariel-dma-b2-victim-transfer-still-submitted"
+                            let _ = HardwareProviders.sce9CompleteDma devA xA
+                            let _ = HardwareProviders.sce9ReleaseDmaBuffer devA xA
+                            let _ = HardwareProviders.sce9CompleteDma devB xB
+                            let _ = HardwareProviders.sce9ReleaseDmaBuffer devB xB
+                            ()
+                        | _ -> checkTest st false "ariel-dma-b2-submit"
+                    | _ -> checkTest st false "ariel-dma-b2-keys"
+                    HardwareProviders.sce9ZeroizeDevice devA
+                    HardwareProviders.sce9ZeroizeDevice devB
+                | _ -> checkTest st false "ariel-dma-b2-init"
+        | _ -> checkTest st false "sce9-initial-slot-setup"
+        HardwareProviders.sce9ZeroizeDevice dev
+
+    // 8. AML-S905X-CC-V2 Linux vs. freestanding parity, cross-device handle isolation (N3), slot-reuse (B3), & slot exhaustion (N5)
+    let spDevLin = HardwareProviders.initSweetPotatoDevice false
+    let spDevFree = HardwareProviders.initSweetPotatoDevice true
+    match HardwareProviders.sweetPotatoInstallKey spDevLin AeadSymmetricKey (View.asReadOnly (View.ofArray keyA)),
+          HardwareProviders.sweetPotatoInstallKey spDevFree AeadSymmetricKey (View.asReadOnly (View.ofArray keyA)) with
+    | Ok kLin, Ok kFree ->
+        let pt32 : int array = Array.zeroCreate 32
+        fillPattern pt32 77
+        let envLin : int array = Array.zeroCreate 66
+        let envFree : int array = Array.zeroCreate 66
+        let dec32 : int array = Array.zeroCreate 32
+        let id : MbsRecordIdentity = { StoreId = 905; RecordId = 1; Generation = 1; KeyEpoch = 1 }
+        match Aes256Gcm.createMbsNonceBudget 1 0 100, Aes256Gcm.createMbsNonceBudget 1 0 100 with
+        | Ok b1, Ok b2 ->
+            match Aes256Gcm.reserveMbsNonceRange b1 1, Aes256Gcm.reserveMbsNonceRange b2 1 with
+            | Ok r1, Ok r2 ->
+                let s1 = HardwareProviders.sweetPotatoSealMbsInto spDevLin "linux-aarch64-s905x" kLin r1 id (View.asReadOnly (View.ofArray pt32)) (View.ofArray envLin)
+                let s2 = HardwareProviders.sweetPotatoSealMbsInto spDevFree "freestanding-aarch64-s905x" kFree r2 id (View.asReadOnly (View.ofArray pt32)) (View.ofArray envFree)
+                checkTest st ((match s1, s2 with | Ok (), Ok () -> arraysEqual envLin envFree 66 | _ -> false)) "s905x-linux-and-freestanding-mbs-byte-parity"
+                // Cross-environment substitution MUST fail closed!
+                checkTest st ((match HardwareProviders.sweetPotatoOpenMbsInto spDevLin "freestanding-aarch64-s905x" kLin id (View.asReadOnly (View.ofArray envLin)) (View.ofArray dec32) with | Error UnavailableCapability -> true | _ -> false)) "s905x-cross-environment-refused"
+                // Cross-device handle aliasing (kLin passed to spDevFree with freestanding env) MUST fail closed (#31 N3)!
+                checkTest st ((match HardwareProviders.sweetPotatoOpenMbsInto spDevFree "freestanding-aarch64-s905x" kLin id (View.asReadOnly (View.ofArray envLin)) (View.ofArray dec32) with | Error StaleKeyReference -> true | _ -> false)) "s905x-cross-device-handle-rejected"
+                checkTest st ((match HardwareProviders.sweetPotatoOpenMbsInto spDevFree "freestanding-aarch64-s905x" kFree id (View.asReadOnly (View.ofArray envLin)) (View.ofArray dec32) with | Ok () -> arraysEqual dec32 pt32 32 | _ -> false)) "s905x-freestanding-opens-linux-envelope"
+                // B3 slot release & reuse on Sweet Potato -> old handle rejected with StaleKeyReference!
+                checkTest st ((match HardwareProviders.sweetPotatoReleaseKey spDevLin kLin with | Ok () -> true | Error _ -> false)) "s905x-b3-release-key"
+                match HardwareProviders.sweetPotatoInstallKey spDevLin AeadSymmetricKey (View.asReadOnly (View.ofArray keyB)) with
+                | Ok kLinNew ->
+                    checkTest st ((match HardwareProviders.sweetPotatoOpenMbsInto spDevLin "linux-aarch64-s905x" kLin id (View.asReadOnly (View.ofArray envLin)) (View.ofArray dec32) with | Error StaleKeyReference -> true | _ -> false)) "s905x-b3-released-handle-rejected-after-slot-reuse"
+                    // N5: fill remaining 7 slots on spDevLin -> 9th fails with ResourceExhausted
+                    let mutable spMore = 0
+                    let mutable si2 = 0
+                    while si2 < 7 do
+                        match HardwareProviders.sweetPotatoInstallKey spDevLin AeadSymmetricKey (View.asReadOnly (View.ofArray keyB)) with
+                        | Ok _ -> spMore <- spMore + 1
+                        | Error _ -> ()
+                        si2 <- si2 + 1
+                    checkTest st (spMore = 7) "s905x-fills-all-8-slots"
+                    checkTest st ((match HardwareProviders.sweetPotatoInstallKey spDevLin AeadSymmetricKey (View.asReadOnly (View.ofArray keyB)) with | Error ResourceExhausted -> true | _ -> false)) "s905x-slot-exhaustion-rejected"
+                    // Reset invalidates live kLinNew with StaleKeyReference!
+                    HardwareProviders.sweetPotatoResetDevice spDevLin
+                    checkTest st (HardwareProviders.sweetPotatoGeneration spDevLin = 2) "s905x-reset-bumps-generation"
+                    checkTest st ((match HardwareProviders.sweetPotatoOpenMbsInto spDevLin "linux-aarch64-s905x" kLinNew id (View.asReadOnly (View.ofArray envLin)) (View.ofArray dec32) with | Error StaleKeyReference -> true | _ -> false)) "s905x-stale-key-rejected-after-reset"
+                | Error _ -> checkTest st false "s905x-b3-reinstall-key"
+            | _ -> checkTest st false "s905x-range"
+        | _ -> checkTest st false "s905x-budget"
+    | _ -> checkTest st false "s905x-install-key"
+    HardwareProviders.sweetPotatoZeroizeDevice spDevLin
+    HardwareProviders.sweetPotatoZeroizeDevice spDevFree
+
+    Console.writeln $"HardwareProvidersTests: {st.[0]} passed, {st.[1]} failed"
+    if st.[1] = 0 then 0 else 1

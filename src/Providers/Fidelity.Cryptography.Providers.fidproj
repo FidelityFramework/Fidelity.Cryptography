@@ -1,7 +1,7 @@
 [package]
 name = "Fidelity.Cryptography.Providers"
 version = "0.2.0"
-description = "Cryptographic provider admission policy and hardware/software capability descriptors (CRYPTO-ADL-11, CRYPTO-ADL-16)"
+description = "Cryptographic provider admission policy, hardware/software capability descriptors, and native Clef EK-RA6M5 SCE9 & AML-S905X-CC-V2 adapter contracts (#31, CRYPTO-ADL-11, CRYPTO-ADL-16)"
 
 [compilation]
 target = "library"
@@ -11,11 +11,16 @@ word_size = 64
 
 [dependencies]
 Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "../Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
+Fidelity.Platform.CryptoHardware = { path = "../../../Fidelity.Platform/Contracts/Fidelity.Platform.CryptoHardware.fidproj" }
 
 [build]
 output = "fidelity_cryptography_providers"
 output_kind = "library"
 sources = [
     "Capabilities.clef",
-    "Admission.clef"
+    "Admission.clef",
+    "HardwareProviders.clef"
 ]

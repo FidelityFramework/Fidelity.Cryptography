@@ -17,6 +17,7 @@
   <ItemGroup>
     <Compile Include="FsiRunner.fs" />
     <Compile Include="ProviderSelectionSuite.fs" />
+    <Compile Include="HardwareProvidersSuite.fs" />
     <Compile Include="Sha256ArithmeticSuite.fs" />
     <Compile Include="ManifestVerifierSuite.fs" />
     <Compile Include="Fips202DifferentialSuite.fs" />

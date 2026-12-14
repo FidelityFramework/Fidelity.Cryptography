@@ -1,0 +1,1287 @@
+///{ Native Clef Hardware Provider Capability Records & Driver Integration Contracts (#31, CRYPTO-ADL-16).
+     Binds Fidelity.Cryptography contracts directly onto Fidelity.Platform.Contracts.CryptoHardware:
+       - Renesas EK-RA6M5 (R7FA6M5BH3CFC, Cortex-M33, FPv5-SP-D16, SCE9):
+           * Pinned silicon/manual/board provenance (HW-1.50, DS-1.50, BOARD-1.01).
+           * Protected-key custody: non-readable HUK NEVER exported to software AES (UnavailableCapability);
+             wrapping root slots (`KdfRootKey`) MUST originate exclusively from in-device HUK derivation
+             (plaintext import and unwrap forbid `KdfRootKey` so protected keys cannot be exfiltrated via wrapping).
+           * Native Clef AES-256 block + pure-NTU software GHASH composition contract matching software
+             Aes256Gcm byte-for-byte and error-for-error (host tests exercise the composition engine with
+             software AES-256 block substitution; register-level SCE9 MMIO runs on target EK-RA6M5 silicon).
+       - Libre Computer AML-S905X-CC-V2 (Sweet Potato, Amlogic S905X / Meson GXL, Quad Cortex-A53):
+           * Pinned DTS/board provenance and explicit Linux vs. freestanding AArch64 parity separation.
+           * Explicit rejection of Mali-450 GPU and Meson VPU/video crypto requests (UnavailableCapability).
+       - Per-device monotonic generation tags AND per-slot monotonic allocation epochs invalidating stale
+         KeyReference handles across BOTH device resets AND slot release/reallocation (`StaleKeyReference`)
+         and preventing cross-device handle aliasing.
+       - Fixed bounded key-slot tables rejecting slot exhaustion (`ResourceExhausted`).
+       - Ariel DMA transfer lifecycle with disjoint per-channel staging buffers enforcing completion/abort/
+         timeout/reset cleanup + deterministic `Octets.zeroize` BEFORE buffer release (`DeviceFault` on early release).
+     Zero vendor C bindings, zero hardware division, zero exceptions, zero fallbacks.
+}///
+module Fidelity.Cryptography.Providers.HardwareProviders
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Providers.Capabilities
+open Fidelity.Platform.Contracts.CryptoHardware
+
+type Sce9KeyCustodyOp =
+    | Sce9ExportRawHuk
+    | Sce9DeriveWorkingKey
+    | Sce9WrapKeySlot
+    | Sce9UnwrapKeySlot
+    | Sce9HardwareGhash
+    | Sce9Aes256BlockWithSoftwareGhash
+
+type SweetPotatoBlockRequest =
+    | S905xCpuArmv8AesPmull
+    | S905xCpuArmv8Sha2
+    | S905xMali450GpuCrypto
+    | S905xMesonVideoBlockCrypto
+    | S905xHardwareTrng
+
+signature
+    type Sce9Device
+    type SweetPotatoDevice
+    type DmaTransferHandle
+
+    // Pinned hardware capability descriptors and Admission ProviderFacts records
+    val ekRa6m5Sce9Capability : ProviderCapabilityRecord
+    val ekRa6m5Sce9MbsFacts : ProviderFacts
+    val sweetPotatoLinuxCapability : ProviderCapabilityRecord
+    val sweetPotatoLinuxFacts : ProviderFacts
+    val sweetPotatoFreestandingCapability : ProviderCapabilityRecord
+    val sweetPotatoFreestandingFacts : ProviderFacts
+
+    // Capability validation helpers
+    val checkSce9CustodyOp (op: Sce9KeyCustodyOp) : Result<unit, CryptoError>
+    val checkSweetPotatoBlock (isFreestanding: bool) (req: SweetPotatoBlockRequest) : Result<unit, CryptoError>
+
+    // EK-RA6M5 SCE9 native driver/custody/DMA adapter contract
+    val initSce9Device (hukSeed32: ReadOnlyView<int>) : Result<Sce9Device, CryptoError>
+    val sce9Generation (dev: Sce9Device) : int
+    val sce9ActiveSlotCount (dev: Sce9Device) : int
+    val sce9ActiveDmaCount (dev: Sce9Device) : int
+    val sce9ChannelStagingZeroized (dev: Sce9Device) (ch: int) : bool
+    val sce9StagingZeroized (dev: Sce9Device) : bool
+
+    val sce9DeriveHukWorkingSlot (dev: Sce9Device) (purpose: KeyPurpose) (domainLabel: ReadOnlyView<int>) : Result<KeyReference, CryptoError>
+    val sce9ImportPlaintextSlot (dev: Sce9Device) (purpose: KeyPurpose) (key32: ReadOnlyView<int>) : Result<KeyReference, CryptoError>
+    val sce9TryExportProtectedKey (dev: Sce9Device) (keyRef: KeyReference) (outKey32: View<int>) : Result<unit, CryptoError>
+    val sce9WrapSlotInto (dev: Sce9Device) (wrapKeyRef: KeyReference) (targetKeyRef: KeyReference) (outWrapped60: View<int>) : Result<unit, CryptoError>
+    val sce9UnwrapIntoSlot (dev: Sce9Device) (wrapKeyRef: KeyReference) (purpose: KeyPurpose) (wrapped60: ReadOnlyView<int>) : Result<KeyReference, CryptoError>
+    val sce9ReleaseSlot (dev: Sce9Device) (keyRef: KeyReference) : Result<unit, CryptoError>
+
+    // Ariel DMA lifecycle (completion / abort / timeout / mid-DMA reset cleanup before buffer release)
+    val sce9SubmitDma (dev: Sce9Device) (keyRef: KeyReference) (transferBytes: int) : Result<DmaTransferHandle, CryptoError>
+    val sce9DmaState (dev: Sce9Device) (xfer: DmaTransferHandle) : DmaTransferState
+    val sce9CompleteDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError>
+    val sce9AbortDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError>
+    val sce9TimeoutDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError>
+    val sce9ReleaseDmaBuffer (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError>
+    val sce9ResetDevice (dev: Sce9Device) : unit
+
+    // SCE9 AES-256 block + software GHASH MBS AES-256-GCM composition (byte- and error-identical to software Aes256Gcm)
+    val sce9SealMbsHybridInto (dev: Sce9Device) (keyRef: KeyReference) (range: MbsNonceRange) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
+    val sce9OpenMbsHybridInto (dev: Sce9Device) (keyRef: KeyReference) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+
+    // AML-S905X-CC-V2 (Sweet Potato) native ISA + Linux/freestanding parity adapter contract
+    val initSweetPotatoDevice (isFreestanding: bool) : SweetPotatoDevice
+    val sweetPotatoGeneration (dev: SweetPotatoDevice) : int
+    val sweetPotatoEnvironment (dev: SweetPotatoDevice) : string
+    val sweetPotatoResetDevice (dev: SweetPotatoDevice) : unit
+    val sweetPotatoInstallKey (dev: SweetPotatoDevice) (purpose: KeyPurpose) (key32: ReadOnlyView<int>) : Result<KeyReference, CryptoError>
+    val sweetPotatoReleaseKey (dev: SweetPotatoDevice) (keyRef: KeyReference) : Result<unit, CryptoError>
+    val sweetPotatoSealMbsInto (dev: SweetPotatoDevice) (expectedEnv: string) (keyRef: KeyReference) (range: MbsNonceRange) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
+    val sweetPotatoOpenMbsInto (dev: SweetPotatoDevice) (expectedEnv: string) (keyRef: KeyReference) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val sweetPotatoZeroizeDevice (dev: SweetPotatoDevice) : unit
+    val sce9ZeroizeDevice (dev: Sce9Device) : unit
+end
+
+module HardwareProviders : gradeZero =
+    let literal KEY_LEN = 32
+    let literal BLOCK_LEN = 16
+    let literal TAG_LEN = 16
+    let literal NONCE_LEN = 12
+    let literal MBS_VERSION = 1
+    let literal MBS_SUITE_AES256_GCM = 1
+    let literal MBS_OVERHEAD = 34
+    let literal SCE9_MAX_SLOTS = 8
+    let literal SCE9_SLOT_MASK = 7
+    let literal SCE9_MAX_DMA = 2
+    let literal S905X_MAX_SLOTS = 8
+    let literal S905X_SLOT_MASK = 7
+    let literal DMA_CH_STAGE_WORDS = 128
+    let literal DMA_STAGE_WORDS = 256
+
+    // Slot key origins (#31 B1): only ORIGIN_HUK_DERIVED may serve as a wrapping KdfRootKey.
+    let literal ORIGIN_EMPTY = 0
+    let literal ORIGIN_HUK_DERIVED = 1
+    let literal ORIGIN_UNWRAPPED = 2
+    let literal ORIGIN_PLAINTEXT_IMPORT = 3
+
+    // Monotonic device instance counter so handles from one device instance NEVER alias another (#31 N3).
+    let devInstanceCounter : int array = Array.zeroCreate 2
+
+    let nextDeviceInstanceId () : int =
+        let nextId = devInstanceCounter.[0] + 1
+        devInstanceCounter.[0] <- nextId
+        nextId
+
+    let packProviderGen (instId: int) (gen: int) : int =
+        (instId <<< 20) ||| (gen &&& 1048575)
+
+    let packSlotToken (allocSeq: int) (slot: int) : int =
+        (allocSeq <<< 3) ||| (slot &&& SCE9_SLOT_MASK)
+
+    let packDmaToken (instId: int) (seqNo: int) : int =
+        (instId <<< 20) ||| (seqNo &&& 1048575)
+
+    let importedKeyDomain = "renesas-ra6m5-sce9-imported"
+
+    let ekRa6m5Sce9Capability : ProviderCapabilityRecord =
+        let hw = CryptoHardware.ekRa6m5Sce9Hardware
+        {
+            ProviderName = "EK-RA6M5-SCE9-NativeClef"
+            Form = NativePlatformPeripheral
+            SiliconRevision = $"{hw.PartNumber} ({hw.ManualRevision}, {hw.DatasheetRevision}, {hw.BoardRevision})"
+            ErrataTag = hw.ErrataTag
+            Operations = {
+                SupportsAesBlock = hw.SupportsAes256Block
+                SupportsGhash = hw.SupportsHardwareGhash
+                SupportsSha256 = hw.SupportsSha256
+                SupportsShake = hw.SupportsShake
+                SupportsTrng = hw.SupportsTrng
+                SupportsNtt3329 = hw.SupportsPqNtt
+                SupportsNtt8380417 = hw.SupportsPqNtt
+                SupportsNtt12289 = hw.SupportsPqNtt
+            }
+            MaxQueueDepth = hw.Dma.MaxQueueDepth
+            SupportsProtectedSlots = hw.ProtectedKeySlotCount > 0
+        }
+
+    let ekRa6m5Sce9MbsFacts : ProviderFacts =
+        let hw = CryptoHardware.ekRa6m5Sce9Hardware
+        {
+            Name = "EK-RA6M5-SCE9-Aes256-SwGhash"
+            Environment = hw.EnvironmentId
+            Suites = [ Aes256Gcm ]
+            AcceptsSoftwareKeys = false
+            ProtectedKeyDomain = Some hw.ProtectedKeyDomain
+            MaxMessageLength = hw.Dma.MaxTransferBytes
+            MaxAssociatedDataLength = 256
+            PlaintextRelease = RequiresPrivateStaging
+        }
+
+    let sweetPotatoLinuxCapability : ProviderCapabilityRecord =
+        let hw = CryptoHardware.sweetPotatoLinuxHardware
+        {
+            ProviderName = "AML-S905X-CC-V2-Linux-AArch64"
+            Form = CpuIsaAccelerated
+            SiliconRevision = $"{hw.PartNumber} ({hw.ManualRevision}, {hw.BoardRevision})"
+            ErrataTag = hw.ErrataTag
+            Operations = {
+                SupportsAesBlock = hw.SupportsAes256Block
+                SupportsGhash = hw.SupportsHardwareGhash
+                SupportsSha256 = hw.SupportsSha256
+                SupportsShake = hw.SupportsShake
+                SupportsTrng = hw.SupportsTrng
+                SupportsNtt3329 = hw.SupportsPqNtt
+                SupportsNtt8380417 = hw.SupportsPqNtt
+                SupportsNtt12289 = hw.SupportsPqNtt
+            }
+            MaxQueueDepth = hw.Dma.MaxQueueDepth
+            SupportsProtectedSlots = false
+        }
+
+    let sweetPotatoLinuxFacts : ProviderFacts =
+        let hw = CryptoHardware.sweetPotatoLinuxHardware
+        {
+            Name = "AML-S905X-CC-V2-Linux-AArch64"
+            Environment = hw.EnvironmentId
+            Suites = [ Aes256Gcm; ChaCha20Poly1305 ]
+            AcceptsSoftwareKeys = true
+            ProtectedKeyDomain = None
+            MaxMessageLength = hw.Dma.MaxTransferBytes
+            MaxAssociatedDataLength = 4096
+            PlaintextRelease = AfterAuthentication
+        }
+
+    let sweetPotatoFreestandingCapability : ProviderCapabilityRecord =
+        let hw = CryptoHardware.sweetPotatoFreestandingHardware
+        {
+            ProviderName = "AML-S905X-CC-V2-Freestanding-AArch64"
+            Form = CpuIsaAccelerated
+            SiliconRevision = $"{hw.PartNumber} ({hw.ManualRevision}, {hw.BoardRevision})"
+            ErrataTag = hw.ErrataTag
+            Operations = {
+                SupportsAesBlock = hw.SupportsAes256Block
+                SupportsGhash = hw.SupportsHardwareGhash
+                SupportsSha256 = hw.SupportsSha256
+                SupportsShake = hw.SupportsShake
+                SupportsTrng = hw.SupportsTrng
+                SupportsNtt3329 = hw.SupportsPqNtt
+                SupportsNtt8380417 = hw.SupportsPqNtt
+                SupportsNtt12289 = hw.SupportsPqNtt
+            }
+            MaxQueueDepth = hw.Dma.MaxQueueDepth
+            SupportsProtectedSlots = false
+        }
+
+    let sweetPotatoFreestandingFacts : ProviderFacts =
+        let hw = CryptoHardware.sweetPotatoFreestandingHardware
+        {
+            Name = "AML-S905X-CC-V2-Freestanding-AArch64"
+            Environment = hw.EnvironmentId
+            Suites = [ Aes256Gcm; ChaCha20Poly1305 ]
+            AcceptsSoftwareKeys = true
+            ProtectedKeyDomain = None
+            MaxMessageLength = hw.Dma.MaxTransferBytes
+            MaxAssociatedDataLength = 4096
+            PlaintextRelease = AfterAuthentication
+        }
+
+    let checkSce9CustodyOp (op: Sce9KeyCustodyOp) : Result<unit, CryptoError> =
+        let hw = CryptoHardware.ekRa6m5Sce9Hardware
+        match op with
+        | Sce9ExportRawHuk ->
+            // Non-readable HUK MUST NEVER be exported to software AES (CRYPTO-ADL-16, #31)
+            if CryptoHardware.allowsCpuHukExport hw then Ok ()
+            else Error UnavailableCapability
+        | Sce9HardwareGhash ->
+            // Silicon supports GHASH (HW-1.50 §42), but this adapter binds AES-256 + software GHASH composition only
+            // (hardware GHASH MMIO path not bound by this adapter -> UnavailableCapability).
+            if CryptoHardware.canHardwareExecuteFullAesGcm hw && (not (CryptoHardware.adapterRequiresSoftwareGhash hw)) then Ok ()
+            else Error UnavailableCapability
+        | Sce9DeriveWorkingKey -> Ok ()
+        | Sce9WrapKeySlot -> Ok ()
+        | Sce9UnwrapKeySlot -> Ok ()
+        | Sce9Aes256BlockWithSoftwareGhash ->
+            if hw.SupportsAes256Block && CryptoHardware.adapterRequiresSoftwareGhash hw then Ok ()
+            else Error UnavailableCapability
+
+    let checkSweetPotatoBlock (isFreestanding: bool) (req: SweetPotatoBlockRequest) : Result<unit, CryptoError> =
+        let hw =
+            if isFreestanding then CryptoHardware.sweetPotatoFreestandingHardware
+            else CryptoHardware.sweetPotatoLinuxHardware
+        match req with
+        | S905xCpuArmv8AesPmull ->
+            if hw.SupportsArmv8AesPmull then Ok () else Error UnavailableCapability
+        | S905xCpuArmv8Sha2 ->
+            if hw.SupportsArmv8Sha2 then Ok () else Error UnavailableCapability
+        | S905xMali450GpuCrypto ->
+            // Explicit negative fact (#31): Mali-450 GPU supplies NO crypto
+            if hw.GpuSuppliesCrypto then Ok () else Error UnavailableCapability
+        | S905xMesonVideoBlockCrypto ->
+            // Explicit negative fact (#31): Meson VPU/video blocks supply NO crypto
+            if hw.VideoBlocksSupplyCrypto then Ok () else Error UnavailableCapability
+        | S905xHardwareTrng ->
+            if hw.SupportsTrng then Ok () else Error UnavailableCapability
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Pure-NTU software GHASH (GF(2^128), NIST SP 800-38D §6.3) for SCE9 composition
+    // ═══════════════════════════════════════════════════════════════════════════
+    let ghashMulInPlace (h16: int array) (y16: int array) : unit =
+        let z : int array = Array.zeroCreate 16
+        let v : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < 16 do
+            v.[i] <- h16.[i]
+            i <- i + 1
+        let mutable byteIdx = 0
+        while byteIdx < 16 do
+            let xByte = y16.[byteIdx]
+            let mutable bitIdx = 7
+            while bitIdx >= 0 do
+                let bit = (xByte >>> bitIdx) &&& 1
+                let mask = 0 - bit
+                let mutable j = 0
+                while j < 16 do
+                    z.[j] <- z.[j] ^^^ (v.[j] &&& mask)
+                    j <- j + 1
+                let lsb = v.[15] &&& 1
+                let rMask = 0 - lsb
+                let mutable k = 15
+                while k > 0 do
+                    v.[k] <- ((v.[k] >>> 1) ||| ((v.[k - 1] &&& 1) <<< 7)) &&& 255
+                    k <- k - 1
+                v.[0] <- (v.[0] >>> 1) &&& 255
+                v.[0] <- v.[0] ^^^ (225 &&& rMask) // 0xE1 reduction polynomial
+                bitIdx <- bitIdx - 1
+            byteIdx <- byteIdx + 1
+        i <- 0
+        while i < 16 do
+            y16.[i] <- z.[i]
+            z.[i] <- 0
+            v.[i] <- 0
+            i <- i + 1
+
+    let ghashUpdateBytes (h16: int array) (y16: int array) (data: ReadOnlyView<int>) (len: int) : unit =
+        let mutable off = 0
+        while off < len do
+            let rem = len - off
+            let chunk = if rem >= 16 then 16 else rem
+            let mutable i = 0
+            while i < chunk do
+                y16.[i] <- y16.[i] ^^^ (data.[off + i] &&& 255)
+                i <- i + 1
+            ghashMulInPlace h16 y16
+            off <- off + 16
+
+    let ghashUpdateArr (h16: int array) (y16: int array) (data: int array) (offset: int) (len: int) : unit =
+        let mutable off = 0
+        while off < len do
+            let rem = len - off
+            let chunk = if rem >= 16 then 16 else rem
+            let mutable i = 0
+            while i < chunk do
+                y16.[i] <- y16.[i] ^^^ (data.[offset + off + i] &&& 255)
+                i <- i + 1
+            ghashMulInPlace h16 y16
+            off <- off + 16
+
+    let ghashFinishLengths (h16: int array) (y16: int array) (aadLen: int) (ctLen: int) : unit =
+        let aadBits = aadLen <<< 3
+        let ctBits = ctLen <<< 3
+        let lenBlk : int array = Array.zeroCreate 16
+        lenBlk.[0] <- (aadBits >>> 56) &&& 255
+        lenBlk.[1] <- (aadBits >>> 48) &&& 255
+        lenBlk.[2] <- (aadBits >>> 40) &&& 255
+        lenBlk.[3] <- (aadBits >>> 32) &&& 255
+        lenBlk.[4] <- (aadBits >>> 24) &&& 255
+        lenBlk.[5] <- (aadBits >>> 16) &&& 255
+        lenBlk.[6] <- (aadBits >>> 8) &&& 255
+        lenBlk.[7] <- aadBits &&& 255
+        lenBlk.[8] <- (ctBits >>> 56) &&& 255
+        lenBlk.[9] <- (ctBits >>> 48) &&& 255
+        lenBlk.[10] <- (ctBits >>> 40) &&& 255
+        lenBlk.[11] <- (ctBits >>> 32) &&& 255
+        lenBlk.[12] <- (ctBits >>> 24) &&& 255
+        lenBlk.[13] <- (ctBits >>> 16) &&& 255
+        lenBlk.[14] <- (ctBits >>> 8) &&& 255
+        lenBlk.[15] <- ctBits &&& 255
+        let mutable i = 0
+        while i < 16 do
+            y16.[i] <- y16.[i] ^^^ lenBlk.[i]
+            i <- i + 1
+        ghashMulInPlace h16 y16
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // EK-RA6M5 SCE9 Protected-Key Provider & Ariel DMA State Machine (#31)
+    // ═══════════════════════════════════════════════════════════════════════════
+    type DmaTransferHandle = int
+
+    type Sce9Device = {
+        InstanceId: int
+        Huk32: int array
+        mutable Generation: int
+        mutable Zeroized: bool
+        SlotOccupied: int array
+        SlotPurposeCode: int array
+        SlotOrigin: int array
+        SlotAllocSeq: int array
+        SlotKeys: int array // SCE9_MAX_SLOTS * 32
+        DmaStateCode: int array // 0=Idle,1=Submitted,2=Completed,3=Aborted,4=TimedOut,5=Drained
+        DmaToken: int array
+        DmaSlotIdx: int array
+        DmaBytes: int array
+        DmaStage: int array // SCE9_MAX_DMA * DMA_CH_STAGE_WORDS (disjoint per channel)
+        mutable NextDmaToken: int
+    }
+
+    let purposeToCode (p: KeyPurpose) : int =
+        match p with
+        | PublicVerificationKey -> 1
+        | SigningKey -> 2
+        | KemEncapsulationKey -> 3
+        | KemDecapsulationKey -> 4
+        | SharedSecretKey -> 5
+        | AeadSymmetricKey -> 6
+        | KdfRootKey -> 7
+        | FhePublicEvaluationKey -> 8
+
+    let dmaCodeToState (c: int) : DmaTransferState =
+        if c = 1 then DmaSubmitted
+        elif c = 2 then DmaCompleted
+        elif c = 3 then DmaAborted
+        elif c = 4 then DmaTimedOut
+        elif c = 5 then DmaDrained
+        else DmaIdle
+
+    let zeroArr (arr: int array) : unit =
+        if arr.Length > 0 then
+            Octets.zeroize (View.ofArray arr)
+
+    let zeroDmaChannelStage (dev: Sce9Device) (ch: int) : unit =
+        let off = ch * DMA_CH_STAGE_WORDS
+        Octets.zeroize (View.slice off (off + DMA_CH_STAGE_WORDS - 1) (View.ofArray dev.DmaStage))
+
+    let initSce9Device (hukSeed32: ReadOnlyView<int>) : Result<Sce9Device, CryptoError> =
+        if View.length hukSeed32 <> KEY_LEN then
+            Error InvalidLength
+        else
+            let bad = Octets.findInvalidOctet hukSeed32
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let huk : int array = Array.zeroCreate KEY_LEN
+                let mutable i = 0
+                while i < KEY_LEN do
+                    huk.[i] <- hukSeed32.[i]
+                    i <- i + 1
+                Ok {
+                    InstanceId = nextDeviceInstanceId ()
+                    Huk32 = huk
+                    Generation = 1
+                    Zeroized = false
+                    SlotOccupied = Array.zeroCreate SCE9_MAX_SLOTS
+                    SlotPurposeCode = Array.zeroCreate SCE9_MAX_SLOTS
+                    SlotOrigin = Array.zeroCreate SCE9_MAX_SLOTS
+                    SlotAllocSeq = Array.zeroCreate SCE9_MAX_SLOTS
+                    SlotKeys = Array.zeroCreate (SCE9_MAX_SLOTS * KEY_LEN)
+                    DmaStateCode = Array.zeroCreate SCE9_MAX_DMA
+                    DmaToken = Array.zeroCreate SCE9_MAX_DMA
+                    DmaSlotIdx = Array.zeroCreate SCE9_MAX_DMA
+                    DmaBytes = Array.zeroCreate SCE9_MAX_DMA
+                    DmaStage = Array.zeroCreate DMA_STAGE_WORDS
+                    NextDmaToken = 1
+                }
+
+    let sce9Generation (dev: Sce9Device) : int =
+        if dev.Zeroized then 0 else dev.Generation
+
+    let sce9ActiveSlotCount (dev: Sce9Device) : int =
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < SCE9_MAX_SLOTS do
+            if dev.SlotOccupied.[i] <> 0 then cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let sce9ActiveDmaCount (dev: Sce9Device) : int =
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < SCE9_MAX_DMA do
+            if dev.DmaStateCode.[i] = 1 then cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let sce9ChannelStagingZeroized (dev: Sce9Device) (ch: int) : bool =
+        if ch < 0 || ch >= SCE9_MAX_DMA then false
+        else
+            let off = ch * DMA_CH_STAGE_WORDS
+            let mutable ok = true
+            let mutable i = 0
+            while i < DMA_CH_STAGE_WORDS && ok do
+                if dev.DmaStage.[off + i] <> 0 then ok <- false
+                i <- i + 1
+            ok
+
+    let sce9StagingZeroized (dev: Sce9Device) : bool =
+        sce9ChannelStagingZeroized dev 0 && sce9ChannelStagingZeroized dev 1
+
+    let validateSce9KeyRef (dev: Sce9Device) (keyRef: KeyReference) (expectedPurpose: KeyPurpose) : Result<int, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif keyRef.ProviderGeneration <> packProviderGen dev.InstanceId dev.Generation then
+            Error StaleKeyReference
+        elif keyRef.KeySlotId < 0 then
+            Error StaleKeyReference
+        else
+            let slot = keyRef.KeySlotId &&& SCE9_SLOT_MASK
+            let tokSeq = keyRef.KeySlotId >>> 3
+            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+                Error StaleKeyReference
+            else
+                match keyRef.Custody with
+                | SoftwareKey -> Error UnavailableCapability
+                | ProtectedKey dom ->
+                    let expectedDom =
+                        if dev.SlotOrigin.[slot] = ORIGIN_PLAINTEXT_IMPORT then importedKeyDomain
+                        else CryptoHardware.ekRa6m5Sce9Hardware.ProtectedKeyDomain
+                    if dom <> expectedDom then
+                        Error UnavailableCapability
+                    elif dev.SlotPurposeCode.[slot] <> purposeToCode expectedPurpose then
+                        Error InvalidPublicInput
+                    else
+                        Ok slot
+
+    let findFreeSce9Slot (dev: Sce9Device) : int =
+        let mutable found = -1
+        let mutable i = 0
+        while i < SCE9_MAX_SLOTS && found < 0 do
+            if dev.SlotOccupied.[i] = 0 then found <- i
+            i <- i + 1
+        found
+
+    let sce9DeriveHukWorkingSlot (dev: Sce9Device) (purpose: KeyPurpose) (domainLabel: ReadOnlyView<int>) : Result<KeyReference, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif View.length domainLabel <= 0 || View.length domainLabel > 128 then
+            Error InvalidLength
+        else
+            let bad = Octets.findInvalidOctet domainLabel
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let slot = findFreeSce9Slot dev
+                if slot < 0 then
+                    Error ResourceExhausted
+                else
+                    // Domain-separate HUK derivation by KeyPurpose (#31 B1):
+                    // K = HMAC-SHA256(HUK, "SCE9-HUK-V2:" || purposeCode || domainLabel)
+                    let pCode = purposeToCode purpose
+                    let pPrefix : int array = [ 83; 67; 69; 57; 45; 72; 85; 75; 45; 86; 50; 58; pCode ]
+                    let derived : int array = Array.zeroCreate KEY_LEN
+                    let res = HmacSha256.compute2Into (View.asReadOnly (View.ofArray dev.Huk32)) (View.asReadOnly (View.ofArray pPrefix)) domainLabel (View.ofArray derived)
+                    match res with
+                    | Error e ->
+                        zeroArr derived
+                        Error e
+                    | Ok () ->
+                        let baseOff = slot * KEY_LEN
+                        let mutable i = 0
+                        while i < KEY_LEN do
+                            dev.SlotKeys.[baseOff + i] <- derived.[i]
+                            i <- i + 1
+                        zeroArr derived
+                        let newSeq = dev.SlotAllocSeq.[slot] + 1
+                        dev.SlotAllocSeq.[slot] <- newSeq
+                        dev.SlotOccupied.[slot] <- 1
+                        dev.SlotPurposeCode.[slot] <- purposeToCode purpose
+                        dev.SlotOrigin.[slot] <- ORIGIN_HUK_DERIVED
+                        Ok {
+                            Algorithm = AeadAlg Aes256Gcm
+                            Purpose = purpose
+                            Custody = ProtectedKey CryptoHardware.ekRa6m5Sce9Hardware.ProtectedKeyDomain
+                            ProviderGeneration = packProviderGen dev.InstanceId dev.Generation
+                            KeySlotId = packSlotToken newSeq slot
+                        }
+
+    /// Imports caller-supplied plaintext 256-bit key material into a working slot.
+    /// Forbids `KdfRootKey` so plaintext-imported keys can NEVER act as SCE9 wrapping roots (#31 B1).
+    let sce9ImportPlaintextSlot (dev: Sce9Device) (purpose: KeyPurpose) (key32: ReadOnlyView<int>) : Result<KeyReference, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif purpose = KdfRootKey then
+            Error UnavailableCapability
+        elif View.length key32 <> KEY_LEN then
+            // CRYPTO-ADL-17: fixed 256-bit symmetric keys only (reject 128/192-bit keys)
+            Error InvalidLength
+        else
+            let bad = Octets.findInvalidOctet key32
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let slot = findFreeSce9Slot dev
+                if slot < 0 then
+                    Error ResourceExhausted
+                else
+                    let baseOff = slot * KEY_LEN
+                    let mutable i = 0
+                    while i < KEY_LEN do
+                        dev.SlotKeys.[baseOff + i] <- key32.[i]
+                        i <- i + 1
+                    let newSeq = dev.SlotAllocSeq.[slot] + 1
+                    dev.SlotAllocSeq.[slot] <- newSeq
+                    dev.SlotOccupied.[slot] <- 1
+                    dev.SlotPurposeCode.[slot] <- purposeToCode purpose
+                    dev.SlotOrigin.[slot] <- ORIGIN_PLAINTEXT_IMPORT
+                    Ok {
+                        Algorithm = AeadAlg Aes256Gcm
+                        Purpose = purpose
+                        Custody = ProtectedKey importedKeyDomain
+                        ProviderGeneration = packProviderGen dev.InstanceId dev.Generation
+                        KeySlotId = packSlotToken newSeq slot
+                    }
+
+    let sce9TryExportProtectedKey (dev: Sce9Device) (keyRef: KeyReference) (outKey32: View<int>) : Result<unit, CryptoError> =
+        // Non-readable SCE9 HUK and protected-domain slots MUST NEVER be exported to software AES (#31)
+        Octets.zeroize outKey32
+        if dev.Zeroized then Error UnavailableCapability
+        elif keyRef.ProviderGeneration <> packProviderGen dev.InstanceId dev.Generation then Error StaleKeyReference
+        elif keyRef.KeySlotId < 0 then Error StaleKeyReference
+        else
+            let slot = keyRef.KeySlotId &&& SCE9_SLOT_MASK
+            let tokSeq = keyRef.KeySlotId >>> 3
+            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then Error StaleKeyReference
+            else Error UnavailableCapability
+
+    /// Authenticated misuse-resistant SIV-GCM key wrap under an exclusively HUK-derived `KdfRootKey` slot (#31 B1).
+    /// Derives two domain-separated subkeys from `wrapKey` (RFC 5297/8452 key separation):
+    ///   K_siv = HMAC-SHA256(wrapKey, "SCE9-WRAP-KSIV-3") -> synthetic 96-bit nonce over (purpose, origin, targetKey32)
+    ///   K_enc = HMAC-SHA256(wrapKey, "SCE9-WRAP-KENC-3") -> AES-256-GCM encryption/authentication
+    /// Distinct target keys NEVER share a nonce even across separate boots/initializations under the same persistent HUK.
+    /// Emits `nonce12 || ciphertext32 || tag16` (60 bytes) with AAD `"SCE9-WRAP-V3" || targetPurpose || targetOrigin`.
+    let deriveWrapSubkeys (wrapKeyRo: ReadOnlyView<int>) (outKSiv32: int array) (outKEnc32: int array) : Result<unit, CryptoError> =
+        let lblSiv : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 75; 83; 73; 86; 45; 51 ] // "SCE9-WRAP-KSIV-3"
+        let lblEnc : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 75; 69; 78; 67; 45; 51 ] // "SCE9-WRAP-KENC-3"
+        match HmacSha256.computeInto wrapKeyRo (View.asReadOnly (View.ofArray lblSiv)) (View.ofArray outKSiv32) with
+        | Error e -> Error e
+        | Ok () -> HmacSha256.computeInto wrapKeyRo (View.asReadOnly (View.ofArray lblEnc)) (View.ofArray outKEnc32)
+
+    let sce9WrapSlotInto
+        (dev: Sce9Device)
+        (wrapKeyRef: KeyReference)
+        (targetKeyRef: KeyReference)
+        (outWrapped60: View<int>) : Result<unit, CryptoError> =
+        if View.length outWrapped60 <> NONCE_LEN + KEY_LEN + TAG_LEN then
+            Error InvalidLength
+        else
+            match validateSce9KeyRef dev wrapKeyRef KdfRootKey with
+            | Error e -> Error e
+            | Ok wrapSlot ->
+                // Custody invariant (#31 B1): wrapping key MUST be exclusively HUK-derived!
+                if dev.SlotOrigin.[wrapSlot] <> ORIGIN_HUK_DERIVED then
+                    Error UnavailableCapability
+                else
+                    match validateSce9KeyRef dev targetKeyRef AeadSymmetricKey with
+                    | Error e -> Error e
+                    | Ok targetSlot ->
+                        let wrapKeyRo = View.asReadOnly (View.slice (wrapSlot * KEY_LEN) (wrapSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                        let targetKeyRo = View.asReadOnly (View.slice (targetSlot * KEY_LEN) (targetSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                        let kSiv : int array = Array.zeroCreate KEY_LEN
+                        let kEnc : int array = Array.zeroCreate KEY_LEN
+                        let sivMac32 : int array = Array.zeroCreate KEY_LEN
+                        let res : Result<unit, CryptoError> =
+                            match deriveWrapSubkeys wrapKeyRo kSiv kEnc with
+                            | Error e -> Error e
+                            | Ok () ->
+                                let pCode = dev.SlotPurposeCode.[targetSlot]
+                                let oCode = dev.SlotOrigin.[targetSlot]
+                                let sivPrefix : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 83; 73; 86; 45; 86; 51; 58; pCode; oCode ]
+                                match HmacSha256.compute2Into (View.asReadOnly (View.ofArray kSiv)) (View.asReadOnly (View.ofArray sivPrefix)) targetKeyRo (View.ofArray sivMac32) with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    let mutable ni = 0
+                                    while ni < NONCE_LEN do
+                                        outWrapped60.[ni] <- sivMac32.[ni]
+                                        ni <- ni + 1
+                                    let nonceRo = View.asReadOnly (View.slice 0 (NONCE_LEN - 1) (View.ofArray sivMac32))
+                                    let wrapAad : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 86; 51; pCode; oCode ]
+                                    let ctOut = View.slice NONCE_LEN (NONCE_LEN + KEY_LEN - 1) outWrapped60
+                                    let tagOut = View.slice (NONCE_LEN + KEY_LEN) (NONCE_LEN + KEY_LEN + TAG_LEN - 1) outWrapped60
+                                    Aes256Gcm.sealInto (View.asReadOnly (View.ofArray kEnc)) nonceRo (View.asReadOnly (View.ofArray wrapAad)) targetKeyRo ctOut tagOut
+                        zeroArr kSiv
+                        zeroArr kEnc
+                        zeroArr sivMac32
+                        res
+
+    let sce9UnwrapIntoSlot
+        (dev: Sce9Device)
+        (wrapKeyRef: KeyReference)
+        (purpose: KeyPurpose)
+        (wrapped60: ReadOnlyView<int>) : Result<KeyReference, CryptoError> =
+        if purpose = KdfRootKey then
+            // Unwrapping MUST NEVER mint a wrapping KdfRootKey slot (#31 B1)
+            Error UnavailableCapability
+        elif View.length wrapped60 <> NONCE_LEN + KEY_LEN + TAG_LEN then
+            Error InvalidLength
+        else
+            match validateSce9KeyRef dev wrapKeyRef KdfRootKey with
+            | Error e -> Error e
+            | Ok wrapSlot ->
+                if dev.SlotOrigin.[wrapSlot] <> ORIGIN_HUK_DERIVED then
+                    Error UnavailableCapability
+                else
+                    let dstSlot = findFreeSce9Slot dev
+                    if dstSlot < 0 then
+                        Error ResourceExhausted
+                    else
+                        let wrapKeyRo = View.asReadOnly (View.slice (wrapSlot * KEY_LEN) (wrapSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                        let kSiv : int array = Array.zeroCreate KEY_LEN
+                        let kEnc : int array = Array.zeroCreate KEY_LEN
+                        match deriveWrapSubkeys wrapKeyRo kSiv kEnc with
+                        | Error e ->
+                            zeroArr kSiv
+                            zeroArr kEnc
+                            Error e
+                        | Ok () ->
+                            let pCode = purposeToCode purpose
+                            let nonceRo = View.slice 0 (NONCE_LEN - 1) wrapped60
+                            let ctRo = View.slice NONCE_LEN (NONCE_LEN + KEY_LEN - 1) wrapped60
+                            let tagRo = View.slice (NONCE_LEN + KEY_LEN) (NONCE_LEN + KEY_LEN + TAG_LEN - 1) wrapped60
+                            let unwrapped : int array = Array.zeroCreate KEY_LEN
+                            let mutable matchedOrigin = 0
+                            let mutable tryOrig = 1
+                            while tryOrig <= 3 && matchedOrigin = 0 do
+                                let wrapAad : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 86; 51; pCode; tryOrig ]
+                                match Aes256Gcm.openInto (View.asReadOnly (View.ofArray kEnc)) nonceRo (View.asReadOnly (View.ofArray wrapAad)) ctRo tagRo (View.ofArray unwrapped) with
+                                | Ok () ->
+                                    // Verify deterministic SIV synthetic nonce matches unwrapped plaintext in constant time!
+                                    let sivPrefix : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 83; 73; 86; 45; 86; 51; 58; pCode; tryOrig ]
+                                    let checkMac32 : int array = Array.zeroCreate KEY_LEN
+                                    match HmacSha256.compute2Into (View.asReadOnly (View.ofArray kSiv)) (View.asReadOnly (View.ofArray sivPrefix)) (View.asReadOnly (View.ofArray unwrapped)) (View.ofArray checkMac32) with
+                                    | Ok () ->
+                                        if Octets.constantTimeEqual (View.asReadOnly (View.slice 0 (NONCE_LEN - 1) (View.ofArray checkMac32))) nonceRo then
+                                            matchedOrigin <- tryOrig
+                                    | Error _ -> ()
+                                    zeroArr checkMac32
+                                | Error _ -> ()
+                                tryOrig <- tryOrig + 1
+                            zeroArr kSiv
+                            zeroArr kEnc
+                            if matchedOrigin = 0 then
+                                zeroArr unwrapped
+                                Error AuthenticationFailed
+                            else
+                                let dstOff = dstSlot * KEY_LEN
+                                let mutable i = 0
+                                while i < KEY_LEN do
+                                    dev.SlotKeys.[dstOff + i] <- unwrapped.[i]
+                                    i <- i + 1
+                                zeroArr unwrapped
+                                let newSeq = dev.SlotAllocSeq.[dstSlot] + 1
+                                dev.SlotAllocSeq.[dstSlot] <- newSeq
+                                dev.SlotOccupied.[dstSlot] <- 1
+                                dev.SlotPurposeCode.[dstSlot] <- pCode
+                                let preservedOrigin =
+                                    if matchedOrigin = ORIGIN_PLAINTEXT_IMPORT then ORIGIN_PLAINTEXT_IMPORT
+                                    else ORIGIN_UNWRAPPED
+                                dev.SlotOrigin.[dstSlot] <- preservedOrigin
+                                let preservedCustody =
+                                    if preservedOrigin = ORIGIN_PLAINTEXT_IMPORT then ProtectedKey importedKeyDomain
+                                    else ProtectedKey CryptoHardware.ekRa6m5Sce9Hardware.ProtectedKeyDomain
+                                Ok {
+                                    Algorithm = AeadAlg Aes256Gcm
+                                    Purpose = purpose
+                                    Custody = preservedCustody
+                                    ProviderGeneration = packProviderGen dev.InstanceId dev.Generation
+                                    KeySlotId = packSlotToken newSeq dstSlot
+                                }
+
+    let sce9ReleaseSlot (dev: Sce9Device) (keyRef: KeyReference) : Result<unit, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif keyRef.ProviderGeneration <> packProviderGen dev.InstanceId dev.Generation then
+            Error StaleKeyReference
+        elif keyRef.KeySlotId < 0 then
+            Error StaleKeyReference
+        else
+            let slot = keyRef.KeySlotId &&& SCE9_SLOT_MASK
+            let tokSeq = keyRef.KeySlotId >>> 3
+            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+                Error StaleKeyReference
+            else
+                // Refuse releasing a key slot referenced by an in-flight Ariel DMA transfer!
+                let mutable inUseByDma = false
+                let mutable d = 0
+                while d < SCE9_MAX_DMA do
+                    if dev.DmaStateCode.[d] = 1 && dev.DmaSlotIdx.[d] = slot then
+                        inUseByDma <- true
+                    d <- d + 1
+                if inUseByDma then
+                    Error DeviceFault
+                else
+                    let baseOff = slot * KEY_LEN
+                    Octets.zeroize (View.slice baseOff (baseOff + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                    dev.SlotOccupied.[slot] <- 0
+                    dev.SlotPurposeCode.[slot] <- 0
+                    dev.SlotOrigin.[slot] <- ORIGIN_EMPTY
+                    Ok ()
+
+    let findDmaIndex (dev: Sce9Device) (xfer: DmaTransferHandle) : int =
+        if xfer <= 0 || (xfer >>> 20) <> dev.InstanceId then
+            -1
+        else
+            let mutable found = -1
+            let mutable i = 0
+            while i < SCE9_MAX_DMA && found < 0 do
+                if dev.DmaToken.[i] = xfer && dev.DmaStateCode.[i] <> 0 then
+                    found <- i
+                i <- i + 1
+            found
+
+    let sce9SubmitDma (dev: Sce9Device) (keyRef: KeyReference) (transferBytes: int) : Result<DmaTransferHandle, CryptoError> =
+        let hw = CryptoHardware.ekRa6m5Sce9Hardware
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif not (CryptoHardware.isValidDmaLength hw transferBytes) || ((transferBytes &&& (hw.Dma.AlignmentBytes - 1)) <> 0) then
+            Error InvalidLength
+        else
+            match validateSce9KeyRef dev keyRef AeadSymmetricKey with
+            | Error e -> Error e
+            | Ok slot ->
+                let mutable freeCh = -1
+                let mutable i = 0
+                while i < SCE9_MAX_DMA && freeCh < 0 do
+                    if dev.DmaStateCode.[i] = 0 then freeCh <- i
+                    i <- i + 1
+                if freeCh < 0 then
+                    Error ResourceExhausted
+                else
+                    let seqNo = dev.NextDmaToken
+                    dev.NextDmaToken <- seqNo + 1
+                    let tok = packDmaToken dev.InstanceId seqNo
+                    dev.DmaStateCode.[freeCh] <- 1 // DmaSubmitted
+                    dev.DmaToken.[freeCh] <- tok
+                    dev.DmaSlotIdx.[freeCh] <- slot
+                    dev.DmaBytes.[freeCh] <- transferBytes
+                    // Populate this channel's disjoint staging slice
+                    dev.DmaStage.[freeCh * DMA_CH_STAGE_WORDS] <- 165
+                    Ok tok
+
+    let sce9DmaState (dev: Sce9Device) (xfer: DmaTransferHandle) : DmaTransferState =
+        let idx = findDmaIndex dev xfer
+        if idx < 0 then DmaIdle
+        else dmaCodeToState dev.DmaStateCode.[idx]
+
+    let sce9CompleteDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
+        let idx = findDmaIndex dev xfer
+        if idx < 0 then Error StaleKeyReference
+        elif dev.DmaStateCode.[idx] <> 1 then Error InvalidPublicInput
+        else
+            zeroDmaChannelStage dev idx
+            dev.DmaStateCode.[idx] <- 2 // DmaCompleted
+            Ok ()
+
+    let sce9AbortDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
+        let idx = findDmaIndex dev xfer
+        if idx < 0 then Error StaleKeyReference
+        elif dev.DmaStateCode.[idx] <> 1 then Error InvalidPublicInput
+        else
+            // Halt/drain ONLY this channel's staging slice + mark DmaAborted (#31 N2)
+            zeroDmaChannelStage dev idx
+            dev.DmaStateCode.[idx] <- 3 // DmaAborted
+            Ok ()
+
+    let sce9TimeoutDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
+        let idx = findDmaIndex dev xfer
+        if idx < 0 then Error StaleKeyReference
+        elif dev.DmaStateCode.[idx] <> 1 then Error InvalidPublicInput
+        else
+            // Halt/drain ONLY this channel's staging slice + mark DmaTimedOut (#31 N2)
+            zeroDmaChannelStage dev idx
+            dev.DmaStateCode.[idx] <- 4 // DmaTimedOut
+            Ok ()
+
+    let sce9ReleaseDmaBuffer (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
+        let idx = findDmaIndex dev xfer
+        if idx < 0 then Error StaleKeyReference
+        elif dev.DmaStateCode.[idx] = 1 then
+            // Canceling an awaiting computation does NOT establish DMA completion: MUST fail closed!
+            Error DeviceFault
+        else
+            dev.DmaStateCode.[idx] <- 0
+            dev.DmaToken.[idx] <- 0
+            dev.DmaSlotIdx.[idx] <- 0
+            dev.DmaBytes.[idx] <- 0
+            Ok ()
+
+    let sce9ResetDevice (dev: Sce9Device) : unit =
+        if not dev.Zeroized then
+            // Halt/drain all active Ariel DMA channels, wipe staging & volatile working slots, bump generation!
+            zeroArr dev.DmaStage
+            let mutable d = 0
+            while d < SCE9_MAX_DMA do
+                if dev.DmaStateCode.[d] = 1 then
+                    dev.DmaStateCode.[d] <- 5 // DmaDrained by reset
+                d <- d + 1
+            zeroArr dev.SlotKeys
+            let mutable s = 0
+            while s < SCE9_MAX_SLOTS do
+                dev.SlotOccupied.[s] <- 0
+                dev.SlotPurposeCode.[s] <- 0
+                dev.SlotOrigin.[s] <- ORIGIN_EMPTY
+                dev.SlotAllocSeq.[s] <- dev.SlotAllocSeq.[s] + 1
+                s <- s + 1
+            dev.Generation <- dev.Generation + 1
+
+    let sce9ZeroizeDevice (dev: Sce9Device) : unit =
+        if not dev.Zeroized then
+            sce9ResetDevice dev
+            zeroArr dev.Huk32
+            dev.Zeroized <- true
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // AES-256 Block + Pure-NTU Software GHASH MBS Composition Contract (#31)
+    // Host validation substitutes Aes256Gcm.aes256EncryptBlockInto for the SCE9 block engine;
+    // target EK-RA6M5 silicon binds the same contract to native SCE9 AES-256 MMIO registers.
+    // Produces byte-for-byte AND error-for-error parity with Aes256Gcm.sealMbsEnvelopeWithRangeInto.
+    // ═══════════════════════════════════════════════════════════════════════════
+    let writeBe32 (dst: int array) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 24) &&& 255
+        dst.[off + 1] <- (v >>> 16) &&& 255
+        dst.[off + 2] <- (v >>> 8) &&& 255
+        dst.[off + 3] <- v &&& 255
+
+    let sce9HybridGcmCore
+        (slotKeyRo: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad34: ReadOnlyView<int>)
+        (input: ReadOnlyView<int>)
+        (inLen: int)
+        (isEncrypt: bool)
+        (outBuf: View<int>)
+        (outOff: int)
+        (outTag16: int array) : Result<unit, CryptoError> =
+        let zeroBlk : int array = Array.zeroCreate BLOCK_LEN
+        let h16 : int array = Array.zeroCreate BLOCK_LEN
+        let j0 : int array = Array.zeroCreate BLOCK_LEN
+        let eJ0 : int array = Array.zeroCreate BLOCK_LEN
+        let ctrBlk : int array = Array.zeroCreate BLOCK_LEN
+        let ksBlk : int array = Array.zeroCreate BLOCK_LEN
+        let ghashAcc : int array = Array.zeroCreate BLOCK_LEN
+        let mutable ok = true
+        // 1. AES-256 block: H = E_K(0^128)
+        match Aes256Gcm.aes256EncryptBlockInto slotKeyRo (View.asReadOnly (View.ofArray zeroBlk)) (View.ofArray h16) with
+        | Error _ -> ok <- false
+        | Ok () -> ()
+        // 2. AES-256 block: E_K(J0) where J0 = nonce12 || 0x00000001
+        let mutable i = 0
+        while i < NONCE_LEN do
+            j0.[i] <- nonce12.[i]
+            ctrBlk.[i] <- nonce12.[i]
+            i <- i + 1
+        j0.[12] <- 0; j0.[13] <- 0; j0.[14] <- 0; j0.[15] <- 1
+        if ok then
+            match Aes256Gcm.aes256EncryptBlockInto slotKeyRo (View.asReadOnly (View.ofArray j0)) (View.ofArray eJ0) with
+            | Error _ -> ok <- false
+            | Ok () -> ()
+        // 3. Pure-NTU software GHASH over trusted 34-byte AAD
+        if ok then
+            ghashUpdateBytes h16 ghashAcc aad34 (View.length aad34)
+        // 4. AES-256 CTR blocks + streaming software GHASH over ciphertext
+        let mutable ctr = 2
+        let mutable pos = 0
+        while pos < inLen && ok do
+            writeBe32 ctrBlk 12 ctr
+            match Aes256Gcm.aes256EncryptBlockInto slotKeyRo (View.asReadOnly (View.ofArray ctrBlk)) (View.ofArray ksBlk) with
+            | Error _ -> ok <- false
+            | Ok () ->
+                let rem = inLen - pos
+                let take = if rem >= BLOCK_LEN then BLOCK_LEN else rem
+                let ctBlk : int array = Array.zeroCreate BLOCK_LEN
+                let mutable b = 0
+                while b < take do
+                    let inp = input.[pos + b]
+                    let outByte = inp ^^^ (ksBlk.[b] &&& 255)
+                    outBuf.[outOff + pos + b] <- outByte
+                    ctBlk.[b] <- if isEncrypt then outByte else inp
+                    b <- b + 1
+                ghashUpdateArr h16 ghashAcc ctBlk 0 take
+                zeroArr ctBlk
+                ctr <- ctr + 1
+                pos <- pos + take
+        // 5. Finalize software GHASH with bit lengths and XOR with E_K(J0)
+        if ok then
+            ghashFinishLengths h16 ghashAcc (View.length aad34) inLen
+            i <- 0
+            while i < TAG_LEN do
+                outTag16.[i] <- (ghashAcc.[i] ^^^ eJ0.[i]) &&& 255
+                i <- i + 1
+        zeroArr h16
+        zeroArr j0
+        zeroArr eJ0
+        zeroArr ctrBlk
+        zeroArr ksBlk
+        zeroArr ghashAcc
+        if ok then Ok () else Error DeviceFault
+
+    let sce9SealMbsHybridInto
+        (dev: Sce9Device)
+        (keyRef: KeyReference)
+        (range: MbsNonceRange)
+        (id: MbsRecordIdentity)
+        (plaintext: ReadOnlyView<int>)
+        (outEnvelope: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length plaintext
+        if View.length outEnvelope <> ptLen + MBS_OVERHEAD then
+            Error InvalidLength
+        elif Aes256Gcm.mbsNonceRangeEpoch range <> id.KeyEpoch then
+            // Exact parity with Aes256Gcm.clef:1492 (#31 B2 + Follow-up #1): check epoch BEFORE plaintext octets and BEFORE consuming a nonce!
+            Octets.zeroize outEnvelope
+            Error StaleKeyReference
+        else
+            let badPt = Octets.findInvalidOctet plaintext
+            if badPt <> -1 then
+                Octets.zeroize outEnvelope
+                Error (InvalidOctet badPt)
+            else
+                match validateSce9KeyRef dev keyRef AeadSymmetricKey with
+                | Error e ->
+                    Octets.zeroize outEnvelope
+                    Error e
+                | Ok slot ->
+                    let alignedLen = ((ptLen + 3) >>> 2) <<< 2
+                    match sce9SubmitDma dev keyRef alignedLen with
+                    | Error e ->
+                        Octets.zeroize outEnvelope
+                        Error e
+                    | Ok xfer ->
+                        let aad34 : int array = Array.zeroCreate 34
+                        let nonce12 : int array = Array.zeroCreate NONCE_LEN
+                        let tag16 : int array = Array.zeroCreate TAG_LEN
+                        let res : Result<unit, CryptoError> =
+                            match Aes256Gcm.buildMbsTrustedAadInto id (View.ofArray aad34) with
+                            | Error e -> Error e
+                            | Ok () ->
+                                match Aes256Gcm.consumeMbsNonceFromRangeInto range (View.ofArray nonce12) with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    // Header: version(1) + suite(1) + epoch(4 BE) + nonce(12)
+                                    outEnvelope.[0] <- MBS_VERSION
+                                    outEnvelope.[1] <- MBS_SUITE_AES256_GCM
+                                    outEnvelope.[2] <- (id.KeyEpoch >>> 24) &&& 255
+                                    outEnvelope.[3] <- (id.KeyEpoch >>> 16) &&& 255
+                                    outEnvelope.[4] <- (id.KeyEpoch >>> 8) &&& 255
+                                    outEnvelope.[5] <- id.KeyEpoch &&& 255
+                                    let mutable ni = 0
+                                    while ni < NONCE_LEN do
+                                        outEnvelope.[6 + ni] <- nonce12.[ni]
+                                        ni <- ni + 1
+                                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                    match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) plaintext ptLen true outEnvelope 18 tag16 with
+                                    | Error e -> Error e
+                                    | Ok () ->
+                                        let tagOff = 18 + ptLen
+                                        let mutable ti = 0
+                                        while ti < TAG_LEN do
+                                            outEnvelope.[tagOff + ti] <- tag16.[ti]
+                                            ti <- ti + 1
+                                        Ok ()
+                        let _ =
+                            match res with
+                            | Ok () -> sce9CompleteDma dev xfer
+                            | Error _ ->
+                                Octets.zeroize outEnvelope
+                                sce9AbortDma dev xfer
+                        let _ = sce9ReleaseDmaBuffer dev xfer
+                        zeroArr aad34
+                        zeroArr nonce12
+                        zeroArr tag16
+                        res
+
+    let sce9OpenMbsHybridInto
+        (dev: Sce9Device)
+        (keyRef: KeyReference)
+        (id: MbsRecordIdentity)
+        (envelope: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length outPlaintext
+        if View.length envelope <> ptLen + MBS_OVERHEAD then
+            Error InvalidLength
+        else
+            // Exact parity with Aes256Gcm.clef:1529 (#31 B2): reject any out-of-range octet BEFORE reading header/ciphertext!
+            let badEnv = Octets.findInvalidOctet envelope
+            if badEnv <> -1 then
+                Error (InvalidOctet badEnv)
+            elif envelope.[0] <> MBS_VERSION || envelope.[1] <> MBS_SUITE_AES256_GCM then
+                Error AuthenticationFailed
+            else
+                let envEpoch =
+                    (envelope.[2] <<< 24)
+                    ||| (envelope.[3] <<< 16)
+                    ||| (envelope.[4] <<< 8)
+                    ||| envelope.[5]
+                if envEpoch <> id.KeyEpoch then
+                    // Exact parity with Aes256Gcm.clef:1539 (#31 B2): epoch mismatch -> StaleKeyReference!
+                    Error StaleKeyReference
+                else
+                    match validateSce9KeyRef dev keyRef AeadSymmetricKey with
+                    | Error e -> Error e
+                    | Ok slot ->
+                        let alignedLen = ((ptLen + 3) >>> 2) <<< 2
+                        match sce9SubmitDma dev keyRef alignedLen with
+                        | Error e -> Error e
+                        | Ok xfer ->
+                            let aad34 : int array = Array.zeroCreate 34
+                            let nonce12 : int array = Array.zeroCreate NONCE_LEN
+                            let compTag16 : int array = Array.zeroCreate TAG_LEN
+                            let stagePt : int array = Array.zeroCreate (if ptLen > 0 then ptLen else 1)
+                            let mutable ni = 0
+                            while ni < NONCE_LEN do
+                                nonce12.[ni] <- envelope.[6 + ni]
+                                ni <- ni + 1
+                            let res : Result<unit, CryptoError> =
+                                match Aes256Gcm.buildMbsTrustedAadInto id (View.ofArray aad34) with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                    let ctView =
+                                        if ptLen > 0 then View.slice 18 (18 + ptLen - 1) envelope
+                                        else View.asReadOnly (View.ofArray stagePt)
+                                    match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) ctView ptLen false (View.ofArray stagePt) 0 compTag16 with
+                                    | Error e -> Error e
+                                    | Ok () ->
+                                        let expectedTag = View.slice (18 + ptLen) (18 + ptLen + TAG_LEN - 1) envelope
+                                        let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTag16)) expectedTag
+                                        if not tagOk then
+                                            // Authentication-before-release: unauthenticated staging erased, caller outPlaintext untouched!
+                                            Error AuthenticationFailed
+                                        else
+                                            let mutable i = 0
+                                            while i < ptLen do
+                                                outPlaintext.[i] <- stagePt.[i]
+                                                i <- i + 1
+                                            Ok ()
+                            let _ =
+                                match res with
+                                | Ok () -> sce9CompleteDma dev xfer
+                                | Error _ -> sce9AbortDma dev xfer
+                            let _ = sce9ReleaseDmaBuffer dev xfer
+                            zeroArr stagePt
+                            zeroArr aad34
+                            zeroArr nonce12
+                            zeroArr compTag16
+                            res
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // AML-S905X-CC-V2 (Sweet Potato) Native ISA + Linux/Freestanding Parity Adapter
+    // ═══════════════════════════════════════════════════════════════════════════
+    type SweetPotatoDevice = {
+        InstanceId: int
+        IsFreestanding: bool
+        EnvironmentId: string
+        mutable Generation: int
+        mutable Zeroized: bool
+        SlotOccupied: int array
+        SlotPurposeCode: int array
+        SlotAllocSeq: int array
+        SlotKeys: int array
+    }
+
+    let initSweetPotatoDevice (isFreestanding: bool) : SweetPotatoDevice =
+        let hw =
+            if isFreestanding then CryptoHardware.sweetPotatoFreestandingHardware
+            else CryptoHardware.sweetPotatoLinuxHardware
+        {
+            InstanceId = nextDeviceInstanceId ()
+            IsFreestanding = isFreestanding
+            EnvironmentId = hw.EnvironmentId
+            Generation = 1
+            Zeroized = false
+            SlotOccupied = Array.zeroCreate S905X_MAX_SLOTS
+            SlotPurposeCode = Array.zeroCreate S905X_MAX_SLOTS
+            SlotAllocSeq = Array.zeroCreate S905X_MAX_SLOTS
+            SlotKeys = Array.zeroCreate (S905X_MAX_SLOTS * KEY_LEN)
+        }
+
+    let sweetPotatoGeneration (dev: SweetPotatoDevice) : int =
+        if dev.Zeroized then 0 else dev.Generation
+
+    let sweetPotatoEnvironment (dev: SweetPotatoDevice) : string =
+        dev.EnvironmentId
+
+    let sweetPotatoResetDevice (dev: SweetPotatoDevice) : unit =
+        if not dev.Zeroized then
+            zeroArr dev.SlotKeys
+            let mutable i = 0
+            while i < S905X_MAX_SLOTS do
+                dev.SlotOccupied.[i] <- 0
+                dev.SlotPurposeCode.[i] <- 0
+                dev.SlotAllocSeq.[i] <- dev.SlotAllocSeq.[i] + 1
+                i <- i + 1
+            dev.Generation <- dev.Generation + 1
+
+    let sweetPotatoZeroizeDevice (dev: SweetPotatoDevice) : unit =
+        if not dev.Zeroized then
+            sweetPotatoResetDevice dev
+            dev.Zeroized <- true
+
+    let validateSweetPotatoKeyRef (dev: SweetPotatoDevice) (keyRef: KeyReference) (expectedPurpose: KeyPurpose) : Result<int, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif keyRef.ProviderGeneration <> packProviderGen dev.InstanceId dev.Generation then
+            Error StaleKeyReference
+        elif keyRef.KeySlotId < 0 then
+            Error StaleKeyReference
+        else
+            let slot = keyRef.KeySlotId &&& S905X_SLOT_MASK
+            let tokSeq = keyRef.KeySlotId >>> 3
+            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+                Error StaleKeyReference
+            elif dev.SlotPurposeCode.[slot] <> purposeToCode expectedPurpose then
+                Error InvalidPublicInput
+            else
+                Ok slot
+
+    let sweetPotatoInstallKey (dev: SweetPotatoDevice) (purpose: KeyPurpose) (key32: ReadOnlyView<int>) : Result<KeyReference, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif View.length key32 <> KEY_LEN then
+            Error InvalidLength
+        else
+            let bad = Octets.findInvalidOctet key32
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let mutable slot = -1
+                let mutable i = 0
+                while i < S905X_MAX_SLOTS && slot < 0 do
+                    if dev.SlotOccupied.[i] = 0 then slot <- i
+                    i <- i + 1
+                if slot < 0 then
+                    Error ResourceExhausted
+                else
+                    let baseOff = slot * KEY_LEN
+                    i <- 0
+                    while i < KEY_LEN do
+                        dev.SlotKeys.[baseOff + i] <- key32.[i]
+                        i <- i + 1
+                    let newSeq = dev.SlotAllocSeq.[slot] + 1
+                    dev.SlotAllocSeq.[slot] <- newSeq
+                    dev.SlotOccupied.[slot] <- 1
+                    dev.SlotPurposeCode.[slot] <- purposeToCode purpose
+                    Ok {
+                        Algorithm = AeadAlg Aes256Gcm
+                        Purpose = purpose
+                        Custody = SoftwareKey
+                        ProviderGeneration = packProviderGen dev.InstanceId dev.Generation
+                        KeySlotId = packSlotToken newSeq slot
+                    }
+
+    let sweetPotatoReleaseKey (dev: SweetPotatoDevice) (keyRef: KeyReference) : Result<unit, CryptoError> =
+        if dev.Zeroized then
+            Error UnavailableCapability
+        elif keyRef.ProviderGeneration <> packProviderGen dev.InstanceId dev.Generation then
+            Error StaleKeyReference
+        elif keyRef.KeySlotId < 0 then
+            Error StaleKeyReference
+        else
+            let slot = keyRef.KeySlotId &&& S905X_SLOT_MASK
+            let tokSeq = keyRef.KeySlotId >>> 3
+            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+                Error StaleKeyReference
+            else
+                let baseOff = slot * KEY_LEN
+                Octets.zeroize (View.slice baseOff (baseOff + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                dev.SlotOccupied.[slot] <- 0
+                dev.SlotPurposeCode.[slot] <- 0
+                Ok ()
+
+    let sweetPotatoSealMbsInto
+        (dev: SweetPotatoDevice)
+        (expectedEnv: string)
+        (keyRef: KeyReference)
+        (range: MbsNonceRange)
+        (id: MbsRecordIdentity)
+        (plaintext: ReadOnlyView<int>)
+        (outEnvelope: View<int>) : Result<unit, CryptoError> =
+        if dev.Zeroized || expectedEnv <> dev.EnvironmentId then
+            Error UnavailableCapability
+        else
+            match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
+            | Error e -> Error e
+            | Ok slot ->
+                let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                Aes256Gcm.sealMbsEnvelopeWithRangeInto slotKeyRo range id plaintext outEnvelope
+
+    let sweetPotatoOpenMbsInto
+        (dev: SweetPotatoDevice)
+        (expectedEnv: string)
+        (keyRef: KeyReference)
+        (id: MbsRecordIdentity)
+        (envelope: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        if dev.Zeroized || expectedEnv <> dev.EnvironmentId then
+            Error UnavailableCapability
+        else
+            match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
+            | Error e -> Error e
+            | Ok slot ->
+                let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                Aes256Gcm.openMbsEnvelopeInto slotKeyRo id envelope outPlaintext

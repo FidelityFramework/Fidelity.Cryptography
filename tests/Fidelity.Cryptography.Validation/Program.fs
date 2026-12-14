@@ -5,6 +5,7 @@ open System.IO
 
 type private CliOptions = {
     RunProviderSelection: bool
+    RunHardwareProviders: bool
     RunSha256: bool
     RunManifest: bool
     RunFips202: bool
@@ -47,6 +48,7 @@ let private findRepoRoot (startDir: string) : Result<string, string> =
 let private parseArgs (argv: string array) : Result<CliOptions, string> =
     let initial = {
         RunProviderSelection = false
+        RunHardwareProviders = false
         RunSha256 = false
         RunManifest = false
         RunFips202 = false
@@ -78,13 +80,15 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
             if opts.SawAllFlag && opts.SawIndividualSuite then
                 Error "Conflicting CLI options: '--all' cannot be combined with individual suite flags."
             elif opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
+            else Ok { opts with RunProviderSelection = true; RunHardwareProviders = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunHardwareProviders = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true; SawIndividualSuite = true }
+            | "--hardware-providers" ->
+                loop (idx + 1) { opts with RunHardwareProviders = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--sha256" ->
                 loop (idx + 1) { opts with RunSha256 = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--manifest" ->
@@ -133,7 +137,7 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --lattice-mcu, --dossier-lattice, --dossier-keccak, --dossier-mlkem, --dossier-mldsa, --dossier-slhdsa, --rebind-dossier, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --bfv-ring, --bfv, --bfv-packed, --root <path>."
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --hardware-providers, --sha256, --manifest, --fips202, --lattice, --lattice-mcu, --dossier-lattice, --dossier-keccak, --dossier-mlkem, --dossier-mldsa, --dossier-slhdsa, --rebind-dossier, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --bfv-ring, --bfv, --bfv-packed, --root <path>."
     loop 0 initial
 
 let private reportSuite (name: string) (passed: int) (failed: int) (notes: string list) : bool =
@@ -173,6 +177,11 @@ let main (argv: string array) : int =
 
             if opts.RunProviderSelection then
                 match ProviderSelectionSuite.run repoRoot with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunHardwareProviders then
+                match HardwareProvidersSuite.run repoRoot with
                 | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
                 | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 

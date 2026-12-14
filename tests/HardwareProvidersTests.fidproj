@@ -1,0 +1,25 @@
+[package]
+name = "Fidelity.Cryptography.HardwareProvidersTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef validation suite for EK-RA6M5 SCE9 protected-key custody, Ariel DMA lifecycle, SCE9+SW-GHASH MBS equivalence, and AML-S905X-CC-V2 parity contracts (#31)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "../src/Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
+Fidelity.Cryptography.Providers = { path = "../src/Providers/Fidelity.Cryptography.Providers.fidproj" }
+Fidelity.Platform.CryptoHardware = { path = "../../Fidelity.Platform/Contracts/Fidelity.Platform.CryptoHardware.fidproj" }
+
+[build]
+output = "HardwareProvidersTests"
+output_kind = "executable"
+sources = [
+    "HardwareProvidersTests.clef"
+]
