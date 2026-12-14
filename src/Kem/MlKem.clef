@@ -462,6 +462,29 @@ module MlKem : gradeZero =
                     | Some e -> Error e
                     | None -> Ok ()
 
+    // Isolated constant-time ciphertext diff accumulator (#42):
+    // single loop-bound jump, zero secret-dependent conditional jumps (zero je/jne/jz/jnz).
+    let ctDiffAccumulate (ct: ReadOnlyView<int>) (ctPrime: int array) (ctBytes: int) : int =
+        let mutable diff = 0
+        let mutable i = 0
+        while i < ctBytes do
+            diff <- diff ||| (ct.[i] ^^^ ctPrime.[i])
+            i <- i + 1
+        diff
+
+    // Isolated constant-time implicit-rejection shared-secret selector (#42):
+    // diff = 0 -> (diff - 1) >>> 63 = -1 -> mask = 255 -> select krPrime[0..31]
+    // diff > 0 -> (diff - 1) >>> 63 = 0  -> mask = 0   -> select kBar[0..31]
+    // Single loop-bound jump, zero je/jne/jz/jnz.
+    let selectSharedSecret (diff: int) (krPrime: int array) (kBar: int array) (ssOut: View<int>) : unit =
+        let mask = ((diff - 1) >>> 63) &&& 255
+        let mutable i = 0
+        while i < 32 do
+            let kHatByte = krPrime.[i]
+            let kBarByte = kBar.[i]
+            ssOut.[i] <- kBarByte ^^^ (mask &&& (kHatByte ^^^ kBarByte))
+            i <- i + 1
+
     // FIPS 203 Algorithm 18: ML-KEM.Decaps_internal(dk, c) -> ssOut.
     // Performs constant-time branchless implicit rejection: K = select(c == c', K', J(z || c)).
     let decapsInternal
@@ -507,21 +530,8 @@ module MlKem : gradeZero =
                             match kpkeEncrypt kp ek mPrimeRo rPrimeRo (View.ofArray ctPrime) with
                             | Error e -> err <- Some e
                             | Ok _ ->
-                                // Branchless constant-time implicit rejection selection:
-                                // diff = 0 -> (diff - 1) >>> 63 = -1 -> mask = 255 -> select krPrime[0..31]
-                                // diff > 0 -> (diff - 1) >>> 63 = 0  -> mask = 0   -> select kBar[0..31]
-                                let mutable diff = 0
-                                let mutable i = 0
-                                while i < kp.CtBytes do
-                                    diff <- diff ||| (ct.[i] ^^^ ctPrime.[i])
-                                    i <- i + 1
-                                let mask = ((diff - 1) >>> 63) &&& 255
-                                i <- 0
-                                while i < 32 do
-                                    let kHatByte = krPrime.[i]
-                                    let kBarByte = kBar.[i]
-                                    ssOut.[i] <- kBarByte ^^^ (mask &&& (kHatByte ^^^ kBarByte))
-                                    i <- i + 1
+                                let diff = ctDiffAccumulate ct ctPrime kp.CtBytes
+                                selectSharedSecret diff krPrime kBar ssOut
 
                     Octets.zeroize (View.ofArray mPrime)
                     Octets.zeroize (View.ofArray krPrime)

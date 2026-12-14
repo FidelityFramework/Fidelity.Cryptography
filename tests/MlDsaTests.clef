@@ -8,6 +8,7 @@ open Fidelity.Cryptography.Lattice.Modular
 open Fidelity.Cryptography.Signature.VerifyContracts
 open Fidelity.Cryptography.Signature.SignContracts
 open Fidelity.Cryptography.Signature.MlDsaRing
+open Fidelity.Cryptography.Signature.MlDsaSignRing
 open Fidelity.Cryptography.Signature.MlDsaVerify
 open Fidelity.Cryptography.Signature.MlDsa
 
@@ -460,7 +461,7 @@ let evalSpec (spec: string) : int =
             let s2Poly = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
             let t1 : int array = Array.zeroCreate N
             let t0 : int array = Array.zeroCreate N
-            MlDsaRing.power2RoundPoly tPoly 0 s2Poly 0 t1 0 t0 0
+            MlDsaSignRing.power2RoundPoly tPoly 0 s2Poly 0 t1 0 t0 0
             let h1 = polyToI32LeHex t1
             let h0 = polyToI32LeHex t0
             Console.writeln $"{h1}:{h0}"
@@ -510,6 +511,84 @@ let evalSpec (spec: string) : int =
             let packed : int array = Array.zeroCreate packedLen
             let _ = MlDsaRing.packW1 gamma2 w1Poly 0 (View.ofArray packed)
             Console.writeln (bytesToHex packed)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-expa" && nCol = 3 then
+            let rho = hexSliceToBytes bytes (c0 + 1) colons.[1]
+            let jCol = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let iRow = parseIntDecimal bytes (colons.[2] + 1) bytes.Length
+            let outPoly : int array = Array.zeroCreate N
+            let _ = MlDsaRing.expandPolyA (View.asReadOnly (View.ofArray rho)) jCol iRow outPoly 0
+            Console.writeln (polyToI32LeHex outPoly)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-exps" && nCol = 3 then
+            let eta = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let rhoPrime = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let nonce = parseIntDecimal bytes (colons.[2] + 1) bytes.Length
+            let outPoly : int array = Array.zeroCreate N
+            let _ = MlDsaSignRing.expandPolyEta eta (View.asReadOnly (View.ofArray rhoPrime)) nonce outPoly 0
+            Console.writeln (polyToI32LeHex outPoly)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-expm" && nCol = 3 then
+            let gamma1 = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let rhoPrime = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let kappa = parseIntDecimal bytes (colons.[2] + 1) bytes.Length
+            let outPoly : int array = Array.zeroCreate N
+            let _ = MlDsaSignRing.expandMask gamma1 (View.asReadOnly (View.ofArray rhoPrime)) kappa outPoly 0
+            Console.writeln (polyToI32LeHex outPoly)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-sib" && nCol = 2 then
+            let tau = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let seed = hexSliceToBytes bytes (colons.[1] + 1) bytes.Length
+            let outPoly : int array = Array.zeroCreate N
+            let _ = MlDsaRing.sampleInBall (View.asReadOnly (View.ofArray seed)) tau outPoly 0
+            Console.writeln (polyToI32LeHex outPoly)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-codec-t1" && nCol = 1 then
+            let poly = i32LeHexToPoly bytes (c0 + 1) bytes.Length
+            let buf : int array = Array.zeroCreate 320
+            let _ = MlDsaSignRing.packT1 poly 0 (View.ofArray buf)
+            Console.writeln (bytesToHex buf)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-codec-t0" && nCol = 1 then
+            let poly = i32LeHexToPoly bytes (c0 + 1) bytes.Length
+            let buf : int array = Array.zeroCreate 416
+            let _ = MlDsaSignRing.packT0 poly 0 (View.ofArray buf)
+            Console.writeln (bytesToHex buf)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-codec-eta" && nCol = 2 then
+            let eta = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let poly = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let buf : int array = Array.zeroCreate (if eta = 2 then 96 else 128)
+            let _ = MlDsaSignRing.packEta eta poly 0 (View.ofArray buf)
+            Console.writeln (bytesToHex buf)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-codec-z" && nCol = 2 then
+            let gamma1 = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let poly = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+            let buf : int array = Array.zeroCreate (if gamma1 = 131072 then 576 else 640)
+            let _ = MlDsaSignRing.packZ gamma1 poly 0 (View.ofArray buf)
+            Console.writeln (bytesToHex buf)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-codec-hint" && nCol = 3 then
+            let k = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let omega = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let hBits = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
+            let buf : int array = Array.zeroCreate (omega + k)
+            let _ = MlDsaSignRing.packHints k omega hBits (View.ofArray buf)
+            Console.writeln (bytesToHex buf)
+            0
+        elif sliceEqualsAscii bytes 0 c0 "ring-mkhint" && nCol = 4 then
+            let gCode = parseIntDecimal bytes (c0 + 1) colons.[1]
+            let gamma2 = if gCode = 32 then GAMMA2_32 else GAMMA2_88
+            let r0Poly = i32LeHexToPoly bytes (colons.[1] + 1) colons.[2]
+            let ct0Poly = i32LeHexToPoly bytes (colons.[2] + 1) colons.[3]
+            let w1Poly = i32LeHexToPoly bytes (colons.[3] + 1) bytes.Length
+            let outBits : int array = Array.zeroCreate N
+            let mutable k = 0
+            while k < N do
+                outBits.[k] <- MlDsaSignRing.makeHintScalar gamma2 r0Poly.[k] ct0Poly.[k] w1Poly.[k]
+                k <- k + 1
+            Console.writeln (bytesToHex outBits)
             0
         else
             Console.ewriteln "ERR:unknown-op"
@@ -656,9 +735,9 @@ let runBuiltInSuite () : int =
     checkTest st (arraysEqual pMaxOrig pMax) "ring: INTT(NTT(q-1)) == q-1"
 
     // 3. Exact scalar rounding & hint boundary checks
-    checkTest st (MlDsaRing.power2RoundR1 0 = 0 && MlDsaRing.power2RoundR0 0 = 0 && MlDsaRing.power2RoundR1 4096 = 0 && MlDsaRing.power2RoundR0 4096 = 4096 && MlDsaRing.power2RoundR1 4097 = 1 && MlDsaRing.power2RoundR0 4097 = -4095 && MlDsaRing.power2RoundR1 (Q - 1) = 1023 && MlDsaRing.power2RoundR0 (Q - 1) = 0) "ring: Power2Round exact boundary values"
+    checkTest st (MlDsaSignRing.power2RoundR1 0 = 0 && MlDsaSignRing.power2RoundR0 0 = 0 && MlDsaSignRing.power2RoundR1 4096 = 0 && MlDsaSignRing.power2RoundR0 4096 = 4096 && MlDsaSignRing.power2RoundR1 4097 = 1 && MlDsaSignRing.power2RoundR0 4097 = -4095 && MlDsaSignRing.power2RoundR1 (Q - 1) = 1023 && MlDsaSignRing.power2RoundR0 (Q - 1) = 0) "ring: Power2Round exact boundary values"
     checkTest st (MlDsaRing.highBits88 0 = 0 && MlDsaRing.lowBits88 0 = 0 && MlDsaRing.highBits88 (Q - 1) = 0 && MlDsaRing.lowBits88 (Q - 1) = -1 && MlDsaRing.highBits32 (Q - 1) = 0 && MlDsaRing.lowBits32 (Q - 1) = -1) "ring: Decompose/HighBits/LowBits exact wrap-around at q-1"
-    checkTest st (MlDsaRing.makeHintScalar GAMMA2_88 (-GAMMA2_88) 0 0 = 0 && MlDsaRing.makeHintScalar GAMMA2_88 (-GAMMA2_88) 0 1 = 1 && MlDsaRing.makeHintScalar GAMMA2_32 GAMMA2_32 1 0 = 1 && MlDsaRing.makeHintScalar GAMMA2_32 GAMMA2_32 0 0 = 0) "ring: MakeHint boundary at z = -gamma2 and z = +gamma2"
+    checkTest st (MlDsaSignRing.makeHintScalar GAMMA2_88 (-GAMMA2_88) 0 0 = 0 && MlDsaSignRing.makeHintScalar GAMMA2_88 (-GAMMA2_88) 0 1 = 1 && MlDsaSignRing.makeHintScalar GAMMA2_32 GAMMA2_32 1 0 = 1 && MlDsaSignRing.makeHintScalar GAMMA2_32 GAMMA2_32 0 0 = 0) "ring: MakeHint boundary at z = -gamma2 and z = +gamma2"
     checkTest st (MlDsaRing.useHint88 1 (Q - 1) = 43 && MlDsaRing.useHint88 1 1 = 1 && MlDsaRing.useHint32 1 (Q - 1) = 15 && MlDsaRing.useHint32 1 1 = 1) "ring: UseHint exact wrap-around for both gamma2 profiles"
 
     // 4. Bit-packing codec round-trips + strict error rejection
@@ -689,18 +768,18 @@ let runBuiltInSuite () : int =
         pZ18.[i] <- ((i * 1021) % 262144) - 131071
         pZ20.[i] <- ((i * 4093) % 1048576) - 524287
         i <- i + 1
-    checkTest st (isRingOk (MlDsaRing.packT1 pT1 0 (View.ofArray bT1)) && isRingOk (MlDsaRing.unpackT1 (View.asReadOnly (View.ofArray bT1)) pT1Out 0) && arraysEqual pT1 pT1Out) "ring: packT1/unpackT1 round-trip"
-    checkTest st (isRingOk (MlDsaRing.packT0 pT0 0 (View.ofArray bT0)) && isRingOk (MlDsaRing.unpackT0 (View.asReadOnly (View.ofArray bT0)) pT0Out 0) && arraysEqual pT0 pT0Out) "ring: packT0/unpackT0 round-trip"
-    checkTest st (isRingOk (MlDsaRing.packEta 2 pEta2 0 (View.ofArray bEta2)) && isRingOk (MlDsaRing.unpackEta 2 (View.asReadOnly (View.ofArray bEta2)) pEta2Out 0) && arraysEqual pEta2 pEta2Out) "ring: packEta(2)/unpackEta(2) round-trip"
-    checkTest st (isRingOk (MlDsaRing.packEta 4 pEta4 0 (View.ofArray bEta4)) && isRingOk (MlDsaRing.unpackEta 4 (View.asReadOnly (View.ofArray bEta4)) pEta4Out 0) && arraysEqual pEta4 pEta4Out) "ring: packEta(4)/unpackEta(4) round-trip"
-    checkTest st (isRingOk (MlDsaRing.packZ 131072 pZ18 0 (View.ofArray bZ18)) && isRingOk (MlDsaRing.unpackZ 131072 (View.asReadOnly (View.ofArray bZ18)) pZ18Out 0) && arraysEqual pZ18 pZ18Out) "ring: packZ(2^17)/unpackZ(2^17) round-trip"
-    checkTest st (isRingOk (MlDsaRing.packZ 524288 pZ20 0 (View.ofArray bZ20)) && isRingOk (MlDsaRing.unpackZ 524288 (View.asReadOnly (View.ofArray bZ20)) pZ20Out 0) && arraysEqual pZ20 pZ20Out) "ring: packZ(2^19)/unpackZ(2^19) round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packT1 pT1 0 (View.ofArray bT1)) && isRingOk (MlDsaRing.unpackT1 (View.asReadOnly (View.ofArray bT1)) pT1Out 0) && arraysEqual pT1 pT1Out) "ring: packT1/unpackT1 round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packT0 pT0 0 (View.ofArray bT0)) && isRingOk (MlDsaSignRing.unpackT0 (View.asReadOnly (View.ofArray bT0)) pT0Out 0) && arraysEqual pT0 pT0Out) "ring: packT0/unpackT0 round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packEta 2 pEta2 0 (View.ofArray bEta2)) && isRingOk (MlDsaSignRing.unpackEta 2 (View.asReadOnly (View.ofArray bEta2)) pEta2Out 0) && arraysEqual pEta2 pEta2Out) "ring: packEta(2)/unpackEta(2) round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packEta 4 pEta4 0 (View.ofArray bEta4)) && isRingOk (MlDsaSignRing.unpackEta 4 (View.asReadOnly (View.ofArray bEta4)) pEta4Out 0) && arraysEqual pEta4 pEta4Out) "ring: packEta(4)/unpackEta(4) round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packZ 131072 pZ18 0 (View.ofArray bZ18)) && isRingOk (MlDsaRing.unpackZ 131072 (View.asReadOnly (View.ofArray bZ18)) pZ18Out 0) && arraysEqual pZ18 pZ18Out) "ring: packZ(2^17)/unpackZ(2^17) round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packZ 524288 pZ20 0 (View.ofArray bZ20)) && isRingOk (MlDsaRing.unpackZ 524288 (View.asReadOnly (View.ofArray bZ20)) pZ20Out 0) && arraysEqual pZ20 pZ20Out) "ring: packZ(2^19)/unpackZ(2^19) round-trip"
 
     // Strict eta range rejection
     bEta2.[0] <- 5
-    checkTest st (isErrEtaCoeff (MlDsaRing.unpackEta 2 (View.asReadOnly (View.ofArray bEta2)) pEta2Out 0)) "ring: unpackEta(2) rejects lane value 5"
+    checkTest st (isErrEtaCoeff (MlDsaSignRing.unpackEta 2 (View.asReadOnly (View.ofArray bEta2)) pEta2Out 0)) "ring: unpackEta(2) rejects lane value 5"
     bEta4.[0] <- 9
-    checkTest st (isErrEtaCoeff (MlDsaRing.unpackEta 4 (View.asReadOnly (View.ofArray bEta4)) pEta4Out 0)) "ring: unpackEta(4) rejects lane value 9"
+    checkTest st (isErrEtaCoeff (MlDsaSignRing.unpackEta 4 (View.asReadOnly (View.ofArray bEta4)) pEta4Out 0)) "ring: unpackEta(4) rejects lane value 9"
 
     // HintBitPack / HintBitUnpack round-trip + strict canonical rejection
     let hintsIn : int array = Array.zeroCreate (4 * N)
@@ -710,7 +789,7 @@ let runBuiltInSuite () : int =
     hintsIn.[100] <- 1
     hintsIn.[N + 12] <- 1
     hintsIn.[3 * N + 255] <- 1
-    checkTest st (isRingOk (MlDsaRing.packHints 4 80 hintsIn (View.ofArray hintBytes)) && isRingOk (MlDsaRing.unpackHints 4 80 (View.asReadOnly (View.ofArray hintBytes)) hintsOut) && arraysEqual hintsIn hintsOut) "ring: packHints/unpackHints round-trip"
+    checkTest st (isRingOk (MlDsaSignRing.packHints 4 80 hintsIn (View.ofArray hintBytes)) && isRingOk (MlDsaRing.unpackHints 4 80 (View.asReadOnly (View.ofArray hintBytes)) hintsOut) && arraysEqual hintsIn hintsOut) "ring: packHints/unpackHints round-trip"
     // Non-zero trailing padding byte rejected
     hintBytes.[4] <- 1
     checkTest st (isErrBadHint (MlDsaRing.unpackHints 4 80 (View.asReadOnly (View.ofArray hintBytes)) hintsOut)) "ring: unpackHints rejects non-zero trailing byte"
@@ -786,6 +865,61 @@ let runBuiltInSuite () : int =
 
     let entExh2 = makeSeedBytes 6004 32
     checkTest st (isErrEntropy (MlDsa.signPureWithRandom MlDsa44Param rngOk 10 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.ofArray entExh2) (View.ofArray sig44)) && allZero entExh2) "RandomSource: exhausted signPureWithRandom fails AND still zeroizes entropy32"
+
+    // #43 item 1: signPreHashWithRandom positive + exhausted + entropy zeroization
+    let entPhOk = makeSeedBytes 6005 32
+    let entPhRef = makeSeedBytes 6005 32
+    let sigPhRng : int array = Array.zeroCreate 2420
+    let sigPhRef : int array = Array.zeroCreate 2420
+    let rPhRef = MlDsa.signPreHashInternal MlDsa44Param Sha256 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray entPhRef)) (View.ofArray sigPhRef)
+    let rPhRng = MlDsa.signPreHashWithRandom MlDsa44Param Sha256 rngOk 2 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.ofArray entPhOk) (View.ofArray sigPhRng)
+    checkTest st (isSignOk rPhRef && isSignOk rPhRng && arraysEqual sigPhRng sigPhRef && allZero entPhOk && isVerifyValid (MlDsa.verifyPreHash MlDsa44Param Sha256 (View.asReadOnly (View.ofArray pk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigPhRng)))) "RandomSource: signPreHashWithRandom succeeds, matches internal, verifies, and zeroizes entropy32"
+
+    let entPhExh = makeSeedBytes 6006 32
+    checkTest st (isErrEntropy (MlDsa.signPreHashWithRandom MlDsa44Param Sha256 rngOk 10 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.ofArray entPhExh) (View.ofArray sigPhRng)) && allZero entPhExh) "RandomSource: exhausted signPreHashWithRandom fails AND still zeroizes entropy32"
+
+    // #43 item 3: Exact z-norm boundary check at gamma1 - beta - 1 (524091) vs gamma1 - beta (524092) on ML-DSA-65
+    let rS65 = MlDsa.signPureInternal MlDsa65Param (View.asReadOnly (View.ofArray sk65)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sig65)
+    let sigZPass : int array = Array.zeroCreate 3309
+    let sigZFail : int array = Array.zeroCreate 3309
+    i <- 0
+    while i < 3309 do
+        sigZPass.[i] <- sig65.[i]
+        sigZFail.[i] <- sig65.[i]
+        i <- i + 1
+    // ML-DSA-65: cTilde is 48 bytes; unpackZ20: z[0] = 524288 - (b0 | b1<<8 | (b2&0xf)<<16).
+    // For z[0] = gamma1 - beta - 1 = 524091: encoded lane = 524288 - 524091 = 197 (0xc5).
+    // For z[0] = gamma1 - beta     = 524092: encoded lane = 524288 - 524092 = 196 (0xc4).
+    sigZPass.[48] <- 197
+    sigZPass.[49] <- 0
+    sigZPass.[50] <- sigZPass.[50] &&& 240
+    sigZFail.[48] <- 196
+    sigZFail.[49] <- 0
+    sigZFail.[50] <- sigZFail.[50] &&& 240
+    checkTest st (isSignOk rS65 && isVerifyInvalid (MlDsa.verifyPure MlDsa65Param (View.asReadOnly (View.ofArray pk65)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigZPass)))) "z-norm boundary: |z[0]| = gamma1 - beta - 1 (524091) passes norm check and reaches SignatureInvalid"
+    checkTest st (isSignOk rS65 && isVerifyMalformedSig (MlDsa.verifyPure MlDsa65Param (View.asReadOnly (View.ofArray pk65)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigZFail)))) "z-norm boundary: |z[0]| = gamma1 - beta (524092) rejected with exact MalformedSignature"
+
+    // #43 item 5: Output-buffer zeroization on Error return in getPublicKey & signPureInternal
+    let badSk44 : int array = Array.zeroCreate 2560
+    i <- 0
+    while i < 2560 do
+        badSk44.[i] <- 255
+        i <- i + 1
+    let pkDirty : int array = Array.zeroCreate 1312
+    i <- 0
+    while i < 1312 do
+        pkDirty.[i] <- 170
+        i <- i + 1
+    let rBadPk = MlDsa.getPublicKey MlDsa44Param (View.asReadOnly (View.ofArray badSk44)) (View.ofArray pkDirty)
+    checkTest st (not (isSignOk rBadPk) && allZero pkDirty) "hardening: getPublicKey zeroizes pkOut on Error"
+
+    let sigDirty : int array = Array.zeroCreate 2420
+    i <- 0
+    while i < 2420 do
+        sigDirty.[i] <- 170
+        i <- i + 1
+    let rBadSign = MlDsa.signPureInternal MlDsa44Param (View.asReadOnly (View.ofArray badSk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rndZero)) (View.ofArray sigDirty)
+    checkTest st (not (isSignOk rBadSign) && allZero sigDirty) "hardening: signCore zeroizes sigOut on Error"
 
     let passed = st.[0]
     let failed = st.[1]

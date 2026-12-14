@@ -1,0 +1,457 @@
+///{ Pure-NTU Clef ML-DSA signing and key-generation ring helpers (FIPS 204; #13, #43).
+     Isolated in Fidelity.Cryptography.Signature (outside Fidelity.Cryptography.Signature.Verify)
+     per CRYPTO-ADL-11 so verify-only targets never compile signing codecs or secret samplers.
+     Zero hardware division (div/idiv), zero float arithmetic, deterministic scratch zeroization.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Signature.MlDsaSignRing
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsaRing
+
+signature
+    val power2RoundR1 (v: int) : int
+    val power2RoundR0 (v: int) : int
+    val makeHintScalar (gamma2: int) (r0: int) (ct0: int) (w1: int) : int
+    val power2RoundPoly (tPoly: int array) (tOff: int) (s2Poly: int array) (s2Off: int) (t1Out: int array) (t1Off: int) (t0Out: int array) (t0Off: int) : unit
+    val packT1 (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError>
+    val packT0 (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError>
+    val unpackT0 (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError>
+    val packEta (eta: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError>
+    val unpackEta (eta: int) (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError>
+    val packZ (gamma1: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError>
+    val packHints (k: int) (omega: int) (hints: int array) (outBytes: View<int>) : Result<unit, MlDsaRingError>
+    val expandPolyEta (eta: int) (rhoPrime64: ReadOnlyView<int>) (nonce: int) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError>
+    val expandMask (gamma1: int) (rhoPrime64: ReadOnlyView<int>) (kappa: int) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError>
+end
+module MlDsaSignRing : gradeZero =
+    let literal N = 256
+    let literal D = 13
+    let literal T0_BIAS = 4096
+    let literal GAMMA1_17 = 131072
+    let literal GAMMA1_19 = 524288
+
+    // FIPS 204 Algorithm 35 (Power2Round): branchless r1 and r0 for canonical v in [0, q - 1].
+    let power2RoundR1 (v: int) : int =
+        (v + 4095) >>> D
+
+    let power2RoundR0 (v: int) : int =
+        let r1 = (v + 4095) >>> D
+        v - (r1 <<< D)
+
+    // FIPS 204 Algorithm 39 (MakeHint) on signed r0 + ct0:
+    // Returns 1 iff (z > gamma2 || z < -gamma2 || (z = -gamma2 && w1 <> 0)), else 0. Branchless.
+    let makeHintScalar (gamma2: int) (r0: int) (ct0: int) (w1: int) : int =
+        let z = r0 + ct0
+        let gtMask = (gamma2 - z) >>> 63
+        let sum = z + gamma2
+        let ltMask = sum >>> 63
+        let eqNegMask = ((sum ||| (0 - sum)) >>> 63) ^^^ -1
+        let w1NzMask = (w1 ||| (0 - w1)) >>> 63
+        (gtMask ||| ltMask ||| (eqNegMask &&& w1NzMask)) &&& 1
+
+    // Isolated constant-time Power2Round over (t + s2) mod q.
+    let power2RoundPoly
+        (tPoly: int array)
+        (tOff: int)
+        (s2Poly: int array)
+        (s2Off: int)
+        (t1Out: int array)
+        (t1Off: int)
+        (t0Out: int array)
+        (t0Off: int) : unit =
+        let mutable i = 0
+        while i < N do
+            let v = MlDsaRing.toCanonical (tPoly.[tOff + i] + s2Poly.[s2Off + i])
+            let r1 = power2RoundR1 v
+            t1Out.[t1Off + i] <- r1
+            t0Out.[t0Off + i] <- v - (r1 <<< D)
+            i <- i + 1
+
+    let packT1Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable i = 0
+        while i < 64 do
+            let j = polyOff + (i <<< 2)
+            let o = i * 5
+            let t0 = poly.[j]
+            let t1 = poly.[j + 1]
+            let t2 = poly.[j + 2]
+            let t3 = poly.[j + 3]
+            outBytes.[o] <- t0 &&& 255
+            outBytes.[o + 1] <- ((t0 >>> 8) ||| (t1 <<< 2)) &&& 255
+            outBytes.[o + 2] <- ((t1 >>> 6) ||| (t2 <<< 4)) &&& 255
+            outBytes.[o + 3] <- ((t2 >>> 4) ||| (t3 <<< 6)) &&& 255
+            outBytes.[o + 4] <- (t3 >>> 2) &&& 255
+            i <- i + 1
+
+    let packT0Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable i = 0
+        while i < 32 do
+            let j = polyOff + (i <<< 3)
+            let o = i * 13
+            let t0 = T0_BIAS - poly.[j]
+            let t1 = T0_BIAS - poly.[j + 1]
+            let t2 = T0_BIAS - poly.[j + 2]
+            let t3 = T0_BIAS - poly.[j + 3]
+            let t4 = T0_BIAS - poly.[j + 4]
+            let t5 = T0_BIAS - poly.[j + 5]
+            let t6 = T0_BIAS - poly.[j + 6]
+            let t7 = T0_BIAS - poly.[j + 7]
+            outBytes.[o] <- t0 &&& 255
+            outBytes.[o + 1] <- ((t0 >>> 8) ||| (t1 <<< 5)) &&& 255
+            outBytes.[o + 2] <- (t1 >>> 3) &&& 255
+            outBytes.[o + 3] <- ((t1 >>> 11) ||| (t2 <<< 2)) &&& 255
+            outBytes.[o + 4] <- ((t2 >>> 6) ||| (t3 <<< 7)) &&& 255
+            outBytes.[o + 5] <- (t3 >>> 1) &&& 255
+            outBytes.[o + 6] <- ((t3 >>> 9) ||| (t4 <<< 4)) &&& 255
+            outBytes.[o + 7] <- (t4 >>> 4) &&& 255
+            outBytes.[o + 8] <- ((t4 >>> 12) ||| (t5 <<< 1)) &&& 255
+            outBytes.[o + 9] <- ((t5 >>> 7) ||| (t6 <<< 6)) &&& 255
+            outBytes.[o + 10] <- (t6 >>> 2) &&& 255
+            outBytes.[o + 11] <- ((t6 >>> 10) ||| (t7 <<< 3)) &&& 255
+            outBytes.[o + 12] <- (t7 >>> 5) &&& 255
+            i <- i + 1
+
+    let unpackT0Loop (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : unit =
+        let mutable i = 0
+        while i < 32 do
+            let j = outOff + (i <<< 3)
+            let o = i * 13
+            let b0 = inBytes.[o]
+            let b1 = inBytes.[o + 1]
+            let b2 = inBytes.[o + 2]
+            let b3 = inBytes.[o + 3]
+            let b4 = inBytes.[o + 4]
+            let b5 = inBytes.[o + 5]
+            let b6 = inBytes.[o + 6]
+            let b7 = inBytes.[o + 7]
+            let b8 = inBytes.[o + 8]
+            let b9 = inBytes.[o + 9]
+            let b10 = inBytes.[o + 10]
+            let b11 = inBytes.[o + 11]
+            let b12 = inBytes.[o + 12]
+            outPoly.[j] <- T0_BIAS - (b0 ||| ((b1 &&& 31) <<< 8))
+            outPoly.[j + 1] <- T0_BIAS - ((b1 >>> 5) ||| (b2 <<< 3) ||| ((b3 &&& 3) <<< 11))
+            outPoly.[j + 2] <- T0_BIAS - ((b3 >>> 2) ||| ((b4 &&& 127) <<< 6))
+            outPoly.[j + 3] <- T0_BIAS - ((b4 >>> 7) ||| (b5 <<< 1) ||| ((b6 &&& 15) <<< 9))
+            outPoly.[j + 4] <- T0_BIAS - ((b6 >>> 4) ||| (b7 <<< 4) ||| ((b8 &&& 1) <<< 12))
+            outPoly.[j + 5] <- T0_BIAS - ((b8 >>> 1) ||| ((b9 &&& 63) <<< 7))
+            outPoly.[j + 6] <- T0_BIAS - ((b9 >>> 6) ||| (b10 <<< 2) ||| ((b11 &&& 7) <<< 10))
+            outPoly.[j + 7] <- T0_BIAS - ((b11 >>> 3) ||| (b12 <<< 5))
+            i <- i + 1
+
+    let packEta2Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable i = 0
+        while i < 32 do
+            let j = polyOff + (i <<< 3)
+            let o = i * 3
+            let t0 = 2 - poly.[j]
+            let t1 = 2 - poly.[j + 1]
+            let t2 = 2 - poly.[j + 2]
+            let t3 = 2 - poly.[j + 3]
+            let t4 = 2 - poly.[j + 4]
+            let t5 = 2 - poly.[j + 5]
+            let t6 = 2 - poly.[j + 6]
+            let t7 = 2 - poly.[j + 7]
+            outBytes.[o] <- (t0 ||| (t1 <<< 3) ||| (t2 <<< 6)) &&& 255
+            outBytes.[o + 1] <- ((t2 >>> 2) ||| (t3 <<< 1) ||| (t4 <<< 4) ||| (t5 <<< 7)) &&& 255
+            outBytes.[o + 2] <- ((t5 >>> 1) ||| (t6 <<< 2) ||| (t7 <<< 5)) &&& 255
+            i <- i + 1
+
+    let unpackEta2Loop (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : int =
+        let mutable bad = 0
+        let mutable i = 0
+        while i < 32 do
+            let j = outOff + (i <<< 3)
+            let o = i * 3
+            let b0 = inBytes.[o]
+            let b1 = inBytes.[o + 1]
+            let b2 = inBytes.[o + 2]
+            let t0 = b0 &&& 7
+            let t1 = (b0 >>> 3) &&& 7
+            let t2 = (b0 >>> 6) ||| ((b1 &&& 1) <<< 2)
+            let t3 = (b1 >>> 1) &&& 7
+            let t4 = (b1 >>> 4) &&& 7
+            let t5 = (b1 >>> 7) ||| ((b2 &&& 3) <<< 1)
+            let t6 = (b2 >>> 2) &&& 7
+            let t7 = b2 >>> 5
+            bad <-
+                bad
+                ||| ((4 - t0) >>> 63)
+                ||| ((4 - t1) >>> 63)
+                ||| ((4 - t2) >>> 63)
+                ||| ((4 - t3) >>> 63)
+                ||| ((4 - t4) >>> 63)
+                ||| ((4 - t5) >>> 63)
+                ||| ((4 - t6) >>> 63)
+                ||| ((4 - t7) >>> 63)
+            outPoly.[j] <- 2 - t0
+            outPoly.[j + 1] <- 2 - t1
+            outPoly.[j + 2] <- 2 - t2
+            outPoly.[j + 3] <- 2 - t3
+            outPoly.[j + 4] <- 2 - t4
+            outPoly.[j + 5] <- 2 - t5
+            outPoly.[j + 6] <- 2 - t6
+            outPoly.[j + 7] <- 2 - t7
+            i <- i + 1
+        bad
+
+    let packEta4Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable i = 0
+        while i < 128 do
+            let j = polyOff + (i <<< 1)
+            let t0 = 4 - poly.[j]
+            let t1 = 4 - poly.[j + 1]
+            outBytes.[i] <- (t0 ||| (t1 <<< 4)) &&& 255
+            i <- i + 1
+
+    let unpackEta4Loop (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : int =
+        let mutable bad = 0
+        let mutable i = 0
+        while i < 128 do
+            let j = outOff + (i <<< 1)
+            let b0 = inBytes.[i]
+            let t0 = b0 &&& 15
+            let t1 = b0 >>> 4
+            bad <- bad ||| ((8 - t0) >>> 63) ||| ((8 - t1) >>> 63)
+            outPoly.[j] <- 4 - t0
+            outPoly.[j + 1] <- 4 - t1
+            i <- i + 1
+        bad
+
+    let packZ18Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable i = 0
+        while i < 64 do
+            let j = polyOff + (i <<< 2)
+            let o = i * 9
+            let t0 = GAMMA1_17 - poly.[j]
+            let t1 = GAMMA1_17 - poly.[j + 1]
+            let t2 = GAMMA1_17 - poly.[j + 2]
+            let t3 = GAMMA1_17 - poly.[j + 3]
+            outBytes.[o] <- t0 &&& 255
+            outBytes.[o + 1] <- (t0 >>> 8) &&& 255
+            outBytes.[o + 2] <- ((t0 >>> 16) ||| (t1 <<< 2)) &&& 255
+            outBytes.[o + 3] <- (t1 >>> 6) &&& 255
+            outBytes.[o + 4] <- ((t1 >>> 14) ||| (t2 <<< 4)) &&& 255
+            outBytes.[o + 5] <- (t2 >>> 4) &&& 255
+            outBytes.[o + 6] <- ((t2 >>> 12) ||| (t3 <<< 6)) &&& 255
+            outBytes.[o + 7] <- (t3 >>> 2) &&& 255
+            outBytes.[o + 8] <- (t3 >>> 10) &&& 255
+            i <- i + 1
+
+    let packZ20Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
+        let mutable i = 0
+        while i < 128 do
+            let j = polyOff + (i <<< 1)
+            let o = i * 5
+            let t0 = GAMMA1_19 - poly.[j]
+            let t1 = GAMMA1_19 - poly.[j + 1]
+            outBytes.[o] <- t0 &&& 255
+            outBytes.[o + 1] <- (t0 >>> 8) &&& 255
+            outBytes.[o + 2] <- ((t0 >>> 16) ||| (t1 <<< 4)) &&& 255
+            outBytes.[o + 3] <- (t1 >>> 4) &&& 255
+            outBytes.[o + 4] <- (t1 >>> 12) &&& 255
+            i <- i + 1
+
+    let packT1 (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError> =
+        if polyOff < 0 || polyOff + N > poly.Length then Error InvalidRingArgument
+        elif View.length outBytes <> 320 then Error InvalidRingLength
+        else
+            packT1Loop poly polyOff outBytes
+            Ok ()
+
+    let packT0 (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError> =
+        if polyOff < 0 || polyOff + N > poly.Length then Error InvalidRingArgument
+        elif View.length outBytes <> 416 then Error InvalidRingLength
+        else
+            packT0Loop poly polyOff outBytes
+            Ok ()
+
+    let unpackT0 (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError> =
+        if outOff < 0 || outOff + N > outPoly.Length then Error InvalidRingArgument
+        elif View.length inBytes <> 416 then Error InvalidRingLength
+        else
+            let badOct = Octets.findInvalidOctet inBytes
+            if badOct <> -1 then Error (InvalidRingOctet badOct)
+            else
+                unpackT0Loop inBytes outPoly outOff
+                Ok ()
+
+    let packEta (eta: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError> =
+        if polyOff < 0 || polyOff + N > poly.Length then Error InvalidRingArgument
+        elif eta = 2 then
+            if View.length outBytes <> 96 then Error InvalidRingLength
+            else
+                packEta2Loop poly polyOff outBytes
+                Ok ()
+        elif eta = 4 then
+            if View.length outBytes <> 128 then Error InvalidRingLength
+            else
+                packEta4Loop poly polyOff outBytes
+                Ok ()
+        else
+            Error InvalidRingArgument
+
+    let unpackEta (eta: int) (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError> =
+        if outOff < 0 || outOff + N > outPoly.Length then Error InvalidRingArgument
+        elif eta = 2 then
+            if View.length inBytes <> 96 then Error InvalidRingLength
+            else
+                let badOct = Octets.findInvalidOctet inBytes
+                if badOct <> -1 then Error (InvalidRingOctet badOct)
+                else
+                    let bad = unpackEta2Loop inBytes outPoly outOff
+                    if bad <> 0 then Error MalformedEtaCoefficient else Ok ()
+        elif eta = 4 then
+            if View.length inBytes <> 128 then Error InvalidRingLength
+            else
+                let badOct = Octets.findInvalidOctet inBytes
+                if badOct <> -1 then Error (InvalidRingOctet badOct)
+                else
+                    let bad = unpackEta4Loop inBytes outPoly outOff
+                    if bad <> 0 then Error MalformedEtaCoefficient else Ok ()
+        else
+            Error InvalidRingArgument
+
+    let packZ (gamma1: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, MlDsaRingError> =
+        if polyOff < 0 || polyOff + N > poly.Length then Error InvalidRingArgument
+        elif gamma1 = GAMMA1_17 then
+            if View.length outBytes <> 576 then Error InvalidRingLength
+            else
+                packZ18Loop poly polyOff outBytes
+                Ok ()
+        elif gamma1 = GAMMA1_19 then
+            if View.length outBytes <> 640 then Error InvalidRingLength
+            else
+                packZ20Loop poly polyOff outBytes
+                Ok ()
+        else
+            Error InvalidRingArgument
+
+    // FIPS 204 Algorithm 20 (HintBitPack): encodes k*256 binary hint bits into (omega + k) bytes.
+    let packHints (k: int) (omega: int) (hints: int array) (outBytes: View<int>) : Result<unit, MlDsaRingError> =
+        if k <= 0 || omega <= 0 || hints.Length < k * N then Error InvalidRingArgument
+        elif View.length outBytes <> omega + k then Error InvalidRingLength
+        else
+            let mutable z = 0
+            while z < omega + k do
+                outBytes.[z] <- 0
+                z <- z + 1
+            let mutable idx = 0
+            let mutable overflow = false
+            let mutable i = 0
+            while i < k && not overflow do
+                let rowOff = i * N
+                let mutable j = 0
+                while j < N && not overflow do
+                    if hints.[rowOff + j] <> 0 then
+                        if idx >= omega then
+                            overflow <- true
+                        else
+                            outBytes.[idx] <- j
+                            idx <- idx + 1
+                    j <- j + 1
+                if not overflow then
+                    outBytes.[omega + i] <- idx
+                i <- i + 1
+            if overflow then Error NonCanonicalHintEncoding else Ok ()
+
+    // FIPS 204 Algorithm 31 (RejBoundedPoly): sample secret noise polynomial in [-eta, eta].
+    let expandPolyEta
+        (eta: int)
+        (rhoPrime64: ReadOnlyView<int>)
+        (nonce: int)
+        (outPoly: int array)
+        (outOff: int) : Result<unit, MlDsaRingError> =
+        if View.length rhoPrime64 <> 64 || (eta <> 2 && eta <> 4) || nonce < 0 || nonce > 65535 then
+            Error InvalidRingArgument
+        elif outOff < 0 || outOff + N > outPoly.Length then
+            Error InvalidRingArgument
+        else
+            let badOct = Octets.findInvalidOctet rhoPrime64
+            if badOct <> -1 then
+                Error (InvalidRingOctet badOct)
+            else
+                let seed66 : int array = Array.zeroCreate 66
+                let mutable idx = 0
+                while idx < 64 do
+                    seed66.[idx] <- rhoPrime64.[idx]
+                    idx <- idx + 1
+                seed66.[64] <- nonce &&& 255
+                seed66.[65] <- (nonce >>> 8) &&& 255
+                let xof = Shake.openShake256 ()
+                let block : int array = Array.zeroCreate 136
+                let res : Result<unit, MlDsaRingError> =
+                    match Shake.absorbXof xof (View.asReadOnly (View.ofArray seed66)) with
+                    | Error _ -> Error InvalidRingArgument
+                    | Ok _ ->
+                        let mutable cnt = 0
+                        let mutable ok = true
+                        while cnt < N && ok do
+                            match Shake.squeezeXofInto xof (View.ofArray block) with
+                            | Error _ -> ok <- false
+                            | Ok _ ->
+                                let mutable p = 0
+                                while p < 136 && cnt < N do
+                                    let b = block.[p]
+                                    let t0 = b &&& 15
+                                    let t1 = b >>> 4
+                                    if eta = 2 then
+                                        if t0 < 15 then
+                                            let rem0 = t0 - (((205 * t0) >>> 10) * 5)
+                                            outPoly.[outOff + cnt] <- 2 - rem0
+                                            cnt <- cnt + 1
+                                        if t1 < 15 && cnt < N then
+                                            let rem1 = t1 - (((205 * t1) >>> 10) * 5)
+                                            outPoly.[outOff + cnt] <- 2 - rem1
+                                            cnt <- cnt + 1
+                                    else
+                                        if t0 < 9 then
+                                            outPoly.[outOff + cnt] <- 4 - t0
+                                            cnt <- cnt + 1
+                                        if t1 < 9 && cnt < N then
+                                            outPoly.[outOff + cnt] <- 4 - t1
+                                            cnt <- cnt + 1
+                                    p <- p + 1
+                        if ok then Ok () else Error InvalidRingArgument
+                Shake.closeXof xof
+                Octets.zeroize (View.ofArray seed66)
+                Octets.zeroize (View.ofArray block)
+                res
+
+    // FIPS 204 Algorithm 34 (ExpandMask): squeeze 576 (gamma1 = 2^17) or 640 (gamma1 = 2^19) bytes
+    // from SHAKE256(rhoPrime || u16le(kappa)) and unpack into centered mask polynomial y.
+    let expandMask
+        (gamma1: int)
+        (rhoPrime64: ReadOnlyView<int>)
+        (kappa: int)
+        (outPoly: int array)
+        (outOff: int) : Result<unit, MlDsaRingError> =
+        if View.length rhoPrime64 <> 64 || (gamma1 <> GAMMA1_17 && gamma1 <> GAMMA1_19) || kappa < 0 || kappa > 65535 then
+            Error InvalidRingArgument
+        elif outOff < 0 || outOff + N > outPoly.Length then
+            Error InvalidRingArgument
+        else
+            let badOct = Octets.findInvalidOctet rhoPrime64
+            if badOct <> -1 then
+                Error (InvalidRingOctet badOct)
+            else
+                let seed66 : int array = Array.zeroCreate 66
+                let mutable idx = 0
+                while idx < 64 do
+                    seed66.[idx] <- rhoPrime64.[idx]
+                    idx <- idx + 1
+                seed66.[64] <- kappa &&& 255
+                seed66.[65] <- (kappa >>> 8) &&& 255
+                let bufLen = if gamma1 = GAMMA1_17 then 576 else 640
+                let maskBuf : int array = Array.zeroCreate bufLen
+                let res : Result<unit, MlDsaRingError> =
+                    match Shake.shake256Into (View.asReadOnly (View.ofArray seed66)) (View.ofArray maskBuf) with
+                    | Error _ -> Error InvalidRingArgument
+                    | Ok _ ->
+                        MlDsaRing.unpackZ gamma1 (View.asReadOnly (View.ofArray maskBuf)) outPoly outOff
+                Octets.zeroize (View.ofArray seed66)
+                Octets.zeroize (View.ofArray maskBuf)
+                res

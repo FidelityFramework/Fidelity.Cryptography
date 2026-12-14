@@ -430,12 +430,13 @@ let private findConditionalJumps (lines: string array) : string array =
 // catching secret-bit branches regardless of instruction spacing or register spills (e.g., FI-3).
 let private checkLoopBranchBudget (maxLoopJumps: int) (lines: string array) : string option =
     let jccs = findConditionalJumps lines
-    if jccs.Length > maxLoopJumps then
-        Some $"found {jccs.Length} conditional jumps (max {maxLoopJumps} loop-bound jumps allowed): {jccs.[maxLoopJumps].Trim()}"
-    else
-        match jccs |> Array.tryFind (fun l -> not (loopBoundJumpRx.IsMatch(l))) with
-        | Some bad -> Some $"non-loop-bound conditional jump found: {bad.Trim()}"
-        | None -> None
+    match jccs |> Array.tryFind (fun l -> not (loopBoundJumpRx.IsMatch(l))) with
+    | Some bad -> Some $"non-loop-bound conditional jump found: {bad.Trim()}"
+    | None ->
+        if jccs.Length > maxLoopJumps then
+            Some $"found {jccs.Length} conditional jumps (max {maxLoopJumps} loop-bound jumps allowed): {jccs.[maxLoopJumps].Trim()}"
+        else
+            None
 
 let private verifyConstantTimeDisassembly
     (binaryPath: string)
@@ -497,12 +498,14 @@ let private verifyConstantTimeDisassembly
                     record true ""
                 | Some hit -> record false $"Constant-time violation: conditional branch in scalar kernel {sym}: {hit.Trim()}"
 
-        // 3. Isolated codec & modulus-check loops must contain ONLY their exact loop-bound jumps (zero secret-bit branches).
+        // 3. Isolated codec, modulus-check, and implicit-rejection select loops (#42) must contain ONLY their exact loop-bound jumps (zero je/jne/jz/jnz).
         let loopBudgetTargets = [
             ("byteEncodeLoop", 2)
             ("byteDecodeBitsLoop", 2)
             ("reducePoly12Branchless", 1)
             ("checkPoly12ModulusMask", 1)
+            ("ctDiffAccumulate", 1)
+            ("selectSharedSecret", 1)
         ]
         let mutable passedLoops = 0
         for (name, maxJumps) in loopBudgetTargets do
@@ -515,7 +518,7 @@ let private verifyConstantTimeDisassembly
                     record true ""
                 | Some reason -> record false $"Constant-time violation in {sym}: {reason}"
 
-        // 4. Self-verifying negative controls for the machine-code gate (including exact FI-3 spaced-branch shape).
+        // 4. Self-verifying negative controls for the machine-code gate (including FI-3 spaced-branch shape and #42 if-diff-eq-0 select branch).
         let fakeDivDisasm = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeFi3SpacedBitBranch = [|
             "  2087f1:\t48 39 f0             \tcmp    %rsi,%rax"
@@ -530,9 +533,20 @@ let private verifyConstantTimeDisassembly
             "  2088f1:\t48 83 f8 01          \tcmp    $0x1,%rax"
             "  2088f5:\t75 20                \tjne    208917 <skip>"
         |]
+        let fakeSelectIfDiffEq0 = [|
+            "  209100:\t48 83 ff 00          \tcmp    $0x0,%rdi"
+            "  209104:\t75 18                \tjne    20911e <select_kbar>"
+            "  209110:\t48 83 f8 20          \tcmp    $0x20,%rax"
+            "  209114:\t7d 08                \tjge    20911e <done>"
+        |]
+        let selectNegReason =
+            match checkLoopBranchBudget 1 fakeSelectIfDiffEq0 with
+            | Some reason -> Some $"Constant-time violation in selectSharedSecret: {reason}"
+            | None -> None
         record (hasHardwareDivision fakeDivDisasm).IsSome "Constant-time gate negative control failed to catch synthetic idiv instruction."
         record (checkLoopBranchBudget 2 fakeFi3SpacedBitBranch).IsSome "Constant-time gate negative control failed to catch FI-3 spaced secret-bit branch."
-        notes.Add($"Machine-code constant-time ELF gate (objdump): {passedDiv}/{totalModuleSyms} symbols across Modular+MlKemRing+MlKem zero-div/idiv, {passedBranch}/{zeroBranchScalars.Length} scalar kernels zero-branch, {passedLoops}/{loopBudgetTargets.Length} isolated codec loops exact loop-bound jumps only (+ 2 gate negative controls incl. FI-3)")
+        record (match selectNegReason with Some msg -> msg.Contains("selectSharedSecret") && msg.Contains("jne") | None -> false) "Constant-time gate negative control failed to catch synthetic if-diff-eq-0 branch in selectSharedSecret with exact symbol and reason."
+        notes.Add($"Machine-code constant-time ELF gate (objdump): {passedDiv}/{totalModuleSyms} symbols across Modular+MlKemRing+MlKem zero-div/idiv, {passedBranch}/{zeroBranchScalars.Length} scalar kernels zero-branch, {passedLoops}/{loopBudgetTargets.Length} isolated codec+select loops exact loop-bound jumps only (+ 3 gate negative controls incl. FI-3 & #42 selectSharedSecret)")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =

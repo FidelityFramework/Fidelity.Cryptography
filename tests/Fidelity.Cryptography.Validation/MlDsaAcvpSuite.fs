@@ -331,6 +331,197 @@ for (const line of lines) {{
     const packed = new Uint8Array(is32 ? 128 : 192);
     (is32 ? round32 : round88).useHintAndPackW1(w, h, packed, 0);
     out.push(bytesToHex(packed));
+  }} else if (op === 'ring-expa') {{
+    const rho = hexToBytes(parts[1]);
+    const jCol = parseInt(parts[2], 10);
+    const iRow = parseInt(parts[3], 10);
+    const seed = new Uint8Array(34);
+    seed.set(rho, 0); seed[32] = jCol; seed[33] = iRow;
+    const xof = shake128.create({{}});
+    xof.update(seed);
+    const p = new Int32Array(256);
+    let cnt = 0;
+    while (cnt < 256) {{
+      const blk = xof.xof(168);
+      for (let off = 0; off < 168 && cnt < 256; off += 3) {{
+        const t = (blk[off] | (blk[off + 1] << 8) | (blk[off + 2] << 16)) & 0x7fffff;
+        if (t < Q) p[cnt++] = t;
+      }}
+    }}
+    out.push(polyToI32LeHex(p, false));
+  }} else if (op === 'ring-exps') {{
+    const eta = parseInt(parts[1], 10);
+    const rhoP = hexToBytes(parts[2]);
+    const nonce = parseInt(parts[3], 10);
+    const seed = new Uint8Array(66);
+    seed.set(rhoP, 0); seed[64] = nonce & 0xff; seed[65] = (nonce >> 8) & 0xff;
+    const xof = shake256.create({{}});
+    xof.update(seed);
+    const p = new Int32Array(256);
+    let cnt = 0;
+    while (cnt < 256) {{
+      const blk = xof.xof(136);
+      for (let off = 0; off < 136 && cnt < 256; off++) {{
+        const b = blk[off];
+        const t0 = b & 0xf, t1 = b >> 4;
+        if (eta === 2) {{
+          if (t0 < 15) p[cnt++] = 2 - (t0 %% 5);
+          if (t1 < 15 && cnt < 256) p[cnt++] = 2 - (t1 %% 5);
+        }} else {{
+          if (t0 < 9) p[cnt++] = 4 - t0;
+          if (t1 < 9 && cnt < 256) p[cnt++] = 4 - t1;
+        }}
+      }}
+    }}
+    out.push(polyToI32LeHex(p, false));
+  }} else if (op === 'ring-expm') {{
+    const g1 = parseInt(parts[1], 10);
+    const rhoP = hexToBytes(parts[2]);
+    const kappa = parseInt(parts[3], 10);
+    const seed = new Uint8Array(66);
+    seed.set(rhoP, 0); seed[64] = kappa & 0xff; seed[65] = (kappa >> 8) & 0xff;
+    const dkLen = g1 === 131072 ? 576 : 640;
+    const buf = shake256(seed, {{ dkLen }});
+    const p = new Int32Array(256);
+    if (g1 === 131072) {{
+      for (let i = 0; i < 64; i++) {{
+        const o = i * 9;
+        p[i * 4]     = g1 - (buf[o] | (buf[o + 1] << 8) | ((buf[o + 2] & 3) << 16));
+        p[i * 4 + 1] = g1 - ((buf[o + 2] >> 2) | (buf[o + 3] << 6) | ((buf[o + 4] & 15) << 14));
+        p[i * 4 + 2] = g1 - ((buf[o + 4] >> 4) | (buf[o + 5] << 4) | ((buf[o + 6] & 63) << 12));
+        p[i * 4 + 3] = g1 - ((buf[o + 6] >> 6) | (buf[o + 7] << 2) | (buf[o + 8] << 10));
+      }}
+    }} else {{
+      for (let i = 0; i < 128; i++) {{
+        const o = i * 5;
+        p[i * 2]     = g1 - (buf[o] | (buf[o + 1] << 8) | ((buf[o + 2] & 15) << 16));
+        p[i * 2 + 1] = g1 - ((buf[o + 2] >> 4) | (buf[o + 3] << 4) | (buf[o + 4] << 12));
+      }}
+    }}
+    out.push(polyToI32LeHex(p, false));
+  }} else if (op === 'ring-sib') {{
+    const tau = parseInt(parts[1], 10);
+    const seed = hexToBytes(parts[2]);
+    const xof = shake256.create({{}});
+    xof.update(seed);
+    let blk = xof.xof(136);
+    let signs = 0n;
+    for (let i = 0; i < 8; i++) signs |= BigInt(blk[i]) << BigInt(i * 8);
+    let pos = 8;
+    const p = new Int32Array(256);
+    for (let i = 256 - tau; i < 256; i++) {{
+      let b = 256;
+      while (b > i) {{
+        if (pos >= 136) {{ blk = xof.xof(136); pos = 0; }}
+        b = blk[pos++];
+      }}
+      p[i] = p[b];
+      p[b] = 1 - 2 * Number(signs & 1n);
+      signs >>= 1n;
+    }}
+    out.push(polyToI32LeHex(p, false));
+  }} else if (op === 'ring-codec-t1') {{
+    const p = i32LeHexToPoly(parts[1]);
+    const buf = new Uint8Array(320);
+    for (let i = 0; i < 64; i++) {{
+      const j = i * 4, o = i * 5;
+      buf[o] = p[j] & 255;
+      buf[o + 1] = ((p[j] >> 8) | (p[j + 1] << 2)) & 255;
+      buf[o + 2] = ((p[j + 1] >> 6) | (p[j + 2] << 4)) & 255;
+      buf[o + 3] = ((p[j + 2] >> 4) | (p[j + 3] << 6)) & 255;
+      buf[o + 4] = (p[j + 3] >> 2) & 255;
+    }}
+    out.push(bytesToHex(buf));
+  }} else if (op === 'ring-codec-t0') {{
+    const p = i32LeHexToPoly(parts[1]);
+    const buf = new Uint8Array(416);
+    for (let i = 0; i < 32; i++) {{
+      const t = [];
+      for (let k = 0; k < 8; k++) t.push(4096 - p[i * 8 + k]);
+      const o = i * 13;
+      buf[o] = t[0] & 255;
+      buf[o + 1] = ((t[0] >> 8) | (t[1] << 5)) & 255;
+      buf[o + 2] = (t[1] >> 3) & 255;
+      buf[o + 3] = ((t[1] >> 11) | (t[2] << 2)) & 255;
+      buf[o + 4] = ((t[2] >> 6) | (t[3] << 7)) & 255;
+      buf[o + 5] = (t[3] >> 1) & 255;
+      buf[o + 6] = ((t[3] >> 9) | (t[4] << 4)) & 255;
+      buf[o + 7] = (t[4] >> 4) & 255;
+      buf[o + 8] = ((t[4] >> 12) | (t[5] << 1)) & 255;
+      buf[o + 9] = ((t[5] >> 7) | (t[6] << 6)) & 255;
+      buf[o + 10] = (t[6] >> 2) & 255;
+      buf[o + 11] = ((t[6] >> 10) | (t[7] << 3)) & 255;
+      buf[o + 12] = (t[7] >> 5) & 255;
+    }}
+    out.push(bytesToHex(buf));
+  }} else if (op === 'ring-codec-eta') {{
+    const eta = parseInt(parts[1], 10);
+    const p = i32LeHexToPoly(parts[2]);
+    if (eta === 2) {{
+      const buf = new Uint8Array(96);
+      for (let i = 0; i < 32; i++) {{
+        const t = [];
+        for (let k = 0; k < 8; k++) t.push(2 - p[i * 8 + k]);
+        const o = i * 3;
+        buf[o] = (t[0] | (t[1] << 3) | (t[2] << 6)) & 255;
+        buf[o + 1] = ((t[2] >> 2) | (t[3] << 1) | (t[4] << 4) | (t[5] << 7)) & 255;
+        buf[o + 2] = ((t[5] >> 1) | (t[6] << 2) | (t[7] << 5)) & 255;
+      }}
+      out.push(bytesToHex(buf));
+    }} else {{
+      const buf = new Uint8Array(128);
+      for (let i = 0; i < 128; i++) {{
+        buf[i] = ((4 - p[i * 2]) | ((4 - p[i * 2 + 1]) << 4)) & 255;
+      }}
+      out.push(bytesToHex(buf));
+    }}
+  }} else if (op === 'ring-codec-z') {{
+    const g1 = parseInt(parts[1], 10);
+    const p = i32LeHexToPoly(parts[2]);
+    if (g1 === 131072) {{
+      const buf = new Uint8Array(576);
+      for (let i = 0; i < 64; i++) {{
+        const t0 = g1 - p[i * 4], t1 = g1 - p[i * 4 + 1], t2 = g1 - p[i * 4 + 2], t3 = g1 - p[i * 4 + 3];
+        const o = i * 9;
+        buf[o] = t0 & 255; buf[o + 1] = (t0 >> 8) & 255; buf[o + 2] = ((t0 >> 16) | (t1 << 2)) & 255;
+        buf[o + 3] = (t1 >> 6) & 255; buf[o + 4] = ((t1 >> 14) | (t2 << 4)) & 255; buf[o + 5] = (t2 >> 4) & 255;
+        buf[o + 6] = ((t2 >> 12) | (t3 << 6)) & 255; buf[o + 7] = (t3 >> 2) & 255; buf[o + 8] = (t3 >> 10) & 255;
+      }}
+      out.push(bytesToHex(buf));
+    }} else {{
+      const buf = new Uint8Array(640);
+      for (let i = 0; i < 128; i++) {{
+        const t0 = g1 - p[i * 2], t1 = g1 - p[i * 2 + 1];
+        const o = i * 5;
+        buf[o] = t0 & 255; buf[o + 1] = (t0 >> 8) & 255; buf[o + 2] = ((t0 >> 16) | (t1 << 4)) & 255;
+        buf[o + 3] = (t1 >> 4) & 255; buf[o + 4] = (t1 >> 12) & 255;
+      }}
+      out.push(bytesToHex(buf));
+    }}
+  }} else if (op === 'ring-codec-hint') {{
+    const k = parseInt(parts[1], 10);
+    const omega = parseInt(parts[2], 10);
+    const bits = hexToBytes(parts[3]);
+    const buf = new Uint8Array(omega + k);
+    let idx = 0;
+    for (let i = 0; i < k; i++) {{
+      for (let j = 0; j < 256; j++) {{
+        if (bits[i * 256 + j] !== 0) buf[idx++] = j;
+      }}
+      buf[omega + i] = idx;
+    }}
+    out.push(bytesToHex(buf));
+  }} else if (op === 'ring-mkhint') {{
+    const gamma2 = parts[1] === '32' ? 261888 : 95232;
+    const r0 = i32LeHexToPoly(parts[2]);
+    const ct0 = i32LeHexToPoly(parts[3]);
+    const w1 = i32LeHexToPoly(parts[4]);
+    const bits = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {{
+      const zSigned = (r0[i] + ct0[i]) | 0;
+      bits[i] = (zSigned > gamma2 || zSigned < -gamma2 || (zSigned === -gamma2 && w1[i] !== 0)) ? 1 : 0;
+    }}
+    out.push(bytesToHex(bits));
   }} else {{
     throw new Error('Unknown op: ' + op);
   }}
@@ -608,6 +799,54 @@ let private buildRingDifferentialSpecs () : (string * string) list =
             specs.Add($"ring-lb-g{gCode}-rand-{i}", $"ring-lb:{gCode}:{polyToI32LeHex w}:{polyToI32LeHex c2}")
             specs.Add($"ring-uh-g{gCode}-rand-{i}", $"ring-uh:{gCode}:{polyToI32LeHex w}:{bytesToHex hb}")
 
+    // 5. #43 item 2: Direct per-primitive differential checks (ExpandA, ExpandS, ExpandMask, SampleInBall, t1/t0/eta/z/hint codecs, MakeHint at z=-gamma2 with w1!=0)
+    let mkHex (n: int) =
+        let b = Array.zeroCreate<byte> n
+        rng.NextBytes(b)
+        bytesToHex b
+    specs.Add("ring-expa-0-0", $"ring-expa:{mkHex 32}:0:0")
+    specs.Add("ring-expa-3-5", $"ring-expa:{mkHex 32}:3:5")
+    specs.Add("ring-exps-eta2", $"ring-exps:2:{mkHex 64}:7")
+    specs.Add("ring-exps-eta4", $"ring-exps:4:{mkHex 64}:13")
+    specs.Add("ring-expm-g17", $"ring-expm:131072:{mkHex 64}:4")
+    specs.Add("ring-expm-g19", $"ring-expm:524288:{mkHex 64}:9")
+    specs.Add("ring-sib-39", $"ring-sib:39:{mkHex 32}")
+    specs.Add("ring-sib-49", $"ring-sib:49:{mkHex 48}")
+    specs.Add("ring-sib-60", $"ring-sib:60:{mkHex 64}")
+
+    let pT1 = Array.init 256 (fun i -> if i = 0 then 0 elif i = 1 then 1023 else rng.Next(0, 1024))
+    let pT0 = Array.init 256 (fun i -> if i = 0 then -4095 elif i = 1 then 4096 else rng.Next(-4095, 4097))
+    let pEta2 = Array.init 256 (fun i -> (i % 5) - 2)
+    let pEta4 = Array.init 256 (fun i -> (i % 9) - 4)
+    let pZ18 = Array.init 256 (fun i -> if i = 0 then -131071 elif i = 1 then 131072 else rng.Next(-131071, 131073))
+    let pZ20 = Array.init 256 (fun i -> if i = 0 then -524287 elif i = 1 then 524288 else rng.Next(-524287, 524289))
+    let hBits = Array.zeroCreate<byte> (4 * 256)
+    hBits.[0] <- 1uy; hBits.[127] <- 1uy; hBits.[256 + 42] <- 1uy; hBits.[3 * 256 + 255] <- 1uy
+    specs.Add("ring-codec-t1", $"ring-codec-t1:{polyToI32LeHex pT1}")
+    specs.Add("ring-codec-t0", $"ring-codec-t0:{polyToI32LeHex pT0}")
+    specs.Add("ring-codec-eta2", $"ring-codec-eta:2:{polyToI32LeHex pEta2}")
+    specs.Add("ring-codec-eta4", $"ring-codec-eta:4:{polyToI32LeHex pEta4}")
+    specs.Add("ring-codec-z18", $"ring-codec-z:131072:{polyToI32LeHex pZ18}")
+    specs.Add("ring-codec-z20", $"ring-codec-z:524288:{polyToI32LeHex pZ20}")
+    specs.Add("ring-codec-hint", $"ring-codec-hint:4:80:{bytesToHex hBits}")
+
+    for (gCode, gamma2) in [ ("88", 95232); ("32", 261888) ] do
+        let r0 = Array.init 256 (fun i ->
+            match i with
+            | 0 -> -gamma2       // z = -gamma2 with w1 = 0 -> 0
+            | 1 -> -gamma2       // z = -gamma2 with w1 = 1 -> 1 (exact #43 boundary!)
+            | 2 -> -gamma2       // z = -gamma2 with w1 = 15 -> 1
+            | 3 -> -gamma2 - 1   // z < -gamma2 -> 1
+            | 4 -> gamma2        // z = +gamma2 -> 0
+            | 5 -> gamma2 + 1    // z > +gamma2 -> 1
+            | _ -> rng.Next(-gamma2, gamma2 + 1))
+        let ct0 = Array.init 256 (fun i -> if i <= 5 then 0 else rng.Next(-gamma2 + 1, gamma2))
+        let w1 = Array.init 256 (fun i ->
+            match i with
+            | 0 -> 0 | 1 -> 1 | 2 -> 15 | 3 -> 0 | 4 -> 5 | 5 -> 0
+            | _ -> rng.Next(0, 16))
+        specs.Add($"ring-mkhint-g{gCode}-boundary", $"ring-mkhint:{gCode}:{polyToI32LeHex r0}:{polyToI32LeHex ct0}:{polyToI32LeHex w1}")
+
     Seq.toList specs
 
 let private divInstrRx = Regex(@"\t(i?div[lqwb]?)(?:\s|$)", RegexOptions.Compiled)
@@ -676,7 +915,9 @@ let private verifyConstantTimeDisassembly
         // plus all runtime modular arithmetic symbols in Modular for hardware div/idiv, and verify
         // no ML-DSA module calls setup-only Modular.modPow / Modular.verifyRingDescriptor.
         let fullScanModules = [
+            ("Keccak", "permuteInPlace")
             ("MlDsaRing", "highBits88")
+            ("MlDsaSignRing", "power2RoundPoly")
             ("MlDsaVerify", "verifyCore")
             ("MlDsa", "signCore")
         ]
@@ -787,7 +1028,7 @@ let private verifyConstantTimeDisassembly
         |]
         record (hasHardwareDivision fakeDivDisasm).IsSome "Constant-time gate negative control failed to catch synthetic idiv."
         record (checkLoopBranchBudget 1 fakeSecretBranch).IsSome "Constant-time gate negative control failed to catch secret-dependent jne branch."
-        notes.Add($"Machine-code constant-time ELF gate (objdump): {passedDiv}/{totalModuleSyms} symbols across MlDsaRing+MlDsaVerify+MlDsa+Modular(runtime) zero-div/idiv (0 setup-helper calls), {passedBranch}/{zeroBranchScalars.Length} scalar kernels zero-branch, {passedLoops}/{loopBudgetTargets.Length} isolated secret-touching loops exact loop-bound jumps only (+ 2 gate negative controls)")
+        notes.Add($"Machine-code constant-time ELF gate (objdump): {passedDiv}/{totalModuleSyms} symbols across Keccak+MlDsaRing+MlDsaSignRing+MlDsaVerify+MlDsa+Modular(runtime) zero-div/idiv (0 setup-helper calls), {passedBranch}/{zeroBranchScalars.Length} scalar kernels zero-branch, {passedLoops}/{loopBudgetTargets.Length} isolated secret-touching loops exact loop-bound jumps only (+ 2 gate negative controls)")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -921,13 +1162,21 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                     match evalNativeSpecs binaryPath repoRoot negSpecs with
                                     | Error err -> record false $"Live ACVP negative controls failed to execute: {err}"
                                     | Ok negOut ->
-                                        record (negOut.[0] = "invalid") $"Live neg 1: flipped cTilde expected 'invalid', got '{negOut.[0]}'"
-                                        record (negOut.[1] = "malformed-sig") $"Live neg 2: non-canonical hint expected 'malformed-sig', got '{negOut.[1]}'"
-                                        record (negOut.[2] = "malformed-sig") $"Live neg 3: out-of-bound z norm expected 'malformed-sig', got '{negOut.[2]}'"
-                                        record (negOut.[3] = "malformed-pk") $"Live neg 4: short pk expected 'malformed-pk', got '{negOut.[3]}'"
-                                        record (negOut.[4] = "bad-ctx") $"Live neg 5: 256B ctx expected 'bad-ctx', got '{negOut.[4]}'"
-                                        record (negOut.[5] = "err") $"Live neg 6: malformed sk eta expected 'err', got '{negOut.[5]}'"
-                                        notes.Add("Live native negative controls on mutated ACVP ML-DSA-65 vectors (flipped cTilde, non-canonical hint, out-of-bound z norm, short pk, 256B ctx, malformed sk eta): 6/6 passed")
+                                        let expectedNegs = [|
+                                            ("invalid", "Live neg 1: flipped cTilde")
+                                            ("malformed-sig", "Live neg 2: non-canonical hint")
+                                            ("malformed-sig", "Live neg 3: out-of-bound z norm")
+                                            ("malformed-pk", "Live neg 4: short pk")
+                                            ("bad-ctx", "Live neg 5: 256B ctx")
+                                            ("err", "Live neg 6: malformed sk eta")
+                                        |]
+                                        let mutable negPass = 0
+                                        for ni = 0 to expectedNegs.Length - 1 do
+                                            let (expTag, lbl) = expectedNegs.[ni]
+                                            let ok = negOut.[ni] = expTag
+                                            if ok then negPass <- negPass + 1
+                                            record ok $"{lbl} expected '{expTag}', got '{negOut.[ni]}'"
+                                        notes.Add($"Live native negative controls on mutated ACVP ML-DSA-65 vectors (flipped cTilde, non-canonical hint, out-of-bound z norm, short pk, 256B ctx, malformed sk eta): {negPass}/{expectedNegs.Length} passed")
                                 | _ ->
                                     record false "Could not locate ACVP ML-DSA-65 positive vectors for live negative controls."
 
@@ -955,7 +1204,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                             failed <- failed + 1
                                             if ringFail <= 8 then
                                                 notes.Add($"Ring diff {label}: mismatch (clef={clefRing.[idx].Substring(0, min 24 clefRing.[idx].Length)}, noble={nobleRing.[idx].Substring(0, min 24 nobleRing.[idx].Length)})")
-                                    notes.Add($"Ring differential vs @noble/post-quantum 0.8.0 (NTT/INTT/MultiplyNTTs/Power2Round/HighBits+w1Pack/LowBitsSub/UseHint for gamma2=95232 & 261888): {ringPass}/{ringCases.Length} matched bit-for-bit")
+                                    notes.Add($"Ring differential vs @noble/post-quantum 0.8.0 + @noble/hashes 2.5.0 (NTT/INTT/MultiplyNTTs/Power2Round/HighBits+w1Pack/LowBitsSub/UseHint/MakeHint/ExpandA/ExpandS/ExpandMask/SampleInBall/t1+t0+eta+z+hint codecs): {ringPass}/{ringCases.Length} matched bit-for-bit")
 
                                     // 5. Cross-Interop Differential Suite vs @noble/post-quantum 0.8.0 (#14)
                                     let rng = Random(20261214)

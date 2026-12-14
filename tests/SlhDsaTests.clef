@@ -194,6 +194,55 @@ let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
                 let est = SlhDsa.scratchEstimateOf param
                 Console.writeln $"{est.KeyGenScratchBytes}:{est.SignScratchBytes}:{est.VerifyScratchBytes}"
                 0
+        elif op = "bench-kg" && count = 5 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let p = slhDsaParamsOf param
+                let skSeed = hexToBytes argv.[startIdx + 2]
+                let skPrf = hexToBytes argv.[startIdx + 3]
+                let pkSeed = hexToBytes argv.[startIdx + 4]
+                let pk : int array = Array.zeroCreate p.PublicKeyBytes
+                let sk : int array = Array.zeroCreate p.SecretKeyBytes
+                Console.writeln "BENCH_BEGIN"
+                let r = SlhDsa.keygenInternal param (View.asReadOnly (View.ofArray skSeed)) (View.asReadOnly (View.ofArray skPrf)) (View.asReadOnly (View.ofArray pkSeed)) (View.ofArray pk) (View.ofArray sk)
+                Console.writeln "BENCH_END"
+                match r with
+                | Ok _ ->
+                    let pkHex = bytesToHex pk
+                    let skHex = bytesToHex sk
+                    Console.writeln $"{pkHex}:{skHex}"
+                    0
+                | Error _ -> Console.writeln "ERR"; 0
+        elif op = "bench-sign" && count = 5 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "ERR"; 0
+            | Some param ->
+                let p = slhDsaParamsOf param
+                let sk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let rndStr = argv.[startIdx + 4]
+                let rndArr = hexToBytes rndStr
+                let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                Console.writeln "BENCH_BEGIN"
+                let r = SlhDsa.signInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) optRand (View.ofArray sigOut)
+                Console.writeln "BENCH_END"
+                match r with
+                | Ok _ -> Console.writeln (bytesToHex sigOut); 0
+                | Error _ -> Console.writeln "ERR"; 0
+        elif op = "bench-ver" && count = 5 then
+            match parseParamName argv.[startIdx + 1] with
+            | None -> Console.writeln "0"; 0
+            | Some param ->
+                let pk = hexToBytes argv.[startIdx + 2]
+                let msg = hexToBytes argv.[startIdx + 3]
+                let sigB = hexToBytes argv.[startIdx + 4]
+                Console.writeln "BENCH_BEGIN"
+                let o = SlhDsa.verifyInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigB))
+                Console.writeln "BENCH_END"
+                Console.writeln (if isVerifyValid o then "1" else "0")
+                0
         elif op = "sign-int" && count = 5 then
             match parseParamName argv.[startIdx + 1] with
             | None -> Console.writeln "ERR"; 0

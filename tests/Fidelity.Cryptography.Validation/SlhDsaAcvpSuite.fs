@@ -544,7 +544,20 @@ let private verifyConstantTimeDisassembly
                 let m = Regex.Match(sym, @"^(clef_m\d+_)")
                 if m.Success then Some m.Groups.[1].Value else None
 
-        // 1. Scan 100% of compiled symbols across Sha512, Keccak, SlhDsaCore, SlhDsaVerify, and SlhDsa for zero div/idiv.
+        let octetsPrefix = extractModulePrefix "constantTimeEqual"
+        let octetsZeroizeSym =
+            match octetsPrefix with
+            | Some pfx when funcs.ContainsKey(pfx + "zeroize") -> pfx + "zeroize"
+            | _ -> ""
+        let keccakPrefix = extractModulePrefix "permuteInPlace"
+        let keccakZeroizeSym =
+            match keccakPrefix with
+            | Some pfx when funcs.ContainsKey(pfx + "zeroize") -> pfx + "zeroize"
+            | _ -> ""
+        record (octetsZeroizeSym <> "") "ELF gate: Octets.zeroize symbol (anchored via constantTimeEqual) missing from SlhDsaTests ELF."
+        record (keccakZeroizeSym <> "") "ELF gate: Keccak.zeroize symbol (anchored via permuteInPlace) missing from SlhDsaTests ELF."
+
+        // 1. Scan 100% of compiled symbols across Sha512, Keccak, SlhDsaCore, SlhDsaVerify, SlhDsa, AND Sha256 (#44) for zero div/idiv.
         let fullScanModules = [
             ("Sha512", "compressBlock")
             ("Keccak", "permuteInPlace")
@@ -552,6 +565,7 @@ let private verifyConstantTimeDisassembly
             ("SlhDsaVerify", "verifyInternal")
             ("SlhDsa", "signInternal")
         ]
+        let modPrefixes = Collections.Generic.Dictionary<string, string>()
         let mutable totalModuleSyms = 0
         let mutable passedDiv = 0
         for (modName, anchor) in fullScanModules do
@@ -559,6 +573,7 @@ let private verifyConstantTimeDisassembly
             | None ->
                 record false $"Constant-time gate: anchor symbol '*_{anchor}' for module {modName} missing from ELF binary."
             | Some prefix ->
+                modPrefixes.[modName] <- prefix
                 let modSyms = funcs |> Map.toSeq |> Seq.filter (fun (k, _) -> k.StartsWith(prefix)) |> Seq.toList
                 if List.isEmpty modSyms then
                     record false $"Constant-time gate: no symbols found for prefix '{prefix}' ({modName})."
@@ -572,24 +587,51 @@ let private verifyConstantTimeDisassembly
                         | Some hit ->
                             record false $"Constant-time violation: hardware division in {sym}: {hit.Trim()}"
 
-        // 2. Verify zeroization calls survive compilation in keygenInternal, signInternal, and cleanContext.
-        let zeroizeCallRx = Regex(@"\tcallq?\s+.*<clef_m\d+_zeroize>", RegexOptions.Compiled)
-        let checkZeroize (fnName: string) (minCalls: int) =
-            match findSymbol fnName with
-            | None -> record false $"Zeroization gate: symbol '*_{fnName}' missing from ELF binary."
-            | Some (sym, lines) ->
-                let cnt = lines |> Array.filter (fun l -> zeroizeCallRx.IsMatch(l)) |> Array.length
-                if cnt >= minCalls then record true ""
-                else record false $"Zeroization gate: {sym} has {cnt} zeroize calls (expected >= {minCalls})."
-        checkZeroize "cleanContext" 10
-        checkZeroize "keygenInternal" 8
-        checkZeroize "signInternal" 15
-        checkZeroize "signPreHashWithRandom" 1
+        // Also scan all compiled Sha256 symbols (un-prefixed top-level clef_compress/clef_writeWord/clef_rotateRight/clef_hashInto, #44 item 4).
+        let sha256Syms = [ "clef_compress"; "clef_writeWord"; "clef_rotateRight"; "clef_hashInto" ] |> List.filter funcs.ContainsKey
+        record (not (List.isEmpty sha256Syms)) "Constant-time gate: Sha256 compiled symbols missing from SlhDsaTests ELF."
+        for sym in sha256Syms do
+            totalModuleSyms <- totalModuleSyms + 1
+            match hasHardwareDivision funcs.[sym] with
+            | None ->
+                passedDiv <- passedDiv + 1
+                record true ""
+            | Some hit ->
+                record false $"Constant-time violation: hardware division in Sha256 symbol {sym}: {hit.Trim()}"
+
+        // 2. Exact per-function Octets.zeroize and Keccak.zeroize call-count gate (#44 items 1 & 3, zero loose >= bounds),
+        //    plus verify Keccak no longer exports raw-array shake256Into3Arrays.
+        let keccakExportsFastPath =
+            match modPrefixes.TryGetValue("Keccak") with
+            | true, pfx -> funcs.ContainsKey(pfx + "shake256Into3Arrays")
+            | _ -> false
+        record (not keccakExportsFastPath) "API boundary violation (#44 item 3): Keccak must not export unchecked raw-array shake256Into3Arrays."
+        let octetsZeroizeRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
+        let keccakZeroizeRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(keccakZeroizeSym)}>", RegexOptions.Compiled)
+        let exactZeroizeChecks = [
+            ("SlhDsaCore", "cleanContext", 24, 1)
+            ("SlhDsa", "keygenInternal", 8, 0)
+            ("SlhDsa", "signInternal", 20, 0)
+            ("SlhDsa", "signPreHashWithRandom", 1, 0)
+        ]
+        let mutable zeroizePass = 0
+        for (modName, fnName, expOctets, expKeccak) in exactZeroizeChecks do
+            match modPrefixes.TryGetValue(modName) with
+            | true, pfx when funcs.ContainsKey(pfx + fnName) ->
+                let sym = pfx + fnName
+                let lines = funcs.[sym]
+                let octCnt = lines |> Array.filter (fun l -> octetsZeroizeRx.IsMatch(l)) |> Array.length
+                let kecCnt = lines |> Array.filter (fun l -> keccakZeroizeRx.IsMatch(l)) |> Array.length
+                let ok = octCnt = expOctets && kecCnt = expKeccak
+                if ok then zeroizePass <- zeroizePass + 1
+                record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has octets={octCnt}/keccak={kecCnt} (expected exact octets={expOctets}/keccak={expKeccak})."
+            | _ -> record false $"Zeroization gate: module-qualified symbol '{modName}.{fnName}' missing from ELF binary."
 
         // 3. Self-verifying negative control for div/idiv detection.
         let fakeDivDisasm = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
-        record (hasHardwareDivision fakeDivDisasm).IsSome "Constant-time gate negative control failed to catch synthetic idiv."
-        notes.Add($"Machine-code ELF gate (objdump): {passedDiv}/{totalModuleSyms} symbols across Sha512+Keccak+SlhDsaCore+SlhDsaVerify+SlhDsa zero-div/idiv; verified compiled zeroize calls in cleanContext/keygenInternal/signInternal/signPreHashWithRandom (+ 1 gate negative control)")
+        let selfCheckOk = (hasHardwareDivision fakeDivDisasm).IsSome
+        record selfCheckOk "Constant-time gate negative control failed to catch synthetic idiv."
+        notes.Add($"Machine-code ELF gate (objdump): {passedDiv}/{totalModuleSyms} symbols across Sha256+Sha512+Keccak+SlhDsaCore+SlhDsaVerify+SlhDsa zero-div/idiv; exact Octets/Keccak zeroize counts {zeroizePass}/{exactZeroizeChecks.Length} matched; self-check={selfCheckOk}")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -645,55 +687,99 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         failed <- failed + nativeFailed
                         notes.Add($"Native Clef SlhDsaTests built-in suite (+ standalone Signature.Verify build, SHA-512 KATs, KeyStation cosigner): {nativePassed} passed, {nativeFailed} failed")
 
-                        // 3. Per-parameter-set scratch memory & execution time measurement across ALL 12 FIPS 205 sets (#16)
+                        // 3. Per-parameter-set runtime-measured peak heap allocation (bytes via glibc memusage) &
+                        //    in-process execution time (excluding process spawn via BENCH_BEGIN/BENCH_END) across ALL 12 FIPS 205 sets (#16, #44 item 2)
+                        let memusageRx = Regex(@"heap total:\s*(\d+),\s*heap peak:\s*(\d+),\s*stack peak:\s*(\d+)", RegexOptions.Compiled)
+                        let runMeasuredOp (opArgs: string list) (timeoutMs: int) : Result<string * int64 * int64 * float, string> =
+                            let psi = ProcessStartInfo()
+                            psi.FileName <- "/usr/bin/memusage"
+                            psi.WorkingDirectory <- repoRoot
+                            psi.RedirectStandardOutput <- true
+                            psi.RedirectStandardError <- true
+                            psi.UseShellExecute <- false
+                            psi.ArgumentList.Add(binaryPath)
+                            psi.ArgumentList.Add("--eval-batch")
+                            for a in opArgs do psi.ArgumentList.Add(a)
+                            use p = new Process(StartInfo = psi)
+                            if not (p.Start()) then
+                                Error "Failed to start /usr/bin/memusage for SlhDsaTests."
+                            else
+                                let stderrTask = p.StandardError.ReadToEndAsync()
+                                let opSw = Stopwatch()
+                                let mutable sawBegin = false
+                                let mutable sawEnd = false
+                                let mutable elapsedMs = 0.0
+                                let mutable payload = ""
+                                let mutable reading = true
+                                while reading do
+                                    match p.StandardOutput.ReadLine() with
+                                    | null -> reading <- false
+                                    | rawLine ->
+                                        let t = rawLine.Trim()
+                                        if t = "BENCH_BEGIN" then
+                                            sawBegin <- true
+                                            opSw.Restart()
+                                        elif t = "BENCH_END" then
+                                            opSw.Stop()
+                                            sawEnd <- true
+                                            elapsedMs <- opSw.Elapsed.TotalMilliseconds
+                                        elif sawEnd && payload = "" && t <> "" then
+                                            payload <- t
+                                if not (p.WaitForExit(timeoutMs)) then
+                                    try p.Kill(true) with _ -> ()
+                                    Error "Measured SLH-DSA operation timed out."
+                                elif p.ExitCode <> 0 then
+                                    let errText = stderrTask.GetAwaiter().GetResult()
+                                    Error $"Measured SLH-DSA operation exited {p.ExitCode}: {errText}"
+                                elif not sawBegin || not sawEnd then
+                                    Error "Measured SLH-DSA operation missing BENCH_BEGIN/BENCH_END timing markers."
+                                else
+                                    let errText = stderrTask.GetAwaiter().GetResult()
+                                    let m = memusageRx.Match(errText)
+                                    if not m.Success then
+                                        Error $"Could not parse glibc memusage summary from stderr: {errText}"
+                                    else
+                                        let heapPeakB = Int64.Parse(m.Groups.[2].Value)
+                                        let stackPeakB = Int64.Parse(m.Groups.[3].Value)
+                                        Ok (payload, heapPeakB, stackPeakB, elapsedMs)
+
                         let allParams = [
                             "sha2-128f"; "sha2-128s"; "sha2-192f"; "sha2-192s"; "sha2-256f"; "sha2-256s"
                             "shake-128f"; "shake-128s"; "shake-192f"; "shake-192s"; "shake-256f"; "shake-256s"
                         ]
                         let telemetryRows = Array.zeroCreate<string> allParams.Length
-                        let telOpts = ParallelOptions(MaxDegreeOfParallelism = 6)
+                        let telOpts = ParallelOptions(MaxDegreeOfParallelism = 12)
                         let mutable telErr : string option = None
                         let telLock = obj()
                         Parallel.For(0, allParams.Length, telOpts, fun idx ->
                             let pCode = allParams.[idx]
                             let n = seedLenOf pCode
                             let z = String.replicate (n * 2) "0"
-                            let sw = Stopwatch()
-                            let scratchRes = runProcess binaryPath repoRoot [ "--eval-batch"; "scratch"; pCode ] None 30_000
-                            sw.Restart()
-                            let kgRes = runProcess binaryPath repoRoot [ "--eval-batch"; "kg"; pCode; z; z; z ] None 120_000
-                            sw.Stop()
-                            let kgMs = sw.ElapsedMilliseconds
-                            match scratchRes, kgRes with
-                            | Ok sr, Ok kr when sr.ExitCode = 0 && kr.ExitCode = 0 ->
-                                let kgLine = kr.StdOut.Trim().ToLowerInvariant()
-                                let parts = kgLine.Split(':')
-                                let pkHex = parts.[0]
-                                let skHex = parts.[1]
-                                sw.Restart()
-                                let sgRes = runProcess binaryPath repoRoot [ "--eval-batch"; "sign-int"; pCode; skHex; "01020304"; "-" ] None 180_000
-                                sw.Stop()
-                                let sgMs = sw.ElapsedMilliseconds
-                                match sgRes with
-                                | Ok sgr when sgr.ExitCode = 0 ->
-                                    let sigHex = sgr.StdOut.Trim().ToLowerInvariant()
-                                    sw.Restart()
-                                    let vrRes = runProcess binaryPath repoRoot [ "--eval-batch"; "ver-int"; pCode; pkHex; "01020304"; sigHex ] None 60_000
-                                    sw.Stop()
-                                    let vrMs = sw.ElapsedMilliseconds
-                                    match vrRes with
-                                    | Ok vr when vr.ExitCode = 0 && vr.StdOut.Trim() = "1" ->
-                                        let sc = sr.StdOut.Trim().Split(':')
-                                        telemetryRows.[idx] <- $"{pCode}[scratch kg/sg/vr={sc.[0]}/{sc.[1]}/{sc.[2]}B; time kg/sg/vr={kgMs}/{sgMs}/{vrMs}ms]"
-                                    | _ -> lock telLock (fun () -> telErr <- Some $"Telemetry verify failed for {pCode}")
-                                | _ -> lock telLock (fun () -> telErr <- Some $"Telemetry sign failed for {pCode}")
-                            | _ -> lock telLock (fun () -> telErr <- Some $"Telemetry keygen/scratch failed for {pCode}")
+                            match runMeasuredOp [ "bench-kg"; pCode; z; z; z ] 120_000 with
+                            | Ok (kgLine, kgHeapB, _, kgMs) ->
+                                let parts = kgLine.ToLowerInvariant().Split(':')
+                                if parts.Length <> 2 then
+                                    lock telLock (fun () -> telErr <- Some $"Telemetry keygen malformed output for {pCode}")
+                                else
+                                    let pkHex = parts.[0]
+                                    let skHex = parts.[1]
+                                    match runMeasuredOp [ "bench-sign"; pCode; skHex; "01020304"; "-" ] 180_000 with
+                                    | Ok (sigHex, sgHeapB, _, sgMs) ->
+                                        match runMeasuredOp [ "bench-ver"; pCode; pkHex; "01020304"; sigHex.ToLowerInvariant() ] 60_000 with
+                                        | Ok (vrOut, vrHeapB, vrStackB, vrMs) when vrOut = "1" && kgHeapB > 0L && sgHeapB > 0L && vrHeapB > 0L ->
+                                            telemetryRows.[idx] <-
+                                                sprintf "%s[measHeapPeakB kg/sg/vr=%d/%d/%d, vrStackPeakB=%d; inProcMs kg/sg/vr=%.1f/%.1f/%.1f]"
+                                                    pCode kgHeapB sgHeapB vrHeapB vrStackB kgMs sgMs vrMs
+                                        | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry verify failed for {pCode}: {e}")
+                                        | _ -> lock telLock (fun () -> telErr <- Some $"Telemetry verify invalid outcome for {pCode}")
+                                    | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry sign failed for {pCode}: {e}")
+                            | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry keygen failed for {pCode}: {e}")
                         ) |> ignore
                         match telErr with
                         | Some err -> record false err
                         | None ->
                             passed <- passed + allParams.Length
-                            notes.Add("Per-parameter-set scratch & timing (all 12 FIPS 205 sets): " + String.Join("; ", telemetryRows))
+                            notes.Add("Runtime-measured peak allocation (glibc memusage bytes) & in-process operation time (excluding process spawn, all 12 FIPS 205 sets): " + String.Join("; ", telemetryRows))
 
                         // 4. Official NIST FIPS 205 ACVP corpus across ALL 12 parameter sets:
                         //    - ALL 120/120 keyGen
@@ -708,8 +794,8 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                             // Run keyGen + sigVer + native-hash sigVer first (fast), then sigGen in 16-way parallel batches
                             let fastCases = kgCases @ svCases @ svNatPh
                             let slowCases = sgCases @ sgNatPh
-                            match evalNativeBatchesParallel binaryPath repoRoot (fastCases |> List.map (fun (_, c, _) -> c)) 8 12,
-                                  evalNativeBatchesParallel binaryPath repoRoot (slowCases |> List.map (fun (_, c, _) -> c)) 1 20 with
+                            match evalNativeBatchesParallel binaryPath repoRoot (fastCases |> List.map (fun (_, c, _) -> c)) 8 24,
+                                  evalNativeBatchesParallel binaryPath repoRoot (slowCases |> List.map (fun (_, c, _) -> c)) 1 28 with
                             | Error err, _ -> Error err
                             | _, Error err -> Error err
                             | Ok fastActuals, Ok slowActuals ->

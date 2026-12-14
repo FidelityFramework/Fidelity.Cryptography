@@ -43,7 +43,7 @@ let initialState () : int array =
 // All call sites use a count in [1, 31] and a value in [0, wordMask].
 // Exact intermediate capacity must be retained before the explicit reduction.
 let rotateRight (value: int) (count: int) : int =
-    (value >>> count) ||| ((value <<< (32 - count)) % wordModulus)
+    (value >>> count) ||| ((value <<< (32 - count)) &&& wordMask)
 
 let smallSigma0 (value: int) : int =
     (rotateRight value 7) ^^^ (rotateRight value 18) ^^^ (value >>> 3)
@@ -70,10 +70,10 @@ let readWord (input: int array) (offset: int) : int =
     + input.[offset + 3]
 
 let writeWord (output: int array) (offset: int) (value: int) : unit =
-    output.[offset] <- (value >>> 24) % 256
-    output.[offset + 1] <- (value >>> 16) % 256
-    output.[offset + 2] <- (value >>> 8) % 256
-    output.[offset + 3] <- value % 256
+    output.[offset] <- (value >>> 24) &&& 255
+    output.[offset + 1] <- (value >>> 16) &&& 255
+    output.[offset + 2] <- (value >>> 8) &&& 255
+    output.[offset + 3] <- value &&& 255
 
 // Preconditions: state has 8 words, schedule has 64 words, and block
 // supplies 64 valid octets from offset. These arrays have distinct storage.
@@ -92,7 +92,7 @@ let compress
             + schedule.[index - 7]
             + smallSigma0 schedule.[index - 15]
             + schedule.[index - 16]
-        schedule.[index] <- word % wordModulus
+        schedule.[index] <- word &&& wordMask
         index <- index + 1
 
     let mutable a : int = state.[0]
@@ -107,26 +107,26 @@ let compress
     while index < 64 do
         let t1 =
             (h + bigSigma1 e + choose e f g
-             + roundConstants.[index] + schedule.[index]) % wordModulus
-        let t2 = (bigSigma0 a + majority a b c) % wordModulus
+             + roundConstants.[index] + schedule.[index]) &&& wordMask
+        let t2 = (bigSigma0 a + majority a b c) &&& wordMask
         h <- g
         g <- f
         f <- e
-        e <- (d + t1) % wordModulus
+        e <- (d + t1) &&& wordMask
         d <- c
         c <- b
         b <- a
-        a <- (t1 + t2) % wordModulus
+        a <- (t1 + t2) &&& wordMask
         index <- index + 1
 
-    state.[0] <- (state.[0] + a) % wordModulus
-    state.[1] <- (state.[1] + b) % wordModulus
-    state.[2] <- (state.[2] + c) % wordModulus
-    state.[3] <- (state.[3] + d) % wordModulus
-    state.[4] <- (state.[4] + e) % wordModulus
-    state.[5] <- (state.[5] + f) % wordModulus
-    state.[6] <- (state.[6] + g) % wordModulus
-    state.[7] <- (state.[7] + h) % wordModulus
+    state.[0] <- (state.[0] + a) &&& wordMask
+    state.[1] <- (state.[1] + b) &&& wordMask
+    state.[2] <- (state.[2] + c) &&& wordMask
+    state.[3] <- (state.[3] + d) &&& wordMask
+    state.[4] <- (state.[4] + e) &&& wordMask
+    state.[5] <- (state.[5] + f) &&& wordMask
+    state.[6] <- (state.[6] + g) &&& wordMask
+    state.[7] <- (state.[7] + h) &&& wordMask
 
 // Destination writes occur only after validation and compression.
 // Supports aliased input/digest arrays when length is 32 because all input reads
@@ -173,9 +173,9 @@ let hashInto (input: int array) (digest: int array) : Result<unit, HashError> =
             else
                 ()
 
-            // Encode the bit length as two mathematical words.
-            let lengthHigh = length / 536870912
-            let lengthLow = (length % 536870912) * 8
+            // Encode the bit length as two mathematical words (zero hardware division).
+            let lengthHigh = (length >>> 29) &&& wordMask
+            let lengthLow = (length <<< 3) &&& wordMask
             writeWord finalBlock 56 lengthHigh
             writeWord finalBlock 60 lengthLow
             compress state schedule finalBlock 0

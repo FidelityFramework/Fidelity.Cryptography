@@ -316,10 +316,12 @@ module SlhDsa : gradeZero =
 
                     let res : Result<unit, SignError> =
                         if not (SlhDsaCore.prfMsgInto ctx skPrf optRand mPrime rBuf) then
+                            Octets.zeroize sigOut
                             Error SignUnavailable
                         else
                             copyArrToView sigOut 0 rBuf 0 n
                             if not (SlhDsaCore.hashMessageInto ctx (View.asReadOnly (View.ofArray rBuf)) pk mPrime md treeHiLo) then
+                                Octets.zeroize sigOut
                                 Error SignUnavailable
                             else
                                 let mutable treeHi = treeHiLo.[0]

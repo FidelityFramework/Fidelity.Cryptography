@@ -17,6 +17,7 @@ open Fidelity.Cryptography.Lattice.Modular
 open Fidelity.Cryptography.Signature.VerifyContracts
 open Fidelity.Cryptography.Signature.SignContracts
 open Fidelity.Cryptography.Signature.MlDsaRing
+open Fidelity.Cryptography.Signature.MlDsaSignRing
 open Fidelity.Cryptography.Signature.MlDsaVerify
 
 signature
@@ -132,7 +133,7 @@ module MlDsa : gradeZero =
         let mutable count = 0
         let mutable c = 0
         while c < N do
-            let hBit = MlDsaRing.makeHintScalar gamma2 r0.[r0Off + c] ct0.[c] w1.[w1Off + c]
+            let hBit = MlDsaSignRing.makeHintScalar gamma2 r0.[r0Off + c] ct0.[c] w1.[w1Off + c]
             hints.[hOff + c] <- hBit
             count <- count + hBit
             c <- c + 1
@@ -146,14 +147,22 @@ module MlDsa : gradeZero =
         (skOut: View<int>) : Result<unit, SignError> =
         let p = mlDsaParamsOf param
         if View.length seed32 <> 32 then
+            Octets.zeroize pkOut
+            Octets.zeroize skOut
             Error InvalidSeedLength
         elif View.length pkOut <> p.PublicKeyBytes then
+            Octets.zeroize pkOut
+            Octets.zeroize skOut
             Error InvalidPublicKeyOutputLength
         elif View.length skOut <> p.SecretKeyBytes then
+            Octets.zeroize pkOut
+            Octets.zeroize skOut
             Error InvalidSecretKeyLength
         else
             let badOct = Octets.findInvalidOctet seed32
             if badOct <> -1 then
+                Octets.zeroize pkOut
+                Octets.zeroize skOut
                 Error (InvalidSignOctet badOct)
             else
                 let seedDom : int array = Array.zeroCreate 34
@@ -185,12 +194,12 @@ module MlDsa : gradeZero =
                         let mutable ok = true
                         let mutable i = 0
                         while i < p.L && ok do
-                            if not (isRingOk (MlDsaRing.expandPolyEta p.Eta rhoPrime i s1 (i * N))) then
+                            if not (isRingOk (MlDsaSignRing.expandPolyEta p.Eta rhoPrime i s1 (i * N))) then
                                 ok <- false
                             i <- i + 1
                         i <- 0
                         while i < p.K && ok do
-                            if not (isRingOk (MlDsaRing.expandPolyEta p.Eta rhoPrime (p.L + i) s2 (i * N))) then
+                            if not (isRingOk (MlDsaSignRing.expandPolyEta p.Eta rhoPrime (p.L + i) s2 (i * N))) then
                                 ok <- false
                             i <- i + 1
 
@@ -219,14 +228,14 @@ module MlDsa : gradeZero =
                             i <- 0
                             while i < p.L && ok do
                                 let dst = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
-                                if not (isRingOk (MlDsaRing.packEta p.Eta s1 (i * N) dst)) then
+                                if not (isRingOk (MlDsaSignRing.packEta p.Eta s1 (i * N) dst)) then
                                     ok <- false
                                 skOff <- skOff + p.EtaPolyBytes
                                 i <- i + 1
                             i <- 0
                             while i < p.K && ok do
                                 let dst = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
-                                if not (isRingOk (MlDsaRing.packEta p.Eta s2 (i * N) dst)) then
+                                if not (isRingOk (MlDsaSignRing.packEta p.Eta s2 (i * N) dst)) then
                                     ok <- false
                                 skOff <- skOff + p.EtaPolyBytes
                                 i <- i + 1
@@ -248,12 +257,12 @@ module MlDsa : gradeZero =
                                     j <- j + 1
                                 if ok then
                                     MlDsaRing.nttInverse tPoly 0
-                                    MlDsaRing.power2RoundPoly tPoly 0 s2 (i * N) t1Poly 0 t0Poly 0
+                                    MlDsaSignRing.power2RoundPoly tPoly 0 s2 (i * N) t1Poly 0 t0Poly 0
                                     let pkSlice = View.slice pkOff (pkOff + 319) pkOut
                                     let skSlice = View.slice skOff (skOff + 415) skOut
-                                    if not (isRingOk (MlDsaRing.packT1 t1Poly 0 pkSlice)) then
+                                    if not (isRingOk (MlDsaSignRing.packT1 t1Poly 0 pkSlice)) then
                                         ok <- false
-                                    elif not (isRingOk (MlDsaRing.packT0 t0Poly 0 skSlice)) then
+                                    elif not (isRingOk (MlDsaSignRing.packT0 t0Poly 0 skSlice)) then
                                         ok <- false
                                 pkOff <- pkOff + 320
                                 skOff <- skOff + 416
@@ -268,6 +277,12 @@ module MlDsa : gradeZero =
                                     Error SignUnavailable
                                 else
                                     Ok ()
+
+                match res with
+                | Ok () -> ()
+                | Error _ ->
+                    Octets.zeroize pkOut
+                    Octets.zeroize skOut
 
                 Octets.zeroize (View.ofArray seedDom)
                 Octets.zeroize (View.ofArray seedExpanded)
@@ -287,12 +302,15 @@ module MlDsa : gradeZero =
         (pkOut: View<int>) : Result<unit, SignError> =
         let p = mlDsaParamsOf param
         if View.length sk <> p.SecretKeyBytes then
+            Octets.zeroize pkOut
             Error InvalidSecretKeyLength
         elif View.length pkOut <> p.PublicKeyBytes then
+            Octets.zeroize pkOut
             Error InvalidPublicKeyOutputLength
         else
             let badOct = Octets.findInvalidOctet sk
             if badOct <> -1 then
+                Octets.zeroize pkOut
                 Error (InvalidSignOctet badOct)
             else
                 let rho = View.slice 0 31 sk
@@ -309,7 +327,7 @@ module MlDsa : gradeZero =
                     let mutable i = 0
                     while i < p.L && ok do
                         let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
-                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s1Hat (i * N))) then
+                        if not (isRingOk (MlDsaSignRing.unpackEta p.Eta sl s1Hat (i * N))) then
                             ok <- false
                         else
                             MlDsaRing.nttForward s1Hat (i * N)
@@ -318,7 +336,7 @@ module MlDsa : gradeZero =
                     i <- 0
                     while i < p.K && ok do
                         let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
-                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s2 (i * N))) then
+                        if not (isRingOk (MlDsaSignRing.unpackEta p.Eta sl s2 (i * N))) then
                             ok <- false
                         off <- off + p.EtaPolyBytes
                         i <- i + 1
@@ -345,13 +363,17 @@ module MlDsa : gradeZero =
                                 j <- j + 1
                             if ok then
                                 MlDsaRing.nttInverse tmp 0
-                                MlDsaRing.power2RoundPoly tmp 0 s2 (i * N) t1Poly 0 t0Poly 0
+                                MlDsaSignRing.power2RoundPoly tmp 0 s2 (i * N) t1Poly 0 t0Poly 0
                                 let pkSlice = View.slice pkOff (pkOff + 319) pkOut
-                                if not (isRingOk (MlDsaRing.packT1 t1Poly 0 pkSlice)) then
+                                if not (isRingOk (MlDsaSignRing.packT1 t1Poly 0 pkSlice)) then
                                     ok <- false
                             pkOff <- pkOff + 320
                             i <- i + 1
                         if ok then Ok () else Error SignUnavailable
+
+                match res with
+                | Ok () -> ()
+                | Error _ -> Octets.zeroize pkOut
 
                 Octets.zeroize (View.ofArray s1Hat)
                 Octets.zeroize (View.ofArray s2)
@@ -371,20 +393,30 @@ module MlDsa : gradeZero =
         (sigOut: View<int>) : Result<unit, SignError> =
         let p = mlDsaParamsOf param
         if View.length sk <> p.SecretKeyBytes then
+            Octets.zeroize sigOut
             Error InvalidSecretKeyLength
         elif View.length sigOut <> p.SignatureBytes then
+            Octets.zeroize sigOut
             Error InvalidSignatureOutputLength
         elif View.length rnd32 <> 32 then
+            Octets.zeroize sigOut
             Error InvalidSeedLength
         elif externalMu && View.length msgOrMu <> p.CrhBytes then
+            Octets.zeroize sigOut
             Error InvalidExternalMuLength
         else
             let badSk = Octets.findInvalidOctet sk
             let badRnd = Octets.findInvalidOctet rnd32
             let badMsg = Octets.findInvalidOctet msgOrMu
-            if badSk <> -1 then Error (InvalidSignOctet badSk)
-            elif badRnd <> -1 then Error (InvalidSignOctet badRnd)
-            elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            if badSk <> -1 then
+                Octets.zeroize sigOut
+                Error (InvalidSignOctet badSk)
+            elif badRnd <> -1 then
+                Octets.zeroize sigOut
+                Error (InvalidSignOctet badRnd)
+            elif badMsg <> -1 then
+                Octets.zeroize sigOut
+                Error (InvalidSignOctet badMsg)
             else
                 let s1Hat : int array = Array.zeroCreate (p.L * N)
                 let s2Hat : int array = Array.zeroCreate (p.K * N)
@@ -410,7 +442,7 @@ module MlDsa : gradeZero =
                     let mutable i = 0
                     while i < p.L && decodeOk do
                         let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
-                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s1Hat (i * N))) then
+                        if not (isRingOk (MlDsaSignRing.unpackEta p.Eta sl s1Hat (i * N))) then
                             decodeOk <- false
                         else
                             MlDsaRing.nttForward s1Hat (i * N)
@@ -419,7 +451,7 @@ module MlDsa : gradeZero =
                     i <- 0
                     while i < p.K && decodeOk do
                         let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
-                        if not (isRingOk (MlDsaRing.unpackEta p.Eta sl s2Hat (i * N))) then
+                        if not (isRingOk (MlDsaSignRing.unpackEta p.Eta sl s2Hat (i * N))) then
                             decodeOk <- false
                         else
                             MlDsaRing.nttForward s2Hat (i * N)
@@ -428,7 +460,7 @@ module MlDsa : gradeZero =
                     i <- 0
                     while i < p.K && decodeOk do
                         let sl = View.slice off (off + 415) sk
-                        if not (isRingOk (MlDsaRing.unpackT0 sl t0Hat (i * N))) then
+                        if not (isRingOk (MlDsaSignRing.unpackT0 sl t0Hat (i * N))) then
                             decodeOk <- false
                         else
                             MlDsaRing.nttForward t0Hat (i * N)
@@ -484,7 +516,7 @@ module MlDsa : gradeZero =
                                 // 1. y <- ExpandMask(rho', kappa), zNtt <- NTT(y)
                                 let mutable li = 0
                                 while li < p.L && not internalFail do
-                                    if not (isRingOk (MlDsaRing.expandMask p.Gamma1 rhoPrimeRo kappa y (li * N))) then
+                                    if not (isRingOk (MlDsaSignRing.expandMask p.Gamma1 rhoPrimeRo kappa y (li * N))) then
                                         internalFail <- true
                                     else
                                         let mutable c = 0
@@ -582,13 +614,13 @@ module MlDsa : gradeZero =
                                     li <- 0
                                     while li < p.L && not internalFail do
                                         let zDest = View.slice sigOff (sigOff + p.ZPolyBytes - 1) sigOut
-                                        if not (isRingOk (MlDsaRing.packZ p.Gamma1 zOut (li * N) zDest)) then
+                                        if not (isRingOk (MlDsaSignRing.packZ p.Gamma1 zOut (li * N) zDest)) then
                                             internalFail <- true
                                         sigOff <- sigOff + p.ZPolyBytes
                                         li <- li + 1
                                     if not internalFail then
                                         let hDest = View.slice sigOff (p.SignatureBytes - 1) sigOut
-                                        if not (isRingOk (MlDsaRing.packHints p.K p.Omega hints hDest)) then
+                                        if not (isRingOk (MlDsaSignRing.packHints p.K p.Omega hints hDest)) then
                                             internalFail <- true
                                         else
                                             doneFlag <- true
@@ -598,6 +630,10 @@ module MlDsa : gradeZero =
                             if internalFail then Error SignUnavailable
                             elif doneFlag then Ok ()
                             else Error RejectionLimitExceeded
+
+                match res with
+                | Ok () -> ()
+                | Error _ -> Octets.zeroize sigOut
 
                 Octets.zeroize (View.ofArray s1Hat)
                 Octets.zeroize (View.ofArray s2Hat)

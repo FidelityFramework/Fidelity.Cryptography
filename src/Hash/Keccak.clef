@@ -36,7 +36,6 @@ signature
     val absorb (st: KeccakState) (input: ReadOnlyView<int>) : Result<unit, KeccakError>
     val snapshotDigestInto (st: KeccakState) (digest: View<int>) : Result<unit, KeccakError>
     val squeezeInto (st: KeccakState) (output: View<int>) : Result<unit, KeccakError>
-    val shake256Into3Arrays (st: KeccakState) (a: int array) (aLen: int) (b: int array) (bLen: int) (c: int array) (cOff: int) (cLen: int) (out: int array) (outOff: int) (outLen: int) : unit
 end
 module Keccak : gradeZero =
     let literal K_MASK32 = 4294967295
@@ -74,11 +73,6 @@ module Keccak : gradeZero =
           7; 17; 2; 12; 22
           23; 8; 18; 3; 13
           14; 24; 9; 19; 4 ]
-
-    // Exact mod-5 index tables for Theta and Chi (zero hardware idiv in Keccak-f[1600]).
-    let mod5Prev : int array = [ 4; 0; 1; 2; 3 ]
-    let mod5Plus1 : int array = [ 1; 2; 3; 4; 0 ]
-    let mod5Plus2 : int array = [ 2; 3; 4; 0; 1 ]
 
     type KeccakState = {
         Mode: KeccakMode
@@ -191,6 +185,10 @@ module Keccak : gradeZero =
         let cHi = st.CHi
         let dLo = st.DLo
         let dHi = st.DHi
+        let rho = rhoOffsets
+        let pi = piDest
+        let rLo = rcLo
+        let rHi = rcHi
 
         let mutable round = 0
         while round < K_ROUNDS do
@@ -203,14 +201,14 @@ module Keccak : gradeZero =
 
             x <- 0
             while x < 5 do
-                let prev = mod5Prev.[x]
-                let next = mod5Plus1.[x]
+                let prev = if x = 0 then 4 else x - 1
+                let next = if x = 4 then 0 else x + 1
                 let nLo = cLo.[next]
                 let nHi = cHi.[next]
-                let rLo = ((nLo <<< 1) &&& K_MASK32) ||| (nHi >>> 31)
-                let rHi = ((nHi <<< 1) &&& K_MASK32) ||| (nLo >>> 31)
-                dLo.[x] <- cLo.[prev] ^^^ rLo
-                dHi.[x] <- cHi.[prev] ^^^ rHi
+                let rLo1 = ((nLo <<< 1) &&& K_MASK32) ||| (nHi >>> 31)
+                let rHi1 = ((nHi <<< 1) &&& K_MASK32) ||| (nLo >>> 31)
+                dLo.[x] <- cLo.[prev] ^^^ rLo1
+                dHi.[x] <- cHi.[prev] ^^^ rHi1
                 x <- x + 1
 
             let mutable y = 0
@@ -227,8 +225,8 @@ module Keccak : gradeZero =
             // Steps 2 & 3: Rho and Pi (inlined 64-bit rotation over 32-bit half-lanes)
             let mutable i = 0
             while i < K_LANES do
-                let r = rhoOffsets.[i]
-                let dest = piDest.[i]
+                let r = rho.[i]
+                let dest = pi.[i]
                 let lo = aLo.[i]
                 let hi = aHi.[i]
                 if r = 0 then
@@ -255,16 +253,16 @@ module Keccak : gradeZero =
                 x <- 0
                 while x < 5 do
                     let i0 = row + x
-                    let i1 = row + mod5Plus1.[x]
-                    let i2 = row + mod5Plus2.[x]
+                    let i1 = row + (if x = 4 then 0 else x + 1)
+                    let i2 = row + (if x >= 3 then x - 3 else x + 2)
                     aLo.[i0] <- bLo.[i0] ^^^ ((K_MASK32 ^^^ bLo.[i1]) &&& bLo.[i2])
                     aHi.[i0] <- bHi.[i0] ^^^ ((K_MASK32 ^^^ bHi.[i1]) &&& bHi.[i2])
                     x <- x + 1
                 y <- y + 1
 
             // Step 5: Iota
-            aLo.[0] <- aLo.[0] ^^^ rcLo.[round]
-            aHi.[0] <- aHi.[0] ^^^ rcHi.[round]
+            aLo.[0] <- aLo.[0] ^^^ rLo.[round]
+            aHi.[0] <- aHi.[0] ^^^ rHi.[round]
             round <- round + 1
 
     let xorByteAt (aLo: int array) (aHi: int array) (pos: int) (octet: int) : unit =
@@ -368,76 +366,3 @@ module Keccak : gradeZero =
                 st.SqueezePos <- st.SqueezePos + 1
                 i <- i + 1
             Ok ()
-
-    /// Zero-allocation SHAKE256 over three pre-validated octet arrays (a[0..aLen-1] || b[0..bLen-1] || c[cOff..cOff+cLen-1])
-    /// directly into out[outOff..outOff+outLen-1] (outLen <= 136). Used by SLH-DSA inner loops.
-    let shake256Into3Arrays
-        (st: KeccakState)
-        (a: int array)
-        (aLen: int)
-        (b: int array)
-        (bLen: int)
-        (c: int array)
-        (cOff: int)
-        (cLen: int)
-        (out: int array)
-        (outOff: int)
-        (outLen: int) : unit =
-        let aLo = st.Lo
-        let aHi = st.Hi
-        let mutable z = 0
-        while z < K_LANES do
-            aLo.[z] <- 0
-            aHi.[z] <- 0
-            z <- z + 1
-        let mutable pos = 0
-        let mutable i = 0
-        while i < aLen do
-            let lane = pos >>> 3
-            let bIn = pos &&& 7
-            if bIn < 4 then aLo.[lane] <- aLo.[lane] ^^^ (a.[i] <<< (bIn <<< 3))
-            else aHi.[lane] <- aHi.[lane] ^^^ (a.[i] <<< ((bIn - 4) <<< 3))
-            pos <- pos + 1
-            if pos = 136 then
-                permuteInPlace st aLo aHi
-                pos <- 0
-            i <- i + 1
-        i <- 0
-        while i < bLen do
-            let lane = pos >>> 3
-            let bIn = pos &&& 7
-            if bIn < 4 then aLo.[lane] <- aLo.[lane] ^^^ (b.[i] <<< (bIn <<< 3))
-            else aHi.[lane] <- aHi.[lane] ^^^ (b.[i] <<< ((bIn - 4) <<< 3))
-            pos <- pos + 1
-            if pos = 136 then
-                permuteInPlace st aLo aHi
-                pos <- 0
-            i <- i + 1
-        i <- 0
-        while i < cLen do
-            let lane = pos >>> 3
-            let bIn = pos &&& 7
-            if bIn < 4 then aLo.[lane] <- aLo.[lane] ^^^ (c.[cOff + i] <<< (bIn <<< 3))
-            else aHi.[lane] <- aHi.[lane] ^^^ (c.[cOff + i] <<< ((bIn - 4) <<< 3))
-            pos <- pos + 1
-            if pos = 136 then
-                permuteInPlace st aLo aHi
-                pos <- 0
-            i <- i + 1
-        // Domain separation 0x1f at pos, final pad 0x80 at byte 135 (lane 16, hi byte 7 -> bit 31 of aHi[16]).
-        let pLane = pos >>> 3
-        let pIn = pos &&& 7
-        if pIn < 4 then aLo.[pLane] <- aLo.[pLane] ^^^ (31 <<< (pIn <<< 3))
-        else aHi.[pLane] <- aHi.[pLane] ^^^ (31 <<< ((pIn - 4) <<< 3))
-        aHi.[16] <- aHi.[16] ^^^ 2147483648
-        permuteInPlace st aLo aHi
-        i <- 0
-        while i < outLen do
-            let lane = i >>> 3
-            let bIn = i &&& 7
-            if bIn < 4 then out.[outOff + i] <- (aLo.[lane] >>> (bIn <<< 3)) &&& 255
-            else out.[outOff + i] <- (aHi.[lane] >>> ((bIn - 4) <<< 3)) &&& 255
-            i <- i + 1
-        st.AbsorbPos <- 0
-        st.SqueezePos <- 0
-        st.Squeezing <- false
