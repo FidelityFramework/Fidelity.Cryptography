@@ -23,6 +23,7 @@ type private CliOptions = {
     RunSlhDsa: bool
     RunFnDsa: bool
     RunFnDsaFixedPoint: bool
+    RunFnDsaMcu: bool
     RunSymmetric: bool
     RunHybrid: bool
     RunMerkle: bool
@@ -68,6 +69,7 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunSlhDsa = false
         RunFnDsa = false
         RunFnDsaFixedPoint = false
+        RunFnDsaMcu = false
         RunSymmetric = false
         RunHybrid = false
         RunMerkle = false
@@ -84,11 +86,11 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
             if opts.SawAllFlag && opts.SawIndividualSuite then
                 Error "Conflicting CLI options: '--all' cannot be combined with individual suite flags."
             elif opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunHardwareProviders = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunFnDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunFnDsaFixedPoint = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
+            else Ok { opts with RunProviderSelection = true; RunHardwareProviders = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunFnDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunFnDsaFixedPoint = true; RunFnDsaMcu = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunHardwareProviders = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunFnDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunFnDsaFixedPoint = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunHardwareProviders = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeMcu = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlDsaDossier = true; RunSlhDsaDossier = true; RunFnDsaDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunFnDsaFixedPoint = true; RunFnDsaMcu = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--hardware-providers" ->
@@ -127,6 +129,8 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 loop (idx + 1) { opts with RunFnDsa = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--fndsa-fixed-point" ->
                 loop (idx + 1) { opts with RunFnDsaFixedPoint = true; ExplicitSelection = true; SawIndividualSuite = true }
+            | "--fndsa-mcu" ->
+                loop (idx + 1) { opts with RunFnDsaMcu = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--symmetric" ->
                 loop (idx + 1) { opts with RunSymmetric = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--hybrid" ->
@@ -270,6 +274,11 @@ let main (argv: string array) : int =
 
             if opts.RunFnDsaFixedPoint then
                 match FnDsaFixedPointSuite.run repoRoot with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunFnDsaMcu then
+                match FnDsaMcuQualificationSuite.run repoRoot with
                 | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
                 | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 

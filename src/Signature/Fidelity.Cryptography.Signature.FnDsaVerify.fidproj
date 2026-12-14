@@ -1,0 +1,22 @@
+[package]
+name = "Fidelity.Cryptography.Signature.FnDsaVerify"
+version = "0.2.0"
+description = "Freestanding zero-heap pure-integer FN-DSA.Verify + SHAKE256 package for EK-RA6M5 ARM Cortex-M33 (--target mcu) and host/Worker cross-verification (zero signing/keygen/FP64/heap; CRYPTO-ADL-08, CRYPTO-ADL-11, CRYPTO-ADL-14, CRYPTO-ADL-15)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 32
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash.KeccakMcu = { path = "../Hash/Fidelity.Cryptography.Hash.KeccakMcu.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+
+[build]
+output = "fidelity_cryptography_signature_fndsa_verify"
+output_kind = "library"
+sources = [
+    "FnDsaVerifyMcu.clef"
+]

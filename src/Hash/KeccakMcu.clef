@@ -1,0 +1,185 @@
+///{ Zero-heap, stack-promoted, 32-bit/64-bit word-size-agnostic FIPS 202 Keccak-f[1600] permutation (#22).
+     Designed for freestanding no-heap MCU targets (EK-RA6M5 ARM Cortex-M33, --target mcu, CRYPTO-ADL-15)
+     and host/Worker targets alike:
+       - Zero dynamic heap allocation (every scratch array is fixed-size non-escaping stack storage).
+       - Constant .rodata lookup tables for RC/rho/pi eliminate inner-loop branch ladders on Cortex-M33.
+       - Explicit 32-bit logical right-shift masks (`&&& ((1 <<< r) - 1)` and `&&& 1`) prevent signed
+         i32 arithmetic sign-extension on 32-bit ARMv8-M while staying bit-identical on 64-bit hosts.
+       - Zero hardware division, zero floating point, deterministic scratch zeroization.
+}///
+module Fidelity.Cryptography.Hash.KeccakMcu
+
+signature
+    val permuteLanesInPlace (aLo: int array) (aHi: int array) : unit
+end
+
+module KeccakMcu : gradeZero =
+    let literal KM_LANES = 25
+    let literal KM_ROUNDS = 24
+
+    // Exact FIPS 202 Algorithm 5 round constants as signed 32-bit two's-complement halves
+    // (identical bit patterns on both 32-bit ARMv8-M i32 and 64-bit x86_64 low-32 bits).
+    let rcLoTable : int array =
+        [
+            1; 32898; 32906; -2147450880; 32907; -2147483647;
+            -2147450751; 32777; 138; 136; -2147450871; -2147483638;
+            -2147450741; 139; 32905; 32771; 32770; 128;
+            32778; -2147483638; -2147450751; 32896; -2147483647; -2147450872
+        ]
+
+    let rcHiTable : int array =
+        [
+            0; 0; -2147483648; -2147483648; 0; 0;
+            -2147483648; -2147483648; 0; 0; 0; 0;
+            0; -2147483648; -2147483648; -2147483648; -2147483648; -2147483648;
+            0; -2147483648; -2147483648; -2147483648; 0; -2147483648
+        ]
+
+    let rhoTable : int array =
+        [
+            0; 1; 62; 28; 27;
+            36; 44; 6; 55; 20;
+            3; 10; 43; 25; 39;
+            41; 45; 15; 21; 8;
+            18; 2; 61; 56; 14
+        ]
+
+    let piTable : int array =
+        [
+            0; 10; 20; 5; 15;
+            16; 1; 11; 21; 6;
+            7; 17; 2; 12; 22;
+            23; 8; 18; 3; 13;
+            14; 24; 9; 19; 4
+        ]
+
+    let rotl64Lo (lo: int) (hi: int) (r: int) : int =
+        if r = 0 then lo
+        elif r < 32 then
+            let inv = 32 - r
+            let hiMask = (1 <<< r) - 1
+            (lo <<< r) ||| ((hi >>> inv) &&& hiMask)
+        elif r = 32 then hi
+        else
+            let s = r - 32
+            let inv = 32 - s
+            let loMask = (1 <<< s) - 1
+            (hi <<< s) ||| ((lo >>> inv) &&& loMask)
+
+    let rotl64Hi (lo: int) (hi: int) (r: int) : int =
+        if r = 0 then hi
+        elif r < 32 then
+            let inv = 32 - r
+            let loMask = (1 <<< r) - 1
+            (hi <<< r) ||| ((lo >>> inv) &&& loMask)
+        elif r = 32 then lo
+        else
+            let s = r - 32
+            let inv = 32 - s
+            let hiMask = (1 <<< s) - 1
+            (lo <<< s) ||| ((hi >>> inv) &&& hiMask)
+
+    let permuteLanesInPlace (aLo: int array) (aHi: int array) : unit =
+        require (aLo.Length >= 25 && aHi.Length >= 25)
+        let low31 = ((1 <<< 16) <<< 15) - 1
+        let bit31 = (1 <<< 16) <<< 15
+        let m32 = low31 ||| bit31
+        let lo = Array.zeroCreate 25
+        let hi = Array.zeroCreate 25
+        let bLo = Array.zeroCreate 25
+        let bHi = Array.zeroCreate 25
+        let cLo = Array.zeroCreate 5
+        let cHi = Array.zeroCreate 5
+        let dLo = Array.zeroCreate 5
+        let dHi = Array.zeroCreate 5
+        let mutable initIdx = 0
+        while initIdx < 25 do
+            invariant (0 <= initIdx && initIdx <= 25)
+            lo.[initIdx] <- aLo.[initIdx] &&& m32
+            hi.[initIdx] <- aHi.[initIdx] &&& m32
+            initIdx <- initIdx + 1
+
+        let mutable round = 0
+        while round < KM_ROUNDS do
+            invariant (0 <= round && round <= KM_ROUNDS)
+            let mutable x = 0
+            while x < 5 do
+                invariant (0 <= x && x <= 5)
+                cLo.[x] <- lo.[x] ^^^ lo.[x + 5] ^^^ lo.[x + 10] ^^^ lo.[x + 15] ^^^ lo.[x + 20]
+                cHi.[x] <- hi.[x] ^^^ hi.[x + 5] ^^^ hi.[x + 10] ^^^ hi.[x + 15] ^^^ hi.[x + 20]
+                x <- x + 1
+
+            x <- 0
+            while x < 5 do
+                invariant (0 <= x && x <= 5)
+                let prev = if x = 0 then 4 else x - 1
+                let next = if x = 4 then 0 else x + 1
+                let rLo = ((cLo.[next] <<< 1) ||| ((cHi.[next] >>> 31) &&& 1)) &&& m32
+                let rHi = ((cHi.[next] <<< 1) ||| ((cLo.[next] >>> 31) &&& 1)) &&& m32
+                dLo.[x] <- cLo.[prev] ^^^ rLo
+                dHi.[x] <- cHi.[prev] ^^^ rHi
+                x <- x + 1
+
+            let mutable lane = 0
+            let mutable lx = 0
+            while lane < 25 do
+                invariant (0 <= lane && lane <= 25)
+                let tLo = lo.[lane] ^^^ dLo.[lx]
+                let tHi = hi.[lane] ^^^ dHi.[lx]
+                let r = rhoTable.[lane]
+                let dst = piTable.[lane]
+                bLo.[dst] <- (rotl64Lo tLo tHi r) &&& m32
+                bHi.[dst] <- (rotl64Hi tLo tHi r) &&& m32
+                lane <- lane + 1
+                lx <- lx + 1
+                if lx = 5 then lx <- 0
+
+            let mutable y = 0
+            while y < 5 do
+                invariant (0 <= y && y <= 5)
+                let row = y * 5
+                let l0 = bLo.[row]
+                let l1 = bLo.[row + 1]
+                let l2 = bLo.[row + 2]
+                let l3 = bLo.[row + 3]
+                let l4 = bLo.[row + 4]
+                lo.[row] <- (l0 ^^^ ((~~~l1) &&& l2)) &&& m32
+                lo.[row + 1] <- (l1 ^^^ ((~~~l2) &&& l3)) &&& m32
+                lo.[row + 2] <- (l2 ^^^ ((~~~l3) &&& l4)) &&& m32
+                lo.[row + 3] <- (l3 ^^^ ((~~~l4) &&& l0)) &&& m32
+                lo.[row + 4] <- (l4 ^^^ ((~~~l0) &&& l1)) &&& m32
+
+                let h0 = bHi.[row]
+                let h1 = bHi.[row + 1]
+                let h2 = bHi.[row + 2]
+                let h3 = bHi.[row + 3]
+                let h4 = bHi.[row + 4]
+                hi.[row] <- (h0 ^^^ ((~~~h1) &&& h2)) &&& m32
+                hi.[row + 1] <- (h1 ^^^ ((~~~h2) &&& h3)) &&& m32
+                hi.[row + 2] <- (h2 ^^^ ((~~~h3) &&& h4)) &&& m32
+                hi.[row + 3] <- (h3 ^^^ ((~~~h4) &&& h0)) &&& m32
+                hi.[row + 4] <- (h4 ^^^ ((~~~h0) &&& h1)) &&& m32
+                y <- y + 1
+
+            lo.[0] <- (lo.[0] ^^^ (rcLoTable.[round] &&& m32)) &&& m32
+            hi.[0] <- (hi.[0] ^^^ (rcHiTable.[round] &&& m32)) &&& m32
+            round <- round + 1
+
+        let mutable outIdx = 0
+        while outIdx < 25 do
+            invariant (0 <= outIdx && outIdx <= 25)
+            aLo.[outIdx] <- lo.[outIdx]
+            aHi.[outIdx] <- hi.[outIdx]
+            lo.[outIdx] <- 0
+            hi.[outIdx] <- 0
+            bLo.[outIdx] <- 0
+            bHi.[outIdx] <- 0
+            outIdx <- outIdx + 1
+        let mutable ci = 0
+        while ci < 5 do
+            invariant (0 <= ci && ci <= 5)
+            cLo.[ci] <- 0
+            cHi.[ci] <- 0
+            dLo.[ci] <- 0
+            dHi.[ci] <- 0
+            ci <- ci + 1

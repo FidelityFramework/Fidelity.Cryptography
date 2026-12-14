@@ -1,0 +1,546 @@
+///{ Freestanding zero-heap, stack-promoted, pure-integer FN-DSA-512 / FN-DSA-1024 verifier (#22).
+     Targets EK-RA6M5 ARM Cortex-M33 (--target mcu, SP-only FPU FPv5-SP-D16) AND host/Worker builds:
+       - Zero dynamic heap allocation (passes Clef CCS8030 freestanding no-heap lifetime gate).
+       - Zero floating-point instructions, zero hardware division (pure Barrett multiplication mod q=12289).
+       - Zero signing/keygen/DRBG/ML-DSA/SLH-DSA code in the link closure (CRYPTO-ADL-08, CRYPTO-ADL-11, CRYPTO-ADL-15).
+       - Explicitly separated wire profiles (CRYPTO-ADL-14):
+           profileId = 0 -> FnDsaIpdV1   (FIPS 206 IPD / pornin/c-fn-dsa)
+           profileId = 1 -> FalconRound3 (Falcon Round-3 padded / fxp-falcon-py)
+     Scalar return codes:
+       0 = SignatureValid
+       1 = SignatureInvalid
+       2 = MalformedPublicKey
+       3 = MalformedSignature
+       4 = InvalidContextLength
+}///
+module Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+
+open Fidelity.Cryptography.Hash.KeccakMcu
+open Fidelity.Cryptography.Lattice.Modular
+
+signature
+    val outcomeValid : int
+    val outcomeSigInvalid : int
+    val outcomeMalformedPk : int
+    val outcomeMalformedSig : int
+    val outcomeInvalidCtx : int
+    val profileIpdV1 : int
+    val profileRound3 : int
+    val verifyIpd (logn: int) (pk: int array) (pkLen: int) (msg: int array) (msgLen: int) (ctx: int array) (ctxLen: int) (sig: int array) (sigLen: int) : int
+    val verifyRound3 (logn: int) (pk: int array) (pkLen: int) (msg: int array) (msgLen: int) (sig: int array) (sigLen: int) : int
+    val verify (logn: int) (profileId: int) (pk: int array) (pkLen: int) (msg: int array) (msgLen: int) (ctx: int array) (ctxLen: int) (sig: int array) (sigLen: int) : int
+end
+
+module FnDsaVerifyMcu : gradeZero =
+    let literal FN_Q = 12289
+    let literal FN_HALF_Q = 6144
+    let literal FN_INV2 = 6145
+    let literal FN_REJ_LIMIT = 61445
+    let literal FN_NONCE_LEN = 40
+    let literal FN_HASH_LEN = 64
+    let literal FN_SIG_HDR_BASE = 48
+    let literal FN_B_INF_IPD = 840
+    let literal FN_B_INF_R3 = 2047
+    let literal FN_SHAKE256_RATE = 136
+    let literal FN_MAX_N = 1024
+    let literal FN_ZETA_512 = 49
+    let literal FN_INV_ZETA_512 = 1254
+    let literal FN_ZETA_1024 = 7
+    let literal FN_INV_ZETA_1024 = 8778
+    // Exact Barrett parameters for q = 12289 (L = 14, mu = floor(2^28 / 12289) = 21843, CRYPTO-ADL-03)
+    let literal FN_BARRETT_L = 14
+    let literal FN_BARRETT_MU = 21843
+
+    let outcomeValid = 0
+    let outcomeSigInvalid = 1
+    let outcomeMalformedPk = 2
+    let outcomeMalformedSig = 3
+    let outcomeInvalidCtx = 4
+    let profileIpdV1 = 0
+    let profileRound3 = 1
+
+    let checkOctets (buf: int array) (len: int) : bool =
+        if len < 0 || len > buf.Length then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < len && ok do
+                let b = buf.[i]
+                if b < 0 || b > 255 then ok <- false
+                i <- i + 1
+            ok
+
+    // Exact pure-integer Barrett reduction mod 12289 for 0 <= z < 12289^2 (zero division, 32-bit MCU safe).
+    // zHi = z >>> 13 < 18434; zHi * 21843 < 2^29 < 2^31 (strictly fits signed 32-bit int on Cortex-M33!).
+    let barrettReduceQ (z: int) : int =
+        let zHi = z >>> (FN_BARRETT_L - 1)
+        let qHat = (zHi * FN_BARRETT_MU) >>> (FN_BARRETT_L + 1)
+        let r0 = z - qHat * FN_Q
+        let r1 = if r0 >= FN_Q then r0 - FN_Q else r0
+        if r1 >= FN_Q then r1 - FN_Q else r1
+
+    let barrettMulQ (a: int) (b: int) : int =
+        barrettReduceQ (a * b)
+
+    let halfModQ (x: int) : int =
+        let oddMask = 0 - (x &&& 1)
+        (x + (FN_Q &&& oddMask)) >>> 1
+
+    let bitRev (bits: int) (x: int) : int =
+        let mutable v = x
+        let mutable r = 0
+        let mutable i = 0
+        while i < bits do
+            r <- (r <<< 1) ||| (v &&& 1)
+            v <- v >>> 1
+            i <- i + 1
+        r
+
+    let fillTwiddles (logn: int) (n: int) (gm: int array) (igmHalf: int array) : unit =
+        let zeta = if logn = 9 then FN_ZETA_512 else FN_ZETA_1024
+        let invZeta = if logn = 9 then FN_INV_ZETA_512 else FN_INV_ZETA_1024
+        let powZeta = Array.zeroCreate FN_MAX_N
+        let powInvZetaHalf = Array.zeroCreate FN_MAX_N
+        powZeta.[0] <- 1
+        powInvZetaHalf.[0] <- FN_INV2
+        let mutable k = 1
+        while k < n do
+            powZeta.[k] <- barrettMulQ powZeta.[k - 1] zeta
+            powInvZetaHalf.[k] <- barrettMulQ powInvZetaHalf.[k - 1] invZeta
+            k <- k + 1
+        let mutable idx = 0
+        while idx < n do
+            let rev = bitRev logn idx
+            gm.[idx] <- powZeta.[rev]
+            igmHalf.[idx] <- powInvZetaHalf.[rev]
+            idx <- idx + 1
+
+    let nttForwardArray (logn: int) (n: int) (gm: int array) (a: int array) : unit =
+        let mutable t = n
+        let mutable m = 1
+        while m < n do
+            let ht = t >>> 1
+            let mutable i = 0
+            let mutable j1 = 0
+            while i < m do
+                let s = gm.[m + i]
+                let mutable j = j1
+                let j2 = j1 + ht
+                while j < j2 do
+                    let u = a.[j]
+                    let v = barrettMulQ a.[j + ht] s
+                    a.[j] <- Modular.modAdd FN_Q u v
+                    a.[j + ht] <- Modular.modSub FN_Q u v
+                    j <- j + 1
+                i <- i + 1
+                j1 <- j1 + t
+            t <- ht
+            m <- m <<< 1
+
+    let nttInverseArray (logn: int) (n: int) (igmHalf: int array) (a: int array) : unit =
+        let mutable t = 1
+        let mutable m = n
+        while m > 1 do
+            let hm = m >>> 1
+            let dt = t <<< 1
+            let mutable i = 0
+            let mutable j1 = 0
+            while i < hm do
+                let s = igmHalf.[hm + i]
+                let mutable j = j1
+                let j2 = j1 + t
+                while j < j2 do
+                    let u = a.[j]
+                    let v = a.[j + t]
+                    let sum = Modular.modAdd FN_Q u v
+                    let diff = Modular.modSub FN_Q u v
+                    a.[j] <- halfModQ sum
+                    a.[j + t] <- barrettMulQ diff s
+                    j <- j + 1
+                i <- i + 1
+                j1 <- j1 + dt
+            t <- dt
+            m <- hm
+
+    // Stack-promoted SHAKE256 sponge helpers over caller's (lo, hi) 25-lane int arrays.
+    let shakeXorByte (lo: int array) (hi: int array) (pos: int) (b: int) : unit =
+        let lane = pos >>> 3
+        let sub = pos &&& 7
+        let bv = b &&& 255
+        if sub < 4 then
+            lo.[lane] <- lo.[lane] ^^^ (bv <<< (sub * 8))
+        else
+            hi.[lane] <- hi.[lane] ^^^ (bv <<< ((sub - 4) * 8))
+
+    let shakeReadByte (lo: int array) (hi: int array) (pos: int) : int =
+        let lane = pos >>> 3
+        let sub = pos &&& 7
+        if sub < 4 then
+            (lo.[lane] >>> (sub * 8)) &&& 255
+        else
+            (hi.[lane] >>> ((sub - 4) * 8)) &&& 255
+
+    let shakeAbsorbArray (lo: int array) (hi: int array) (posInit: int) (data: int array) (len: int) : int =
+        require (lo.Length >= 25 && hi.Length >= 25)
+        let mutable pos = posInit
+        let mutable i = 0
+        while i < len do
+            shakeXorByte lo hi pos data.[i]
+            pos <- pos + 1
+            if pos = FN_SHAKE256_RATE then
+                KeccakMcu.permuteLanesInPlace lo hi
+                pos <- 0
+            i <- i + 1
+        pos
+
+    let shakeFinalize (lo: int array) (hi: int array) (pos: int) : unit =
+        require (lo.Length >= 25 && hi.Length >= 25)
+        shakeXorByte lo hi pos 31
+        shakeXorByte lo hi (FN_SHAKE256_RATE - 1) 128
+        KeccakMcu.permuteLanesInPlace lo hi
+
+    let shakeSqueezeBlock (lo: int array) (hi: int array) (firstBlock: bool) (outBuf: int array) : unit =
+        require (lo.Length >= 25 && hi.Length >= 25)
+        if not firstBlock then
+            KeccakMcu.permuteLanesInPlace lo hi
+        let mutable i = 0
+        while i < FN_SHAKE256_RATE do
+            outBuf.[i] <- shakeReadByte lo hi i
+            i <- i + 1
+
+    let clear25 (a: int array) : unit =
+        let mutable i = 0
+        while i < 25 do
+            a.[i] <- 0
+            i <- i + 1
+
+    let decodePublicKey (logn: int) (n: int) (pkLenExpected: int) (profileId: int) (pk: int array) (pkLen: int) (outPoly: int array) : int =
+        if pkLen <> pkLenExpected || not (checkOctets pk pkLen) then
+            outcomeMalformedPk
+        else
+            let expectedHdr = if profileId = profileIpdV1 then logn else logn
+            if pk.[0] <> expectedHdr then
+                outcomeMalformedPk
+            else
+                let mutable ok = true
+                let mutable u = 0
+                let mutable off = 1
+                if profileId = profileIpdV1 then
+                    // Little-endian 14-bit packed mod-q NTT coefficients (pornin/c-fn-dsa codec.c)
+                    while u < n && ok do
+                        let d0 = pk.[off]
+                        let d1 = pk.[off + 1]
+                        let d2 = pk.[off + 2]
+                        let d3 = pk.[off + 3]
+                        let d4 = pk.[off + 4]
+                        let d5 = pk.[off + 5]
+                        let d6 = pk.[off + 6]
+                        let h0 = (d0 ||| (d1 <<< 8)) &&& 16383
+                        let h1 = ((d1 >>> 6) ||| (d2 <<< 2) ||| (d3 <<< 10)) &&& 16383
+                        let h2 = ((d3 >>> 4) ||| (d4 <<< 4) ||| (d5 <<< 12)) &&& 16383
+                        let h3 = (d5 >>> 2) ||| (d6 <<< 6)
+                        if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
+                            ok <- false
+                        else
+                            outPoly.[u] <- h0
+                            outPoly.[u + 1] <- h1
+                            outPoly.[u + 2] <- h2
+                            outPoly.[u + 3] <- h3
+                        u <- u + 4
+                        off <- off + 7
+                else
+                    // Big-endian 14-bit packed mod-q coefficient-domain h (Falcon Round-3)
+                    while u < n && ok do
+                        let d0 = pk.[off]
+                        let d1 = pk.[off + 1]
+                        let d2 = pk.[off + 2]
+                        let d3 = pk.[off + 3]
+                        let d4 = pk.[off + 4]
+                        let d5 = pk.[off + 5]
+                        let d6 = pk.[off + 6]
+                        let h0 = (d0 <<< 6) ||| (d1 >>> 2)
+                        let h1 = ((d1 &&& 3) <<< 12) ||| (d2 <<< 4) ||| (d3 >>> 4)
+                        let h2 = ((d3 &&& 15) <<< 10) ||| (d4 <<< 2) ||| (d5 >>> 6)
+                        let h3 = ((d5 &&& 63) <<< 8) ||| d6
+                        if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
+                            ok <- false
+                        else
+                            outPoly.[u] <- h0
+                            outPoly.[u + 1] <- h1
+                            outPoly.[u + 2] <- h2
+                            outPoly.[u + 3] <- h3
+                        u <- u + 4
+                        off <- off + 7
+                if ok then outcomeValid else outcomeMalformedPk
+
+    let decodeSignature (logn: int) (n: int) (sigLenExpected: int) (profileId: int) (sig: int array) (sigLen: int) (outNonce: int array) (outS2: int array) : int =
+        if sigLen <> sigLenExpected || not (checkOctets sig sigLen) then
+            outcomeMalformedSig
+        else
+            let expectedHdr = FN_SIG_HDR_BASE + logn
+            if sig.[0] <> expectedHdr then
+                outcomeMalformedSig
+            else
+                let mutable ni = 0
+                while ni < FN_NONCE_LEN do
+                    outNonce.[ni] <- sig.[1 + ni]
+                    ni <- ni + 1
+                let mutable pos = 1 + FN_NONCE_LEN
+                let mutable acc = 0
+                let mutable accLen = 0
+                let mutable ok = true
+                let mutable u = 0
+                if profileId = profileIpdV1 then
+                    // LSB-first Golomb-Rice (pornin/c-fn-dsa / FIPS 206 IPD), |s2[i]| <= 840 (FN_B_INF_IPD, CRYPTO-ADL-14)
+                    while u < n && ok do
+                        while accLen < 8 && ok do
+                            if pos >= sigLen then ok <- false
+                            else
+                                acc <- acc ||| (sig.[pos] <<< accLen)
+                                pos <- pos + 1
+                                accLen <- accLen + 8
+                        if ok then
+                            let signBit = acc &&& 1
+                            let low7 = (acc >>> 1) &&& 127
+                            acc <- acc >>> 8
+                            accLen <- accLen - 8
+                            let mutable high = 0
+                            let mutable doneHigh = false
+                            while (not doneHigh) && ok do
+                                if accLen = 0 then
+                                    if pos >= sigLen then ok <- false
+                                    else
+                                        acc <- sig.[pos]
+                                        pos <- pos + 1
+                                        accLen <- 8
+                                if ok then
+                                    let bit = acc &&& 1
+                                    acc <- acc >>> 1
+                                    accLen <- accLen - 1
+                                    if bit = 1 then doneHigh <- true
+                                    else
+                                        high <- high + 1
+                                        if high > 16 then ok <- false
+                            if ok then
+                                let mag = (high <<< 7) ||| low7
+                                if mag > FN_B_INF_IPD || (mag = 0 && signBit = 1) then
+                                    ok <- false
+                                else
+                                    outS2.[u] <- if signBit = 1 then 0 - mag else mag
+                        u <- u + 1
+                    if ok && acc <> 0 then ok <- false
+                    while ok && pos < sigLen do
+                        if sig.[pos] <> 0 then ok <- false
+                        pos <- pos + 1
+                else
+                    // MSB-first Golomb-Rice (Falcon Round-3), |s2[i]| <= 2047
+                    while u < n && ok do
+                        if accLen < 8 then
+                            if pos >= sigLen then ok <- false
+                            else
+                                acc <- (acc <<< 8) ||| sig.[pos]
+                                pos <- pos + 1
+                                accLen <- accLen + 8
+                        if ok then
+                            accLen <- accLen - 8
+                            let b8 = (acc >>> accLen) &&& 255
+                            let signBit = (b8 >>> 7) &&& 1
+                            let low7 = b8 &&& 127
+                            let mutable high = 0
+                            let mutable doneHigh = false
+                            while (not doneHigh) && ok do
+                                if accLen = 0 then
+                                    if pos >= sigLen then ok <- false
+                                    else
+                                        acc <- (acc <<< 8) ||| sig.[pos]
+                                        pos <- pos + 1
+                                        accLen <- 8
+                                if ok then
+                                    accLen <- accLen - 1
+                                    let bit = (acc >>> accLen) &&& 1
+                                    if bit = 1 then doneHigh <- true
+                                    else
+                                        high <- high + 1
+                                        if high > 16 then ok <- false
+                            if ok then
+                                let mag = (high <<< 7) ||| low7
+                                // Falcon Round-3 decoder admits |s2[i]| <= 2047 (FN_B_INF_R3, CRYPTO-ADL-14)
+                                if mag > FN_B_INF_R3 || (mag = 0 && signBit = 1) then
+                                    ok <- false
+                                else
+                                    outS2.[u] <- if signBit = 1 then 0 - mag else mag
+                        u <- u + 1
+                    if ok && accLen > 0 then
+                        let remMask = (1 <<< accLen) - 1
+                        if (acc &&& remMask) <> 0 then ok <- false
+                    while ok && pos < sigLen do
+                        if sig.[pos] <> 0 then ok <- false
+                        pos <- pos + 1
+                if ok then outcomeValid else outcomeMalformedSig
+
+    let hashToPoint (n: int) (isLittleEndian: bool) (nonce: int array) (payload: int array) (payloadLen: int) (outC: int array) : unit =
+        let lo = Array.zeroCreate 25
+        let hi = Array.zeroCreate 25
+        let p1 = shakeAbsorbArray lo hi 0 nonce FN_NONCE_LEN
+        let p2 = shakeAbsorbArray lo hi p1 payload payloadLen
+        shakeFinalize lo hi p2
+        let sbuf = Array.zeroCreate FN_SHAKE256_RATE
+        let mutable firstBlock = true
+        let mutable i = 0
+        let mutable j = FN_SHAKE256_RATE
+        while i < n do
+            if j = FN_SHAKE256_RATE then
+                shakeSqueezeBlock lo hi firstBlock sbuf
+                firstBlock <- false
+                j <- 0
+            let b0 = sbuf.[j]
+            let b1 = sbuf.[j + 1]
+            j <- j + 2
+            let w =
+                if isLittleEndian then b0 ||| (b1 <<< 8)
+                else (b0 <<< 8) ||| b1
+            if w < FN_REJ_LIMIT then
+                outC.[i] <- barrettReduceQ w
+                i <- i + 1
+        clear25 lo
+        clear25 hi
+
+    let verifyAlgebraicCore (logn: int) (n: int) (sqNormBound: int) (enforceBInfIpd: bool) (hNtt: int array) (s2: int array) (c: int array) (gm: int array) (igmHalf: int array) : int =
+        let work = Array.zeroCreate FN_MAX_N
+        let mutable norm = 0
+        let mutable overBound = false
+        let mutable i = 0
+        while i < n do
+            let v = s2.[i]
+            let sq = v * v
+            if not overBound then
+                let next = norm + sq
+                if next > sqNormBound then
+                    overBound <- true
+                    norm <- sqNormBound + 1
+                else
+                    norm <- next
+            work.[i] <- if v < 0 then v + FN_Q else v
+            i <- i + 1
+        nttForwardArray logn n gm work
+        let mutable k = 0
+        while k < n do
+            work.[k] <- barrettMulQ work.[k] hNtt.[k]
+            k <- k + 1
+        nttInverseArray logn n igmHalf work
+        let mutable bInfOk = true
+        let mutable m = 0
+        while m < n do
+            let diff = Modular.modSub FN_Q c.[m] work.[m]
+            let s1m = if diff > FN_HALF_Q then diff - FN_Q else diff
+            if enforceBInfIpd then
+                if s1m > FN_B_INF_IPD || s1m < (0 - FN_B_INF_IPD) then
+                    bInfOk <- false
+            let sq1 = s1m * s1m
+            if not overBound then
+                let next = norm + sq1
+                if next > sqNormBound then
+                    overBound <- true
+                    norm <- sqNormBound + 1
+                else
+                    norm <- next
+            m <- m + 1
+        if bInfOk && (not overBound) && norm <= sqNormBound then
+            outcomeValid
+        else
+            outcomeSigInvalid
+
+    let verifyIpd (logn: int) (pk: int array) (pkLen: int) (msg: int array) (msgLen: int) (ctx: int array) (ctxLen: int) (sig: int array) (sigLen: int) : int =
+        if logn <> 9 && logn <> 10 then
+            outcomeMalformedPk
+        elif ctxLen < 0 || ctxLen > 255 || not (checkOctets ctx ctxLen) then
+            outcomeInvalidCtx
+        elif not (checkOctets msg msgLen) then
+            outcomeMalformedSig
+        else
+            let n = if logn = 9 then 512 else 1024
+            let pkLenExp = if logn = 9 then 897 else 1793
+            let sigLenExp = if logn = 9 then 666 else 1280
+            let sqBound = if logn = 9 then 34034726 else 70265242
+            let hNtt = Array.zeroCreate FN_MAX_N
+            let pkRc = decodePublicKey logn n pkLenExp profileIpdV1 pk pkLen hNtt
+            if pkRc <> outcomeValid then pkRc
+            else
+                let nonce = Array.zeroCreate FN_NONCE_LEN
+                let s2 = Array.zeroCreate FN_MAX_N
+                let sigRc = decodeSignature logn n sigLenExp profileIpdV1 sig sigLen nonce s2
+                if sigRc <> outcomeValid then sigRc
+                else
+                    // hvk = SHAKE256(pk, 64)
+                    let lo1 = Array.zeroCreate 25
+                    let hi1 = Array.zeroCreate 25
+                    let p1 = shakeAbsorbArray lo1 hi1 0 pk pkLen
+                    shakeFinalize lo1 hi1 p1
+                    let hvk = Array.zeroCreate FN_HASH_LEN
+                    let mutable hiIdx = 0
+                    while hiIdx < FN_HASH_LEN do
+                        hvk.[hiIdx] <- shakeReadByte lo1 hi1 hiIdx
+                        hiIdx <- hiIdx + 1
+                    clear25 lo1
+                    clear25 hi1
+                    // mu = SHAKE256(hvk || 0x00 || len(ctx) || ctx || msg, 64)
+                    let hdr2 = Array.zeroCreate 2
+                    hdr2.[0] <- 0
+                    hdr2.[1] <- ctxLen
+                    let lo2 = Array.zeroCreate 25
+                    let hi2 = Array.zeroCreate 25
+                    let mutable pos = shakeAbsorbArray lo2 hi2 0 hvk FN_HASH_LEN
+                    pos <- shakeAbsorbArray lo2 hi2 pos hdr2 2
+                    if ctxLen > 0 then
+                        pos <- shakeAbsorbArray lo2 hi2 pos ctx ctxLen
+                    pos <- shakeAbsorbArray lo2 hi2 pos msg msgLen
+                    shakeFinalize lo2 hi2 pos
+                    let mu = Array.zeroCreate FN_HASH_LEN
+                    let mutable muIdx = 0
+                    while muIdx < FN_HASH_LEN do
+                        mu.[muIdx] <- shakeReadByte lo2 hi2 muIdx
+                        muIdx <- muIdx + 1
+                    clear25 lo2
+                    clear25 hi2
+                    let c = Array.zeroCreate FN_MAX_N
+                    hashToPoint n true nonce mu FN_HASH_LEN c
+                    let gm = Array.zeroCreate FN_MAX_N
+                    let igmHalf = Array.zeroCreate FN_MAX_N
+                    fillTwiddles logn n gm igmHalf
+                    verifyAlgebraicCore logn n sqBound true hNtt s2 c gm igmHalf
+
+    let verifyRound3 (logn: int) (pk: int array) (pkLen: int) (msg: int array) (msgLen: int) (sig: int array) (sigLen: int) : int =
+        if logn <> 9 && logn <> 10 then
+            outcomeMalformedPk
+        elif not (checkOctets msg msgLen) then
+            outcomeMalformedSig
+        else
+            let n = if logn = 9 then 512 else 1024
+            let pkLenExp = if logn = 9 then 897 else 1793
+            let sigLenExp = if logn = 9 then 666 else 1280
+            let sqBound = if logn = 9 then 34034726 else 70265242
+            let hCoeff = Array.zeroCreate FN_MAX_N
+            let pkRc = decodePublicKey logn n pkLenExp profileRound3 pk pkLen hCoeff
+            if pkRc <> outcomeValid then pkRc
+            else
+                let nonce = Array.zeroCreate FN_NONCE_LEN
+                let s2 = Array.zeroCreate FN_MAX_N
+                let sigRc = decodeSignature logn n sigLenExp profileRound3 sig sigLen nonce s2
+                if sigRc <> outcomeValid then sigRc
+                else
+                    let c = Array.zeroCreate FN_MAX_N
+                    hashToPoint n false nonce msg msgLen c
+                    let gm = Array.zeroCreate FN_MAX_N
+                    let igmHalf = Array.zeroCreate FN_MAX_N
+                    fillTwiddles logn n gm igmHalf
+                    nttForwardArray logn n gm hCoeff
+                    verifyAlgebraicCore logn n sqBound false hCoeff s2 c gm igmHalf
+
+    let verify (logn: int) (profileId: int) (pk: int array) (pkLen: int) (msg: int array) (msgLen: int) (ctx: int array) (ctxLen: int) (sig: int array) (sigLen: int) : int =
+        if profileId = profileIpdV1 then
+            verifyIpd logn pk pkLen msg msgLen ctx ctxLen sig sigLen
+        elif profileId = profileRound3 then
+            if ctxLen <> 0 then outcomeInvalidCtx
+            else verifyRound3 logn pk pkLen msg msgLen sig sigLen
+        else
+            outcomeMalformedSig

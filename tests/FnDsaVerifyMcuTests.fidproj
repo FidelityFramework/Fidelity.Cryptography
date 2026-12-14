@@ -1,0 +1,18 @@
+[package]
+name = "Fidelity.Cryptography.FnDsaVerifyMcuTests"
+version = "0.2.0"
+description = "Freestanding 32-bit ARM Cortex-M33 (--target mcu) verify-only FN-DSA-512 qualification harness for EK-RA6M5 (#22, CRYPTO-ADL-08, CRYPTO-ADL-11, CRYPTO-ADL-15)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 32
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Signature.FnDsaVerify = { path = "../src/Signature/Fidelity.Cryptography.Signature.FnDsaVerify.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.FnDsaVerifyMcuTests.o"
+sources = ["FnDsaVerifyMcuTests.clef"]
