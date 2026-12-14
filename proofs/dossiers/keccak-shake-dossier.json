@@ -1,0 +1,167 @@
+{
+  "schema": "fidelity.cryptography.dossier.v1",
+  "dossierId": "keccak-shake",
+  "title": "Keccak-f[1600] / SHA-3 / SHAKE Tier 2-4 Substantiation Dossier",
+  "issueRef": "Fidelity.Cryptography#7",
+  "adlRefs": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-05",
+    "CRYPTO-ADL-10",
+    "CRYPTO-ADL-12"
+  ],
+  "sourceProofReceipt": {
+    "sourceKeccakSha256": "94e4cd1e70f0acef173e9af8187d39759b580bc3a9083854e85aea8d56f8d01b",
+    "sourceShakeSha256": "f86fb311de05cba69f8cbf6a4fefd95fd5821279253274c6b36bb39f19d40bb2",
+    "libraryCallableInterfaceDigest": "8c5563e467cce53d",
+    "libraryMlirSha256": "abad44a671cb9cedf69a95222e7991abfe741be38ef973d10dd688a4d5cb1ea3",
+    "executableCallableInterfaceDigest": "80d58c290eb313ad",
+    "executableBinarySha256": "0f1c71a3c20399b32ed54801be2c018f650bf2a46239fba57a9d030ddf327642",
+    "rocqSourceMd5": "342070422dd80db16b1e29643e449181",
+    "rocqGlobMd5": "ee6fea657649e937ca6bcec6a3f6ae3b"
+  },
+  "clefProofKernel": {
+    "schema": "clef.dossier.v1",
+    "package": "Fidelity.Cryptography.Hash.Keccak@0.2.0",
+    "callableInterfaceDigest": "8c5563e467cce53d",
+    "fnCount": 55,
+    "obligationsTotal": 88,
+    "obligationsStatic": 88,
+    "obligationsPending": 0,
+    "obligationsViolated": 0,
+    "contractsTotal": 69,
+    "contractsProved": 69,
+    "contractsT2": 65,
+    "contractsT3": 0,
+    "contractsT4": 4,
+    "contractsRefuted": 0,
+    "contractsUnsettled": 0,
+    "externAssumptions": 0,
+    "admissionVerdict": "admitted",
+    "compilerOpenCount": 0
+  },
+  "rocqAuditor": {
+    "logicalPrefix": "KeccakProofs",
+    "module": "KeccakProofs.KeccakDossier",
+    "sourcePath": "proofs/rocq/keccak/KeccakDossier.v",
+    "theoremsProved": 10,
+    "theoremsClosedUnderGlobalContext": 10,
+    "axiomsCount": 0,
+    "admittedCount": 0,
+    "rocqchkVerified": true,
+    "fsharpDataRocqVerified": true,
+    "tablesCrossCheckedAgainstClef": 4
+  },
+  "guarantees": [
+    {
+      "clefSymbol": "Keccak.createState / createSha3_256 / createSha3_512 / createShake128 / createShake256",
+      "clefProofKernelLemma": "createState require/prove (rate \u002B cap = 200)",
+      "rocqTheorem": "keccak_rate_capacity_partition",
+      "tierScope": "T2 production precondition \u0026 capacity partition \u002B Rocq 6-instance FIPS 202 rate/capacity/8-byte alignment"
+    },
+    {
+      "clefSymbol": "Keccak.laneIndex (called by permuteLanesRaw Theta \u0026 Chi)",
+      "clefProofKernelLemma": "laneIndex require/ensure \u002B keccak_lane_and_offset_bounds",
+      "rocqTheorem": "keccak_lane_index_bijection",
+      "tierScope": "T2 production 0\u003C=x,y\u003C5 -\u003E 0\u003C=idx\u003C25 \u002B Rocq 5x5 bijection (mod 5 / div 5)"
+    },
+    {
+      "clefSymbol": "Keccak.spongeLaneOfByte / xorByteAt / readByteAt / applyPad101",
+      "clefProofKernelLemma": "spongeLaneOfByte require/ensure \u002B xorByteAt/readByteAt/applyPad101 require \u002B 0 pending ArrBounds/Shift",
+      "rocqTheorem": "keccak_domain_sep_disjoint",
+      "tierScope": "T2 production byte-to-lane \u0026 bit-shift bounds (0 pending) \u002B Rocq SHA-3 0x06 vs SHAKE 0x1F pad10*1 disjointness"
+    },
+    {
+      "clefSymbol": "Keccak.rotl64Lo / rotl64Hi / permuteLanesRaw (rcLo, rcHi, rhoOffsets, piDest)",
+      "clefProofKernelLemma": "rotl64Lo/Hi require \u002B permuteLanesRaw require/invariants (0 pending) \u002B ct_rotl64_lo / ct_rotl64_hi",
+      "rocqTheorem": "keccak_rho_offsets_in_range / keccak_pi_table_bijective / keccak_split_rotl64_equiv / keccak_split_bitwise_equiv / keccak_f1600_split_equiv_64",
+      "tierScope": "T2 production 0-pending bounds \u002B T4a secret-lane branch/address CT \u002B Rocq universal 24-round 2x32-bit vs 64-bit Keccak-f[1600] equivalence \u002B Clef/Rocq table equality"
+    },
+    {
+      "clefSymbol": "Keccak.absorb / snapshotDigestInto / squeezeInto / Shake.*",
+      "clefProofKernelLemma": "absorb / snapshotDigestInto / squeezeInto loop invariants (0 pending)",
+      "rocqTheorem": "keccak_sponge_split_absorb_equiv / keccak_sponge_split_squeeze_equiv",
+      "tierScope": "T2 production 0-pending sponge loop bounds \u002B Rocq KeccakSponge split-vs-single-shot absorb \u0026 XOF squeeze equivalence \u002B 1,121 live ACVP/Noble checks"
+    }
+  ],
+  "checks": {
+    "liveSuiteLabel": "Fips202DifferentialSuite (NIST ACVP \u002B 1,000 @noble/hashes 2.5.0 \u002B native KATs)",
+    "liveChecksPassed": 1121,
+    "rocqTheoremsClosed": 10,
+    "tablesCrossChecked": 4,
+    "liveNotes": [
+      "Native Clef Fips202KatTests built \u0026 passed 47 checks (KATs, non-consuming snapshot vs advancing XOF cursor, 168B/136B rate-boundary splits, View.slice, alias, 9 fail-closed negative controls).",
+      "Passed 73 official NIST ACVP FIPS 202 executions (49 byte-aligned AFT vectors incl. multi-block SHA3-256 tcId=434 \u002B 24 split-cursor XOF replays).",
+      "Passed 1000/1000 seeded differential checks against SHA-256-verified @noble/hashes 2.5.0 (src/sha3.ts).",
+      "1 fault-injection control confirmed corrupted ACVP digest rejection."
+    ]
+  },
+  "falsified": [
+    {
+      "id": "LIVE-KECCAK-MALFORMED-INPUTS",
+      "category": "Live native FIPS 202 negative controls (9 fail-closed API/mode/octet/digest rejections \u002B 1 corrupted ACVP digest fault-injection)",
+      "expectedGate": "KeccakError (InvalidOctet/InvalidDigestLength/AlreadySqueezing/NotXofMode/WrongMode) \u002B ACVP mismatch rejection",
+      "observedOutcome": "10/10 live negative \u0026 fault-injection controls passed in Fips202DifferentialSuite.",
+      "rejected": true
+    },
+    {
+      "id": "MUT-KECCAK-LANE-INDEX",
+      "category": "Real-source production Keccak.laneIndex (called by permuteLanesRaw) overflow",
+      "expectedGate": "CCS8483 [PostconditionUnsettled]",
+      "observedOutcome": "Rejected real source mutation \u0027Hash/Keccak.clef\u0027 with CCS8483 [PostconditionUnsettled] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-KECCAK-RATE-CAP",
+      "category": "Real-source production Keccak.createState rate\u002Bcapacity=200 violation",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Hash/Keccak.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-KECCAK-SPONGE-LANE",
+      "category": "Real-source production Keccak.spongeLaneOfByte (called by xorByteAt/readByteAt) off-by-one",
+      "expectedGate": "CCS8483 [PostconditionUnsettled]",
+      "observedOutcome": "Rejected real source mutation \u0027Hash/Keccak.clef\u0027 with CCS8483 [PostconditionUnsettled] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-KECCAK-CT-ROT",
+      "category": "Real-source production Keccak.rotl64Lo (called by permuteLanesRaw) secret-dependent branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Hash/Keccak.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-KECCAK-SHAKE-RECEIPT-TAMPER",
+      "category": "Fail-closed dossier reconciler \u0026 FSharp.Data.Rocq GlobStaleForSource",
+      "expectedGate": "reconcileCommittedDossierFiles \u002B GlobStaleForSource",
+      "observedOutcome": "Rejected mutated .v vs stale .glob (GlobStaleForSource), missing dossier file, and 1-byte tampered JSON/MD files through the production reconciler.",
+      "rejected": true
+    }
+  ],
+  "restsOn": [
+    {
+      "id": "REST-KECCAK-SPONGE",
+      "category": "Cryptographic assumption",
+      "statement": "Keccak-f[1600] sponge indifferentiability from a random oracle up to capacity bound 2^(c/2) (Bertoni et al., FIPS 202)."
+    },
+    {
+      "id": "REST-KECCAK-TARGET-CT",
+      "category": "Hardware/ISA contract",
+      "statement": "Target CPU word shifts, bitwise XOR/AND/OR, and fixed-index lane array loads execute in data-independent time without microarchitectural value-dependent timing channels."
+    },
+    {
+      "id": "REST-KECCAK-TOOLCHAIN",
+      "category": "Verified toolchain",
+      "statement": "Clef ProofKernel (clef.dossier.v1, 88/88 static admitted), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier."
+    }
+  ],
+  "compilerOpen": [],
+  "open": [
+    {
+      "id": "OPEN-CLUTCH-PRHL-KECCAK",
+      "category": "Tier 4b Clutch/Approxis probabilistic game-theory",
+      "statement": "Formal sponge indifferentiability and SHA-3/SHAKE random-oracle game reductions in Clutch/Approxis (CRYPTO-ADL-10) consuming the discharged T2/T4a/Rocq lemmas as mode-shift hypotheses."
+    }
+  ]
+}

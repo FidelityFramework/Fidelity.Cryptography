@@ -369,10 +369,13 @@ module MlKem : gradeZero =
 
                 if isNoErr err then
                     // ek = tHat_encoded || rho
-                    i <- 0
-                    while i < 32 do
-                        ekTmp.[dkPkeLen + i] <- rhoSigma.[i]
-                        i <- i + 1
+                    let ekLen = kp.EkBytes
+                    if dkPkeLen >= 0 && ekLen >= dkPkeLen + 32 && ekTmp.Length >= ekLen && dkPkeTmp.Length >= dkPkeLen then
+                        i <- 0
+                        while i < 32 do
+                            invariant (0 <= i && i <= 32)
+                            ekTmp.[dkPkeLen + i] <- rhoSigma.[i]
+                            i <- i + 1
                     if not (hashH (View.asReadOnly (View.ofArray ekTmp)) (View.ofArray ekHash)) then
                         err <- Some KemUnavailable
 
@@ -380,23 +383,31 @@ module MlKem : gradeZero =
                     // Write outputs atomically after all computations succeed:
                     // ekOut = ekTmp
                     // dkOut = dkPKE || ek || H(ek) || z
-                    i <- 0
-                    while i < kp.EkBytes do
-                        ekOut.[i] <- ekTmp.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < dkPkeLen do
-                        dkOut.[i] <- dkPkeTmp.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < kp.EkBytes do
-                        dkOut.[dkPkeLen + i] <- ekTmp.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < 32 do
-                        dkOut.[dkPkeLen + kp.EkBytes + i] <- ekHash.[i]
-                        dkOut.[dkPkeLen + kp.EkBytes + 32 + i] <- zSeed32.[i]
-                        i <- i + 1
+                    let ekLen = kp.EkBytes
+                    let ekOutLen = View.length ekOut
+                    let dkOutLen = View.length dkOut
+                    if dkPkeLen >= 0 && ekLen >= 0 && ekTmp.Length >= ekLen && dkPkeTmp.Length >= dkPkeLen && ekOutLen >= ekLen && dkOutLen >= dkPkeLen + ekLen + 64 then
+                        i <- 0
+                        while i < ekLen do
+                            invariant (0 <= i && i <= ekLen)
+                            ekOut.[i] <- ekTmp.[i]
+                            i <- i + 1
+                        i <- 0
+                        while i < dkPkeLen do
+                            invariant (0 <= i && i <= dkPkeLen)
+                            dkOut.[i] <- dkPkeTmp.[i]
+                            i <- i + 1
+                        i <- 0
+                        while i < ekLen do
+                            invariant (0 <= i && i <= ekLen)
+                            dkOut.[dkPkeLen + i] <- ekTmp.[i]
+                            i <- i + 1
+                        i <- 0
+                        while i < 32 do
+                            invariant (0 <= i && i <= 32)
+                            dkOut.[dkPkeLen + ekLen + i] <- ekHash.[i]
+                            dkOut.[dkPkeLen + ekLen + 32 + i] <- zSeed32.[i]
+                            i <- i + 1
 
                 Octets.zeroize (View.ofArray rhoSigma)
                 Octets.zeroize (View.ofArray sHat)
@@ -447,14 +458,19 @@ module MlKem : gradeZero =
                         match kpkeEncrypt kp ek mSeed32 rView (View.ofArray ctTmp) with
                         | Error e -> err <- Some e
                         | Ok _ ->
-                            let mutable i = 0
-                            while i < kp.CtBytes do
-                                ctOut.[i] <- ctTmp.[i]
-                                i <- i + 1
-                            i <- 0
-                            while i < 32 do
-                                ssOut.[i] <- kr.[i]
-                                i <- i + 1
+                            let ctLen = kp.CtBytes
+                            let ctOutLen = View.length ctOut
+                            if ctLen >= 0 && ctTmp.Length >= ctLen && ctOutLen >= ctLen then
+                                let mutable i = 0
+                                while i < ctLen do
+                                    invariant (0 <= i && i <= ctLen)
+                                    ctOut.[i] <- ctTmp.[i]
+                                    i <- i + 1
+                            let mutable j = 0
+                            while j < 32 do
+                                invariant (0 <= j && j <= 32)
+                                ssOut.[j] <- kr.[j]
+                                j <- j + 1
                     Octets.zeroize (View.ofArray ekHash)
                     Octets.zeroize (View.ofArray kr)
                     Octets.zeroize (View.ofArray ctTmp)
@@ -465,24 +481,33 @@ module MlKem : gradeZero =
     // Isolated constant-time ciphertext diff accumulator (#42):
     // single loop-bound jump, zero secret-dependent conditional jumps (zero je/jne/jz/jnz).
     let ctDiffAccumulate (ct: ReadOnlyView<int>) (ctPrime: int array) (ctBytes: int) : int =
+        require (0 <= ctBytes && ctBytes <= ctPrime.Length && ctBytes <= ct.Length)
         let mutable diff = 0
         let mutable i = 0
         while i < ctBytes do
+            invariant (0 <= i && i <= ctBytes)
             diff <- diff ||| (ct.[i] ^^^ ctPrime.[i])
             i <- i + 1
         diff
 
-    // Isolated constant-time implicit-rejection shared-secret selector (#42):
+    // Constant-time implicit-rejection mask and byte selector called directly by selectSharedSecret (#12, #42):
     // diff = 0 -> (diff - 1) >>> 63 = -1 -> mask = 255 -> select krPrime[0..31]
     // diff > 0 -> (diff - 1) >>> 63 = 0  -> mask = 0   -> select kBar[0..31]
+    let selectMaskCt (diff: int) : int =
+        ((diff - 1) >>> 63) &&& 255
+
+    let selectByteCt (mask: int) (kHatByte: int) (kBarByte: int) : int =
+        kBarByte ^^^ (mask &&& (kHatByte ^^^ kBarByte))
+
+    // Isolated constant-time implicit-rejection shared-secret selector (#42):
     // Single loop-bound jump, zero je/jne/jz/jnz.
     let selectSharedSecret (diff: int) (krPrime: int array) (kBar: int array) (ssOut: View<int>) : unit =
-        let mask = ((diff - 1) >>> 63) &&& 255
+        require (krPrime.Length >= 32 && kBar.Length >= 32 && ssOut.Length >= 32)
+        let mask = selectMaskCt diff
         let mutable i = 0
         while i < 32 do
-            let kHatByte = krPrime.[i]
-            let kBarByte = kBar.[i]
-            ssOut.[i] <- kBarByte ^^^ (mask &&& (kHatByte ^^^ kBarByte))
+            invariant (0 <= i && i <= 32)
+            ssOut.[i] <- selectByteCt mask krPrime.[i] kBar.[i]
             i <- i + 1
 
     // FIPS 203 Algorithm 18: ML-KEM.Decaps_internal(dk, c) -> ssOut.
@@ -530,8 +555,10 @@ module MlKem : gradeZero =
                             match kpkeEncrypt kp ek mPrimeRo rPrimeRo (View.ofArray ctPrime) with
                             | Error e -> err <- Some e
                             | Ok _ ->
-                                let diff = ctDiffAccumulate ct ctPrime kp.CtBytes
-                                selectSharedSecret diff krPrime kBar ssOut
+                                let ctLen = kp.CtBytes
+                                if ctLen >= 0 && ctLen <= ctPrime.Length && ctLen <= ct.Length && ssOut.Length >= 32 then
+                                    let diff = ctDiffAccumulate ct ctPrime ctLen
+                                    selectSharedSecret diff krPrime kBar ssOut
 
                     Octets.zeroize (View.ofArray mPrime)
                     Octets.zeroize (View.ofArray krPrime)
@@ -583,3 +610,20 @@ module MlKem : gradeZero =
                 encapsInternal param ek (View.asReadOnly entropy32) ctOut ssOut
         Octets.zeroize entropy32
         res
+
+    // =========================================================================
+    // ML-KEM Protocol Tier 2-4a Proof Slice (#12, CRYPTO-ADL-05, CRYPTO-ADL-10):
+    //   Zero-runtime-byte erased Tier 4a Product-PHG constant-time non-interference
+    //   directly over production selectMaskCt and selectByteCt called by
+    //   selectSharedSecret.
+    // =========================================================================
+
+    prove ct_mlkem_select_mask_ct (diff1: int) (diff2: int) =
+        require (0 <= diff1 && diff1 <= 255 && 0 <= diff2 && diff2 <= 255)
+        let _ = (Trace.of (selectMaskCt diff1), Trace.of (selectMaskCt diff2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mlkem_select_byte_ct (mask1: int) (kHat1: int) (kBar1: int) (mask2: int) (kHat2: int) (kBar2: int) =
+        require ((mask1 = 0 || mask1 = 255) && (mask2 = 0 || mask2 = 255) && 0 <= kHat1 && kHat1 < 256 && 0 <= kBar1 && kBar1 < 256 && 0 <= kHat2 && kHat2 < 256 && 0 <= kBar2 && kBar2 < 256)
+        let _ = (Trace.of (selectByteCt mask1 kHat1 kBar1), Trace.of (selectByteCt mask2 kHat2 kBar2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()

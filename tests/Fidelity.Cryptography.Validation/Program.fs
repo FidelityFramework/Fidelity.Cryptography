@@ -10,6 +10,8 @@ type private CliOptions = {
     RunFips202: bool
     RunLattice: bool
     RunLatticeDossier: bool
+    RunKeccakDossier: bool
+    RunMlKemDossier: bool
     RebindDossier: bool
     RunMlKem: bool
     RunMlDsa: bool
@@ -47,6 +49,8 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunFips202 = false
         RunLattice = false
         RunLatticeDossier = false
+        RunKeccakDossier = false
+        RunMlKemDossier = false
         RebindDossier = false
         RunMlKem = false
         RunMlDsa = false
@@ -68,11 +72,11 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
             if opts.SawAllFlag && opts.SawIndividualSuite then
                 Error "Conflicting CLI options: '--all' cannot be combined with individual suite flags."
             elif opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
+            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunLatticeDossier = true; RunKeccakDossier = true; RunMlKemDossier = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--sha256" ->
@@ -85,6 +89,10 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 loop (idx + 1) { opts with RunLattice = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--dossier-lattice" ->
                 loop (idx + 1) { opts with RunLatticeDossier = true; ExplicitSelection = true; SawIndividualSuite = true }
+            | "--dossier-keccak" ->
+                loop (idx + 1) { opts with RunKeccakDossier = true; ExplicitSelection = true; SawIndividualSuite = true }
+            | "--dossier-mlkem" ->
+                loop (idx + 1) { opts with RunMlKemDossier = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--rebind-dossier" ->
                 loop (idx + 1) { opts with RebindDossier = true }
             | "--mlkem" ->
@@ -113,7 +121,7 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --dossier-lattice, --rebind-dossier, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --bfv-ring, --bfv, --bfv-packed, --root <path>."
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --dossier-lattice, --dossier-keccak, --dossier-mlkem, --rebind-dossier, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --bfv-ring, --bfv, --bfv-packed, --root <path>."
     loop 0 initial
 
 let private reportSuite (name: string) (passed: int) (failed: int) (notes: string list) : bool =
@@ -178,6 +186,16 @@ let main (argv: string array) : int =
 
             if opts.RunLatticeDossier then
                 match LatticeDossierSuite.run repoRoot opts.RebindDossier with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunKeccakDossier then
+                match PrimitiveDossierSuite.runKeccakDossier repoRoot opts.RebindDossier with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunMlKemDossier then
+                match PrimitiveDossierSuite.runMlKemDossier repoRoot opts.RebindDossier with
                 | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
                 | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 

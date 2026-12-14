@@ -104,6 +104,7 @@ module Keccak : gradeZero =
     let clearArray (a: int array) : unit =
         let mutable i = 0
         while i < a.Length do
+            invariant (0 <= i && i <= a.Length)
             a.[i] <- 0
             i <- i + 1
 
@@ -116,6 +117,9 @@ module Keccak : gradeZero =
         clearArray st.DHi
 
     let createState (mode: KeccakMode) (rateBytes: int) (domainSep: int) (fixedDigestBytes: int) (isXof: bool) : KeccakState =
+        require (rateBytes = 72 || rateBytes = 104 || rateBytes = 136 || rateBytes = 144 || rateBytes = 168)
+        let cap = 200 - rateBytes
+        prove (0 < cap && cap < 200 && rateBytes + cap = 200)
         {
             Mode = mode
             RateBytes = rateBytes
@@ -166,22 +170,41 @@ module Keccak : gradeZero =
     let rateBytesOf (st: KeccakState) : int = st.RateBytes
     let isSqueezing (st: KeccakState) : bool = st.Squeezing
 
+    // Exact 5x5 lane index: 0 <= x, y < 5 -> 0 <= x + 5 * y < 25. Called directly by Theta and Chi.
+    let laneIndex (x: int) (y: int) : int =
+        require (0 <= x && x < 5 && 0 <= y && y < 5)
+        ensure fun idx -> 0 <= idx && idx < 25
+        x + 5 * y
+
     // Exact 64-bit left rotation on nonnegative 32-bit half-lanes (lo, hi in [0, 2^32 - 1]).
+    // Called directly by permuteLanesRaw; secret-independent control flow (Tier 4a ct_rotl64_lo / ct_rotl64_hi).
     let rotl64Lo (lo: int) (hi: int) (r: int) : int =
+        require (0 <= r && r < 64)
         if r = 0 then lo
-        elif r < 32 then ((lo <<< r) &&& K_MASK32) ||| (hi >>> (32 - r))
+        elif r < 32 then
+            let inv = 32 - r
+            prove (0 <= r && r < 32 && 0 < inv && inv < 32)
+            ((lo <<< r) &&& K_MASK32) ||| (hi >>> inv)
         elif r = 32 then hi
         else
             let s = r - 32
-            ((hi <<< s) &&& K_MASK32) ||| (lo >>> (32 - s))
+            let inv = 32 - s
+            prove (0 < s && s < 32 && 0 < inv && inv < 32)
+            ((hi <<< s) &&& K_MASK32) ||| (lo >>> inv)
 
     let rotl64Hi (lo: int) (hi: int) (r: int) : int =
+        require (0 <= r && r < 64)
         if r = 0 then hi
-        elif r < 32 then ((hi <<< r) &&& K_MASK32) ||| (lo >>> (32 - r))
+        elif r < 32 then
+            let inv = 32 - r
+            prove (0 <= r && r < 32 && 0 < inv && inv < 32)
+            ((hi <<< r) &&& K_MASK32) ||| (lo >>> inv)
         elif r = 32 then lo
         else
             let s = r - 32
-            ((lo <<< s) &&& K_MASK32) ||| (hi >>> (32 - s))
+            let inv = 32 - s
+            prove (0 < s && s < 32 && 0 < inv && inv < 32)
+            ((lo <<< s) &&& K_MASK32) ||| (hi >>> inv)
 
     // Single canonical FIPS 202 Keccak-f[1600] 24-round permutation over validated half-lane arrays (#49 item 2).
     let permuteLanesRaw
@@ -189,89 +212,94 @@ module Keccak : gradeZero =
         (bLo: int array) (bHi: int array)
         (cLo: int array) (cHi: int array)
         (dLo: int array) (dHi: int array) : unit =
+        require (aLo.Length >= 25 && aHi.Length >= 25 && bLo.Length >= 25 && bHi.Length >= 25 && cLo.Length >= 5 && cHi.Length >= 5 && dLo.Length >= 5 && dHi.Length >= 5)
         let rho = rhoOffsets
         let pi = piDest
         let rLo = rcLo
         let rHi = rcHi
+        if rho.Length >= 25 && pi.Length >= 25 && rLo.Length >= 24 && rHi.Length >= 24 then
+            let mutable round = 0
+            while round < K_ROUNDS do
+                invariant (0 <= round && round <= K_ROUNDS)
+                // Step 1: Theta
+                let mutable x = 0
+                while x < 5 do
+                    invariant (0 <= x && x <= 5)
+                    cLo.[x] <- aLo.[x] ^^^ aLo.[x + 5] ^^^ aLo.[x + 10] ^^^ aLo.[x + 15] ^^^ aLo.[x + 20]
+                    cHi.[x] <- aHi.[x] ^^^ aHi.[x + 5] ^^^ aHi.[x + 10] ^^^ aHi.[x + 15] ^^^ aHi.[x + 20]
+                    x <- x + 1
 
-        let mutable round = 0
-        while round < K_ROUNDS do
-            // Step 1: Theta
-            let mutable x = 0
-            while x < 5 do
-                cLo.[x] <- aLo.[x] ^^^ aLo.[x + 5] ^^^ aLo.[x + 10] ^^^ aLo.[x + 15] ^^^ aLo.[x + 20]
-                cHi.[x] <- aHi.[x] ^^^ aHi.[x + 5] ^^^ aHi.[x + 10] ^^^ aHi.[x + 15] ^^^ aHi.[x + 20]
-                x <- x + 1
-
-            x <- 0
-            while x < 5 do
-                let prev = if x = 0 then 4 else x - 1
-                let next = if x = 4 then 0 else x + 1
-                let nLo = cLo.[next]
-                let nHi = cHi.[next]
-                let rLo1 = ((nLo <<< 1) &&& K_MASK32) ||| (nHi >>> 31)
-                let rHi1 = ((nHi <<< 1) &&& K_MASK32) ||| (nLo >>> 31)
-                dLo.[x] <- cLo.[prev] ^^^ rLo1
-                dHi.[x] <- cHi.[prev] ^^^ rHi1
-                x <- x + 1
-
-            let mutable y = 0
-            while y < 5 do
-                let row = y * 5
                 x <- 0
                 while x < 5 do
-                    let idx = row + x
-                    aLo.[idx] <- aLo.[idx] ^^^ dLo.[x]
-                    aHi.[idx] <- aHi.[idx] ^^^ dHi.[x]
+                    invariant (0 <= x && x <= 5)
+                    let prev = if x = 0 then 4 else x - 1
+                    let next = if x = 4 then 0 else x + 1
+                    prove (0 <= prev && prev < 5 && 0 <= next && next < 5)
+                    let nLo = cLo.[next]
+                    let nHi = cHi.[next]
+                    let rLo1 = ((nLo <<< 1) &&& K_MASK32) ||| (nHi >>> 31)
+                    let rHi1 = ((nHi <<< 1) &&& K_MASK32) ||| (nLo >>> 31)
+                    dLo.[x] <- cLo.[prev] ^^^ rLo1
+                    dHi.[x] <- cHi.[prev] ^^^ rHi1
                     x <- x + 1
-                y <- y + 1
 
-            // Steps 2 & 3: Rho and Pi (inlined 64-bit rotation over 32-bit half-lanes)
-            let mutable i = 0
-            while i < K_LANES do
-                let r = rho.[i]
-                let dest = pi.[i]
-                let lo = aLo.[i]
-                let hi = aHi.[i]
-                if r = 0 then
-                    bLo.[dest] <- lo
-                    bHi.[dest] <- hi
-                elif r < 32 then
-                    let inv = 32 - r
-                    bLo.[dest] <- ((lo <<< r) &&& K_MASK32) ||| (hi >>> inv)
-                    bHi.[dest] <- ((hi <<< r) &&& K_MASK32) ||| (lo >>> inv)
-                elif r = 32 then
-                    bLo.[dest] <- hi
-                    bHi.[dest] <- lo
-                else
-                    let s = r - 32
-                    let inv = 32 - s
-                    bLo.[dest] <- ((hi <<< s) &&& K_MASK32) ||| (lo >>> inv)
-                    bHi.[dest] <- ((lo <<< s) &&& K_MASK32) ||| (hi >>> inv)
-                i <- i + 1
+                let mutable y = 0
+                while y < 5 do
+                    invariant (0 <= y && y <= 5)
+                    x <- 0
+                    while x < 5 do
+                        invariant (0 <= x && x <= 5)
+                        let idx = laneIndex x y
+                        aLo.[idx] <- aLo.[idx] ^^^ dLo.[x]
+                        aHi.[idx] <- aHi.[idx] ^^^ dHi.[x]
+                        x <- x + 1
+                    y <- y + 1
 
-            // Step 4: Chi
-            y <- 0
-            while y < 5 do
-                let row = y * 5
-                x <- 0
-                while x < 5 do
-                    let i0 = row + x
-                    let i1 = row + (if x = 4 then 0 else x + 1)
-                    let i2 = row + (if x >= 3 then x - 3 else x + 2)
-                    aLo.[i0] <- bLo.[i0] ^^^ ((K_MASK32 ^^^ bLo.[i1]) &&& bLo.[i2])
-                    aHi.[i0] <- bHi.[i0] ^^^ ((K_MASK32 ^^^ bHi.[i1]) &&& bHi.[i2])
-                    x <- x + 1
-                y <- y + 1
+                // Steps 2 & 3: Rho and Pi (dispatches through Tier 4a CT rotl64Lo / rotl64Hi)
+                let mutable i = 0
+                while i < K_LANES do
+                    invariant (0 <= i && i <= K_LANES)
+                    let r = rho.[i]
+                    let dest = pi.[i]
+                    let lo = aLo.[i]
+                    let hi = aHi.[i]
+                    if r >= 0 && r < 64 && dest >= 0 && dest < 25 then
+                        bLo.[dest] <- rotl64Lo lo hi r
+                        bHi.[dest] <- rotl64Hi lo hi r
+                    i <- i + 1
 
-            // Step 5: Iota
-            aLo.[0] <- aLo.[0] ^^^ rLo.[round]
-            aHi.[0] <- aHi.[0] ^^^ rHi.[round]
-            round <- round + 1
+                // Step 4: Chi
+                y <- 0
+                while y < 5 do
+                    invariant (0 <= y && y <= 5)
+                    x <- 0
+                    while x < 5 do
+                        invariant (0 <= x && x <= 5)
+                        let x1 = if x = 4 then 0 else x + 1
+                        let x2 = if x >= 3 then x - 3 else x + 2
+                        let i0 = laneIndex x y
+                        let i1 = laneIndex x1 y
+                        let i2 = laneIndex x2 y
+                        aLo.[i0] <- bLo.[i0] ^^^ ((K_MASK32 ^^^ bLo.[i1]) &&& bLo.[i2])
+                        aHi.[i0] <- bHi.[i0] ^^^ ((K_MASK32 ^^^ bHi.[i1]) &&& bHi.[i2])
+                        x <- x + 1
+                    y <- y + 1
+
+                // Step 5: Iota
+                aLo.[0] <- aLo.[0] ^^^ rLo.[round]
+                aHi.[0] <- aHi.[0] ^^^ rHi.[round]
+                round <- round + 1
 
     // Zero-allocation FIPS 202 Keccak-f[1600] 24-round permutation over (aLo, aHi) within KeccakState.
     let permuteInPlace (st: KeccakState) (aLo: int array) (aHi: int array) : unit =
-        permuteLanesRaw aLo aHi st.BLo st.BHi st.CLo st.CHi st.DLo st.DHi
+        let bLo = st.BLo
+        let bHi = st.BHi
+        let cLo = st.CLo
+        let cHi = st.CHi
+        let dLo = st.DLo
+        let dHi = st.DHi
+        if aLo.Length >= 25 && aHi.Length >= 25 && bLo.Length >= 25 && bHi.Length >= 25 && cLo.Length >= 5 && cHi.Length >= 5 && dLo.Length >= 5 && dHi.Length >= 5 then
+            permuteLanesRaw aLo aHi bLo bHi cLo cHi dLo dHi
 
     // Opaque, fixed-size Keccak-f[1600] lane & scratch state for zero-allocation sibling callers
     // (e.g. SLH-DSA tweakable SHAKE256, #49 item 2). Construction guarantees exact array lengths (25 / 5),
@@ -306,7 +334,16 @@ module Keccak : gradeZero =
         View.ofArray lanes.Hi
 
     let permuteLanes (lanes: KeccakLanes) : unit =
-        permuteLanesRaw lanes.Lo lanes.Hi lanes.BLo lanes.BHi lanes.CLo lanes.CHi lanes.DLo lanes.DHi
+        let lo = lanes.Lo
+        let hi = lanes.Hi
+        let bLo = lanes.BLo
+        let bHi = lanes.BHi
+        let cLo = lanes.CLo
+        let cHi = lanes.CHi
+        let dLo = lanes.DLo
+        let dHi = lanes.DHi
+        if lo.Length >= 25 && hi.Length >= 25 && bLo.Length >= 25 && bHi.Length >= 25 && cLo.Length >= 5 && cHi.Length >= 5 && dLo.Length >= 5 && dHi.Length >= 5 then
+            permuteLanesRaw lo hi bLo bHi cLo cHi dLo dHi
 
     let zeroizeLanes (lanes: KeccakLanes) : unit =
         Octets.zeroize (View.ofArray lanes.Lo)
@@ -318,23 +355,43 @@ module Keccak : gradeZero =
         Octets.zeroize (View.ofArray lanes.DLo)
         Octets.zeroize (View.ofArray lanes.DHi)
 
-    let xorByteAt (aLo: int array) (aHi: int array) (pos: int) (octet: int) : unit =
+    let spongeLaneOfByte (pos: int) : int =
+        require (0 <= pos && pos < 200)
+        ensure fun lane -> 0 <= lane && lane < 25 && lane * 8 <= pos && pos < lane * 8 + 8
         let lane = pos >>> 3
-        let byteInLane = pos &&& 7
+        prove (0 <= lane && lane < 25 && lane * 8 <= pos && pos < lane * 8 + 8)
+        lane
+
+    let xorByteAt (aLo: int array) (aHi: int array) (pos: int) (octet: int) : unit =
+        require (aLo.Length >= 25 && aHi.Length >= 25 && 0 <= pos && pos < 200)
+        let lane = spongeLaneOfByte pos
+        let byteInLane = pos - lane * 8
+        prove (0 <= byteInLane && byteInLane < 8)
         if byteInLane < 4 then
-            aLo.[lane] <- aLo.[lane] ^^^ (octet <<< (byteInLane <<< 3))
+            let sh = byteInLane * 8
+            prove (0 <= sh && sh < 32)
+            aLo.[lane] <- aLo.[lane] ^^^ (octet <<< sh)
         else
-            aHi.[lane] <- aHi.[lane] ^^^ (octet <<< ((byteInLane - 4) <<< 3))
+            let sh = (byteInLane - 4) * 8
+            prove (0 <= sh && sh < 32)
+            aHi.[lane] <- aHi.[lane] ^^^ (octet <<< sh)
 
     let readByteAt (aLo: int array) (aHi: int array) (pos: int) : int =
-        let lane = pos >>> 3
-        let byteInLane = pos &&& 7
+        require (aLo.Length >= 25 && aHi.Length >= 25 && 0 <= pos && pos < 200)
+        let lane = spongeLaneOfByte pos
+        let byteInLane = pos - lane * 8
+        prove (0 <= byteInLane && byteInLane < 8)
         if byteInLane < 4 then
-            (aLo.[lane] >>> (byteInLane <<< 3)) &&& 255
+            let sh = byteInLane * 8
+            prove (0 <= sh && sh < 32)
+            (aLo.[lane] >>> sh) &&& 255
         else
-            (aHi.[lane] >>> ((byteInLane - 4) <<< 3)) &&& 255
+            let sh = (byteInLane - 4) * 8
+            prove (0 <= sh && sh < 32)
+            (aHi.[lane] >>> sh) &&& 255
 
     let applyPad101 (aLo: int array) (aHi: int array) (absorbPos: int) (rateBytes: int) (domainSep: int) : unit =
+        require (aLo.Length >= 25 && aHi.Length >= 25 && 0 <= absorbPos && absorbPos < rateBytes && rateBytes <= 168)
         xorByteAt aLo aHi absorbPos domainSep
         xorByteAt aLo aHi (rateBytes - 1) K_PAD_FINAL
 
@@ -350,14 +407,22 @@ module Keccak : gradeZero =
             else
                 let n = View.length input
                 let rate = st.RateBytes
-                let mutable i = 0
-                while i < n do
-                    xorByteAt st.Lo st.Hi st.AbsorbPos input.[i]
-                    st.AbsorbPos <- st.AbsorbPos + 1
-                    if st.AbsorbPos = rate then
-                        permuteInPlace st st.Lo st.Hi
-                        st.AbsorbPos <- 0
-                    i <- i + 1
+                let sLo = st.Lo
+                let sHi = st.Hi
+                if sLo.Length >= 25 && sHi.Length >= 25 && rate > 0 && rate <= 168 then
+                    let mutable i = 0
+                    while i < n do
+                        invariant (0 <= i && i <= n)
+                        let ap = st.AbsorbPos
+                        if ap >= 0 && ap < rate then
+                            xorByteAt sLo sHi ap input.[i]
+                            let nextAp = ap + 1
+                            if nextAp = rate then
+                                permuteInPlace st sLo sHi
+                                st.AbsorbPos <- 0
+                            else
+                                st.AbsorbPos <- nextAp
+                        i <- i + 1
                 Ok ()
 
     /// Non-consuming digest snapshot: copies the sponge into its pre-allocated snapshot region,
@@ -371,28 +436,38 @@ module Keccak : gradeZero =
             if not st.IsXof && outLen <> st.FixedDigestBytes then
                 Error InvalidDigestLength
             else
-                let mutable i = 0
-                while i < K_LANES do
-                    st.SnapLo.[i] <- st.Lo.[i]
-                    st.SnapHi.[i] <- st.Hi.[i]
-                    i <- i + 1
-                applyPad101 st.SnapLo st.SnapHi st.AbsorbPos st.RateBytes st.DomainSep
-                permuteInPlace st st.SnapLo st.SnapHi
-
+                let sLo = st.Lo
+                let sHi = st.Hi
+                let snapLo = st.SnapLo
+                let snapHi = st.SnapHi
                 let rate = st.RateBytes
-                let mutable outIdx = 0
-                let mutable lanePos = 0
-                while outIdx < outLen do
-                    if lanePos = rate then
-                        permuteInPlace st st.SnapLo st.SnapHi
-                        lanePos <- 0
-                    digest.[outIdx] <- readByteAt st.SnapLo st.SnapHi lanePos
-                    lanePos <- lanePos + 1
-                    outIdx <- outIdx + 1
+                let ap = st.AbsorbPos
+                if sLo.Length >= 25 && sHi.Length >= 25 && snapLo.Length >= 25 && snapHi.Length >= 25 && rate > 0 && rate <= 168 && ap >= 0 && ap < rate then
+                    let mutable i = 0
+                    while i < K_LANES do
+                        invariant (0 <= i && i <= K_LANES)
+                        snapLo.[i] <- sLo.[i]
+                        snapHi.[i] <- sHi.[i]
+                        i <- i + 1
+                    applyPad101 snapLo snapHi ap rate st.DomainSep
+                    permuteInPlace st snapLo snapHi
 
-                clearArray st.SnapLo
-                clearArray st.SnapHi
-                clearScratch st
+                    let mutable outIdx = 0
+                    let mutable lanePos = 0
+                    while outIdx < outLen do
+                        invariant (0 <= outIdx && 1 <= rate && rate <= 168 && 0 <= lanePos && lanePos <= rate)
+                        if lanePos < rate then
+                            digest.[outIdx] <- readByteAt snapLo snapHi lanePos
+                            lanePos <- lanePos + 1
+                        else
+                            permuteInPlace st snapLo snapHi
+                            digest.[outIdx] <- readByteAt snapLo snapHi 0
+                            lanePos <- 1
+                        outIdx <- outIdx + 1
+
+                    clearArray snapLo
+                    clearArray snapHi
+                    clearScratch st
                 Ok ()
 
     /// Advancing XOF squeeze cursor (SHAKE128 / SHAKE256 only).
@@ -402,20 +477,54 @@ module Keccak : gradeZero =
         if not st.IsXof then
             Error NotXofMode
         else
-            if not st.Squeezing then
-                applyPad101 st.Lo st.Hi st.AbsorbPos st.RateBytes st.DomainSep
-                permuteInPlace st st.Lo st.Hi
-                st.Squeezing <- true
-                st.SqueezePos <- 0
-
-            let outLen = View.length output
+            let sLo = st.Lo
+            let sHi = st.Hi
             let rate = st.RateBytes
-            let mutable i = 0
-            while i < outLen do
-                if st.SqueezePos = rate then
-                    permuteInPlace st st.Lo st.Hi
-                    st.SqueezePos <- 0
-                output.[i] <- readByteAt st.Lo st.Hi st.SqueezePos
-                st.SqueezePos <- st.SqueezePos + 1
-                i <- i + 1
+            if sLo.Length >= 25 && sHi.Length >= 25 && rate > 0 && rate <= 168 then
+                if not st.Squeezing then
+                    let ap = st.AbsorbPos
+                    if ap >= 0 && ap < rate then
+                        applyPad101 sLo sHi ap rate st.DomainSep
+                        permuteInPlace st sLo sHi
+                        st.Squeezing <- true
+                        st.SqueezePos <- 0
+
+                let outLen = View.length output
+                let mutable i = 0
+                while i < outLen do
+                    invariant (0 <= i && i <= outLen)
+                    if st.SqueezePos = rate then
+                        permuteInPlace st sLo sHi
+                        st.SqueezePos <- 0
+                    let sp = st.SqueezePos
+                    if sp >= 0 && sp < rate then
+                        output.[i] <- readByteAt sLo sHi sp
+                        st.SqueezePos <- sp + 1
+                    i <- i + 1
             Ok ()
+
+    // =========================================================================
+    // Keccak / FIPS 202 Tier 2-4a Proof Slice (#7, CRYPTO-ADL-05, CRYPTO-ADL-10):
+    //   Zero-runtime-byte erased Tier 2 & Tier 4a proofs directly over production
+    //   laneIndex, spongeLaneOfByte, rotl64Lo, and rotl64Hi called by permuteLanesRaw,
+    //   xorByteAt, and readByteAt.
+    // =========================================================================
+
+    prove keccak_lane_and_offset_bounds (x: int) (y: int) (pos: int) =
+        require (0 <= x && x < 5 && 0 <= y && y < 5 && 0 <= pos && pos < 200)
+        let idx = laneIndex x y
+        let lane = spongeLaneOfByte pos
+        ensure (0 <= idx && idx < 25 && 0 <= lane && lane < 25)
+
+    // Tier 4a Product-PHG constant-time non-interference over production rotl64Lo / rotl64Hi
+    // called directly by permuteLanesRaw: for fixed public rotation r, secret half-lanes follow
+    // identical control-flow branches & memory addresses.
+    prove ct_rotl64_lo (lo1: int) (hi1: int) (lo2: int) (hi2: int) (r: int) =
+        require (0 <= r && r < 64)
+        let _ = (Trace.of (rotl64Lo lo1 hi1 r), Trace.of (rotl64Lo lo2 hi2 r)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_rotl64_hi (lo1: int) (hi1: int) (lo2: int) (hi2: int) (r: int) =
+        require (0 <= r && r < 64)
+        let _ = (Trace.of (rotl64Hi lo1 hi1 r), Trace.of (rotl64Hi lo2 hi2 r)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()

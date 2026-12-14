@@ -11,6 +11,7 @@ word_size = 64
 
 [dependencies]
 Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash.Keccak = { path = "./Fidelity.Cryptography.Hash.Keccak.fidproj" }
 
 [build]
 output = "fidelity_cryptography_hash"
@@ -21,7 +22,5 @@ sources = [
     "Blake2s.clef",
     "Blake3.clef",
     "Md5.clef",
-    "Keccak.clef",
-    "Shake.clef",
     "HashViews.clef"
 ]

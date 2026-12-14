@@ -1,0 +1,183 @@
+{
+  "schema": "fidelity.cryptography.dossier.v1",
+  "dossierId": "mlkem",
+  "title": "ML-KEM 512 / 768 / 1024 (FIPS 203) Tier 2-4 Substantiation Dossier",
+  "issueRef": "Fidelity.Cryptography#12",
+  "adlRefs": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-02",
+    "CRYPTO-ADL-04",
+    "CRYPTO-ADL-05",
+    "CRYPTO-ADL-10",
+    "CRYPTO-ADL-12"
+  ],
+  "sourceProofReceipt": {
+    "sourceKemContractsSha256": "df733687fb6ff4a06a7c7d770553e191a66faa1f88d1eafd82c08ebc2a1c3a8c",
+    "sourceMlKemRingSha256": "e6e1395b3d59d8e5e7a84adad1bffc69839e41f037a997a62433d59223c786f6",
+    "sourceMlKemSha256": "d3f32a8abf262427352b35c4a3e96f50aa7622374999ed4345ec0ecb78324c47",
+    "libraryCallableInterfaceDigest": "fb57f1fb1e537a28",
+    "libraryMlirSha256": "00af7964d0112f93a007a2ea893d4dcd5a7a592d1e4311b84b1a89eda91d5c93",
+    "executableCallableInterfaceDigest": "ea2227334685a0c9",
+    "executableBinarySha256": "7d8d1244074c734304ce4ceb7fce0e79ad4a0efd810300f6d4e1ab01da4ff4fc",
+    "rocqSourceMd5": "65122947b5699bc70fe3ba5d51d71bfe",
+    "rocqGlobMd5": "77c2e48187eebfa847158ac47dab68ec"
+  },
+  "clefProofKernel": {
+    "schema": "clef.dossier.v1",
+    "package": "Fidelity.Cryptography.Kem@0.2.0",
+    "callableInterfaceDigest": "fb57f1fb1e537a28",
+    "fnCount": 163,
+    "obligationsTotal": 251,
+    "obligationsStatic": 251,
+    "obligationsPending": 0,
+    "obligationsViolated": 0,
+    "contractsTotal": 257,
+    "contractsProved": 257,
+    "contractsT2": 229,
+    "contractsT3": 0,
+    "contractsT4": 28,
+    "contractsRefuted": 0,
+    "contractsUnsettled": 0,
+    "externAssumptions": 0,
+    "admissionVerdict": "admitted",
+    "compilerOpenCount": 0
+  },
+  "rocqAuditor": {
+    "logicalPrefix": "MlKemProofs",
+    "module": "MlKemProofs.MlKemDossier",
+    "sourcePath": "proofs/rocq/mlkem/MlKemDossier.v",
+    "theoremsProved": 8,
+    "theoremsClosedUnderGlobalContext": 8,
+    "axiomsCount": 0,
+    "admittedCount": 0,
+    "rocqchkVerified": true,
+    "fsharpDataRocqVerified": true,
+    "tablesCrossCheckedAgainstClef": 1
+  },
+  "guarantees": [
+    {
+      "clefSymbol": "MlKemRing.nttForward / nttInverse / multiplyNtts (zetas[0..127])",
+      "clefProofKernelLemma": "nttForward/nttInverse/multiplyNtts loop invariants (0 pending ArrBounds) \u002B Modular.barrettMulMlKemVerified",
+      "rocqTheorem": "mlkem_q3329_root_and_inv / mlkem_ntt_intt_invertible_256",
+      "tierScope": "T2 production 0-pending bounds \u002B Rocq full 7-layer 256-point INTT(NTT(f))=f over Z_3329[X]/(X^256\u002B1) \u002B Clef/Rocq zetas table equality"
+    },
+    {
+      "clefSymbol": "MlKemRing.byteEncode / byteDecode / byteEncodeLoop / byteDecodeBitsLoop / byteOfBit",
+      "clefProofKernelLemma": "byteOfBit require/ensure \u002B byteEncodeLoop/byteDecodeBitsLoop require/invariants (0 pending)",
+      "rocqTheorem": "mlkem_byte_encode_decode_12bit_roundtrip",
+      "tierScope": "T2 production 0-pending bit/byte codec bounds \u002B ELF 2-jump loop CT gate \u002B Rocq canonical 12-bit round-trip"
+    },
+    {
+      "clefSymbol": "MlKemRing.compress",
+      "clefProofKernelLemma": "compress require (0 pending shift) \u002B ct_mlkem_compress",
+      "rocqTheorem": "mlkem_compress_barrett_exact_all_widths",
+      "tierScope": "T2 production 0-pending shift bounds \u002B T4a CT \u002B ELF zero-branch/zero-idiv \u002B Rocq algebraic Euclidean Barrett equivalence for d in {1,4,5,10,11}"
+    },
+    {
+      "clefSymbol": "MlKemRing.decompress",
+      "clefProofKernelLemma": "decompress require (0 pending shift) \u002B ct_mlkem_decompress",
+      "rocqTheorem": "mlkem_decompress_bounds",
+      "tierScope": "T2 production 0-pending shift bounds \u002B T4a CT \u002B ELF zero-branch/zero-idiv \u002B Rocq exact [0, 3328] range bounds"
+    },
+    {
+      "clefSymbol": "MlKem.ctDiffAccumulate / selectMaskCt / selectByteCt / selectSharedSecret",
+      "clefProofKernelLemma": "ctDiffAccumulate/selectSharedSecret require/invariants (0 pending) \u002B ct_mlkem_select_mask_ct / ct_mlkem_select_byte_ct",
+      "rocqTheorem": "mlkem_select_mask_exact / mlkem_select_shared_secret_spec",
+      "tierScope": "T2 production 0-pending bounds \u002B T4a CT on real selectMaskCt/selectByteCt \u002B ELF 1-jump loop CT gate \u002B Rocq exact ((diff-1)\u003E\u003E\u003E63)\u0026\u0026\u0026255 \u0026 bitwise selector spec"
+    },
+    {
+      "clefSymbol": "MlKem.paramsOf / keygenInternal / encapsInternal / decapsInternal",
+      "clefProofKernelLemma": "keygenInternal/encapsInternal/decapsInternal loop invariants \u0026 bounds (0 pending)",
+      "rocqTheorem": "mlkem_param_sizes_exact",
+      "tierScope": "T2 production 0-pending buffer bounds \u002B Rocq FIPS 203 ML-KEM-512/768/1024 buffer lengths \u002B 660 live ACVP/Noble/ELF checks"
+    }
+  ],
+  "checks": {
+    "liveSuiteLabel": "MlKemAcvpSuite (NIST ACVP FIPS 203 \u002B @noble/post-quantum 0.8.0 \u002B ELF CT disassembly)",
+    "liveChecksPassed": 663,
+    "rocqTheoremsClosed": 8,
+    "tablesCrossChecked": 1,
+    "liveNotes": [
+      "Native Clef MlKemTests built-in suite: 65 passed, 0 failed",
+      "Official NIST ACVP FIPS 203 corpus (75 keyGen \u002B 75 encaps \u002B 30 decaps \u002B 30 ekCheck \u002B 30 dkCheck): 240/240 matched",
+      "Live native negative controls on mutated ACVP ML-KEM-768 vectors (bad ek coeff 3329, bad dk H(ek), tampered ct implicit rejection): 5/5 passed",
+      "Machine-code constant-time ELF gate (objdump): 45/45 symbols across Modular\u002BMlKemRing\u002BMlKem zero-div/idiv, 7/7 scalar kernels zero-branch, 6/6 isolated codec\u002Bselect loops exact loop-bound jumps only (\u002B 3 gate negative controls incl. FI-3 \u0026 #42 selectSharedSecret)",
+      "Ring differential vs @noble/post-quantum 0.8.0 (NTT/INTT/MultiplyNTTs/exhaustive Compress\u002BDecompress d=1,4,5,10,11/ByteEncode\u002BDecode d=1..12/SampleNTT/SamplePolyCBD eta=2,3): 217/217 matched bit-for-bit",
+      "Cross-interop vs @noble/post-quantum 0.8.0 (ML-KEM-512/768/1024 x 5 trials: keygen \u002B encaps \u002B bidirectional decaps \u002B tampered implicit rejection): 75/75 matched"
+    ]
+  },
+  "falsified": [
+    {
+      "id": "LIVE-MLKEM-MALFORMED-ACVP",
+      "category": "Live native FIPS 203 malformed-input rejections on mutated ACVP ML-KEM-768 vectors",
+      "expectedGate": "checkEncapsulationKey/encapsInternal (ek coeff 3329), checkDecapsulationKey/decapsInternal (corrupted H(ek)), decapsInternal implicit rejection (tampered ct)",
+      "observedOutcome": "5/5 live malformed-input negative controls \u002B 3 ELF CT gate negative controls (incl. FI-3 \u0026 selectSharedSecret) passed in MlKemAcvpSuite.",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLKEM-BYTEOFBIT",
+      "category": "Real-source production MlKemRing.byteOfBit (called by byteEncodeLoop/byteDecodeBitsLoop/samplePolyCbd) off-by-one",
+      "expectedGate": "CCS8483 [PostconditionUnsettled]",
+      "observedOutcome": "Rejected real source mutation \u0027Kem/MlKemRing.clef\u0027 with CCS8483 [PostconditionUnsettled] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLKEM-CT-COMPRESS",
+      "category": "Real-source production MlKemRing.compress Tier 4a secret branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Kem/MlKemRing.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLKEM-CT-SELECT-MASK",
+      "category": "Real-source production MlKem.selectMaskCt (called by selectSharedSecret) secret branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Kem/MlKem.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLKEM-CT-SELECT-BYTE",
+      "category": "Real-source production MlKem.selectByteCt (called by selectSharedSecret) secret branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Kem/MlKem.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLKEM-RECEIPT-TAMPER",
+      "category": "Fail-closed dossier reconciler \u0026 FSharp.Data.Rocq GlobStaleForSource",
+      "expectedGate": "reconcileCommittedDossierFiles \u002B GlobStaleForSource",
+      "observedOutcome": "Rejected mutated .v vs stale .glob (GlobStaleForSource), missing dossier file, and 1-byte tampered JSON/MD files through the production reconciler.",
+      "rejected": true
+    }
+  ],
+  "restsOn": [
+    {
+      "id": "REST-MLKEM-MLWE",
+      "category": "Cryptographic assumption",
+      "statement": "Module-LWE hardness over Z_3329[X]/(X^256\u002B1) for ML-KEM-512/768/1024 parameter sets (NIST FIPS 203)."
+    },
+    {
+      "id": "REST-MLKEM-ROM",
+      "category": "Cryptographic assumption",
+      "statement": "SHA3-256 (H), SHA3-512 (G), SHAKE128 (XOF), and SHAKE256 (J/PRF) modeled as random oracles in the Fujisaki-Okamoto transform."
+    },
+    {
+      "id": "REST-MLKEM-TARGET-CT",
+      "category": "Hardware/ISA contract",
+      "statement": "Target CPU integer multiply, shift, bitwise XOR/AND, and fixed-index loads execute in constant time; zero div/idiv verified on compiled ELF binary."
+    },
+    {
+      "id": "REST-MLKEM-TOOLCHAIN",
+      "category": "Verified toolchain",
+      "statement": "Clef ProofKernel (clef.dossier.v1, 251/251 static admitted), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier."
+    }
+  ],
+  "compilerOpen": [],
+  "open": [
+    {
+      "id": "OPEN-CLUTCH-PRHL-MLKEM-FO",
+      "category": "Tier 4b Clutch/Approxis probabilistic game-theory",
+      "statement": "Full Fujisaki-Okamoto IND-CCA2 game-hopping proof and probabilistic implicit-rejection indistinguishability in Clutch/Approxis (CRYPTO-ADL-10) consuming the discharged T2/T4a/Rocq lemmas as mode-shift hypotheses."
+    }
+  ]
+}

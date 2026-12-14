@@ -11,7 +11,7 @@ word_size = 64
 
 [dependencies]
 Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Hash.Keccak = { path = "../Hash/Fidelity.Cryptography.Hash.Keccak.fidproj" }
 Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
 
 [build]

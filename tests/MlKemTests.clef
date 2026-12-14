@@ -282,24 +282,32 @@ let evalSpec (spec: string) : int =
             0
         elif sliceEqualsAscii bytes 0 c0 "ring-comp" && nCol = 2 then
             let d = parseIntDecimal bytes (c0 + 1) colons.[1]
-            let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
-            let out : int array = Array.zeroCreate N
-            let mutable k = 0
-            while k < N do
-                out.[k] <- MlKemRing.compress d p.[k]
-                k <- k + 1
-            Console.writeln (polyToU16LeHex out)
-            0
+            if d < 1 || d > 11 then
+                Console.writeln "ERR"
+                0
+            else
+                let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+                let out : int array = Array.zeroCreate N
+                let mutable k = 0
+                while k < N do
+                    out.[k] <- MlKemRing.compress d p.[k]
+                    k <- k + 1
+                Console.writeln (polyToU16LeHex out)
+                0
         elif sliceEqualsAscii bytes 0 c0 "ring-decomp" && nCol = 2 then
             let d = parseIntDecimal bytes (c0 + 1) colons.[1]
-            let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
-            let out : int array = Array.zeroCreate N
-            let mutable k = 0
-            while k < N do
-                out.[k] <- MlKemRing.decompress d p.[k]
-                k <- k + 1
-            Console.writeln (polyToU16LeHex out)
-            0
+            if d < 1 || d > 11 then
+                Console.writeln "ERR"
+                0
+            else
+                let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+                let out : int array = Array.zeroCreate N
+                let mutable k = 0
+                while k < N do
+                    out.[k] <- MlKemRing.decompress d p.[k]
+                    k <- k + 1
+                Console.writeln (polyToU16LeHex out)
+                0
         elif sliceEqualsAscii bytes 0 c0 "ring-enc" && nCol = 2 then
             let d = parseIntDecimal bytes (c0 + 1) colons.[1]
             let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
