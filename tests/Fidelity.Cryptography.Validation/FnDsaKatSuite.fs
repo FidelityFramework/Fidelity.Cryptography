@@ -314,37 +314,38 @@ let private verifyElfGates
             |> Seq.toList
         record (List.isEmpty leakedSignSyms) $"Verify-only boundary violation: signing/keygen symbols linked into FnDsaTests ELF: {String.Join(',', leakedSignSyms)}"
 
-        // Also inspect EVERY clef_mN_ module prefix present in FnDsaTests ELF and assert it matches an expected verify-only module anchor.
+        // Strict verify-only module-prefix allowlist (#51): derive allowed prefixes strictly from ACTUALLY linked
+        // verify-only anchors (zero substring heuristics!). ANY linked clef_mN_ prefix outside that set fails!
         let modulePrefixRx = Regex(@"^(clef_m\d+_)", RegexOptions.Compiled)
-        let allLinkedPrefixes =
-            funcs
-            |> Map.toSeq
-            |> Seq.choose (fun (sym, _) ->
-                let m = modulePrefixRx.Match(sym)
-                if m.Success then Some m.Groups.[1].Value else None)
-            |> Seq.distinct
-            |> Set.ofSeq
         let allowedAnchors = [
-            "constantTimeEqual"   // Octets
-            "mlKemBarrett"        // Modular (or barrettReduceRaw)
-            "barrettReduceRaw"    // Modular
-            "permuteInPlace"      // Keccak
-            "verifyAlgebraicCore" // FnDsaVerify
-            "fnDsaParamsOf"       // VerifyContracts
-            "compressBlock"       // Sha512 (if linked)
-            "hashInto"            // Sha256 (if linked)
+            "allOctetsValid"      // Core.Octets (always linked into FnDsaTests)
+            "barrettReduceRaw"    // Lattice.Modular
+            "permuteInPlace"      // Hash.Keccak
+            "verifyAlgebraicCore" // Signature.FnDsaVerify
         ]
-        let knownVerifyPrefixes =
-            allowedAnchors
-            |> List.choose extractModulePrefix
-            |> Set.ofList
-        // Any remaining clef_mN_ prefix must only contain VerifyContracts/FnDsaTests/Core helper symbols (never signing modules).
-        let unexpectedPrefixes =
-            Set.difference allLinkedPrefixes knownVerifyPrefixes
-            |> Set.filter (fun pfx ->
-                let syms = funcs |> Map.toSeq |> Seq.map fst |> Seq.filter (fun k -> k.StartsWith(pfx)) |> Seq.toList
-                syms |> List.exists (fun s -> s.Contains("sign") || s.Contains("Sign") || s.Contains("keygen") || s.Contains("Keygen")))
-        record (Set.isEmpty unexpectedPrefixes) $"Verify-only boundary violation: unexpected signing module prefixes in FnDsaTests ELF: {String.Join(',', unexpectedPrefixes)}"
+        let findUnexpectedPrefixes (fnMap: Map<string, string array>) =
+            let linked =
+                fnMap
+                |> Map.toSeq
+                |> Seq.choose (fun (sym, _) ->
+                    let m = modulePrefixRx.Match(sym)
+                    if m.Success then Some m.Groups.[1].Value else None)
+                |> Seq.distinct
+                |> Set.ofSeq
+            let extractPfx (anchorSuffix: string) =
+                let rx = Regex($@"^clef_m\d+_{Regex.Escape(anchorSuffix)}$")
+                fnMap
+                |> Map.toSeq
+                |> Seq.tryFind (fun (k, _) -> rx.IsMatch(k))
+                |> Option.bind (fun (sym, _) ->
+                    let m = modulePrefixRx.Match(sym)
+                    if m.Success then Some m.Groups.[1].Value else None)
+            let allowed = allowedAnchors |> List.choose extractPfx |> Set.ofList
+            (linked, allowed, Set.difference linked allowed)
+
+        let (allLinkedPrefixes, knownVerifyPrefixes, unexpectedPrefixes) = findUnexpectedPrefixes funcs
+        record (knownVerifyPrefixes.Count = allowedAnchors.Length) $"Verify-only boundary violation (#51): expected all {allowedAnchors.Length} verify-only anchors linked, got {knownVerifyPrefixes.Count}."
+        record (Set.isEmpty unexpectedPrefixes) $"Verify-only boundary violation (#51): unexpected non-allowlisted module prefixes linked into FnDsaTests ELF: {String.Join(',', unexpectedPrefixes)}"
 
         // 2. Scan 100% of FnDsaVerify and Keccak symbols for ZERO hardware div/idiv AND ZERO floating-point instructions!
         let fullScanModules = [
@@ -396,7 +397,7 @@ let private verifyElfGates
                 | Some hit, _ -> record false $"Hardware division in runtime {sym}: {hit.Trim()}"
                 | _, Some hit -> record false $"Floating-point instruction in runtime {sym}: {hit.Trim()}"
 
-        // Verify zero calls from FnDsaVerify to modPow or verifyRingDescriptor
+        // Verify zero calls from FnDsaVerify to modPow* or verifyRingDescriptor (#67 item 3: fail closed if anchor missing!)
         match extractModulePrefix "verifyAlgebraicCore" with
         | Some fnPrefix ->
             let modPowRx = Regex(@"\tcallq?\s+.*<clef_m\d+_(modPow\w*|verifyRingDescriptor)>", RegexOptions.Compiled)
@@ -407,7 +408,8 @@ let private verifyElfGates
                 |> Seq.collect (fun (k, lines) -> lines |> Seq.filter (fun l -> modPowRx.IsMatch(l)) |> Seq.map (fun l -> k, l))
                 |> Seq.toList
             record (List.isEmpty callsForbidden) $"FnDsaVerify unexpectedly calls setup-only Modular helper: {callsForbidden}"
-        | None -> ()
+        | None ->
+            record false "ELF gate (#67 item 3): FnDsaVerify anchor 'verifyAlgebraicCore' missing; cannot check forbidden modPow/verifyRingDescriptor calls."
 
         // 4. Exact Keccak.zeroize call-count gate in FnDsaVerify functions (#45 item 4: anchored strictly to Keccak's module prefix via permuteInPlace).
         let keccakZeroizeSym =
@@ -435,7 +437,7 @@ let private verifyElfGates
                 if ok then zeroizePass <- zeroizePass + 1
                 record ok $"Zeroization gate: {sym} has {cnt} calls to {keccakZeroizeSym} (expected exact {expectedCalls})."
 
-        // 5. Self-verifying controls for div/idiv, floating-point, and Keccak-prefix zeroize detectors.
+        // 5. Self-verifying controls for div/idiv, floating-point, Keccak-prefix zeroize, and verify-only boundary allowlist (#51).
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeFpSse = [| "  2080e0:\tf2 0f 59 c1          \tmulsd  %xmm1,%xmm0" |]
         let fakeFpX87 = [| "  2080e8:\tdd 00                \tfldl   (%rax)" |]
@@ -443,6 +445,20 @@ let private verifyElfGates
         let legitInt = [| "  205d70:\t48 81 ec b8 00 00 00 \tsub    $0xb8,%rsp" |]
         let legitZero = [| "  20621d:\tc5 f8 57 c0          \tvxorps %xmm0,%xmm0,%xmm0" |]
         let fakeWrongModuleZeroize = [| "  208100:\te8 00 00 00 00       \tcall   201000 <clef_m999_zeroize>" |]
+        let synthValidMap =
+            Map.ofList [
+                ("clef_m0_allOctetsValid", Array.empty)
+                ("clef_m5_permuteInPlace", Array.empty)
+                ("clef_m8_barrettReduceRaw", Array.empty)
+                ("clef_m13_verifyAlgebraicCore", Array.empty)
+            ]
+        let (_, _, synthValidUnexpected) = findUnexpectedPrefixes synthValidMap
+        let (_, _, synthUnknownPrefixUnexpected) = findUnexpectedPrefixes (synthValidMap |> Map.add "clef_m99_expandA" Array.empty)
+        let synthSignLeaked =
+            (synthValidMap |> Map.add "clef_m99_signInternal" Array.empty)
+            |> Map.toSeq |> Seq.map fst
+            |> Seq.filter (fun sym -> forbiddenSignSuffixes |> List.exists (fun sfx -> sym.EndsWith("_" + sfx, StringComparison.Ordinal)))
+            |> Seq.toList
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
         record (hasFloatingPoint fakeFpSse).IsSome "ELF gate negative control failed to catch synthetic mulsd/%xmm."
         record (hasFloatingPoint fakeFpX87).IsSome "ELF gate negative control failed to catch synthetic x87 fldl."
@@ -450,9 +466,12 @@ let private verifyElfGates
         record (hasFloatingPoint legitInt).IsNone "ELF gate positive control falsely flagged integer sub."
         record (hasFloatingPoint legitZero).IsNone "ELF gate positive control falsely flagged LLVM zero-fill vxorps %xmm0,%xmm0,%xmm0."
         record (not (zeroizeCallRx.IsMatch(fakeWrongModuleZeroize.[0]))) "ELF gate negative control falsely matched non-Keccak clef_m999_zeroize."
+        record (Set.isEmpty synthValidUnexpected) "ELF gate #51 positive control falsely rejected valid 4-prefix verify-only symbol map."
+        record (Set.contains "clef_m99_" synthUnknownPrefixUnexpected) "ELF gate #51 negative control failed to reject unknown non-signing prefix clef_m99_expandA."
+        record (List.contains "clef_m99_signInternal" synthSignLeaked) "ELF gate #51 negative control failed to reject leaked signing symbol clef_m99_signInternal."
 
         let zeroizeSummary = String.Join("/", measuredZeroize)
-        notes.Add($"Machine-code ELF gate (objdump): verify-only boundary {leakedSignSyms.Length} leaked signing symbols ({allLinkedPrefixes.Count} linked clef_mN prefixes); {fnDsaZeroDiv}/{fnDsaSyms} FnDsaVerify + {keccakZeroDiv}/{keccakSyms} Keccak + {modPass}/{runtimeModSyms.Length} Modular symbols 0 div/idiv; {fnDsaZeroFp}/{fnDsaSyms} FnDsaVerify + {modPass}/{runtimeModSyms.Length} Modular symbols 0 FP/non-zero-fill SIMD instructions; exact {keccakZeroizeSym} counts {zeroizePass}/{zeroizeTargets.Length} ({zeroizeSummary}) + 7 gate self-checks")
+        notes.Add($"Machine-code ELF gate (objdump): verify-only boundary {leakedSignSyms.Length} leaked signing symbols ({allLinkedPrefixes.Count}/{allowedAnchors.Length} allowlisted clef_mN prefixes); {fnDsaZeroDiv}/{fnDsaSyms} FnDsaVerify + {keccakZeroDiv}/{keccakSyms} Keccak + {modPass}/{runtimeModSyms.Length} Modular symbols 0 div/idiv; {fnDsaZeroFp}/{fnDsaSyms} FnDsaVerify + {modPass}/{runtimeModSyms.Length} Modular symbols 0 FP/non-zero-fill SIMD instructions; exact {keccakZeroizeSym} counts {zeroizePass}/{zeroizeTargets.Length} ({zeroizeSummary}) + 10 gate self-checks")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =

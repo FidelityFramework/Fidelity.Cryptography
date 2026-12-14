@@ -241,12 +241,21 @@ let private verifyElfGates
                     | None -> zeroFpPass <- zeroFpPass + 1; record true ""
                     | Some hit -> record false $"Floating-point instruction in {sym}: {hit.Trim()}"
 
-        let sha256Prefix =
-            extractModulePrefix "hashViewInto"
-            |> Option.orElseWith (fun () -> extractModulePrefix "hashInto")
-        match sha256Prefix with
+        // Require resolved Sha256 prefix to own a SHA-256-unique symbol (*_compressRaw or *_smallSigma0)
+        // so another module exporting hashInto (e.g. Blake2s/Blake3/Md5) can never alias Sha256 (#67 item 1).
+        let resolveSha256Prefix (fnMap: Map<string, string array>) =
+            let candRx = Regex(@"^(clef_m\d+)_(?:hashViewInto|hashInto)$")
+            fnMap
+            |> Map.toSeq
+            |> Seq.choose (fun (k, _) ->
+                let m = candRx.Match(k)
+                if m.Success then Some (m.Groups.[1].Value + "_") else None)
+            |> Seq.distinct
+            |> Seq.tryFind (fun pfx ->
+                fnMap.ContainsKey(pfx + "compressRaw") || fnMap.ContainsKey(pfx + "smallSigma0"))
+        match resolveSha256Prefix funcs with
         | None ->
-            record false "ELF gate: sealed Sha256 anchor ('*_hashViewInto' or '*_hashInto') missing from MerkleTests ELF."
+            record false "ELF gate (#67 item 1): sealed Sha256 module owning '*_hashViewInto'/'*_hashInto' AND '*_compressRaw'/'*_smallSigma0' missing from MerkleTests ELF."
         | Some shaPfx ->
             let sha256Syms = funcs |> Map.toSeq |> Seq.filter (fun (k, _) -> k.StartsWith(shaPfx)) |> Seq.toList
             record (not (List.isEmpty sha256Syms)) "ELF gate: Sha256 symbols missing from MerkleTests ELF."
@@ -281,12 +290,14 @@ let private verifyElfGates
                 record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has {cnt} calls to {octetsZeroizeSym} (expected exact {expCnt})."
             | _ -> record false $"Zeroization gate: symbol '{modName}.{fnName}' missing from MerkleTests ELF."
 
-        // 3. Self-verifying negative controls for div/idiv and FP detectors.
+        // 3. Self-verifying negative controls for div/idiv, FP, and SHA-256-unique prefix disambiguation (#67 item 1).
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeFp = [| "  2080e0:\tf2 0f 59 c1          \tmulsd  %xmm1,%xmm0" |]
+        let fakeNonSha256Map = Map.ofList [ ("clef_m9_hashInto", Array.empty); ("clef_m9_mixG", Array.empty) ]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate self-check failed to catch synthetic idiv."
         record (hasFloatingPoint fakeFp).IsSome "ELF gate self-check failed to catch synthetic mulsd."
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across MerkleTree+Keccak+Sha256 0 div/idiv, {zeroFpPass}/{totalSyms} 0 FP; exact Octets.zeroize counts {zPass}/{zeroizeChecks.Length} matched + 2 gate self-checks")
+        record (resolveSha256Prefix fakeNonSha256Map).IsNone "ELF gate #67 self-check falsely accepted non-Sha256 clef_m9_hashInto without compressRaw/smallSigma0."
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across MerkleTree+Keccak+Sha256 0 div/idiv, {zeroFpPass}/{totalSyms} 0 FP; exact Octets.zeroize counts {zPass}/{zeroizeChecks.Length} matched + 3 gate self-checks")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =

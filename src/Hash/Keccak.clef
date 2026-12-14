@@ -24,6 +24,7 @@ type KeccakError =
 
 signature
     type KeccakState
+    type KeccakLanes
     val createSha3_256 () : KeccakState
     val createSha3_512 () : KeccakState
     val createShake128 () : KeccakState
@@ -36,6 +37,11 @@ signature
     val absorb (st: KeccakState) (input: ReadOnlyView<int>) : Result<unit, KeccakError>
     val snapshotDigestInto (st: KeccakState) (digest: View<int>) : Result<unit, KeccakError>
     val squeezeInto (st: KeccakState) (output: View<int>) : Result<unit, KeccakError>
+    val createLanes () : KeccakLanes
+    val lanesLo (lanes: KeccakLanes) : View<int>
+    val lanesHi (lanes: KeccakLanes) : View<int>
+    val permuteLanes (lanes: KeccakLanes) : unit
+    val zeroizeLanes (lanes: KeccakLanes) : unit
 end
 module Keccak : gradeZero =
     let literal K_MASK32 = 4294967295
@@ -177,14 +183,12 @@ module Keccak : gradeZero =
             let s = r - 32
             ((lo <<< s) &&& K_MASK32) ||| (hi >>> (32 - s))
 
-    // Zero-allocation FIPS 202 Keccak-f[1600] 24-round permutation over (aLo, aHi).
-    let permuteInPlace (st: KeccakState) (aLo: int array) (aHi: int array) : unit =
-        let bLo = st.BLo
-        let bHi = st.BHi
-        let cLo = st.CLo
-        let cHi = st.CHi
-        let dLo = st.DLo
-        let dHi = st.DHi
+    // Single canonical FIPS 202 Keccak-f[1600] 24-round permutation over validated half-lane arrays (#49 item 2).
+    let permuteLanesRaw
+        (aLo: int array) (aHi: int array)
+        (bLo: int array) (bHi: int array)
+        (cLo: int array) (cHi: int array)
+        (dLo: int array) (dHi: int array) : unit =
         let rho = rhoOffsets
         let pi = piDest
         let rLo = rcLo
@@ -264,6 +268,55 @@ module Keccak : gradeZero =
             aLo.[0] <- aLo.[0] ^^^ rLo.[round]
             aHi.[0] <- aHi.[0] ^^^ rHi.[round]
             round <- round + 1
+
+    // Zero-allocation FIPS 202 Keccak-f[1600] 24-round permutation over (aLo, aHi) within KeccakState.
+    let permuteInPlace (st: KeccakState) (aLo: int array) (aHi: int array) : unit =
+        permuteLanesRaw aLo aHi st.BLo st.BHi st.CLo st.CHi st.DLo st.DHi
+
+    // Opaque, fixed-size Keccak-f[1600] lane & scratch state for zero-allocation sibling callers
+    // (e.g. SLH-DSA tweakable SHAKE256, #49 item 2). Construction guarantees exact array lengths (25 / 5),
+    // eliminating unchecked raw-array entrypoints, bool error returns, and heap-boxed Result wrappers.
+    type KeccakLanes = {
+        Lo: int array
+        Hi: int array
+        BLo: int array
+        BHi: int array
+        CLo: int array
+        CHi: int array
+        DLo: int array
+        DHi: int array
+    }
+
+    let createLanes () : KeccakLanes =
+        {
+            Lo = Array.zeroCreate K_LANES
+            Hi = Array.zeroCreate K_LANES
+            BLo = Array.zeroCreate K_LANES
+            BHi = Array.zeroCreate K_LANES
+            CLo = Array.zeroCreate 5
+            CHi = Array.zeroCreate 5
+            DLo = Array.zeroCreate 5
+            DHi = Array.zeroCreate 5
+        }
+
+    let lanesLo (lanes: KeccakLanes) : View<int> =
+        View.ofArray lanes.Lo
+
+    let lanesHi (lanes: KeccakLanes) : View<int> =
+        View.ofArray lanes.Hi
+
+    let permuteLanes (lanes: KeccakLanes) : unit =
+        permuteLanesRaw lanes.Lo lanes.Hi lanes.BLo lanes.BHi lanes.CLo lanes.CHi lanes.DLo lanes.DHi
+
+    let zeroizeLanes (lanes: KeccakLanes) : unit =
+        Octets.zeroize (View.ofArray lanes.Lo)
+        Octets.zeroize (View.ofArray lanes.Hi)
+        Octets.zeroize (View.ofArray lanes.BLo)
+        Octets.zeroize (View.ofArray lanes.BHi)
+        Octets.zeroize (View.ofArray lanes.CLo)
+        Octets.zeroize (View.ofArray lanes.CHi)
+        Octets.zeroize (View.ofArray lanes.DLo)
+        Octets.zeroize (View.ofArray lanes.DHi)
 
     let xorByteAt (aLo: int array) (aHi: int array) (pos: int) (octet: int) : unit =
         let lane = pos >>> 3

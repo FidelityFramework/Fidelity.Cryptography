@@ -146,9 +146,9 @@ module Sha256 : gradeZero =
         state.[6] <- (state.[6] + g) &&& wordMask
         state.[7] <- (state.[7] + h) &&& wordMask
 
-    // Checked public block compression (#35): validates state/schedule/block lengths, offset bounds,
-    // and every input octet [0, 255], and reads the 16 input words before mutating schedule so
-    // aliased schedule/block buffers cannot corrupt input words.
+    // Checked public block compression (#35, #67 item 4): validates state/schedule/block lengths, offset bounds,
+    // and every input octet [0, 255], copies the 64 octets into an aliasing-safe scratch block, delegates to
+    // the single compressRaw kernel, and zeroizes the scratch block before return.
     let compressChecked
         (state: int array)
         (schedule: int array)
@@ -167,56 +167,13 @@ module Sha256 : gradeZero =
             if badIdx <> -1 then
                 Error (InvalidOctet badIdx)
             else
-                let inWords : int array = Array.zeroCreate 16
-                i <- 0
-                while i < 16 do
-                    inWords.[i] <- readWord block (offset + i * 4)
-                    i <- i + 1
-                i <- 0
-                while i < 16 do
-                    schedule.[i] <- inWords.[i]
-                    i <- i + 1
-                Octets.zeroize (View.ofArray inWords)
-                i <- 16
-                while i < 64 do
-                    let word =
-                        smallSigma1 schedule.[i - 2]
-                        + schedule.[i - 7]
-                        + smallSigma0 schedule.[i - 15]
-                        + schedule.[i - 16]
-                    schedule.[i] <- word &&& wordMask
-                    i <- i + 1
-                let mutable a : int = state.[0]
-                let mutable b : int = state.[1]
-                let mutable c : int = state.[2]
-                let mutable d : int = state.[3]
-                let mutable e : int = state.[4]
-                let mutable f : int = state.[5]
-                let mutable g : int = state.[6]
-                let mutable h : int = state.[7]
+                let tmpBlock : int array = Array.zeroCreate 64
                 i <- 0
                 while i < 64 do
-                    let t1 =
-                        (h + bigSigma1 e + choose e f g
-                         + roundConstants.[i] + schedule.[i]) &&& wordMask
-                    let t2 = (bigSigma0 a + majority a b c) &&& wordMask
-                    h <- g
-                    g <- f
-                    f <- e
-                    e <- (d + t1) &&& wordMask
-                    d <- c
-                    c <- b
-                    b <- a
-                    a <- (t1 + t2) &&& wordMask
+                    tmpBlock.[i] <- block.[offset + i]
                     i <- i + 1
-                state.[0] <- (state.[0] + a) &&& wordMask
-                state.[1] <- (state.[1] + b) &&& wordMask
-                state.[2] <- (state.[2] + c) &&& wordMask
-                state.[3] <- (state.[3] + d) &&& wordMask
-                state.[4] <- (state.[4] + e) &&& wordMask
-                state.[5] <- (state.[5] + f) &&& wordMask
-                state.[6] <- (state.[6] + g) &&& wordMask
-                state.[7] <- (state.[7] + h) &&& wordMask
+                compressRaw state schedule tmpBlock 0
+                Octets.zeroize (View.ofArray tmpBlock)
                 Ok ()
 
     // Destination writes occur only after validation and compression.

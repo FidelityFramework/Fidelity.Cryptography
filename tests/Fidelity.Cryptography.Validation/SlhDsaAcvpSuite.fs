@@ -554,8 +554,13 @@ let private verifyConstantTimeDisassembly
             match keccakPrefix with
             | Some pfx when funcs.ContainsKey(pfx + "zeroize") -> pfx + "zeroize"
             | _ -> ""
+        let keccakZeroizeLanesSym =
+            match keccakPrefix with
+            | Some pfx when funcs.ContainsKey(pfx + "zeroizeLanes") -> pfx + "zeroizeLanes"
+            | _ -> ""
         record (octetsZeroizeSym <> "") "ELF gate: Octets.zeroize symbol (anchored via constantTimeEqual) missing from SlhDsaTests ELF."
         record (keccakZeroizeSym <> "") "ELF gate: Keccak.zeroize symbol (anchored via permuteInPlace) missing from SlhDsaTests ELF."
+        record (keccakZeroizeLanesSym <> "") "ELF gate: Keccak.zeroizeLanes symbol (anchored via permuteInPlace) missing from SlhDsaTests ELF."
 
         // 1. Scan 100% of compiled symbols across Sha512, Keccak, SlhDsaCore, SlhDsaVerify, SlhDsa, AND Sha256 (#44) for zero div/idiv.
         let fullScanModules = [
@@ -604,32 +609,37 @@ let private verifyConstantTimeDisassembly
                 | Some hit ->
                     record false $"Constant-time violation: hardware division in Sha256 symbol {sym}: {hit.Trim()}"
 
-        // 2. Exact per-function Octets.zeroize and Keccak.zeroize call-count gate (#44 items 1 & 3, zero loose >= bounds),
-        //    plus verify Keccak no longer exports raw-array shake256Into3Arrays.
+        // 2. Exact per-function Octets.zeroize, Keccak.zeroize, and Keccak.zeroizeLanes call-count gate
+        //    (#44 items 1 & 3, #49 items 1 & 2, zero loose >= bounds), plus verify Keccak no longer exports
+        //    raw-array shake256Into3Arrays or bool-returning permuteLanesChecked.
         let keccakExportsFastPath =
             match modPrefixes.TryGetValue("Keccak") with
-            | true, pfx -> funcs.ContainsKey(pfx + "shake256Into3Arrays")
+            | true, pfx -> funcs.ContainsKey(pfx + "shake256Into3Arrays") || funcs.ContainsKey(pfx + "permuteLanesChecked")
             | _ -> false
-        record (not keccakExportsFastPath) "API boundary violation (#44 item 3): Keccak must not export unchecked raw-array shake256Into3Arrays."
+        record (not keccakExportsFastPath) "API boundary violation (#44 item 3 / #49): Keccak must not export raw-array shake256Into3Arrays or bool permuteLanesChecked."
         let octetsZeroizeRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
         let keccakZeroizeRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(keccakZeroizeSym)}>", RegexOptions.Compiled)
+        let keccakZeroizeLanesRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(keccakZeroizeLanesSym)}>", RegexOptions.Compiled)
         let exactZeroizeChecks = [
-            ("SlhDsaCore", "cleanContext", 24, 1)
-            ("SlhDsa", "keygenInternal", 8, 0)
-            ("SlhDsa", "signInternal", 20, 0)
-            ("SlhDsa", "signPreHashWithRandom", 1, 0)
+            ("Keccak", "zeroizeLanes", 8, 0, 0)
+            ("SlhDsaCore", "cleanContext", 16, 1, 1)
+            ("SlhDsaCore", "shakeAbsorb3AndSqueeze", 0, 0, 1)
+            ("SlhDsa", "keygenInternal", 8, 0, 0)
+            ("SlhDsa", "signInternal", 20, 0, 0)
+            ("SlhDsa", "signPreHashWithRandom", 1, 0, 0)
         ]
         let mutable zeroizePass = 0
-        for (modName, fnName, expOctets, expKeccak) in exactZeroizeChecks do
+        for (modName, fnName, expOctets, expKeccak, expLanes) in exactZeroizeChecks do
             match modPrefixes.TryGetValue(modName) with
             | true, pfx when funcs.ContainsKey(pfx + fnName) ->
                 let sym = pfx + fnName
                 let lines = funcs.[sym]
                 let octCnt = lines |> Array.filter (fun l -> octetsZeroizeRx.IsMatch(l)) |> Array.length
                 let kecCnt = lines |> Array.filter (fun l -> keccakZeroizeRx.IsMatch(l)) |> Array.length
-                let ok = octCnt = expOctets && kecCnt = expKeccak
+                let laneCnt = lines |> Array.filter (fun l -> keccakZeroizeLanesRx.IsMatch(l)) |> Array.length
+                let ok = octCnt = expOctets && kecCnt = expKeccak && laneCnt = expLanes
                 if ok then zeroizePass <- zeroizePass + 1
-                record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has octets={octCnt}/keccak={kecCnt} (expected exact octets={expOctets}/keccak={expKeccak})."
+                record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has octets={octCnt}/keccak={kecCnt}/lanes={laneCnt} (expected exact octets={expOctets}/keccak={expKeccak}/lanes={expLanes})."
             | _ -> record false $"Zeroization gate: module-qualified symbol '{modName}.{fnName}' missing from ELF binary."
 
         // 3. Self-verifying negative control for div/idiv detection.
@@ -752,39 +762,46 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                             "sha2-128f"; "sha2-128s"; "sha2-192f"; "sha2-192s"; "sha2-256f"; "sha2-256s"
                             "shake-128f"; "shake-128s"; "shake-192f"; "shake-192s"; "shake-256f"; "shake-256s"
                         ]
-                        let telemetryRows = Array.zeroCreate<string> allParams.Length
-                        let telOpts = ParallelOptions(MaxDegreeOfParallelism = 12)
-                        let mutable telErr : string option = None
-                        let telLock = obj()
-                        Parallel.For(0, allParams.Length, telOpts, fun idx ->
-                            let pCode = allParams.[idx]
-                            let n = seedLenOf pCode
-                            let z = String.replicate (n * 2) "0"
-                            match runMeasuredOp [ "bench-kg"; pCode; z; z; z ] 120_000 with
-                            | Ok (kgLine, kgHeapB, _, kgMs) ->
-                                let parts = kgLine.ToLowerInvariant().Split(':')
-                                if parts.Length <> 2 then
-                                    lock telLock (fun () -> telErr <- Some $"Telemetry keygen malformed output for {pCode}")
-                                else
-                                    let pkHex = parts.[0]
-                                    let skHex = parts.[1]
-                                    match runMeasuredOp [ "bench-sign"; pCode; skHex; "01020304"; "-" ] 180_000 with
-                                    | Ok (sigHex, sgHeapB, _, sgMs) ->
-                                        match runMeasuredOp [ "bench-ver"; pCode; pkHex; "01020304"; sigHex.ToLowerInvariant() ] 60_000 with
-                                        | Ok (vrOut, vrHeapB, vrStackB, vrMs) when vrOut = "1" && kgHeapB > 0L && sgHeapB > 0L && vrHeapB > 0L ->
-                                            telemetryRows.[idx] <-
-                                                sprintf "%s[measHeapPeakB kg/sg/vr=%d/%d/%d, vrStackPeakB=%d; inProcMs kg/sg/vr=%.1f/%.1f/%.1f]"
-                                                    pCode kgHeapB sgHeapB vrHeapB vrStackB kgMs sgMs vrMs
-                                        | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry verify failed for {pCode}: {e}")
-                                        | _ -> lock telLock (fun () -> telErr <- Some $"Telemetry verify invalid outcome for {pCode}")
-                                    | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry sign failed for {pCode}: {e}")
-                            | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry keygen failed for {pCode}: {e}")
-                        ) |> ignore
-                        match telErr with
-                        | Some err -> record false err
-                        | None ->
-                            passed <- passed + allParams.Length
-                            notes.Add("Runtime-measured peak allocation (glibc memusage bytes) & in-process operation time (excluding process spawn, all 12 FIPS 205 sets): " + String.Join("; ", telemetryRows))
+                        // Measure no-op process baseline (glibc startup + CLI dispatch) once so each row reports BOTH raw peak AND per-operation delta (#49 item 3)
+                        match runMeasuredOp [ "bench-noop" ] 30_000 with
+                        | Error e -> record false $"Telemetry baseline bench-noop failed: {e}"
+                        | Ok (_, baseHeapB, baseStackB, _) ->
+                            let telemetryRows = Array.zeroCreate<string> allParams.Length
+                            let telOpts = ParallelOptions(MaxDegreeOfParallelism = 12)
+                            let mutable telErr : string option = None
+                            let telLock = obj()
+                            Parallel.For(0, allParams.Length, telOpts, fun idx ->
+                                let pCode = allParams.[idx]
+                                let n = seedLenOf pCode
+                                let z = String.replicate (n * 2) "0"
+                                match runMeasuredOp [ "bench-kg"; pCode; z; z; z ] 120_000 with
+                                | Ok (kgLine, kgHeapB, _, kgMs) ->
+                                    let parts = kgLine.ToLowerInvariant().Split(':')
+                                    if parts.Length <> 2 then
+                                        lock telLock (fun () -> telErr <- Some $"Telemetry keygen malformed output for {pCode}")
+                                    else
+                                        let pkHex = parts.[0]
+                                        let skHex = parts.[1]
+                                        match runMeasuredOp [ "bench-sign"; pCode; skHex; "01020304"; "-" ] 180_000 with
+                                        | Ok (sigHex, sgHeapB, _, sgMs) ->
+                                            match runMeasuredOp [ "bench-ver"; pCode; pkHex; "01020304"; sigHex.ToLowerInvariant() ] 60_000 with
+                                            | Ok (vrOut, vrHeapB, vrStackB, vrMs) when vrOut = "1" && kgHeapB > 0L && sgHeapB > 0L && vrHeapB > 0L ->
+                                                let dKg = max 0L (kgHeapB - baseHeapB)
+                                                let dSg = max 0L (sgHeapB - baseHeapB)
+                                                let dVr = max 0L (vrHeapB - baseHeapB)
+                                                telemetryRows.[idx] <-
+                                                    sprintf "%s[deltaHeapPeakB kg/sg/vr=%d/%d/%d (raw=%d/%d/%d), vrStackPeakB=%d; inProcMs kg/sg/vr=%.1f/%.1f/%.1f]"
+                                                        pCode dKg dSg dVr kgHeapB sgHeapB vrHeapB vrStackB kgMs sgMs vrMs
+                                            | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry verify failed for {pCode}: {e}")
+                                            | _ -> lock telLock (fun () -> telErr <- Some $"Telemetry verify invalid outcome for {pCode}")
+                                        | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry sign failed for {pCode}: {e}")
+                                | Error e -> lock telLock (fun () -> telErr <- Some $"Telemetry keygen failed for {pCode}: {e}")
+                            ) |> ignore
+                            match telErr with
+                            | Some err -> record false err
+                            | None ->
+                                passed <- passed + allParams.Length
+                                notes.Add($"Runtime-measured peak allocation (glibc memusage bytes; bench-noop baseline heap={baseHeapB}B, stack={baseStackB}B) & in-process operation time across all 12 FIPS 205 sets (#49): " + String.Join("; ", telemetryRows))
 
                         // 4. Official NIST FIPS 205 ACVP corpus across ALL 12 parameter sets:
                         //    - ALL 120/120 keyGen

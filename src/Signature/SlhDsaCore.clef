@@ -70,14 +70,7 @@ module SlhDsaCore : gradeZero =
         PkSeed: int array
         SkSeed: int array
         ShakeState: KeccakState
-        ShakeLo: int array
-        ShakeHi: int array
-        ShakeBLo: int array
-        ShakeBHi: int array
-        ShakeCLo: int array
-        ShakeCHi: int array
-        ShakeDLo: int array
-        ShakeDHi: int array
+        ShakeLanes: KeccakLanes
         Sha256Init: int array
         Sha256State: int array
         Sha256W: int array
@@ -404,14 +397,7 @@ module SlhDsaCore : gradeZero =
             PkSeed = pkArr
             SkSeed = skArr
             ShakeState = Keccak.createShake256 ()
-            ShakeLo = Array.zeroCreate 25
-            ShakeHi = Array.zeroCreate 25
-            ShakeBLo = Array.zeroCreate 25
-            ShakeBHi = Array.zeroCreate 25
-            ShakeCLo = Array.zeroCreate 5
-            ShakeCHi = Array.zeroCreate 5
-            ShakeDLo = Array.zeroCreate 5
-            ShakeDHi = Array.zeroCreate 5
+            ShakeLanes = Keccak.createLanes ()
             Sha256Init = sha256Init
             Sha256State = sha256State
             Sha256W = sha256W
@@ -434,16 +420,9 @@ module SlhDsaCore : gradeZero =
 
     let cleanContext (ctx: SlhContext) : unit =
         Keccak.zeroize ctx.ShakeState
+        Keccak.zeroizeLanes ctx.ShakeLanes
         Octets.zeroize (View.ofArray ctx.PkSeed)
         Octets.zeroize (View.ofArray ctx.SkSeed)
-        Octets.zeroize (View.ofArray ctx.ShakeLo)
-        Octets.zeroize (View.ofArray ctx.ShakeHi)
-        Octets.zeroize (View.ofArray ctx.ShakeBLo)
-        Octets.zeroize (View.ofArray ctx.ShakeBHi)
-        Octets.zeroize (View.ofArray ctx.ShakeCLo)
-        Octets.zeroize (View.ofArray ctx.ShakeCHi)
-        Octets.zeroize (View.ofArray ctx.ShakeDLo)
-        Octets.zeroize (View.ofArray ctx.ShakeDHi)
         Octets.zeroize (View.ofArray ctx.Sha256Init)
         Octets.zeroize (View.ofArray ctx.Sha256State)
         Octets.zeroize (View.ofArray ctx.Sha256W)
@@ -459,116 +438,13 @@ module SlhDsaCore : gradeZero =
         Octets.zeroize (View.ofArray ctx.ChainBuf)
         Octets.zeroize (View.ofArray ctx.TmpDigest64)
 
-    // Module-internal zero-allocation, zero-div SHAKE256 fast path for SLH-DSA tweakable hashes (#44 item 3).
-    // Kept strictly internal to SlhDsaCore so Fidelity.Cryptography.Hash.Keccak exports only CRYPTO-ADL-12 View/Result APIs.
-    let slhRcLo : int array =
-        [ 1; 32898; 32906; 2147516416; 32907; 2147483649
-          2147516545; 32777; 138; 136; 2147516425; 2147483658
-          2147516555; 139; 32905; 32771; 32770; 128
-          32778; 2147483658; 2147516545; 32896; 2147483649; 2147516424 ]
-
-    let slhRcHi : int array =
-        [ 0; 0; 2147483648; 2147483648; 0; 0
-          2147483648; 2147483648; 0; 0; 0; 0
-          0; 2147483648; 2147483648; 2147483648; 2147483648; 2147483648
-          0; 2147483648; 2147483648; 2147483648; 0; 2147483648 ]
-
-    let slhRho : int array =
-        [ 0; 1; 62; 28; 27
-          36; 44; 6; 55; 20
-          3; 10; 43; 25; 39
-          41; 45; 15; 21; 8
-          18; 2; 61; 56; 14 ]
-
-    let slhPi : int array =
-        [ 0; 10; 20; 5; 15
-          16; 1; 11; 21; 6
-          7; 17; 2; 12; 22
-          23; 8; 18; 3; 13
-          14; 24; 9; 19; 4 ]
-
-    let shakePermuteFast (ctx: SlhContext) : unit =
-        let aLo = ctx.ShakeLo
-        let aHi = ctx.ShakeHi
-        let bLo = ctx.ShakeBLo
-        let bHi = ctx.ShakeBHi
-        let cLo = ctx.ShakeCLo
-        let cHi = ctx.ShakeCHi
-        let dLo = ctx.ShakeDLo
-        let dHi = ctx.ShakeDHi
-        let rho = slhRho
-        let pi = slhPi
-        let rLo = slhRcLo
-        let rHi = slhRcHi
-        let mutable round = 0
-        while round < 24 do
-            let mutable x = 0
-            while x < 5 do
-                cLo.[x] <- aLo.[x] ^^^ aLo.[x + 5] ^^^ aLo.[x + 10] ^^^ aLo.[x + 15] ^^^ aLo.[x + 20]
-                cHi.[x] <- aHi.[x] ^^^ aHi.[x + 5] ^^^ aHi.[x + 10] ^^^ aHi.[x + 15] ^^^ aHi.[x + 20]
-                x <- x + 1
-            x <- 0
-            while x < 5 do
-                let prev = if x = 0 then 4 else x - 1
-                let next = if x = 4 then 0 else x + 1
-                let nLo = cLo.[next]
-                let nHi = cHi.[next]
-                dLo.[x] <- cLo.[prev] ^^^ (((nLo <<< 1) &&& MASK32) ||| (nHi >>> 31))
-                dHi.[x] <- cHi.[prev] ^^^ (((nHi <<< 1) &&& MASK32) ||| (nLo >>> 31))
-                x <- x + 1
-            let mutable y = 0
-            while y < 5 do
-                let row = y * 5
-                x <- 0
-                while x < 5 do
-                    let idx = row + x
-                    aLo.[idx] <- aLo.[idx] ^^^ dLo.[x]
-                    aHi.[idx] <- aHi.[idx] ^^^ dHi.[x]
-                    x <- x + 1
-                y <- y + 1
-            let mutable i = 0
-            while i < 25 do
-                let r = rho.[i]
-                let dest = pi.[i]
-                let lo = aLo.[i]
-                let hi = aHi.[i]
-                if r = 0 then
-                    bLo.[dest] <- lo
-                    bHi.[dest] <- hi
-                elif r < 32 then
-                    let inv = 32 - r
-                    bLo.[dest] <- ((lo <<< r) &&& MASK32) ||| (hi >>> inv)
-                    bHi.[dest] <- ((hi <<< r) &&& MASK32) ||| (lo >>> inv)
-                elif r = 32 then
-                    bLo.[dest] <- hi
-                    bHi.[dest] <- lo
-                else
-                    let s = r - 32
-                    let inv = 32 - s
-                    bLo.[dest] <- ((hi <<< s) &&& MASK32) ||| (lo >>> inv)
-                    bHi.[dest] <- ((lo <<< s) &&& MASK32) ||| (hi >>> inv)
-                i <- i + 1
-            y <- 0
-            while y < 5 do
-                let row = y * 5
-                x <- 0
-                while x < 5 do
-                    let i0 = row + x
-                    let i1 = row + (if x = 4 then 0 else x + 1)
-                    let i2 = row + (if x >= 3 then x - 3 else x + 2)
-                    aLo.[i0] <- bLo.[i0] ^^^ ((MASK32 ^^^ bLo.[i1]) &&& bLo.[i2])
-                    aHi.[i0] <- bHi.[i0] ^^^ ((MASK32 ^^^ bHi.[i1]) &&& bHi.[i2])
-                    x <- x + 1
-                y <- y + 1
-            aLo.[0] <- aLo.[0] ^^^ rLo.[round]
-            aHi.[0] <- aHi.[0] ^^^ rHi.[round]
-            round <- round + 1
-
+    // Module-internal zero-allocation SHAKE256 helper delegating directly to the single canonical
+    // Keccak-f[1600] permutation via opaque KeccakLanes (#49 item 2).
     let shakeAbsorb3AndSqueeze (ctx: SlhContext) (adrs: int array) (inp: int array) (inpOff: int) (inpLen: int) (dst: int array) (dstOff: int) : unit =
         let n = ctx.Params.N
         let pkSeed = ctx.PkSeed
-        let aLo = ctx.ShakeLo
-        let aHi = ctx.ShakeHi
+        let aLo = Keccak.lanesLo ctx.ShakeLanes
+        let aHi = Keccak.lanesHi ctx.ShakeLanes
         let mutable pos = 0
         let mutable i = 0
         while i < n do
@@ -578,7 +454,7 @@ module SlhDsaCore : gradeZero =
             else aHi.[lane] <- aHi.[lane] ^^^ (pkSeed.[i] <<< ((bIn - 4) <<< 3))
             pos <- pos + 1
             if pos = 136 then
-                shakePermuteFast ctx
+                Keccak.permuteLanes ctx.ShakeLanes
                 pos <- 0
             i <- i + 1
         i <- 0
@@ -589,7 +465,7 @@ module SlhDsaCore : gradeZero =
             else aHi.[lane] <- aHi.[lane] ^^^ (adrs.[i] <<< ((bIn - 4) <<< 3))
             pos <- pos + 1
             if pos = 136 then
-                shakePermuteFast ctx
+                Keccak.permuteLanes ctx.ShakeLanes
                 pos <- 0
             i <- i + 1
         i <- 0
@@ -600,7 +476,7 @@ module SlhDsaCore : gradeZero =
             else aHi.[lane] <- aHi.[lane] ^^^ (inp.[inpOff + i] <<< ((bIn - 4) <<< 3))
             pos <- pos + 1
             if pos = 136 then
-                shakePermuteFast ctx
+                Keccak.permuteLanes ctx.ShakeLanes
                 pos <- 0
             i <- i + 1
         let pLane = pos >>> 3
@@ -608,7 +484,7 @@ module SlhDsaCore : gradeZero =
         if pIn < 4 then aLo.[pLane] <- aLo.[pLane] ^^^ (31 <<< (pIn <<< 3))
         else aHi.[pLane] <- aHi.[pLane] ^^^ (31 <<< ((pIn - 4) <<< 3))
         aHi.[16] <- aHi.[16] ^^^ 2147483648
-        shakePermuteFast ctx
+        Keccak.permuteLanes ctx.ShakeLanes
         i <- 0
         while i < n do
             let lane = i >>> 3
@@ -616,12 +492,9 @@ module SlhDsaCore : gradeZero =
             if bIn < 4 then dst.[dstOff + i] <- (aLo.[lane] >>> (bIn <<< 3)) &&& 255
             else dst.[dstOff + i] <- (aHi.[lane] >>> ((bIn - 4) <<< 3)) &&& 255
             i <- i + 1
-        // Wipe sponge lanes immediately so absorbed SK.seed never persists between calls (and next call starts clean).
-        let mutable z = 0
-        while z < 25 do
-            aLo.[z] <- 0
-            aHi.[z] <- 0
-            z <- z + 1
+        // Deterministically wipe ALL 8 sponge + permutation scratch arrays via Keccak.zeroizeLanes
+        // so absorbed SK.seed and final-round rho/pi/theta scratch (B/C/D) never persist (#49 item 1).
+        Keccak.zeroizeLanes ctx.ShakeLanes
 
     let sha256PrfCompress (ctx: SlhContext) (adrs: int array) : unit =
         copySlice ctx.Sha256PrfBlk 0 adrs 0 22
@@ -1112,9 +985,8 @@ module SlhDsaCore : gradeZero =
             copyViewToArr payload80 48 hdr.SubjectKeyFingerprint32 0 32
             true
 
-    // Deterministic per-operation 64-bit allocated array footprint (in bytes = int_elements * 8) per FIPS 205 set (#16, #44).
-    // Accounts for ALL arrays allocated in createContext (PkSeed, SkSeed, ShakeState[200], Sha256[208], Sha512[320],
-    // ChainBuf, TmpDigest64) plus per-operation working arrays and hashMessageInto/sha512Core/sha256Stream4 locals.
+    // Analytic (non-measured) upper-bound scratch estimate (in bytes = int_elements * 8) per FIPS 205 set (#16, #44, #49).
+    // Authoritative runtime heap/stack measurements come from glibc memusage with baseline subtraction in SlhDsaAcvpSuite.
     let scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate =
         let p = slhDsaParamsOf param
         let adrsB = adrsBytesOf p

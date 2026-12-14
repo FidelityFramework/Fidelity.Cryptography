@@ -398,7 +398,7 @@ console.log("OK:" + toHex(tau1) + ":" + toHex(tau2) + ":" + toHex(tau3));
                                                     if b2Matches.Count < 256 then
                                                         Error $"Expected >= 256 BLAKE2s KAT vectors in '{b2KatPath}', found {b2Matches.Count}."
                                                     else
-                                                        // Exercise key boundary lengths across the official 256-vector keyed BLAKE2s-256 reference corpus (0,1,2,31,32,63,64,65,127,128,129,191,192,255B -> 64 vectors!)
+                                                        // Exercise 26 boundary input lengths across the official 256-vector keyed BLAKE2s-256 reference corpus (0,1,2,31,32,63,64,65,127,128,129,191,192,255B).
                                                         let selectedIdxs =
                                                             [ 0; 1; 2; 3; 4; 7; 8; 15; 16; 31; 32; 33; 62; 63; 64; 65; 95; 96; 126; 127; 128; 129; 191; 192; 254; 255 ]
                                                             |> List.filter (fun idx -> idx < b2Matches.Count)

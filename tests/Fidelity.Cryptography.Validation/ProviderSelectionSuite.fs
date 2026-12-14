@@ -102,24 +102,57 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
             | Ok res when res.ExitCode <> 0 ->
                 Error $"ProviderSelectionSuite failed (exit {res.ExitCode}):\n{res.StdErr}\n{res.StdOut}"
             | Ok res ->
-                let faultScript = Path.Combine(workDir, "fault_provider_selection.fsx")
-                File.WriteAllText(faultScript, faultInjectionScript)
-                match runScript workDir faultScript 60_000 with
-                | Error err -> Error $"ProviderSelectionSuite fault-injection: {err}"
-                | Ok faultRes when faultRes.TimedOut ->
-                    Error "ProviderSelectionSuite: fault-injection check timed out."
-                | Ok faultRes when faultRes.ExitCode = 0 ->
-                    Error "ProviderSelectionSuite: fault-injection negative control unexpectedly exited 0."
-                | Ok faultRes when not (faultRes.StdErr.Contains("FAIL: fault-injected export fallback")) ->
-                    Error $"ProviderSelectionSuite: fault-injection exited {faultRes.ExitCode} without expected failure marker.\nStdErr:\n{faultRes.StdErr}"
-                | Ok _ ->
-                    Ok {
-                        Name = "ProviderSelection"
-                        Passed = 14
-                        Failed = 0
-                        Notes = [
-                            "13 provider-policy positive and exact-reason negative checks passed under typed F# / .NET."
-                            "1 fault-injection negative control confirmed harness rejects a broken key-export expectation."
-                            "Note: host F# execution validates policy logic only; native Clef acceptance remains separate."
-                        ]
-                    })
+                // Reconcile reported count against the script's own PROVIDER_SELECTION_PASSED marker (#33 item 1).
+                let marker = Regex.Match(res.StdOut, @"PROVIDER_SELECTION_PASSED=(\d+)")
+                if not marker.Success then
+                    Error $"ProviderSelectionSuite: missing PROVIDER_SELECTION_PASSED marker in output:\n{res.StdOut}"
+                else
+                    let scriptPassed = Int32.Parse(marker.Groups.[1].Value)
+                    if scriptPassed <> 13 then
+                        Error $"ProviderSelectionSuite: script reported PROVIDER_SELECTION_PASSED={scriptPassed} (expected exact 13)."
+                    else
+                        // Comparator negative control
+                        let faultScript = Path.Combine(workDir, "fault_provider_selection.fsx")
+                        File.WriteAllText(faultScript, faultInjectionScript)
+                        match runScript workDir faultScript 60_000 with
+                        | Error err -> Error $"ProviderSelectionSuite fault-injection: {err}"
+                        | Ok faultRes when faultRes.TimedOut ->
+                            Error "ProviderSelectionSuite: fault-injection check timed out."
+                        | Ok faultRes when faultRes.ExitCode = 0 ->
+                            Error "ProviderSelectionSuite: fault-injection negative control unexpectedly exited 0."
+                        | Ok faultRes when not (faultRes.StdErr.Contains("FAIL: fault-injected export fallback")) ->
+                            Error $"ProviderSelectionSuite: fault-injection exited {faultRes.ExitCode} without expected failure marker.\nStdErr:\n{faultRes.StdErr}"
+                        | Ok _ ->
+                            // Mutated-subject fault injection (#33 item 2): weaken Admission.fs in an isolated subdir
+                            // so a ProtectedKey request erroneously matches SoftwareKey and confirm the main suite fails with exact reason!
+                            let mutDir = Path.Combine(workDir, "mut-subject")
+                            Directory.CreateDirectory(mutDir) |> ignore
+                            for (_, destName) in requiredSources do
+                                let txt = File.ReadAllText(Path.Combine(workDir, destName))
+                                let written =
+                                    if destName = "Admission.fs" then
+                                        let m = txt.Replace("| None -> false", "| None -> provider.AcceptsSoftwareKeys")
+                                        if m = txt then failwith "Admission.fs mutation target not found." else m
+                                    else txt
+                                File.WriteAllText(Path.Combine(mutDir, destName), written)
+                            let mutScript = Path.Combine(mutDir, "check_provider_selection.fsx")
+                            File.WriteAllText(mutScript, positiveAndNegativeScript)
+                            match runScript mutDir mutScript 60_000 with
+                            | Error err -> Error $"ProviderSelectionSuite mutated-subject control: {err}"
+                            | Ok mutRes when mutRes.TimedOut ->
+                                Error "ProviderSelectionSuite: mutated-subject control timed out."
+                            | Ok mutRes when mutRes.ExitCode = 0 ->
+                                Error "ProviderSelectionSuite: mutated Admission.fs unexpectedly passed."
+                            | Ok mutRes when not (mutRes.StdErr.Contains("FAIL: protected domain selected")) ->
+                                Error $"ProviderSelectionSuite: mutated Admission.fs exited {mutRes.ExitCode} without expected 'FAIL: protected domain selected'.\nStdErr:\n{mutRes.StdErr}"
+                            | Ok _ ->
+                                Ok {
+                                    Name = "ProviderSelection"
+                                    Passed = scriptPassed + 2
+                                    Failed = 0
+                                    Notes = [
+                                        $"{scriptPassed} provider-policy positive and exact-reason negative checks reconciled via PROVIDER_SELECTION_PASSED={scriptPassed} (#33)."
+                                        "2 fault-injection controls passed (comparator check + live mutated-subject Admission.fs export-fallback rejection)."
+                                        "Note: host F# execution validates policy logic only; native Clef acceptance remains separate."
+                                    ]
+                                })

@@ -609,36 +609,43 @@ let private verifyFips202FixtureAgainstUpstream
                         if vecLen = 0 then
                             failure <- Some (InvalidJson $"FIPS 202 fixture suite '{alg}' contains 0 vectors.")
                         else
-                            seenSuiteCounts.[alg] <- vecLen
+                            let distinctIds = Collections.Generic.HashSet<int>()
                             match Map.tryFind alg upstreamByAlg with
                             | None -> failure <- Some (InvalidJson $"Unexpected algorithm '{alg}' in FIPS 202 fixture.")
                             | Some (promptMap, expectedMap) ->
                                 for v in vectors.EnumerateArray() do
                                     if failure.IsNone then
                                         let tcId = v.GetProperty("tcId").GetInt32()
-                                        let msgHex = (v.GetProperty("msgHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
-                                        let lenBits = v.GetProperty("lenBits").GetInt32()
-                                        let outLenOpt =
-                                            match v.TryGetProperty("outLenBits") with
-                                            | true, o when o.ValueKind = JsonValueKind.Number -> Some (o.GetInt32())
-                                            | _ -> None
-                                        let mdHex = (v.GetProperty("mdHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
-                                        match Map.tryFind tcId promptMap, Map.tryFind tcId expectedMap with
-                                        | None, _ ->
-                                            failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-prompt>", msgHex))
-                                        | _, None ->
-                                            failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-expected>", mdHex))
-                                        | Some upPrompt, Some upMd ->
-                                            if not (String.Equals(upPrompt.MsgHex, msgHex, StringComparison.Ordinal)) then
-                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"msgHex={upPrompt.MsgHex}", $"msgHex={msgHex}"))
-                                            elif upPrompt.LenBits <> lenBits then
-                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"lenBits={upPrompt.LenBits}", $"lenBits={lenBits}"))
-                                            elif upPrompt.OutLenBits <> outLenOpt then
-                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"outLenBits={upPrompt.OutLenBits}", $"outLenBits={outLenOpt}"))
-                                            elif not (String.Equals(upMd, mdHex, StringComparison.Ordinal)) then
-                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"mdHex={upMd}", $"mdHex={mdHex}"))
-                                            else
-                                                count <- count + 1
+                                        if not (distinctIds.Add(tcId)) then
+                                            failure <- Some (InvalidJson $"FIPS 202 fixture suite '{alg}' contains duplicate tcId={tcId}.")
+                                        else
+                                            let msgHex = (v.GetProperty("msgHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
+                                            let lenBits = v.GetProperty("lenBits").GetInt32()
+                                            let outLenOpt =
+                                                match v.TryGetProperty("outLenBits") with
+                                                | true, o when o.ValueKind = JsonValueKind.Number -> Some (o.GetInt32())
+                                                | _ -> None
+                                            let mdHex = (v.GetProperty("mdHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
+                                            match Map.tryFind tcId promptMap, Map.tryFind tcId expectedMap with
+                                            | None, _ ->
+                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-prompt>", msgHex))
+                                            | _, None ->
+                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-expected>", mdHex))
+                                            | Some upPrompt, Some upMd ->
+                                                if not (String.Equals(upPrompt.MsgHex, msgHex, StringComparison.Ordinal)) then
+                                                    failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"msgHex={upPrompt.MsgHex}", $"msgHex={msgHex}"))
+                                                elif upPrompt.LenBits <> lenBits then
+                                                    failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"lenBits={upPrompt.LenBits}", $"lenBits={lenBits}"))
+                                                elif upPrompt.OutLenBits <> outLenOpt then
+                                                    failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"outLenBits={upPrompt.OutLenBits}", $"outLenBits={outLenOpt}"))
+                                                elif not (String.Equals(upMd, mdHex, StringComparison.Ordinal)) then
+                                                    failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"mdHex={upMd}", $"mdHex={mdHex}"))
+                                                else
+                                                    count <- count + 1
+                            if seenSuiteCounts.ContainsKey(alg) then
+                                failure <- Some (InvalidJson $"FIPS 202 fixture coverage violation: repeated algorithm suite '{alg}'.")
+                            else
+                                seenSuiteCounts.[alg] <- distinctIds.Count
             match failure with
             | Some e -> Error e
             | None ->
@@ -728,7 +735,28 @@ let private runNegativeControls
         File.WriteAllText(badErrataPath, origText.Replace(expectedFips202FixtureErrata, "bogus-errata"))
         match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus badErrataPath with
         | Error (UnrecognizedErrataDisposition("fips202-acvp-byte-kats.json", "bogus-errata", _)) -> expect "fips202-bad-errata-rejected" true
-        | other -> expect $"fips202-bad-errata-rejected (got {other})" false)
+        | other -> expect $"fips202-bad-errata-rejected (got {other})" false
+
+        // 25 (#69): Duplicated tcId in FIPS 202 suite -> must fail duplicate-tcId check!
+        let dupVec = "\"tcId\": 19,\n          \"lenBits\": 168,\n          \"msgHex\": \"b01239c26852698fbf73156c3c5e3df12783200902\",\n          \"mdHex\": \"416810b652de89c206024d8bd14e22249809f55625f0fe23a5b61557501bf8d8\""
+        let dupText = origText.Replace("{\n          " + dupVec + "\n        },", "{\n          " + dupVec + "\n        },\n        {\n          " + dupVec + "\n        },")
+        let dupPath = Path.Combine(dir, "fips202-dup-tcid.json")
+        File.WriteAllText(dupPath, dupText)
+        match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus dupPath with
+        | Error (InvalidJson msg) when msg.Contains("duplicate tcId=19") -> expect "fips202-duplicate-tcId-rejected" true
+        | other -> expect $"fips202-duplicate-tcId-rejected (got {other})" false
+
+        // 26 (#69): Repeated algorithm suite in FIPS 202 fixture -> must fail repeated-suite check!
+        let allSuites = [ for s in doc.RootElement.GetProperty("suites").EnumerateArray() -> s.GetRawText() ]
+        let repeatedSuites = allSuites @ [ allSuites.[0] ]
+        let repeatedJson =
+            $"{{\"schemaVersion\":1,\"standard\":\"FIPS-202\",\"errataDisposition\":\"{expectedFips202FixtureErrata}\",\"suites\":["
+            + String.Join(",", repeatedSuites) + "]}"
+        let repeatedPath = Path.Combine(dir, "fips202-repeated-suite.json")
+        File.WriteAllText(repeatedPath, repeatedJson)
+        match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus repeatedPath with
+        | Error (InvalidJson msg) when msg.Contains("repeated algorithm suite") -> expect "fips202-repeated-suite-rejected" true
+        | other -> expect $"fips202-repeated-suite-rejected (got {other})" false)
 
     // 2. Tampered upstream pin (Case A: bogus sha256/bytes on ML-KEM prompt.json) rejected against real cached file.
     let mlKemCorpus = entries |> List.find (fun e -> e.Id = "nist-acvp-fips203-ml-kem")

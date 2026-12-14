@@ -863,6 +863,48 @@ let runBuiltInSuite () : int =
     let entExh1 = makeSeedBytes 6003 32
     checkTest st (isErrEntropy (MlDsa.keygenWithRandom MlDsa44Param rngOk 10 (View.ofArray entExh1) (View.ofArray pk44) (View.ofArray sk44)) && allZero entExh1) "RandomSource: exhausted keygenWithRandom fails AND still zeroizes entropy32"
 
+    // #48 item 2: keygenInternal must zeroize BOTH pkOut and skOut on EVERY reachable Error path:
+    //   (a) InvalidSeedLength (31-octet seed), (b) InvalidPublicKeyOutputLength (1311-octet pkOut),
+    //   (c) InvalidSecretKeyLength (2559-octet skOut), and (d) InvalidSignOctet (octet 256 in seed).
+    //   (The post-expansion Error branch in keygenInternal is defensive/unreachable on validated
+    //   32-octet seed + internal 128-octet scratch buffers.)
+    let shortSeedKg = makeSeedBytes 6096 31
+    let pkKgErr1 : int array = Array.create 1312 170
+    let skKgErr1 : int array = Array.create 2560 170
+    let isErrSeedLen =
+        match MlDsa.keygenInternal MlDsa44Param (View.asReadOnly (View.ofArray shortSeedKg)) (View.ofArray pkKgErr1) (View.ofArray skKgErr1) with
+        | Error InvalidSeedLength -> true
+        | _ -> false
+    checkTest st (isErrSeedLen && allZero pkKgErr1 && allZero skKgErr1) "Zeroization (#48): keygenInternal InvalidSeedLength zeroizes both pkOut and skOut"
+
+    let okSeedKg = makeSeedBytes 6097 32
+    let pkKgErr2 : int array = Array.create 1311 170
+    let skKgErr2 : int array = Array.create 2560 170
+    let isErrPkLen =
+        match MlDsa.keygenInternal MlDsa44Param (View.asReadOnly (View.ofArray okSeedKg)) (View.ofArray pkKgErr2) (View.ofArray skKgErr2) with
+        | Error InvalidPublicKeyOutputLength -> true
+        | _ -> false
+    checkTest st (isErrPkLen && allZero pkKgErr2 && allZero skKgErr2) "Zeroization (#48): keygenInternal InvalidPublicKeyOutputLength zeroizes both pkOut and skOut"
+
+    let pkKgErr3 : int array = Array.create 1312 170
+    let skKgErr3 : int array = Array.create 2559 170
+    let isErrSkLen =
+        match MlDsa.keygenInternal MlDsa44Param (View.asReadOnly (View.ofArray okSeedKg)) (View.ofArray pkKgErr3) (View.ofArray skKgErr3) with
+        | Error InvalidSecretKeyLength -> true
+        | _ -> false
+    checkTest st (isErrSkLen && allZero pkKgErr3 && allZero skKgErr3) "Zeroization (#48): keygenInternal InvalidSecretKeyLength zeroizes both pkOut and skOut"
+
+    let badSeedKg = makeSeedBytes 6099 32
+    badSeedKg.[7] <- 256
+    let pkKgErr4 : int array = Array.create 1312 170
+    let skKgErr4 : int array = Array.create 2560 170
+    let rKgErr = MlDsa.keygenInternal MlDsa44Param (View.asReadOnly (View.ofArray badSeedKg)) (View.ofArray pkKgErr4) (View.ofArray skKgErr4)
+    let isBadSeedOctet =
+        match rKgErr with
+        | Error (InvalidSignOctet idx) -> idx = 7
+        | _ -> false
+    checkTest st (isBadSeedOctet && allZero pkKgErr4 && allZero skKgErr4) "Zeroization (#48): keygenInternal InvalidSignOctet zeroizes both pkOut and skOut"
+
     let entExh2 = makeSeedBytes 6004 32
     checkTest st (isErrEntropy (MlDsa.signPureWithRandom MlDsa44Param rngOk 10 (View.asReadOnly (View.ofArray sk44)) (View.asReadOnly (View.ofArray msgTest)) (View.asReadOnly (View.ofArray emptyCtx)) (View.ofArray entExh2) (View.ofArray sig44)) && allZero entExh2) "RandomSource: exhausted signPureWithRandom fails AND still zeroizes entropy32"
 

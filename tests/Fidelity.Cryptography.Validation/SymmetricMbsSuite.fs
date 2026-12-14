@@ -307,8 +307,10 @@ let private memOperandRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t([a-z0-9]+)\s+(.*
 //   - Stack spills: optional signed hex displacement + (%rsp) or (%rbp)
 //   - Constant-displacement q.[0..7] accesses: optional 0x8..0x38 + (%rsi)
 let private allowedSboxMemOpRx = Regex(@"^(?:-?0x[0-9a-f]+)?\(%r[sb]p\)$|^(?:0x(?:8|10|18|20|28|30|38))?\(%rsi\)$", RegexOptions.Compiled)
-// Detects any write to %rsi (which would turn (%rsi) into a secret-dependent table base, #54 item 2).
-let private writesRsiRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(?!cmp|test)[a-z0-9]+\s+.*,%rsi(?:\s|$)", RegexOptions.Compiled)
+// Detects ANY write to %rsi or its sub-registers (%esi/%si/%sil), including 2-operand destinations,
+// cmpxchg, single-operand pop/inc/dec/neg/not/bswap/setcc/shift/rotate, xchg, and implicit string-op lods/movs (#54, #68).
+let private writesRsiRx =
+    Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(?:(?!cmp[lqwb]?(?:\s|$)|test|push)[a-z0-9]+\s+.*,%(?:[re]?si|sil)(?:\s|$)|(?:pop|inc|dec|neg|not|bswap|set[a-z]+|shl|shr|sal|sar|rol|ror|rcl|rcr)[lqwb]?\s+%(?:[re]?si|sil)(?:\s|$)|(?:cmp)?xchg[lqwb]?\s+.*%(?:[re]?si|sil)\b|(?:rep[a-z]*\s+)?(?:lods|movs)[bwlq]?(?:\s|$))", RegexOptions.Compiled)
 // Matches ALL x86-64 conditional jump instructions (excludes unconditional jmp/jmpq) (#46 item 2).
 let private condJumpRx = Regex(@"\t(j(?:n?[abeglopsz]|n?[abgl]e|p[eo]|cxz|ecxz|rcxz))\s", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
@@ -438,7 +440,7 @@ let private verifyElfGatesFromDisasm
         // 3. Exact Octets.zeroize call-count gate across module-qualified key-bearing functions (exact equality, never loose >=).
         let zeroizeExactRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
         let zeroizeChecks = [
-            ("HmacSha256", "computeCore", 12)
+            ("HmacSha256", "computeCore", 13)
             ("HkdfSha256", "expandInto", 7)
             ("ChaCha20Poly1305", "computeAeadTagIntoArray", 5)
             ("Aes256Gcm", "aes256EncryptBlockInto", 6)
@@ -470,15 +472,46 @@ let private verifyElfGatesFromDisasm
         let fakeIntArrayTableLoad = [| "  212f4a:\t48 8b 14 c2          \tmov    (%rdx,%rax,8),%rdx" |]
         let fakeBaseOnlyTableLoad = [| "  212f48:\t48 01 c2             \tadd    %rax,%rdx"; "  212f4b:\t48 8b 12             \tmov    (%rdx),%rdx" |]
         let fakeRsiMutate = [| "  212f4c:\t48 01 c6             \tadd    %rax,%rsi" |]
-        let fakeCondJump = [| "  212f50:\t75 12                \tjne    212f64 <branch>" |]
+        let fakeEsiMutate = [| "  212f4e:\t89 c6                \tmov    %eax,%esi" |]
+        let fakePopRsi = [| "  212f50:\t5e                   \tpop    %rsi" |]
+        let fakeShlRsi = [| "  212f51:\t48 d1 e6             \tshl    %rsi" |]
+        let fakeCmpxchgRsi = [| "  212f51:\t48 0f b1 c6          \tcmpxchg %rax,%rsi" |]
+        let fakeLods = [| "  212f51:\t48 ad                \tlods   %ds:(%rsi),%rax" |]
+        let fakeCondJump = [| "  212f52:\t75 12                \tjne    212f64 <branch>" |]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
         record (findForbiddenSboxMemoryAccess fakeNopPad).IsNone "ELF gate self-check false-positived on nopl 0x0(%rax,%rax,1) alignment padding (#54)."
         record (findForbiddenSboxMemoryAccess fakeIntArrayTableLoad).IsSome "ELF gate negative control failed to catch synthetic Clef 64-bit int-array lookup mov (%rdx,%rax,8),%rdx."
         record (findForbiddenSboxMemoryAccess fakeBaseOnlyTableLoad).IsSome "ELF gate negative control failed to catch synthetic base-only table lookup mov (%rdx),%rdx (#54)."
         record (findForbiddenSboxMemoryAccess fakeRsiMutate).IsSome "ELF gate negative control failed to catch synthetic %rsi base-pointer mutation add %rax,%rsi (#54)."
+        record (findForbiddenSboxMemoryAccess fakeEsiMutate).IsSome "ELF gate negative control failed to catch synthetic %esi sub-register write mov %eax,%esi (#68)."
+        record (findForbiddenSboxMemoryAccess fakePopRsi).IsSome "ELF gate negative control failed to catch synthetic pop %rsi (#68)."
+        record (findForbiddenSboxMemoryAccess fakeShlRsi).IsSome "ELF gate negative control failed to catch synthetic shl %rsi (#68)."
+        record (findForbiddenSboxMemoryAccess fakeCmpxchgRsi).IsSome "ELF gate negative control failed to catch synthetic cmpxchg %rax,%rsi (#68)."
+        record (findForbiddenSboxMemoryAccess fakeLods).IsSome "ELF gate negative control failed to catch synthetic lods (%rsi) (#68)."
         record (condJumpRx.IsMatch(fakeCondJump.[0])) "ELF gate negative control failed to catch synthetic conditional branch jne."
 
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 6 gate self-checks")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 11 gate self-checks")
+
+let private evaluateNativeRunResult
+    (runRes: Result<FsiRunResult, string>)
+    (addPassed: int -> unit)
+    (addFailed: int -> string -> unit)
+    (addNote: string -> unit) : unit =
+    match runRes with
+    | Error err -> addFailed 1 $"Native SymmetricMbsTests error: {err}"
+    | Ok r when r.TimedOut -> addFailed 1 "Native SymmetricMbsTests built-in suite timed out."
+    | Ok r ->
+        let m = Regex.Match(r.StdOut, @"SymmetricMbsTests:\s+(\d+)\s+passed,\s+(\d+)\s+failed")
+        if not m.Success then
+            addFailed 1 $"Could not parse SymmetricMbsTests summary line (exit={r.ExitCode}): {r.StdErr}{r.StdOut}"
+        else
+            let builtInPass = Int32.Parse(m.Groups.[1].Value)
+            let builtInFail = Int32.Parse(m.Groups.[2].Value)
+            addPassed builtInPass
+            if builtInFail > 0 || r.ExitCode <> 0 then
+                addFailed (max 1 builtInFail) $"Native SymmetricMbsTests built-in suite FAILED (exit={r.ExitCode}, passed={builtInPass}, failed={builtInFail}): {r.StdErr.Trim()}"
+            else
+                addNote $"Native SymmetricMbsTests built-in suite (RFC 4231/5869/8439, FIPS 197, SP 800-38D, MBS envelope/nonce-budget/slot-swap, SP 800-90A/B DRBG): {builtInPass} passed, {builtInFail} failed"
 
 let private verifyElfGates
     (binaryPath: string)
@@ -491,16 +524,22 @@ let private verifyElfGates
     | Ok r when r.ExitCode <> 0 -> Error $"objdump failed (exit {r.ExitCode}): {r.StdErr}"
     | Ok r ->
         verifyElfGatesFromDisasm r.StdOut record notes
-        // #61 self-check: simulate combined native failure + removed Octets.zeroize call and verify BOTH failures are reported!
+        // #61 / #68 self-check: exercise the REAL evaluateNativeRunResult parser on a failing native exit
+        // together with a mutated disassembly (Octets.zeroize stripped) and verify BOTH failures are reported!
         let simNotes = ResizeArray<string>()
         let mutable simFails = 0
-        let simRec ok msg = if not ok then simFails <- simFails + 1; simNotes.Add(msg)
-        simRec false "Simulated native test failure (#61)"
+        let simFail cnt msg = simFails <- simFails + cnt; simNotes.Add(msg)
+        let simRec ok msg = if not ok then simFail 1 msg
+        evaluateNativeRunResult
+            (Ok { ExitCode = 1; StdOut = "SymmetricMbsTests: 76 passed, 1 failed\n"; StdErr = "  [FAIL] injected-native"; TimedOut = false })
+            (fun _ -> ())
+            simFail
+            (fun s -> simNotes.Add(s))
         let mutatedDisasm = Regex.Replace(r.StdOut, @"(\tcallq?\s+[^\r\n]*<clef_m\d+_zeroize>)", "\tnop", RegexOptions.None)
         verifyElfGatesFromDisasm mutatedDisasm simRec simNotes
-        let hasNativeFail = simNotes |> Seq.exists (fun s -> s.Contains("Simulated native test failure"))
+        let hasNativeFail = simNotes |> Seq.exists (fun s -> s.Contains("Native SymmetricMbsTests built-in suite FAILED"))
         let hasZeroizeFail = simNotes |> Seq.exists (fun s -> s.Contains("Zeroization gate:"))
-        record (hasNativeFail && hasZeroizeFail && simFails >= 2) "ELF gate #61 self-check failed to report BOTH native failure and removed Octets.zeroize together."
+        record (hasNativeFail && hasZeroizeFail && simFails >= 2) "ELF gate #61/#68 self-check failed to report BOTH native failure and removed Octets.zeroize together."
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -547,22 +586,11 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 Error $"Compiled native binary missing at '{binaryPath}'."
             else
                 // 3. Run native built-in suite (NEVER return early on native failure: ELF gate MUST always run and report alongside native failures, #61!).
-                match runProcess binaryPath repoRoot [] None 120_000 with
-                | Error err -> record false $"Native SymmetricMbsTests error: {err}"
-                | Ok r when r.TimedOut -> record false "Native SymmetricMbsTests built-in suite timed out."
-                | Ok r ->
-                    let m = Regex.Match(r.StdOut, @"SymmetricMbsTests:\s+(\d+)\s+passed,\s+(\d+)\s+failed")
-                    if not m.Success then
-                        record false $"Could not parse SymmetricMbsTests summary line (exit={r.ExitCode}): {r.StdErr}{r.StdOut}"
-                    else
-                        let builtInPass = Int32.Parse(m.Groups.[1].Value)
-                        let builtInFail = Int32.Parse(m.Groups.[2].Value)
-                        passed <- passed + builtInPass
-                        if builtInFail > 0 || r.ExitCode <> 0 then
-                            failed <- failed + max 1 builtInFail
-                            notes.Add($"Native SymmetricMbsTests built-in suite FAILED (exit={r.ExitCode}, passed={builtInPass}, failed={builtInFail}): {r.StdErr.Trim()}")
-                        else
-                            notes.Add($"Native SymmetricMbsTests built-in suite (RFC 4231/5869/8439, FIPS 197, SP 800-38D, MBS envelope/nonce-budget/slot-swap, SP 800-90A/B DRBG): {builtInPass} passed, {builtInFail} failed")
+                evaluateNativeRunResult
+                    (runProcess binaryPath repoRoot [] None 120_000)
+                    (fun p -> passed <- passed + p)
+                    (fun f msg -> failed <- failed + f; notes.Add(msg))
+                    (fun msg -> notes.Add(msg))
 
                 // 4. Wycheproof v1 HMAC-SHA256 (ALL 174 vectors: 87x 256-bit + 87x 128-bit prefix)
                 let hmacDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "hmac_sha256_test.json")))

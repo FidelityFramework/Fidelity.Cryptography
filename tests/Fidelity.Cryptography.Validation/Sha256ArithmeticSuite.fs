@@ -167,9 +167,13 @@ let private checkTokenGateFaultInjection () : Result<unit, string> =
     let withWidthSuffix = "module Test\nlet x = 42u\n"
     let withStringLiteral = "module Test\nlet s = \"abc\"\n"
     let withFloatLiteral = "module Test\nlet f = 1.5\n"
+    // Exact-reason message checks for all 3 token-gate probes (#33 item 3).
     match adaptClefSource withWidthSuffix, adaptClefSource withStringLiteral, adaptClefSource withFloatLiteral with
-    | Error _, Error _, Error _ -> Ok ()
-    | _ -> Error "Token-gate fault-injection failed: adaptClefSource accepted a non-Pure-NTU literal."
+    | Error e1, Error e2, Error e3
+        when e1.Contains("width-suffixed or floating numeric token")
+             && e2.Contains("string literal detected")
+             && e3.Contains("width-suffixed or floating numeric token") -> Ok ()
+    | other -> Error $"Token-gate fault-injection failed exact-reason check: {other}"
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
     let sourcePath = Path.Combine(repoRoot, "src/Hash/Sha256.clef")
@@ -263,10 +267,19 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         Error "Sha256ArithmeticSuite: dotnet fsi timed out running SHA-256 arithmetic checks."
                     | Ok res when res.ExitCode <> 0 ->
                         Error $"Sha256ArithmeticSuite failed (exit {res.ExitCode}):\n{res.StdErr}\n{res.StdOut}"
-                    | Ok _ ->
-                        // Fault-injection negative control: flip one hex nibble in expected "abc" digest.
-                        let faultScript = Path.Combine(workDir, "FaultSha256.fsx")
-                        let faultBody = """#load "Sha256.fs"
+                    | Ok res ->
+                        // Reconcile reported count against script's own SHA256_PASSED marker (#33 item 1).
+                        let expectedScriptPassed = cases.Length + 10
+                        let m = Regex.Match(res.StdOut, @"SHA256_PASSED=(\d+)")
+                        if not m.Success then
+                            Error $"Sha256ArithmeticSuite: missing SHA256_PASSED marker in output:\n{res.StdOut}"
+                        elif Int32.Parse(m.Groups.[1].Value) <> expectedScriptPassed then
+                            Error $"Sha256ArithmeticSuite: script reported SHA256_PASSED={m.Groups.[1].Value} (expected exact {expectedScriptPassed})."
+                        else
+                            let scriptPassed = Int32.Parse(m.Groups.[1].Value)
+                            // Comparator negative control: flip one hex nibble in expected "abc" digest.
+                            let faultScript = Path.Combine(workDir, "FaultSha256.fsx")
+                            let faultBody = """#load "Sha256.fs"
 module Subject = Fidelity.Cryptography.Hash.Sha256.Sha256
 let digest: bigint array = Array.zeroCreate 32
 match Subject.hashInto [| 97I; 98I; 99I |] digest with
@@ -278,24 +291,44 @@ match Subject.hashInto [| 97I; 98I; 99I |] digest with
         eprintfn "FAIL: fault-injected digest mismatch"
         exit 1
 """
-                        File.WriteAllText(faultScript, faultBody)
-                        match runScript workDir faultScript 60_000 with
-                        | Error err -> Error $"Sha256ArithmeticSuite fault-injection: {err}"
-                        | Ok faultRes when faultRes.TimedOut ->
-                            Error "Sha256ArithmeticSuite: fault-injection timed out."
-                        | Ok faultRes when faultRes.ExitCode = 0 ->
-                            Error "Sha256ArithmeticSuite: fault-injection negative control unexpectedly exited 0."
-                        | Ok faultRes when not (faultRes.StdErr.Contains("FAIL: fault-injected digest mismatch")) ->
-                            Error $"Sha256ArithmeticSuite: fault-injection exited {faultRes.ExitCode} without expected marker.\nStdErr:\n{faultRes.StdErr}"
-                        | Ok _ ->
-                            let totalPassed = cases.Length + 4 + 5 + 1 + 2
-                            Ok {
-                                Name = "Sha256Arithmetic"
-                                Passed = totalPassed
-                                Failed = 0
-                                Notes = [
-                                    $"Passed {cases.Length} digest cases (4 FIPS 180-4 KATs, 14 boundary lengths, 20 seeded random cases, each asserting 3 Octets.zeroize calls), 4 exact-reason rejection cases, 1 hashViewInto check (4 zeroize calls), 4 compressChecked precondition checks, and 1 aliased destination case under the F# exact-integer adapter."
-                                    "2 fault-injection controls passed (non-Pure-NTU token-gate rejection + corrupted digest rejection)."
-                                    "Note: this host exact-integer run checks arithmetic and padding only; it does not certify native Clef lowering or proof admission."
-                                ]
-                            })
+                            File.WriteAllText(faultScript, faultBody)
+                            match runScript workDir faultScript 60_000 with
+                            | Error err -> Error $"Sha256ArithmeticSuite fault-injection: {err}"
+                            | Ok faultRes when faultRes.TimedOut ->
+                                Error "Sha256ArithmeticSuite: fault-injection timed out."
+                            | Ok faultRes when faultRes.ExitCode = 0 ->
+                                Error "Sha256ArithmeticSuite: fault-injection negative control unexpectedly exited 0."
+                            | Ok faultRes when not (faultRes.StdErr.Contains("FAIL: fault-injected digest mismatch")) ->
+                                Error $"Sha256ArithmeticSuite: fault-injection exited {faultRes.ExitCode} without expected marker.\nStdErr:\n{faultRes.StdErr}"
+                            | Ok _ ->
+                                // Mutated-subject fault injection (#33 item 2): perturb SHA-256 roundConstants.[0] in isolated subdir
+                                // and verify CheckSha256.fsx catches the corrupted digest with exact failure reason!
+                                let mutDir = Path.Combine(workDir, "mut-subject")
+                                Directory.CreateDirectory(mutDir) |> ignore
+                                let mutatedSha = adaptedSource.Replace("1116352408I", "1116352409I")
+                                if mutatedSha = adaptedSource then
+                                    Error "Sha256ArithmeticSuite: could not locate roundConstants.[0] (1116352408I) for subject mutation."
+                                else
+                                    File.WriteAllText(Path.Combine(mutDir, "Sha256.fs"), mutatedSha)
+                                    let mutCheckScript = Path.Combine(mutDir, "CheckSha256.fsx")
+                                    File.WriteAllText(mutCheckScript, sb.ToString())
+                                    match runScript mutDir mutCheckScript 60_000 with
+                                    | Error err -> Error $"Sha256ArithmeticSuite mutated-subject control: {err}"
+                                    | Ok mutRes when mutRes.TimedOut ->
+                                        Error "Sha256ArithmeticSuite: mutated-subject control timed out."
+                                    | Ok mutRes when mutRes.ExitCode = 0 ->
+                                        Error "Sha256ArithmeticSuite: mutated Sha256.fs (perturbed roundConstants.[0]) unexpectedly passed."
+                                    | Ok mutRes when not (mutRes.StdErr.Contains("FAIL: fips180-4-empty:")) ->
+                                        Error $"Sha256ArithmeticSuite: mutated Sha256.fs exited {mutRes.ExitCode} without expected 'FAIL: fips180-4-empty:'.\nStdErr:\n{mutRes.StdErr}"
+                                    | Ok _ ->
+                                        let totalPassed = scriptPassed + 3
+                                        Ok {
+                                            Name = "Sha256Arithmetic"
+                                            Passed = totalPassed
+                                            Failed = 0
+                                            Notes = [
+                                                $"Reconciled SHA256_PASSED={scriptPassed} ({cases.Length} digest cases with 3x zeroize, 4 exact-reason rejections, 1 hashViewInto with 4x zeroize, 4 compressChecked checks, 1 aliased case) under exact-integer adapter (#33)."
+                                                "3 fault-injection controls passed (exact-reason non-Pure-NTU token-gate rejection, corrupted digest comparator, live mutated-subject roundConstants.[0] perturbation)."
+                                                "Note: this host exact-integer run checks arithmetic and padding only; it does not certify native Clef lowering or proof admission."
+                                            ]
+                                        })

@@ -1204,7 +1204,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                             failed <- failed + 1
                                             if ringFail <= 8 then
                                                 notes.Add($"Ring diff {label}: mismatch (clef={clefRing.[idx].Substring(0, min 24 clefRing.[idx].Length)}, noble={nobleRing.[idx].Substring(0, min 24 nobleRing.[idx].Length)})")
-                                    notes.Add($"Ring differential vs @noble/post-quantum 0.8.0 + @noble/hashes 2.5.0 (NTT/INTT/MultiplyNTTs/Power2Round/HighBits+w1Pack/LowBitsSub/UseHint/MakeHint/ExpandA/ExpandS/ExpandMask/SampleInBall/t1+t0+eta+z+hint codecs): {ringPass}/{ringCases.Length} matched bit-for-bit")
+                                    notes.Add($"Ring differential (#48 attribution): {ringPass}/{ringCases.Length} matched bit-for-bit -- verbatim @noble/post-quantum 0.8.0 src/ml-dsa.ts __tests (NTT/INTT/MultiplyNTTs/Power2Round/HighBits+w1Pack/LowBitsSub/UseHint) + harness transcription of Noble ml-dsa.ts over verbatim @noble/hashes 2.5.0 SHAKE (ExpandA/ExpandS/ExpandMask/SampleInBall/MakeHint/t1+t0+eta+z+hint codecs)")
 
                                     // 5. Cross-Interop Differential Suite vs @noble/post-quantum 0.8.0 (#14)
                                     let rng = Random(20261214)

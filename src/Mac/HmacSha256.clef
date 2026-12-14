@@ -34,57 +34,71 @@ module HmacSha256 : gradeZero =
         s.[6] <- 528734635
         s.[7] <- 1541459225
 
-    // Streaming SHA-256 absorber delegating compression directly to Fidelity.Cryptography.Hash.Sha256 (#46 item 8).
-    let absorbView (state: int array) (w: int array) (buf: int array) (meta: int array) (src: ReadOnlyView<int>) : unit =
+    // Streaming SHA-256 absorber propagating Sha256.compressChecked results (#46 item 8, #67 item 2).
+    let isHashOk (r: Result<unit, HashError>) : bool =
+        match r with
+        | Ok () -> true
+        | Error _ -> false
+
+    let absorbView (state: int array) (w: int array) (buf: int array) (meta: int array) (src: ReadOnlyView<int>) : bool =
         let n = View.length src
         let mutable pos = meta.[0]
+        let mutable ok = true
         let mutable i = 0
-        while i < n do
+        while i < n && ok do
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
-                let _ = Sha256.compressChecked state w buf 0
+                if not (isHashOk (Sha256.compressChecked state w buf 0)) then
+                    ok <- false
                 pos <- 0
             i <- i + 1
         meta.[0] <- pos
         meta.[1] <- meta.[1] + n
+        ok
 
-    let absorbArray (state: int array) (w: int array) (buf: int array) (meta: int array) (src: int array) (len: int) : unit =
+    let absorbArray (state: int array) (w: int array) (buf: int array) (meta: int array) (src: int array) (len: int) : bool =
         let mutable pos = meta.[0]
+        let mutable ok = true
         let mutable i = 0
-        while i < len do
+        while i < len && ok do
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
-                let _ = Sha256.compressChecked state w buf 0
+                if not (isHashOk (Sha256.compressChecked state w buf 0)) then
+                    ok <- false
                 pos <- 0
             i <- i + 1
         meta.[0] <- pos
         meta.[1] <- meta.[1] + len
+        ok
 
-    let finalizeSha256IntoArray (state: int array) (w: int array) (buf: int array) (meta: int array) (out32: int array) : unit =
+    let finalizeSha256IntoArray (state: int array) (w: int array) (buf: int array) (meta: int array) (out32: int array) : bool =
         let mutable pos = meta.[0]
         let totalBytes = meta.[1]
+        let mutable ok = true
         buf.[pos] <- 128
         pos <- pos + 1
         if pos > 56 then
             while pos < BLOCK_LEN do
                 buf.[pos] <- 0
                 pos <- pos + 1
-            let _ = Sha256.compressChecked state w buf 0
+            if not (isHashOk (Sha256.compressChecked state w buf 0)) then
+                ok <- false
             pos <- 0
         while pos < 56 do
             buf.[pos] <- 0
             pos <- pos + 1
         let bitLenHi = (totalBytes >>> 29) &&& W32
         let bitLenLo = (totalBytes <<< 3) &&& W32
-        let _ = Sha256.writeWordChecked buf 56 bitLenHi
-        let _ = Sha256.writeWordChecked buf 60 bitLenLo
-        let _ = Sha256.compressChecked state w buf 0
+        if ok && not (isHashOk (Sha256.writeWordChecked buf 56 bitLenHi)) then ok <- false
+        if ok && not (isHashOk (Sha256.writeWordChecked buf 60 bitLenLo)) then ok <- false
+        if ok && not (isHashOk (Sha256.compressChecked state w buf 0)) then ok <- false
         let mutable i = 0
-        while i < 8 do
-            let _ = Sha256.writeWordChecked out32 (i <<< 2) state.[i]
+        while i < 8 && ok do
+            if not (isHashOk (Sha256.writeWordChecked out32 (i <<< 2) state.[i])) then ok <- false
             i <- i + 1
+        ok
 
     // Core streaming 4-segment HMAC-SHA256 with deterministic zeroization of all key/pad/state buffers.
     let computeCore
@@ -126,14 +140,15 @@ module HmacSha256 : gradeZero =
                 let padBlock : int array = Array.zeroCreate 64
                 let innerDigest : int array = Array.zeroCreate 32
                 let outerDigest : int array = Array.zeroCreate 32
+                let mutable shaOk = true
 
                 let kLen = View.length key
                 if kLen > BLOCK_LEN then
                     resetSha256State state
                     meta.[0] <- 0
                     meta.[1] <- 0
-                    absorbView state w buf meta key
-                    finalizeSha256IntoArray state w buf meta kBlock
+                    if shaOk then shaOk <- absorbView state w buf meta key
+                    if shaOk then shaOk <- finalizeSha256IntoArray state w buf meta kBlock
                 else
                     let mutable i = 0
                     while i < kLen do
@@ -148,12 +163,12 @@ module HmacSha256 : gradeZero =
                 resetSha256State state
                 meta.[0] <- 0
                 meta.[1] <- 0
-                absorbArray state w buf meta padBlock BLOCK_LEN
-                absorbView state w buf meta p1
-                absorbView state w buf meta p2
-                absorbView state w buf meta p3
-                absorbView state w buf meta p4
-                finalizeSha256IntoArray state w buf meta innerDigest
+                if shaOk then shaOk <- absorbArray state w buf meta padBlock BLOCK_LEN
+                if shaOk then shaOk <- absorbView state w buf meta p1
+                if shaOk then shaOk <- absorbView state w buf meta p2
+                if shaOk then shaOk <- absorbView state w buf meta p3
+                if shaOk then shaOk <- absorbView state w buf meta p4
+                if shaOk then shaOk <- finalizeSha256IntoArray state w buf meta innerDigest
 
                 // Outer hash: SHA-256((K' xor opad) || innerDigest)
                 i <- 0
@@ -163,14 +178,17 @@ module HmacSha256 : gradeZero =
                 resetSha256State state
                 meta.[0] <- 0
                 meta.[1] <- 0
-                absorbArray state w buf meta padBlock BLOCK_LEN
-                absorbArray state w buf meta innerDigest DIGEST_LEN
-                finalizeSha256IntoArray state w buf meta outerDigest
+                if shaOk then shaOk <- absorbArray state w buf meta padBlock BLOCK_LEN
+                if shaOk then shaOk <- absorbArray state w buf meta innerDigest DIGEST_LEN
+                if shaOk then shaOk <- finalizeSha256IntoArray state w buf meta outerDigest
 
-                i <- 0
-                while i < DIGEST_LEN do
-                    outMac32.[i] <- outerDigest.[i]
-                    i <- i + 1
+                if shaOk then
+                    i <- 0
+                    while i < DIGEST_LEN do
+                        outMac32.[i] <- outerDigest.[i]
+                        i <- i + 1
+                else
+                    Octets.zeroize outMac32
 
                 // Deterministic zeroization of all key material and intermediate hash states.
                 Octets.zeroize (View.ofArray kBlock)
@@ -180,7 +198,7 @@ module HmacSha256 : gradeZero =
                 Octets.zeroize (View.ofArray state)
                 Octets.zeroize (View.ofArray w)
                 Octets.zeroize (View.ofArray buf)
-                Ok ()
+                if shaOk then Ok () else Error DeviceFault
 
     let computeInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac32: View<int>) : Result<unit, CryptoError> =
         let empty : int array = Array.zeroCreate 0

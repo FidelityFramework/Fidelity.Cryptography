@@ -165,7 +165,7 @@ let parseHashAlg (name: string) : Option<HashAlgorithm> =
 
 let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
     let count = endExclusive - startIdx
-    if count < 2 then
+    if count < 1 then
         Console.ewriteln "ERR:malformed-cmd"
         1
     else
@@ -194,6 +194,11 @@ let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
                 let est = SlhDsa.scratchEstimateOf param
                 Console.writeln $"{est.KeyGenScratchBytes}:{est.SignScratchBytes}:{est.VerifyScratchBytes}"
                 0
+        elif op = "bench-noop" && count = 1 then
+            Console.writeln "BENCH_BEGIN"
+            Console.writeln "BENCH_END"
+            Console.writeln "OK"
+            0
         elif op = "bench-kg" && count = 5 then
             match parseParamName argv.[startIdx + 1] with
             | None -> Console.writeln "ERR"; 0

@@ -18,6 +18,8 @@ type private CliOptions = {
     RunMerkle: bool
     RunBfvRing: bool
     ExplicitSelection: bool
+    SawAllFlag: bool
+    SawIndividualSuite: bool
     RepoRoot: string option
 }
 
@@ -49,42 +51,46 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunMerkle = false
         RunBfvRing = false
         ExplicitSelection = false
+        SawAllFlag = false
+        SawIndividualSuite = false
         RepoRoot = None
     }
     let rec loop idx opts =
         if idx >= argv.Length then
-            if opts.ExplicitSelection then Ok opts
+            if opts.SawAllFlag && opts.SawIndividualSuite then
+                Error "Conflicting CLI options: '--all' cannot be combined with individual suite flags."
+            elif opts.ExplicitSelection then Ok opts
             else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; ExplicitSelection = true; SawAllFlag = true }
             | "--provider-selection" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--sha256" ->
-                loop (idx + 1) { opts with RunSha256 = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunSha256 = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--manifest" ->
-                loop (idx + 1) { opts with RunManifest = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunManifest = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--fips202" ->
-                loop (idx + 1) { opts with RunFips202 = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunFips202 = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--lattice" ->
-                loop (idx + 1) { opts with RunLattice = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunLattice = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--mlkem" ->
-                loop (idx + 1) { opts with RunMlKem = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunMlKem = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--mldsa" ->
-                loop (idx + 1) { opts with RunMlDsa = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunMlDsa = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--slhdsa" ->
-                loop (idx + 1) { opts with RunSlhDsa = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunSlhDsa = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--fndsa" ->
-                loop (idx + 1) { opts with RunFnDsa = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunFnDsa = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--symmetric" ->
-                loop (idx + 1) { opts with RunSymmetric = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunSymmetric = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--hybrid" ->
-                loop (idx + 1) { opts with RunHybrid = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunHybrid = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--merkle" ->
-                loop (idx + 1) { opts with RunMerkle = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunMerkle = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--bfv-ring" ->
-                loop (idx + 1) { opts with RunBfvRing = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunBfvRing = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--root" ->
                 if idx + 1 >= argv.Length then
                     Error "Missing path argument for --root."
