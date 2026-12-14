@@ -17,6 +17,7 @@ Fidelity.Cryptography.Symmetric = { path = "../Symmetric/Fidelity.Cryptography.S
 Fidelity.Cryptography.Random = { path = "../Random/Fidelity.Cryptography.Random.fidproj" }
 Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
 Fidelity.Cryptography.Signature.Verify = { path = "Fidelity.Cryptography.Signature.Verify.fidproj" }
+Fidelity.Cryptography.Signature.FnDsaType2 = { path = "Fidelity.Cryptography.Signature.FnDsaType2.fidproj" }
 
 [build]
 output = "fidelity_cryptography_signature"

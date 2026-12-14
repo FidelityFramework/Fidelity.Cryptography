@@ -1,0 +1,19 @@
+[package]
+name = "Fidelity.Cryptography.Signature.FnDsaType2"
+version = "0.2.0"
+description = "Pure-NTU Clef Type-2 per-variable FxP-63 scale-witnessed fixed-point contracts for Falcon/FN-DSA (#21, ePrint 2026/1531, CRYPTO-ADL-07)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+
+[build]
+output = "fidelity_cryptography_signature_fndsa_type2"
+output_kind = "library"
+sources = [
+    "FnDsaFixedPointType2.clef"
+]

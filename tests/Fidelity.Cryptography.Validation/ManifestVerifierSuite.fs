@@ -92,6 +92,7 @@ let private admittedErrataTags : Map<string, string> =
         ("noble-ciphers", "noble-ciphers-2.5.0-differential-oracle-only")
         ("fixed-point-fndsa-fxp-falcon-py", "fips206-pre-final-fixed-point-read-only-oracle")
         ("fixed-point-fndsa-fixed-point-c", "fips206-pre-final-fixed-point-read-only-oracle")
+        ("iacr-eprint-2026-1531-paper", "eprint-2026-1531-hal-05757238v1-paper-pdf")
         ("pornin-c-fn-dsa", "fips206-pre-final-wire-format-crosscheck-only")
         ("falcon-sign-nist-kat-r3", "fips206-pre-final-falcon-r3-nist-kat-archive")
         ("blake2-reference-kat", "rfc7693-blake2s-official-reference-kat")
@@ -117,6 +118,7 @@ let private admittedCategories : Map<string, string> =
         ("noble-ciphers", "NobleOracle")
         ("fixed-point-fndsa-fxp-falcon-py", "FixedPointReference")
         ("fixed-point-fndsa-fixed-point-c", "FixedPointReference")
+        ("iacr-eprint-2026-1531-paper", "FixedPointReference")
         ("pornin-c-fn-dsa", "FixedPointReference")
         ("falcon-sign-nist-kat-r3", "AuthoritativeKatArchive")
         ("blake2-reference-kat", "AuthoritativeKat")
@@ -291,6 +293,35 @@ let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (p
     | None ->
         if File.Exists(diskPath) then
             verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
+        elif entry.RepositoryUrl.EndsWith("/document", StringComparison.OrdinalIgnoreCase)
+             || entry.RepositoryUrl.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) then
+            match entry.ArchiveSha256 with
+            | None -> Error (InvalidCommitSha(entry.Id, "<missing-archiveSha256>"))
+            | Some expectedDocSha ->
+                try
+                    let resp = httpClient.GetAsync(entry.RepositoryUrl).GetAwaiter().GetResult()
+                    if not resp.IsSuccessStatusCode then
+                        Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, $"HTTP {int resp.StatusCode} {resp.ReasonPhrase}"))
+                    else
+                        let docBytes = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                        if int64 docBytes.Length <> pf.Bytes then
+                            Error (ByteLengthMismatch(entry.RepositoryUrl, pf.Bytes, int64 docBytes.Length))
+                        else
+                            let actualSha = computeBytesSha256 docBytes
+                            if not (String.Equals(actualSha, expectedDocSha, StringComparison.Ordinal))
+                               || not (String.Equals(actualSha, pf.Sha256, StringComparison.Ordinal)) then
+                                Error (DigestMismatch(entry.RepositoryUrl, pf.Sha256, actualSha))
+                            else
+                                match Option.ofObj (Path.GetDirectoryName(diskPath)) with
+                                | Some parentDir when not (String.IsNullOrEmpty(parentDir)) ->
+                                    Directory.CreateDirectory(parentDir) |> ignore
+                                | _ -> ()
+                                let tmpFile = diskPath + $".tmp-{Guid.NewGuid():N}"
+                                File.WriteAllBytes(tmpFile, docBytes)
+                                File.Move(tmpFile, diskPath, true)
+                                verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
+                with ex ->
+                    Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, ex.Message))
         elif entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) then
             match entry.ArchiveSha256 with
             | None -> Error (InvalidCommitSha(entry.Id, "<missing-archiveSha256>"))
@@ -343,9 +374,12 @@ let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (p
                     Error (UpstreamFetchFailed(entry.Id, rawUrl, ex.Message))
 
 let private validateCorpusMetadata (policy: ManifestPolicy) (legacyTokens: string list) (entry: CorpusEntry) : Result<unit, ManifestError> =
-    let isArchiveZip = entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+    let isArchiveOrDoc =
+        entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+        || entry.RepositoryUrl.EndsWith("/document", StringComparison.OrdinalIgnoreCase)
+        || entry.RepositoryUrl.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)
     let pinOk =
-        if isArchiveZip then
+        if isArchiveOrDoc then
             match entry.ArchiveSha256, entry.CommitSha with
             | Some a, None -> hex64Regex.IsMatch(a)
             | _ -> false
@@ -355,7 +389,7 @@ let private validateCorpusMetadata (policy: ManifestPolicy) (legacyTokens: strin
             | _ -> false
     if not pinOk then
         let badVal =
-            if isArchiveZip then $"archiveSha256={entry.ArchiveSha256}, commitSha={entry.CommitSha}"
+            if isArchiveOrDoc then $"archiveSha256={entry.ArchiveSha256}, commitSha={entry.CommitSha}"
             else $"commitSha={entry.CommitSha}, archiveSha256={entry.ArchiveSha256}"
         Error (InvalidCommitSha(entry.Id, badVal))
     elif String.IsNullOrWhiteSpace(entry.License) || String.IsNullOrWhiteSpace(entry.AuditReference) then

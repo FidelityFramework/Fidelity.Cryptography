@@ -1,0 +1,237 @@
+{
+  "schema": "fidelity.cryptography.dossier.v1",
+  "dossierId": "fndsa-fixed-point",
+  "title": "Fixed-Point Falcon / FN-DSA (ePrint 2026/1531 Theorem 1 First Hop \u0026 Lemma 14) Substantiation Dossier",
+  "issueRef": "Fidelity.Cryptography#21",
+  "adlRefs": [
+    "CRYPTO-ADL-04",
+    "CRYPTO-ADL-07",
+    "CRYPTO-ADL-08",
+    "CRYPTO-ADL-10",
+    "CRYPTO-ADL-14",
+    "CRYPTO-ADL-15",
+    "CRYPTO-ADL-16"
+  ],
+  "sourceProofReceipt": {
+    "sourceFnDsaFixedPointType2Sha256": "f186fac768bda0649a8bd354f14bbf18e6d1903b680605ad736239cbf85664b8",
+    "sourceFnDsaFixedPointMathSha256": "3307a40456b963a85e3093fd8e770dc219e5bc1e0c89ee7e6975491863d3e863",
+    "sourceFnDsaFixedPointSha256": "ba11bae422b6579c53b8e124a19f8110c9638266bc7a21bc18914ac761a54149",
+    "sourceFnDsaVerifySha256": "b5cf83d5c7fcffc88fbd91cb0ff94c832047353604aa2b7ff49e27e65b807b2c",
+    "pinnedEprint2026_1531PaperPdfSha256": "4b132c8fc5b38e1d4c552c39c772ac5dada12d5696050d67a629a83d81e02541",
+    "pinnedType2NtrugenFiltersPySha256": "54eda386f293c15308229347d05de2f32db0483cdf29cbd9a5de772997647e4a",
+    "pinnedType2MBudgetsPySha256": "f70a5622065fcc0547cd568a8ef5fe2c2c8587c83a9d99b92c03f84032e1b9ba",
+    "pinnedType2NrFxpPySha256": "9e472c792731ca7d0941fcfdabe16d18b24cb8ce8341a88bd6325d32582720c5",
+    "libraryCallableInterfaceDigest": "19536054485052f3",
+    "libraryMlirSha256": "72ca424dd063fba1b1cf3acb26a745598f3aead01f0057dc38a9ed00b0a9fa79",
+    "executableCallableInterfaceDigest": "aedfc0c895a2fd38",
+    "executableBinarySha256": "17e1770d5189ca4602c9c4ed91201cc3308d0701488eaf3d429fa197cac6c056",
+    "rocqSourceMd5": "39fc4bff8a7750637330eb1736e32f6d",
+    "rocqGlobMd5": "813cc2fc13624e1e119665b271fe950d"
+  },
+  "clefProofKernel": {
+    "schema": "clef.dossier.v1",
+    "package": "Fidelity.Cryptography.Signature.FnDsaType2@0.2.0",
+    "callableInterfaceDigest": "19536054485052f3",
+    "fnCount": 9,
+    "obligationsTotal": 5,
+    "obligationsStatic": 5,
+    "obligationsPending": 0,
+    "obligationsViolated": 0,
+    "contractsTotal": 34,
+    "contractsProved": 34,
+    "contractsT2": 34,
+    "contractsT3": 0,
+    "contractsT4": 0,
+    "contractsRefuted": 0,
+    "contractsUnsettled": 0,
+    "externAssumptions": 0,
+    "admissionVerdict": "admitted",
+    "compilerOpenCount": 0
+  },
+  "rocqAuditor": {
+    "logicalPrefix": "FnDsaProofs",
+    "module": "FnDsaProofs.FnDsaFixedPointDossier",
+    "sourcePath": "proofs/rocq/fndsa/FnDsaFixedPointDossier.v",
+    "theoremsProved": 8,
+    "theoremsClosedUnderGlobalContext": 8,
+    "axiomsCount": 0,
+    "admittedCount": 0,
+    "rocqchkVerified": true,
+    "fsharpDataRocqVerified": true,
+    "tablesCrossCheckedAgainstClef": 22
+  },
+  "guarantees": [
+    {
+      "clefSymbol": "FnDsaFixedPointType2.verifyType2M21Premise (all 18 TYPE2_* \u002B 4 TYPE1_* constants)",
+      "clefProofKernelLemma": "verifyType2M21Premise prove ensure",
+      "rocqTheorem": "fndsa_q12289_roots_and_inverses / fndsa_eprint1531_m_budgets_sound",
+      "tierScope": "T2 FnDsaType2 ProofKernel contract (0 pending) \u002B 22/22 Clef/Rocq scalar cross-checks wired directly into proved Rocq theorems; Rocq proves q=12289 roots, complex Cauchy-Schwarz |G01| \u003C 2^21, Type-2-in-Type-1 threshold inclusion, and Table 4 root/leaf m-budget inequalities (taking Lemma 8 diagonal \u0026 gs_norm \u003C= 1.17^2*q as explicit hypotheses, and checking the root term n*gamma_FG \u003C 2^21 without Lemma 13 drift)"
+    },
+    {
+      "clefSymbol": "FnDsaFixedPointType2.makeFxR63 / addFxR63 / subFxR63 / retagWidenFxR63 / verifyType2ScalePipeline",
+      "clefProofKernelLemma": "makeFxR63 addFxR63 subFxR63 retagWidenFxR63 verifyType2ScalePipeline require ensure prove",
+      "rocqTheorem": "fndsa_fxp63_rescaling_error_bound",
+      "tierScope": "T2 FnDsaType2 ProofKernel contract (0 pending) enforcing compile-time scale-equality \u0026 widening-retag on constant-tag FxR63 pipeline (scale mismatch refuted with CCS8482; 64-bit Raw overflow \u0026 MagM range post-retag tracked in #95 / OPEN-FXR63-OVERFLOW-AND-MAG-BOUNDS) \u002B zero-axiom Rocq exact single-step rounded-product error enclosure"
+    },
+    {
+      "clefSymbol": "FnDsaFixedPointType2.verifyNrRecipIters / verifyNrRsqrtIters",
+      "clefProofKernelLemma": "verifyNrRecipIters verifyNrRsqrtIters require ensure",
+      "rocqTheorem": "fndsa_nr_recip_end_to_end / fndsa_nr_rsqrt_end_to_end",
+      "tierScope": "T2 FnDsaType2 ProofKernel exact-boundary gates for the separate FX_{m,63} 2^-63 format-precision requirement (pinned fxp/nr_fxp.py: nr_reciprocal \u003E= 6, rsqrt \u003E= 6; both refuted at 5 with CCS8482; currently guarding verifyType2ScalePipeline, see #95 / OPEN-NR-LOOP-WIRING) \u002B supporting exact-arithmetic truncation-error convergence lemmas in Rocq"
+    },
+    {
+      "clefSymbol": "FnDsaFixedPointType2.verifyType2M21Premise / verifyNrRsqrtPremiseIters (dependent chain into Theorem 1 First Hop \u0026 Lemma 14)",
+      "clefProofKernelLemma": "verifyType2M21Premise verifyNrRsqrtPremiseIters verifyType2ScalePipeline",
+      "rocqTheorem": "fndsa_fxp63_rsqrt_rounded_delta_sigma / fndsa_theorem1_first_hop_renyi_security / fndsa_theorem1_eq26_fault_injection_refuted",
+      "tierScope": "Dependent zero-axiom Rocq proof chain for Theorem 1 Item 1 \u0026 First Hop (conditional on explicit leaf input error |eps_D| \u003C= 2^-56 and per-step rounding |r_k| \u003C= 2^-60 in RestsOn): fixed-point leaf u_hat = u*(1\u002Beps_D) \u002B 6 rounded rsqrt steps -\u003E exact-leaf |sigma_bar_i/sigma_i - 1| \u003C= Delta_sigma := 2^-54 -\u003E parameterized H_lemma5 -\u003E Eq. (26) R_call \u003C= 1 \u002B 1/(4*m) -\u003E parameterized H_mult \u0026 HPRR20 chain-rule product bound R_total \u003C= 4/3 -\u003E parameterized H_prob_pres -\u003E Q(E) \u003C 2^-127. Coupled with fault-injection refutations at Delta_bad = 2^-40 and k = 4 (|s-1| \u003E 2^-33 -\u003E Eq. 26 violated, matched by CCS8482 MUT-FNDSA-NR-RSQRT-PREMISE-ITERS 5 -\u003E 4)"
+    }
+  ],
+  "checks": {
+    "liveSuiteLabel": "FnDsaFixedPointSuite (24/24 bit-exact sign_KAT512/1024 \u002B independent DFT oracle \u002B 8/8 threshold flips \u002B CTR_DRBG/custody \u002B widened ELF gate)",
+    "liveChecksPassed": 127,
+    "rocqTheoremsClosed": 8,
+    "tablesCrossChecked": 22,
+    "liveNotes": [
+      "Native 64.64/32.32 math, fixed-iter NR inv/invSqrt/sqrt, FFT/iFFT/split/merge, PRNG \u0026 samplerZ: 20/20 passed",
+      "Pinned fxp-falcon-py sign_KAT512 (12) \u002B sign_KAT1024 (12): 24/24 exact bit-for-bit s2 \u002B sig \u002B FnDsaVerify.verifyRound3=valid",
+      "Independent F# Complex DFT oracle vs native 64.64 ng_falcon.c filter classification: 24/24 exact per-key agreement",
+      "1-unit threshold-shift fault-injection boundary flips on all 4 predicates (fg=58247, hybrid=15, FG=5689510, root=315): 8/8 exact flips",
+      "FN-DSA-512 sealed expanded-key custody \u002B CTR_DRBG signing (FnDsaIpdV1 \u0026 FalconRound3) \u002B QuantaKrypto non-mutation \u002B fault injection: 17/17 passed",
+      "FN-DSA-1024 sealed expanded-key custody \u002B CTR_DRBG signing (FnDsaIpdV1 \u0026 FalconRound3) \u002B QuantaKrypto non-mutation \u002B fault injection: 17/17 passed",
+      "FnDsaFixedPoint ELF widened zero-div \u0026 zero-FP gate (llvm-objdump): 53 native symbols checked, 0 forbidden div/FP/FMA/x87 instructions"
+    ]
+  },
+  "falsified": [
+    {
+      "id": "LIVE-FNDSA-THRESHOLD-AND-ELF",
+      "category": "Live native fixed-point threshold boundary flips, custody/DRBG negatives \u0026 widened ELF zero-div/zero-FP gate",
+      "expectedGate": "8/8 exact 1-unit threshold flips \u002B 7/7 constructed exact-reason negatives \u002B 53-symbol zero div/FP/FMA/x87 ELF gate",
+      "observedOutcome": "1-unit threshold-shift fault-injection boundary flips on all 4 predicates (fg=58247, hybrid=15, FG=5689510, root=315): 8/8 exact flips; FnDsaFixedPoint ELF widened zero-div \u0026 zero-FP gate (llvm-objdump): 53 native symbols checked, 0 forbidden div/FP/FMA/x87 instructions",
+      "rejected": true
+    },
+    {
+      "id": "MUT-FNDSA-KEY-THRESHOLD",
+      "category": "Real-source FnDsaFixedPointType2 mutated NTRUGen key threshold (TYPE2_GAMMA_FG_UP = 3500 -\u003E 4500 breaks M_B_FG_UP=12 \u0026 M_G01=21)",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/FnDsaFixedPointType2.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-FNDSA-SHIFTED-SCALE",
+      "category": "Real-source FnDsaFixedPointType2 shifted FxR63 scale mismatch in addFxR63 (TYPE2_M_B_FG -\u003E TYPE2_M_B_FG_UP)",
+      "expectedGate": "CCS8482 [PreconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/FnDsaFixedPointType2.clef\u0027 with CCS8482 [PreconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-FNDSA-NR-RSQRT-PREMISE-ITERS",
+      "category": "Real-source FnDsaFixedPointType2 premise-derived rsqrt iteration floor violation (verifyNrRsqrtPremiseIters 5 -\u003E 4; k=4 forces |s-1| \u003E 2^-33, strictly violating Theorem 1 Eq. 26)",
+      "expectedGate": "CCS8482 [PreconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/FnDsaFixedPointType2.clef\u0027 with CCS8482 [PreconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-FNDSA-NR-RECIP-ITERS",
+      "category": "Real-source FnDsaFixedPointType2 FX_{m,63} 2^-63 format-precision nr_reciprocal floor (verifyNrRecipIters 6 -\u003E 5; k=5 refuted at b\u0027=2^13 with seed 1/q)",
+      "expectedGate": "CCS8482 [PreconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/FnDsaFixedPointType2.clef\u0027 with CCS8482 [PreconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-FNDSA-NR-RSQRT-ITERS",
+      "category": "Real-source FnDsaFixedPointType2 FX_{m,63} 2^-63 format-precision rsqrt floor (verifyNrRsqrtIters 6 -\u003E 5; k=5 refuted at u=1.17^2 with seed 1/sqrt(q))",
+      "expectedGate": "CCS8482 [PreconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/FnDsaFixedPointType2.clef\u0027 with CCS8482 [PreconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-FNDSA-FIXED-POINT-RECEIPT-TAMPER",
+      "category": "Fail-closed dossier reconciler \u0026 FSharp.Data.Rocq GlobStaleForSource",
+      "expectedGate": "reconcileCommittedDossierFiles \u002B GlobStaleForSource",
+      "observedOutcome": "Rejected mutated .v vs stale .glob (GlobStaleForSource), missing dossier file, and 1-byte tampered JSON/MD files through the production reconciler.",
+      "rejected": true
+    }
+  ],
+  "restsOn": [
+    {
+      "id": "REST-FNDSA-NTRU-SIS",
+      "category": "Cryptographic assumption",
+      "statement": "Short Integer Solution (SIS) / NTRU trapdoor hardness over Z_12289[X]/(X^n\u002B1) for n in {512, 1024} (NIST FIPS 206 / Falcon)."
+    },
+    {
+      "id": "REST-FNDSA-SHAKE-CHACHA",
+      "category": "Cryptographic assumption",
+      "statement": "SHAKE256 HashToPoint modeled as a random oracle and ChaCha20/SP 800-90A CTR_DRBG modeled as secure PRGs."
+    },
+    {
+      "id": "REST-FNDSA-FX63-ROUNDING-AND-LEAF-INPUT",
+      "category": "Explicit finite-precision interface hypotheses (#95)",
+      "statement": "fndsa_fxp63_rsqrt_rounded_delta_sigma takes explicit finite-precision hypotheses for the upstream ffLDL fixed-point leaf relative error (u_hat = u*(1 \u002B eps_D), |eps_D| \u003C= 2^-56) and per-step FX_{m,63} banker\u0027s rounding perturbation (|r_k| \u003C= 2^-60 for seed \u002B 6 steps at m_xy=3, m_out=-6, p=63); discharging both from fxtypes.py and ffLDL propagation is tracked in Fidelity.Cryptography#95."
+    },
+    {
+      "id": "REST-FNDSA-LEMMA5-GAUSSIAN",
+      "category": "Parameterized Lemma 5 / HPRR20 Renyi interface (#95)",
+      "statement": "fndsa_theorem1_first_hop_renyi_security parameterizes Lemma 5 (H_lemma5: R_call \u003C= 1/(1 - 6*alpha*d^2) bounding exp(3*alpha*d^2*(1\u002BO)) for 1\u002BO \u003C= 2 under ideal discrete-Gaussian SamplerZ per Sec 5.4 p. 29), call-sequence multiplicativity (H_mult), and Renyi probability preservation (H_prob_pres) as explicit hypotheses; proving those probabilistic steps in Clutch/Approxis is tracked in Fidelity.Cryptography#95."
+    },
+    {
+      "id": "REST-FNDSA-TARGET-INT",
+      "category": "Hardware/ISA contract",
+      "statement": "Target CPU 64-bit integer arithmetic executes deterministically; zero hardware division and zero FP/FMA/x87 instructions verified across 53 native ELF symbols (branchless CT hardening tracked in #94)."
+    },
+    {
+      "id": "REST-FNDSA-TOOLCHAIN",
+      "category": "Verified toolchain",
+      "statement": "Clef ProofKernel (clef.dossier.v1, 0 pending, 0 violated, admissionVerdict=admitted on FnDsaType2), Rocq 9.3.0 independent checker (rocq check -norec, 0 axioms), and FSharp.Data.Rocq .glob verifier."
+    }
+  ],
+  "compilerOpen": [],
+  "open": [
+    {
+      "id": "OPEN-CCS-FRACTIONAL-SCALE",
+      "category": "Clef CCS fractional-exponent dimension types (CRYPTO-ADL-07; #95)",
+      "statement": "Manual constant-tag MagM scale witnesses and ProofKernel require/ensure contracts enforce compile-time scale agreement in FnDsaFixedPointType2.clef today (not yet wired into the live Type-1 64.64 signer); upgrade to native CCS negative/fractional-exponent dimension types (2^-f units-of-measure) and wire Type-2 FxR63 into the signer once CCS fractional-exponent scale checking lands (tracked in Fidelity.Cryptography#95, M5)."
+    },
+    {
+      "id": "OPEN-FXR63-OVERFLOW-AND-MAG-BOUNDS",
+      "category": "Tier 2 FxR63 Raw overflow \u0026 MagM range post-retag (#95)",
+      "statement": "addFxR63 and subFxR63 do not yet carry 64-bit signed Raw overflow preconditions, and retagWidenFxR63 does not yet re-check MagM \u003C= 30 after widening; tracked in Fidelity.Cryptography#95 (M5)."
+    },
+    {
+      "id": "OPEN-NR-LOOP-WIRING",
+      "category": "Tier 2 production NR loop gating (#95)",
+      "statement": "verifyNrRecipIters, verifyNrRsqrtPremiseIters, and verifyNrRsqrtIters currently gate the Type-2 proof kernel pipeline (verifyType2ScalePipeline) rather than the live Type-1 FnDsaFixedPointMath.clef loops (which use the 48/17 - 32/17*x seed at k=6/7); wire ProofKernel iteration gates directly onto Type-2 NR loops once Type-2 signing is implemented (tracked in Fidelity.Cryptography#95, M5)."
+    },
+    {
+      "id": "OPEN-SYMPLECTIC-LEMMA8",
+      "category": "Tier 3 symplectic-pair proof of ePrint 2026/1531 Lemma 8 (#95)",
+      "statement": "fndsa_eprint1531_m_budgets_sound takes the Lemma 8 Gram-diagonal interval (q/alpha_hybrid^2 \u003C= d_jj \u003C= alpha_hybrid^2*q) and stock Falcon gs_norm \u003C= 1.17^2*q as explicit hypotheses; formalize the full symplectic-pair derivation of Lemma 8 (Eqs. 15-16, Appendix B.4) in Rocq (tracked in Fidelity.Cryptography#95, M5)."
+    },
+    {
+      "id": "OPEN-NR-RECIP-AND-FFLDL-ROUNDING",
+      "category": "Tier 3 fxtypes.py rounding, nr_reciprocal \u0026 Lemma 12/13 ffSampling drift (#95)",
+      "statement": "fndsa_fxp63_rsqrt_rounded_delta_sigma carries explicit upstream leaf input error |eps_D| \u003C= 2^-56 and per-step rsqrt rounding |r_k| \u003C= 2^-60 into exact-leaf Delta_sigma = 2^-54; pinning fxtypes.py banker\u0027s rounding, deriving |r_k| \u003C= 2^-60 from fndsa_fxp63_rescaling_error_bound, discharging nr_reciprocal rounding (~2^-59 relative per nr_fxp.py:88-89) \u0026 ffLDL leaf error |eps_D| \u003C= 2^-56, and formalizing Lemma 12/13 recursive ffSampling center drift (Delta_t) are tracked in Fidelity.Cryptography#95 (M5)."
+    },
+    {
+      "id": "OPEN-CLUTCH-PRHL-FNDSA",
+      "category": "Tier 4b Clutch/Approxis probabilistic game-theory (CRYPTO-ADL-10; #95)",
+      "statement": "The dependent algebraic Renyi-security chain for Theorem 1 First Hop (Delta_sigma = 2^-54 -\u003E H_lemma5 -\u003E Eq. 26 -\u003E H_mult \u0026 HPRR20 product bound R_total \u003C= 4/3 -\u003E H_prob_pres -\u003E Q(E) \u003C 2^-127) is machine-checked in Rocq; discharging H_lemma5/H_mult/H_prob_pres probabilistically, Theorem 1 Item 2 (Delta_t Second Hop), and the full interactive UF-CMA Clutch/Approxis pRHL reduction (including BerExp s \u003C= 63 cap) are tracked in Fidelity.Cryptography#95 (M5)."
+    },
+    {
+      "id": "OPEN-FNDSA-SIGNER-HARDENING-94",
+      "category": "Production signer hardening (#94)",
+      "statement": "Branchless constant-time arithmetic/berExp rewrite, caller-owned reentrant math scratch, full NTRUSolve key-generation tower, SIV-GCM \u002B version-string AAD sealing, and final FIPS 206 n=1024 threshold alignment tracked in Fidelity.Cryptography#94 (M5)."
+    }
+  ],
+  "namedPremise": {
+    "premiseId": "ePrint-2026-1531-Theorem1-Item1-FirstHop-Lemma14-FX63-rsqrt",
+    "paperCitation": "Daniel De Almeida Braga, Pierre-Alain Fouque, Bachir Lachguel, Thomas Prest, \u0022Toward a Secure Fixed-Point Implementation of the Falcon Signature Scheme\u0022, CRYPTO 2026 / IACR ePrint 2026/1531 / HAL hal-05757238v1 (57 pp., CC BY 4.0)",
+    "openAccessUrl": "https://inria.hal.science/hal-05757238v1 (version-pinned PDF: https://inria.hal.science/hal-05757238v1/document)",
+    "pinnedPdfPath": "artifacts/upstream-cache/iacr-eprint-2026-1531-paper/4b132c8fc5b38e1d4c552c39c772ac5dada12d5696050d67a629a83d81e02541/paper.pdf",
+    "pinnedPdfBytes": 1411854,
+    "pinnedPdfSha256": "4b132c8fc5b38e1d4c552c39c772ac5dada12d5696050d67a629a83d81e02541",
+    "paperSectionsAndLemmas": "Section 5.4 Theorem 1 Item 1 \u0026 First Hop (Eq. 26, pp. 29-30) and Lemma 14 (Eq. 25, p. 29; HPRR20 Lemma 11 chain-rule product bound), instantiated on Falcon-512 (lambda=128, alpha=255, Q_s=2^60, N_max=2^71) over Section 4.2 Lemma 7 (Eqs. 9-12, p. 20), Table 4 root/leaf m-budgets (p. 40), and Section 7.2 / pinned fxp/nr_fxp.py FX_{m,63} rsqrt.",
+    "verbatimPremiseStatement": "Theorem 1, Item 1 \u0026 Eq. (26) (Sec 5.4, pp. 29-30): \u00221. For any (f,g,F,G) output by NTRUGen, the leaves (sigma_i)_{i in [2n]} and (sigma_bar_i)_{i in [2n]} of the trees computed from (f,g,F,G) in exact and fixed-point arithmetic, respectively, satisfy: |sigma_bar_i / sigma_i - 1| \u003C= Delta_sigma.\u0022 \u0022Assume that alpha*Delta_sigma \u003C= 1/8 and that: exp(3*alpha*Delta_sigma^2*(1 \u002B O(eps \u002B alpha*Delta_sigma))) \u003C= 1 \u002B 1/(4*N).\u0022 Combined with Lemma 14 (Eq. 25, p. 29): per-call R_{2*lambda-1} \u003C= 1 \u002B 1/(4*Q_s) preserves (lambda - 1)-bit security (first hop, conditional on explicit ffLDL leaf error |eps_D| \u003C= 2^-56 and per-step rounding |r_k| \u003C= 2^-60 in RestsOn).",
+    "admissibleKeySet": "Falcon-512 (n=512, q=12289) NTRUGen keys satisfying Lemma 7 (Eqs. 9-12) instantiated in pinned fxp-falcon-py@84002969 (falcon_ref/ntrugen_filters.py \u0026 fxp/m_budgets.py): ||FFT(f,g)||_inf \u003C gamma_fg = 255, alpha_hybrid(f,g) \u003C= gamma_hybrid = 4, ||FFT(F,G)||_inf \u003C= gamma_FG = 3500, ||FFT(L10_root)||_inf \u003C= gamma_root = 24, and stock Falcon gs_norm \u003C= 1.17^2 * q (so every ffLDL leaf D_ii in [q/1.17^2, 1.17^2*q]).",
+    "errorMetric": "Paper Theorem 1 Item 1 worst-case leaf relative error |sigma_bar_i / sigma_i - 1| \u003C= Delta_sigma (proved in zero-axiom Rocq at Delta_sigma = 2^-54 from fixed-point leaf u_hat = u*(1\u002Beps_D) with |eps_D| \u003C= 2^-56 and 6 rounded rsqrt steps |r_k| \u003C= 2^-60) chained dependently through H_lemma5 -\u003E Eq. (26) R_call \u003C= 1 \u002B 1/(4*m) -\u003E H_mult \u0026 HPRR20 product bound R_total \u003C= 4/3 -\u003E H_prob_pres -\u003E Q(E) \u003C 2^-127 (refuted by fault injection at Delta_bad = 2^-40 and k = 4 rsqrt iterations where |s - 1| \u003E 2^-33 violates Eq. 26). Separate FX_{m,63} 2^-63 format-precision truncation bounds (k=6 vs k=5) are tracked distinctly as supporting lemmas."
+  }
+}

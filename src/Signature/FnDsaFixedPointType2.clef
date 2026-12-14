@@ -1,0 +1,148 @@
+///{ Pure-NTU Clef Type-2 Per-Variable Fixed-Point Scaling & ProofKernel Budget Contracts (#21).
+     Encodes the ePrint 2026/1531 (De Almeida Braga, Fouque, Lachguel, Prest; CRYPTO 2026 / HAL hal-05757238v1)
+     Type-2 FxR/FxC (FX_{m,63}, 64-bit signed words) magnitude budgets (Section 4.2 Lemma 7, Section 4.3 Lemma 8,
+     Section 5.4 Theorem 1, Section 7.2) and exact proven minimum fixed-iteration Newton-Raphson iteration contracts
+     as erasable Tier-2 Clef ProofKernel obligations (`require` / `ensure` / `prove`), cross-checked against:
+       - artifacts/upstream-cache/iacr-eprint-2026-1531-paper/4b132c8fc5b38e1d4c552c39c772ac5dada12d5696050d67a629a83d81e02541/paper.pdf
+       - artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/falcon_ref/ntrugen_filters.py
+       - artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/fxp/m_budgets.py
+       - artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/fxp/nr_fxp.py
+       - proofs/rocq/fndsa/FnDsaFixedPointDossier.v (zero-axiom Rocq 9.3.0 independent checker)
+     Governing rulings: CRYPTO-ADL-07, CRYPTO-ADL-10, CRYPTO-ADL-15, CRYPTO-ADL-16.
+     Note: Manual MagM scale witnesses bridge Clef Tier-2 contracts until native CCS fractional-exponent
+     dimension types (`2^-f` units-of-measure) land and wire into the live signer (tracked in OPEN-CCS-FRACTIONAL-SCALE).
+}///
+module Fidelity.Cryptography.Signature.FnDsaFixedPointType2
+
+// Tagged Type-2 fixed-point real scalar: value = 2^(MagM - 63) * Raw, with |Raw| < 2^63.
+type FxR63 = {
+    Raw: int
+    MagM: int
+}
+
+signature
+    val makeFxR63 (raw: int) (magM: int) : FxR63
+    val addFxR63 (a: FxR63) (b: FxR63) : FxR63
+    val subFxR63 (a: FxR63) (b: FxR63) : FxR63
+    val retagWidenFxR63 (a: FxR63) (shift: int) : FxR63
+    val verifyNrRecipIters (iters: int) : int
+    val verifyNrRsqrtPremiseIters (iters: int) : int
+    val verifyNrRsqrtIters (iters: int) : int
+    val verifyType2M21Premise () : int
+    val verifyType2ScalePipeline () : int
+end
+
+module FnDsaFixedPointType2 : gradeZero =
+    // Pinned ePrint 2026/1531 Falcon-512 Type-2 FxP-63 parameters
+    // (fxp-falcon-py@84002969: falcon_ref/ntrugen_filters.py, fxp/m_budgets.py, fxp/nr_fxp.py)
+    let literal TYPE2_Q = 12289
+    let literal TYPE2_N_512 = 512
+    let literal TYPE2_PREC_P = 63
+    let literal TYPE2_GAMMA_FG = 255
+    let literal TYPE2_GAMMA_HYBRID = 4
+    let literal TYPE2_GAMMA_FG_UP = 3500
+    let literal TYPE2_GAMMA_ROOT = 24
+    let literal TYPE2_GS_NUM = 117 // alpha_GPV = 1.17 = 117/100 (leaf bound 1.17^2 * q < 2^15)
+    let literal TYPE2_M_B_FG = 8
+    let literal TYPE2_M_B_FG_UP = 12
+    let literal TYPE2_M_L10_ROOT = 5
+    let literal TYPE2_M_D = 18
+    let literal TYPE2_M_D_LEAF = 15
+    let literal TYPE2_M_G01 = 21
+    let literal TYPE2_M_SIGN_STD = 21
+    // Exact Rocq-proven minimum Newton-Raphson iteration counts:
+    //   1. Theorem 1 Eq. (26) premise floor for rsqrt on [q/1.17^2, 1.17^2*q] (seed 1/sqrt(q)):
+    //      k >= 5 (k = 4 leaves residual > 2^-32 -> |s - 1| > 2^-33, strictly violating Eq. 26 at lambda=128, Q_s=2^60).
+    //   2. Separate FX_{m,63} 2^-63 format-precision floor (fxp/nr_fxp.py):
+    //      - nr_reciprocal on binade [2^13, 2^14) with seed 1/q: k >= 6 (k=5 fails at b'=2^13, residual > 2^-63).
+    //      - rsqrt on [q/1.17^2, 1.17^2*q] with seed 1/sqrt(q): k >= 6 (k=5 fails at u=1.17^2, residual > 2^-63).
+    let literal TYPE2_NR_RECIP_MIN_ITERS = 6
+    let literal TYPE2_NR_RSQRT_PREMISE_MIN_ITERS = 5
+    let literal TYPE2_NR_RSQRT_MIN_ITERS = 6
+
+    let makeFxR63 (raw: int) (magM: int) : FxR63 =
+        require (magM >= -16 && magM <= 30)
+        ensure fun r -> r.MagM = magM
+        { Raw = raw; MagM = magM }
+
+    // Same-scale addition: mismatched MagM is a compile-time Tier-2 ProofKernel refutation (CCS8482).
+    let addFxR63 (a: FxR63) (b: FxR63) : FxR63 =
+        require (a.MagM = b.MagM)
+        ensure fun r -> r.MagM = a.MagM
+        { Raw = a.Raw + b.Raw; MagM = a.MagM }
+
+    let subFxR63 (a: FxR63) (b: FxR63) : FxR63 =
+        require (a.MagM = b.MagM)
+        ensure fun r -> r.MagM = a.MagM
+        { Raw = a.Raw - b.Raw; MagM = a.MagM }
+
+    // Widening retag by shift in [0, 62] (new MagM = a.MagM + shift); negative tightening shift is refuted at compile time.
+    let retagWidenFxR63 (a: FxR63) (shift: int) : FxR63 =
+        require (0 <= shift && shift < 63)
+        ensure fun r -> r.MagM = a.MagM + shift
+        { Raw = a.Raw >>> shift; MagM = a.MagM + shift }
+
+    // Proven minimum fixed-iteration Newton-Raphson reciprocal gate (FX_{m,63} 2^-63 format target, fxp/nr_fxp.py):
+    // k >= 6 on binade [2^13, 2^14) with seed 1/q (k=5 fails at b'=2^13 with residual ~ 2^-50.7 > 2^-63).
+    let verifyNrRecipIters (iters: int) : int =
+        require (iters >= TYPE2_NR_RECIP_MIN_ITERS)
+        ensure fun r -> r >= 6
+        iters
+
+    // Proven minimum rsqrt iteration gate directly derived from ePrint 2026/1531 Theorem 1 Eq. (26):
+    // k >= 5 (k=4 fails at u=1.17^2 with |s - 1| > 2^-33, strictly violating Eq. 26).
+    let verifyNrRsqrtPremiseIters (iters: int) : int =
+        require (iters >= TYPE2_NR_RSQRT_PREMISE_MIN_ITERS)
+        ensure fun r -> r >= 5
+        iters
+
+    // Proven minimum fixed-iteration Newton-Raphson inverse square root gate (FX_{m,63} 2^-63 format target, fxp/nr_fxp.py):
+    // k >= 6 on [q/1.17^2, 1.17^2*q] with seed 1/sqrt(q) (k=5 fails at u=1.17^2 with residual ~ 2^-61.6 > 2^-63).
+    let verifyNrRsqrtIters (iters: int) : int =
+        require (iters >= TYPE2_NR_RSQRT_MIN_ITERS)
+        ensure fun r -> r >= 6
+        iters
+
+    // Named ePrint 2026/1531 Type-2 root/leaf m-budget discharge (m_budgets.py + ntrugen_filters.py):
+    // Proves root Gram, Lemma-9 diagonal, leaf, and standard root-target magnitudes fit strictly inside declared 2^m (< 2^21).
+    let verifyType2M21Premise () : int =
+        ensure fun r -> r = 21
+        let gFg = TYPE2_GAMMA_FG
+        let gHyb = TYPE2_GAMMA_HYBRID
+        let gFGUp = TYPE2_GAMMA_FG_UP
+        let gRoot = TYPE2_GAMMA_ROOT
+        let gsNum = TYPE2_GS_NUM
+        // Check 1b -> M_B_FG = 8 (2^8 = 256)
+        prove (gFg < 256)
+        // Root Gram diagonal G00 = |f|^2 + |g|^2 < 2 * gamma_fg^2 < 2^17 < 2^18 (M_D = 18, 2^18 = 262144)
+        prove (2 * gFg * gFg < 262144)
+        // Check 2 (Paper Sec 4.3 Lemma 8, Eq. 15; upstream m_budgets.py calls it Lemma 9) -> D_ii <= gamma_hybrid^2 * q < 2^18 (M_D = 18)
+        prove (gHyb * gHyb * TYPE2_Q < 262144)
+        // Stock GS norm bound at leaves: (117/100)^2 * 12289 < 2^15 = 32768 (M_D_LEAF = 15)
+        prove (gsNum * gsNum * TYPE2_Q < 32768 * 10000)
+        // Check 3 -> M_B_FG_UP = 12 (2^12 = 4096)
+        prove (gFGUp < 4096)
+        // Root off-diagonal |G01| <= 2 * gamma_fg * gamma_FG < 2^21 = 2097152 (M_G01 = 21)
+        prove (2 * gFg * gFGUp < 2097152)
+        // Check 4 -> M_L10_ROOT = 5 (2^5 = 32)
+        prove (gRoot < 32)
+        // Standard signing root target term (without Lemma 13 drift, tracked in Open): n * gamma_FG < 2^21 = 2097152 (M_SIGN_STD = 21)
+        prove (TYPE2_N_512 * gFGUp < 2097152)
+        // Root/leaf budgets fit strictly inside 32.64 (integer part 31) and 64.64 (integer part 63)
+        prove (TYPE2_M_SIGN_STD < 31 && TYPE2_M_SIGN_STD < TYPE2_PREC_P)
+        TYPE2_M_SIGN_STD
+
+    // Exercises compile-time scale agreement, widening retag, and exact minimum NR iteration contracts end-to-end.
+    let verifyType2ScalePipeline () : int =
+        let m21 = verifyType2M21Premise ()
+        let a = makeFxR63 1024 TYPE2_M_B_FG
+        let b = makeFxR63 2048 TYPE2_M_B_FG
+        let sumFg = addFxR63 a b
+        let wideD = retagWidenFxR63 sumFg (TYPE2_M_D - TYPE2_M_B_FG)
+        let dTerm = makeFxR63 4096 TYPE2_M_D
+        let accD = subFxR63 wideD dTerm
+        let nrRec = verifyNrRecipIters 6
+        let nrSqPrem = verifyNrRsqrtPremiseIters 5
+        let nrSq = verifyNrRsqrtIters 6
+        prove (accD.MagM = TYPE2_M_D && nrRec >= 6 && nrSqPrem >= 5 && nrSq >= 6 && m21 = 21)
+        accD.MagM + nrRec + nrSqPrem + nrSq

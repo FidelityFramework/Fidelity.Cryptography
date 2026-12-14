@@ -728,6 +728,18 @@
           "localPath": null
         },
         {
+          "path": "fxp/m_budgets.py",
+          "bytes": 6310,
+          "sha256": "f70a5622065fcc0547cd568a8ef5fe2c2c8587c83a9d99b92c03f84032e1b9ba",
+          "localPath": null
+        },
+        {
+          "path": "fxp/nr_fxp.py",
+          "bytes": 5488,
+          "sha256": "9e472c792731ca7d0941fcfdabe16d18b24cb8ce8341a88bd6325d32582720c5",
+          "localPath": null
+        },
+        {
           "path": "scripts/sign_KAT.py",
           "bytes": 622095,
           "sha256": "cbfc06b67b95b82b465541052cbf909ef33c830a4b1d2fe9282829ba0aa608bd",
@@ -759,6 +771,28 @@
           "path": "ntrugen/src/ng_falcon.c",
           "bytes": 16959,
           "sha256": "997b0b8e38a9e392caacea2873a576cfcc1f22fb0d9509695f0cfa2bf6120c2b",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "iacr-eprint-2026-1531-paper",
+      "category": "FixedPointReference",
+      "standard": "FIPS-206-FixedPoint-Paper",
+      "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
+      "repositoryUrl": "https://inria.hal.science/hal-05757238v1/document",
+      "archiveSha256": "4b132c8fc5b38e1d4c552c39c772ac5dada12d5696050d67a629a83d81e02541",
+      "releaseTag": "eprint-2026-1531-hal-05757238v1",
+      "license": "CC-BY-4.0 (Open-Access HAL hal-05757238v1)",
+      "auditReference": "De Almeida Braga, Fouque, Lachguel, Prest, Toward a Secure Fixed-Point Implementation of the Falcon Signature Scheme (CRYPTO 2026 / IACR ePrint 2026/1531 / HAL hal-05757238v1, 57 pp.)",
+      "errataDisposition": "eprint-2026-1531-hal-05757238v1-paper-pdf",
+      "usagePolicy": "ReadOnlySpecCrossCheck",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "paper.pdf",
+          "bytes": 1411854,
+          "sha256": "4b132c8fc5b38e1d4c552c39c772ac5dada12d5696050d67a629a83d81e02541",
           "localPath": null
         }
       ]
