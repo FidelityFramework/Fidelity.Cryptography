@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "1.0",
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "issue": "FidelityFramework/Fidelity.Cryptography#24",
+  "package": "Fidelity.Cryptography.Fhe",
+  "modules": [
+    "Fidelity.Cryptography.Fhe.BfvRing",
+    "Fidelity.Cryptography.Fhe.BfvScale"
+  ],
+  "governingReferences": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-03",
+    "CRYPTO-ADL-06",
+    "CRYPTO-ADL-11",
+    "CRYPTO-ADL-13",
+    "HelloFHE/wiki/First-Party-Cryptography",
+    "IACR 2024/463",
+    "ePrint 2012/144",
+    "ePrint 2018/117"
+  ],
+  "obligations": [
+    {
+      "id": "BFV-RING-OBL-01",
+      "tier": "Tier2-cvc5",
+      "state": "Open",
+      "statement": "BfvRing.negacyclicMulExactInto computes exact polynomial product in Z[X]/(X^N + 1) with signed fold X^N = -1 and zero silent signed-64-bit accumulator overflow whenever N * boundA * boundB <= 2^62."
+    },
+    {
+      "id": "BFV-RING-OBL-02",
+      "tier": "Tier2-cvc5",
+      "state": "Open",
+      "statement": "BfvRing.validateAccumulatorBound rejects every (degreeN, boundA, boundB) whose exact product exceeds 2^62 without overflowing signed 64-bit arithmetic."
+    },
+    {
+      "id": "BFV-SCALE-OBL-03",
+      "tier": "Tier2-cvc5",
+      "state": "Open",
+      "statement": "BfvScale.decodeMarginFixture preserves exact decoding round(t * ((Delta * m + v) mod q) / q) mod t = m whenever 2 * |t * v - rho * m| < q under explicit rounding tie rules."
+    },
+    {
+      "id": "BFV-SCALE-OBL-04",
+      "tier": "Tier4-Rocq-cRHL",
+      "state": "Open",
+      "statement": "BfvScale.liftedBfvMulScaleRoundInto computes exact round(t * (lift(a) * lift(b)) / q) mod q over Z[X]/(X^N + 1) in 7-limb radix-2^28 arithmetic (196-bit capacity) with zero premature intermediate reduction mod q, zero hardware division, and zero floating-point instructions."
+    }
+  ]
+}

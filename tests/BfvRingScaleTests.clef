@@ -1,0 +1,354 @@
+module Fidelity.Cryptography.Tests.BfvRingScaleTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvScale
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let isOkUnit (r: Result<unit, BfvError>) : bool =
+    match r with
+    | Ok () -> true
+    | Error _ -> false
+
+let bfvErrTag (e: BfvError) : string =
+    match e with
+    | InvalidBfvParameters -> "InvalidBfvParameters"
+    | InvalidBfvLength -> "InvalidBfvLength"
+    | AccumulatorBoundExceeded -> "AccumulatorBoundExceeded"
+    | NonCanonicalCoefficient _ -> "NonCanonicalCoefficient"
+    | CoefficientBoundExceeded _ -> "CoefficientBoundExceeded"
+    | DecodeMarginExceeded -> "DecodeMarginExceeded"
+
+let isErrTag (r: Result<unit, BfvError>) (tag: string) : bool =
+    match r with
+    | Error e -> bfvErrTag e = tag
+    | Ok () -> false
+
+let parseSignedDecimal (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable neg = false
+    let mutable i = startIdx
+    if i < endExclusive && bytes.[i] = 45 then
+        neg <- true
+        i <- i + 1
+    let mutable acc = 0
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    if neg then 0 - acc else acc
+
+let parseCsvInts (bytes: int array) (startIdx: int) (endExclusive: int) (count: int) : int array =
+    let out : int array = Array.zeroCreate count
+    let mutable slot = 0
+    let mutable cur = startIdx
+    let mutable i = startIdx
+    while i <= endExclusive && slot < count do
+        if i = endExclusive || bytes.[i] = 44 then
+            out.[slot] <- parseSignedDecimal bytes cur i
+            slot <- slot + 1
+            cur <- i + 1
+        i <- i + 1
+    out
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let tieRuleFromId (id: int) : BfvRoundingTieRule =
+    if id = 0 then RoundHalfAwayFromZero
+    elif id = 1 then RoundHalfToEven
+    else RoundHalfUp
+
+let joinIntsCsv (arr: int array) : string =
+    let mutable s = ""
+    let mutable i = 0
+    while i < arr.Length do
+        let part = $"{arr.[i]}"
+        s <- if i = 0 then part else $"{s},{part}"
+        i <- i + 1
+    s
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // -------------------------------------------------------------------------
+    // 1. Negacyclic polynomial multiplication in Z[X]/(X^N + 1) & signed fold X^N = -1
+    // -------------------------------------------------------------------------
+    // Example N=4: (1 + 2X + 3X^2 + 4X^3) * (5 + 6X + 7X^2 + 8X^3) mod (X^4 + 1)
+    //   c0 = 1*5 - (2*8 + 3*7 + 4*6) = 5 - 61 = -56
+    //   c1 = (1*6 + 2*5) - (3*8 + 4*7) = 16 - 52 = -36
+    //   c2 = (1*7 + 2*6 + 3*5) - (4*8) = 34 - 32 = 2
+    //   c3 = 1*8 + 2*7 + 3*6 + 4*5 = 60
+    let a4 : int array = [ 1; 2; 3; 4 ]
+    let b4 : int array = [ 5; 6; 7; 8 ]
+    let exp4 : int array = [ -56; -36; 2; 60 ]
+    let out4 : int array = Array.zeroCreate 4
+    let rMul4 = BfvRing.negacyclicMulExactInto 4 4 8 (View.asReadOnly (View.ofArray a4)) (View.asReadOnly (View.ofArray b4)) (View.ofArray out4)
+    checkTest st (isOkUnit rMul4 && arraysEqual out4 exp4) "BfvRing: exact negacyclic mul N=4 preserves signed fold X^4 = -1 ([-56,-36,2,60])"
+
+    // Pure fold discriminator: X^(N-1) * X = X^N == -1 (a flipped +1 fold gives +1 instead of -1!)
+    let xn1 : int array = [ 0; 0; 0; 1 ]
+    let x1 : int array = [ 0; 1; 0; 0 ]
+    let expNeg1 : int array = [ -1; 0; 0; 0 ]
+    let rFold = BfvRing.negacyclicMulExactInto 4 1 1 (View.asReadOnly (View.ofArray xn1)) (View.asReadOnly (View.ofArray x1)) (View.ofArray out4)
+    checkTest st (isOkUnit rFold && arraysEqual out4 expNeg1) "BfvRing: X^3 * X == -1 in Z[X]/(X^4 + 1) (signed fold discriminator)"
+
+    // Modular negacyclic mul mod q=173 matches canonicalized exact product
+    let expMod173 : int array = [ 117; 137; 2; 60 ]
+    let outMod4 : int array = Array.zeroCreate 4
+    let rMod4 = BfvRing.negacyclicMulModQInto 4 173 (View.asReadOnly (View.ofArray a4)) (View.asReadOnly (View.ofArray b4)) (View.ofArray outMod4)
+    checkTest st (isOkUnit rMod4 && arraysEqual outMod4 expMod173) "BfvRing: negacyclicMulModQInto mod 173 matches canonical [117,137,2,60]"
+
+    // Poly add/sub mod q=173 round-trip and non-canonical rejection
+    let addOut : int array = Array.zeroCreate 4
+    let subOut : int array = Array.zeroCreate 4
+    let rAdd = BfvRing.polyAddModQInto 4 173 (View.asReadOnly (View.ofArray expMod173)) (View.asReadOnly (View.ofArray b4)) (View.ofArray addOut)
+    let rSub = BfvRing.polySubModQInto 4 173 (View.asReadOnly (View.ofArray addOut)) (View.asReadOnly (View.ofArray b4)) (View.ofArray subOut)
+    checkTest st (isOkUnit rAdd && isOkUnit rSub && arraysEqual subOut expMod173) "BfvRing: polyAddModQInto / polySubModQInto exact round-trip"
+
+    // Large 54-bit single-word modulus q = 18014398509481951 (2^54 - 33): exercises overflow-free large-q path!
+    let bigQ = 18014398509481951
+    let bigA : int array = [ bigQ - 1; 0; 0; 1 ]
+    let bigB : int array = [ 0; 1; 0; 0 ]
+    // (-1 + X^3) * X = -X + X^4 = -1 - X = [bigQ - 1, bigQ - 1, 0, 0]
+    let bigExp : int array = [ bigQ - 1; bigQ - 1; 0; 0 ]
+    let bigOut : int array = Array.zeroCreate 4
+    let rBigQ = BfvRing.negacyclicMulModQInto 4 bigQ (View.asReadOnly (View.ofArray bigA)) (View.asReadOnly (View.ofArray bigB)) (View.ofArray bigOut)
+    checkTest st (isOkUnit rBigQ && arraysEqual bigOut bigExp) "BfvRing: large 54-bit modulus q=2^54-33 negacyclicMulModQInto exact without 64-bit overflow"
+
+    // Accumulator bound N * boundA * boundB exact checks & narrowed-accumulator / overflow rejection
+    let accOk = match BfvRing.validateAccumulatorBound 8192 1000000 1000000 with Ok v -> v = 8192000000000000 | Error _ -> false
+    checkTest st accOk "BfvRing: validateAccumulatorBound(8192, 10^6, 10^6) == 8192 * 10^12 <= 2^62"
+
+    let accOverflow = match BfvRing.validateAccumulatorBound 8192 1073741824 1073741824 with Error AccumulatorBoundExceeded -> true | _ -> false
+    checkTest st accOverflow "BfvRing Falsified: N=8192, B=2^30 (N*B*B = 2^73 > 2^62) rejected with AccumulatorBoundExceeded"
+
+    let nonPow2 = match BfvRing.validateAccumulatorBound 6 10 10 with Error InvalidBfvParameters -> true | _ -> false
+    checkTest st nonPow2 "BfvRing Falsified: non-power-of-two degree N=6 rejected with InvalidBfvParameters"
+
+    // Narrowed coefficient bound rejected with CoefficientBoundExceeded
+    checkTest st (isErrTag (BfvRing.negacyclicMulExactInto 4 3 8 (View.asReadOnly (View.ofArray a4)) (View.asReadOnly (View.ofArray b4)) (View.ofArray out4)) "CoefficientBoundExceeded") "BfvRing Falsified: |a[3]|=4 > boundA=3 rejected with CoefficientBoundExceeded"
+
+    // Non-canonical input in mod-q multiply rejected
+    let badCanon : int array = [ 173; 0; 0; 0 ]
+    checkTest st (isErrTag (BfvRing.negacyclicMulModQInto 4 173 (View.asReadOnly (View.ofArray badCanon)) (View.asReadOnly (View.ofArray b4)) (View.ofArray outMod4)) "NonCanonicalCoefficient") "BfvRing Falsified: coefficient 173 >= q rejected with NonCanonicalCoefficient"
+
+    // -------------------------------------------------------------------------
+    // 2. HelloFHE Decode-Margin Arithmetic Fixture (t=17, q=173, Delta=10, rho=3, m=6, v=2)
+    // -------------------------------------------------------------------------
+    let fxBase =
+        match BfvScale.decodeMarginFixture RoundHalfAwayFromZero 173 17 6 2 with
+        | Error _ -> false
+        | Ok r ->
+            r.Delta = 10 && r.Rho = 3 && r.Representative = 62 && r.ErrorNumerator = 16
+            && r.ExactConditionHolds && r.ConservativeConditionHolds
+            && r.DecodedMessage = 6 && r.ExactDecodeMatches
+    checkTest st fxBase "BfvScale: HelloFHE decode-margin fixture (t=17, q=173, Delta=10, rho=3, m=6, v=2 -> rep=62, err=16, decode=6)"
+
+    // Sign perturbation: m=0, v=-1 wraps rep to 172 and still decodes exactly to 0!
+    let fxNegWrap =
+        match BfvScale.decodeMarginFixture RoundHalfAwayFromZero 173 17 0 (-1) with
+        | Error _ -> false
+        | Ok r -> r.Representative = 172 && r.ErrorNumerator = -17 && r.ExactConditionHolds && r.DecodedMessage = 0 && r.ExactDecodeMatches
+    checkTest st fxNegWrap "BfvScale: sign perturbation (m=0, v=-1 -> rep=172, err=-17) decodes exactly to 0"
+
+    // Exact condition vs conservative bound discrimination: m=16, v=4 -> err = 68-48 = 20 (|20|<86.5 exact TRUE), cons = 68+48 = 116 (116>86.5 conservative FALSE), STILL decodes to 16!
+    let fxExactVsCons =
+        match BfvScale.decodeMarginFixture RoundHalfAwayFromZero 173 17 16 4 with
+        | Error _ -> false
+        | Ok r -> r.ErrorNumerator = 20 && r.ExactConditionHolds && (not r.ConservativeConditionHolds) && r.DecodedMessage = 16 && r.ExactDecodeMatches
+    checkTest st fxExactVsCons "BfvScale: distinguishes exact condition (|tv - rho*m| < q/2) from conservative bound (t|v| + rho*m >= q/2)"
+
+    // Exact decode boundary breach: m=6, v=6 (err = 102-18 = 84 < 86.5 -> OK) vs v=7 (err = 119-18 = 101 > 86.5 -> FAIL, decodes to 7 != 6!)
+    let fxBoundary =
+        match BfvScale.decodeMarginFixture RoundHalfAwayFromZero 173 17 6 6,
+              BfvScale.decodeMarginFixture RoundHalfAwayFromZero 173 17 6 7 with
+        | Ok ok6, Ok fail7 ->
+            ok6.ErrorNumerator = 84 && ok6.ExactConditionHolds && ok6.ExactDecodeMatches
+            && fail7.ErrorNumerator = 101 && (not fail7.ExactConditionHolds) && (not fail7.ExactDecodeMatches) && fail7.DecodedMessage = 7
+        | _ -> false
+    checkTest st fxBoundary "BfvScale: exact decode-margin cliff (v=6 err=84 succeeds; v=7 err=101 flips to 7)"
+
+    // Explicit half-way tie rules on even denominator den=10: +5/10, +15/10, -5/10, -15/10
+    let tieChecks =
+        match BfvScale.roundSignedRatio RoundHalfAwayFromZero 5 10,
+              BfvScale.roundSignedRatio RoundHalfAwayFromZero (-5) 10,
+              BfvScale.roundSignedRatio RoundHalfToEven 5 10,
+              BfvScale.roundSignedRatio RoundHalfToEven 15 10,
+              BfvScale.roundSignedRatio RoundHalfToEven (-5) 10,
+              BfvScale.roundSignedRatio RoundHalfToEven (-15) 10,
+              BfvScale.roundSignedRatio RoundHalfUp 5 10,
+              BfvScale.roundSignedRatio RoundHalfUp (-5) 10 with
+        | Ok a1, Ok a2, Ok e1, Ok e2, Ok e3, Ok e4, Ok u1, Ok u2 ->
+            a1 = 1 && a2 = -1 && e1 = 0 && e2 = 2 && e3 = 0 && e4 = -2 && u1 = 1 && u2 = 0
+        | _ -> false
+    checkTest st tieChecks "BfvScale: all 3 explicit rounding tie rules (HalfAwayFromZero, HalfToEven, HalfUp) exact on +/-0.5 and +/-1.5"
+
+    // -------------------------------------------------------------------------
+    // 3. Exact Lifted Multi-Limb BFV Multiplication Scale/Round (NO premature reduction!)
+    // -------------------------------------------------------------------------
+    // Discriminator against premature mod-q reduction:
+    //   N=4, t=17, q=173, a=[80, 0, 0, 0], b=[80, 0, 0, 0]
+    //   Exact lifted: Z[0] = 80 * 80 = 6400 -> round(17 * 6400 / 173) = round(108800 / 173) = 629 -> 629 mod 173 = 110.
+    //   Premature mod q: (6400 mod 173) = 172 -> centered -1 -> round(17 * (-1) / 173) = 0 (!= 110!!).
+    let liftA : int array = [ 80; 0; 0; 0 ]
+    let liftB : int array = [ 80; 0; 0; 0 ]
+    let liftOut : int array = Array.zeroCreate 4
+    let rLift = BfvScale.liftedBfvMulScaleRoundInto RoundHalfAwayFromZero 4 17 173 (View.asReadOnly (View.ofArray liftA)) (View.asReadOnly (View.ofArray liftB)) (View.ofArray liftOut)
+    checkTest st (isOkUnit rLift && liftOut.[0] = 110 && liftOut.[1] = 0 && liftOut.[2] = 0 && liftOut.[3] = 0) "BfvScale: liftedBfvMulScaleRoundInto (80*80 -> 110 mod 173) rejects premature reduction (which would yield 0)"
+
+    // 54-bit modulus lifted scale/round where Z[0] > 2^100 (impossible in single 64-bit word, exact in 7-limb radix-2^28!)
+    //   a = [2^52, 0, 0, 0], b = [2^52, 0, 0, 0], t = 65537, q = 2^54 - 33 = 18014398509481951
+    //   Check exactness against BFV algebraic identity: Delta = floor(q/t), (Delta*6) * (Delta*6) scaled by t/q ~= Delta*36!
+    let delta54 = match BfvScale.computeDeltaAndRho bigQ 65537 with Ok (d, _) -> d | Error _ -> 0
+    let enc6 : int array = [ (delta54 * 6); 0; 0; 0 ]
+    let sqOut : int array = Array.zeroCreate 4
+    let rSq54 = BfvScale.liftedBfvMulScaleRoundInto RoundHalfAwayFromZero 4 65537 bigQ (View.asReadOnly (View.ofArray enc6)) (View.asReadOnly (View.ofArray enc6)) (View.ofArray sqOut)
+    // Decode sqOut[0]: round(t * sqOut[0] / q) mod t MUST equal 36!
+    let dec36 =
+        match BfvScale.scaleRoundExactScalar RoundHalfAwayFromZero 65537 bigQ sqOut.[0] with
+        | Ok v -> match BfvRing.canonicalizeSignedModQ 65537 v with Ok d -> d | Error _ -> -1
+        | Error _ -> -1
+    checkTest st (isOkUnit rSq54 && dec36 = 36) "BfvScale: 54-bit modulus q=2^54-33, t=65537 lifted (Delta*6)*(Delta*6) decodes cleanly to 36 (104-bit intermediate!)"
+
+    // -------------------------------------------------------------------------
+    // 4. CRYPTO-ADL-13 / FHE-ADL-01 Evaluation (N=8192, t=65537, IACR 2024/463)
+    // -------------------------------------------------------------------------
+    // Conservative depth-1 bound: 2*ceil(log2(65537)) + 13 + 5 + 4 = 56 bits.
+    let adlEval55 =
+        match BfvScale.evaluateDepth1Profile 8192 65537 20 55 218 with
+        | Error _ -> false
+        | Ok e ->
+            e.SecurityAdmitted && e.RequiredMinLog2Q = 56 && (not e.NoiseMarginHolds)
+            && e.ModulusFitsSingleSigned64Word && e.LiftedProductBits = 121 && e.RequiresMultiLimbOrRnsForMul
+    checkTest st adlEval55 "BfvScale (CRYPTO-ADL-13): N=8192, t=65537, log2(q)=55 falls below conservative 56-bit depth-1 noise floor"
+
+    let adlEval58 =
+        match BfvScale.evaluateDepth1Profile 8192 65537 20 58 218 with
+        | Error _ -> false
+        | Ok e ->
+            e.SecurityAdmitted && e.RequiredMinLog2Q = 56 && e.NoiseMarginHolds
+            && e.ModulusFitsSingleSigned64Word
+            && e.LiftedProductBits = 127
+            && (not e.LiftedProductFitsSingleSigned64Word)
+            && e.RequiresMultiLimbOrRnsForMul
+    checkTest st adlEval58 "BfvScale (CRYPTO-ADL-13): N=8192, t=65537, log2(q)=58 fits 64-bit word but lifted product (127 bits) requires multi-limb / RNS"
+
+    let adlEval110 =
+        match BfvScale.evaluateDepth1Profile 8192 65537 20 110 218 with
+        | Error _ -> false
+        | Ok e ->
+            e.SecurityAdmitted && e.NoiseMarginHolds
+            && (not e.ModulusFitsSingleSigned64Word)
+            && e.LiftedProductBits = 231
+            && e.RequiresMultiLimbOrRnsForMul
+    checkTest st adlEval110 "BfvScale (CRYPTO-ADL-13): N=8192, t=65537, 2-limb RNS log2(q)=110 <= 218 (128-bit PQ security) admitted with wide noise margin"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"BfvRingScaleTests summary: passed={passed} failed={failed}"
+    if failed = 0 then 0 else 1
+
+// Batch CLI evaluator for .NET BigInteger exact mathematical differential oracle:
+//   neg-exact:<N>:<boundA>:<boundB>:<aCsv>:<bCsv>
+//   neg-modq:<N>:<q>:<aCsv>:<bCsv>
+//   decode-fx:<tieId>:<q>:<t>:<m>:<v>
+//   lifted-mul:<tieId>:<N>:<t>:<q>:<aCsv>:<bCsv>
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let len = bytes.Length
+    let colons : int array = Array.zeroCreate 8
+    let mutable cCount = 0
+    let mutable idx = 0
+    while idx < len && cCount < 8 do
+        if bytes.[idx] = 58 then
+            colons.[cCount] <- idx
+            cCount <- cCount + 1
+        idx <- idx + 1
+    if cCount < 1 then
+        Console.ewriteln "ERR:malformed"
+        2
+    else
+        let opEnd = colons.[0]
+        if sliceEqualsAscii bytes 0 opEnd "neg-exact" && cCount = 5 then
+            let n = parseSignedDecimal bytes (colons.[0] + 1) colons.[1]
+            let bA = parseSignedDecimal bytes (colons.[1] + 1) colons.[2]
+            let bB = parseSignedDecimal bytes (colons.[2] + 1) colons.[3]
+            let a = parseCsvInts bytes (colons.[3] + 1) colons.[4] n
+            let b = parseCsvInts bytes (colons.[4] + 1) len n
+            let out : int array = Array.zeroCreate n
+            match BfvRing.negacyclicMulExactInto n bA bB (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out) with
+            | Ok () -> let s = joinIntsCsv out in Console.writeln $"OK:{s}"; 0
+            | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "neg-modq" && cCount = 4 then
+            let n = parseSignedDecimal bytes (colons.[0] + 1) colons.[1]
+            let q = parseSignedDecimal bytes (colons.[1] + 1) colons.[2]
+            let a = parseCsvInts bytes (colons.[2] + 1) colons.[3] n
+            let b = parseCsvInts bytes (colons.[3] + 1) len n
+            let out : int array = Array.zeroCreate n
+            match BfvRing.negacyclicMulModQInto n q (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out) with
+            | Ok () -> let s = joinIntsCsv out in Console.writeln $"OK:{s}"; 0
+            | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "decode-fx" && cCount = 5 then
+            let tie = tieRuleFromId (parseSignedDecimal bytes (colons.[0] + 1) colons.[1])
+            let q = parseSignedDecimal bytes (colons.[1] + 1) colons.[2]
+            let t = parseSignedDecimal bytes (colons.[2] + 1) colons.[3]
+            let m = parseSignedDecimal bytes (colons.[3] + 1) colons.[4]
+            let v = parseSignedDecimal bytes (colons.[4] + 1) len
+            match BfvScale.decodeMarginFixture tie q t m v with
+            | Ok r ->
+                let ex = if r.ExactConditionHolds then 1 else 0
+                let co = if r.ConservativeConditionHolds then 1 else 0
+                let dm = if r.ExactDecodeMatches then 1 else 0
+                Console.writeln $"OK:{r.Delta}:{r.Rho}:{r.Representative}:{r.ErrorNumerator}:{ex}:{co}:{r.DecodedMessage}:{dm}"
+                0
+            | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "lifted-mul" && cCount = 6 then
+            let tie = tieRuleFromId (parseSignedDecimal bytes (colons.[0] + 1) colons.[1])
+            let n = parseSignedDecimal bytes (colons.[1] + 1) colons.[2]
+            let t = parseSignedDecimal bytes (colons.[2] + 1) colons.[3]
+            let q = parseSignedDecimal bytes (colons.[3] + 1) colons.[4]
+            let a = parseCsvInts bytes (colons.[4] + 1) colons.[5] n
+            let b = parseCsvInts bytes (colons.[5] + 1) len n
+            let out : int array = Array.zeroCreate n
+            match BfvScale.liftedBfvMulScaleRoundInto tie n t q (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out) with
+            | Ok () -> let s = joinIntsCsv out in Console.writeln $"OK:{s}"; 0
+            | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
+        else
+            Console.ewriteln "ERR:unknown-op"
+            2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()

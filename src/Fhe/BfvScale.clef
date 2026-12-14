@@ -1,0 +1,553 @@
+///{ First-party Pure-NTU Clef BFV Decode-Margin Fixture & Exact Multi-Limb Lifted Scale/Round (#24).
+     Serves HelloFHE Increment 2 (CRYPTO-ADL-01, CRYPTO-ADL-06, CRYPTO-ADL-13):
+       1. Exact decode-margin arithmetic fixture (t=17, q=173, Delta=10, rho=3, m=6, v=2 plus sign,
+          boundary perturbations, and explicit tie rules) with zero floating point.
+       2. Exact lifted BFV multiplication scale/round:
+            round(t * (lift(a) * lift(b)) / q) mod q  in Z[X]/(X^N + 1)
+          computed in exact 6-limb signed radix-2^28 arithmetic (+/- 2^168) with ZERO premature
+          intermediate reduction modulo q, ZERO 64-bit overflow, ZERO hardware division, and ZERO FP.
+       3. Explicit IACR 2024/463 depth-1 parameter evaluation for N=8192, t=65537 (CRYPTO-ADL-13 / FHE-ADL-01)
+          distinguishing single-word ciphertext modulus fit vs. lifted intermediate product bit-width.
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Fhe.BfvScale
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+
+type BfvRoundingTieRule =
+    | RoundHalfAwayFromZero
+    | RoundHalfToEven
+    | RoundHalfUp
+
+type BfvDecodeMarginResult = {
+    Delta: int
+    Rho: int
+    Representative: int
+    ErrorNumerator: int
+    ExactConditionHolds: bool
+    ConservativeConditionHolds: bool
+    DecodedMessage: int
+    ExactDecodeMatches: bool
+}
+
+type BfvDepth1AdlEvaluation = {
+    DegreeN: int
+    PlaintextModulusT: int
+    CiphertextLog2Q: int
+    MaxSecureLog2Q: int
+    SecurityAdmitted: bool
+    RequiredMinLog2Q: int
+    NoiseMarginHolds: bool
+    ModulusFitsSingleSigned64Word: bool
+    LiftedProductBits: int
+    LiftedProductFitsSingleSigned64Word: bool
+    RequiresMultiLimbOrRnsForMul: bool
+}
+
+signature
+    val divModNonNeg (a: int) (b: int) : Result<int * int, BfvError>
+    val computeDeltaAndRho (q: int) (t: int) : Result<int * int, BfvError>
+    val roundSignedRatio (tieRule: BfvRoundingTieRule) (num: int) (den: int) : Result<int, BfvError>
+    val decodeMarginFixture (tieRule: BfvRoundingTieRule) (q: int) (t: int) (m: int) (v: int) : Result<BfvDecodeMarginResult, BfvError>
+    val scaleRoundExactScalar (tieRule: BfvRoundingTieRule) (t: int) (q: int) (signedNum: int) : Result<int, BfvError>
+    val liftedBfvMulScaleRoundInto
+        (tieRule: BfvRoundingTieRule)
+        (degreeN: int)
+        (t: int)
+        (q: int)
+        (a: ReadOnlyView<int>)
+        (b: ReadOnlyView<int>)
+        (outScaledModQ: View<int>) : Result<unit, BfvError>
+    val evaluateDepth1Profile (degreeN: int) (plaintextT: int) (errBoundB: int) (ciphertextLog2Q: int) (maxSecureLog2Q: int) : Result<BfvDepth1AdlEvaluation, BfvError>
+end
+
+module BfvScale : gradeZero =
+    let literal MAX_SINGLE_WORD_Q = 18014398509481984
+    // Multi-limb exact arithmetic: 7 limbs of 28 bits each = 196 bits magnitude (signed via separate sign flag).
+    // Supports exact lifted BFV products t * Z[k] for N <= 16384 and t < q <= 2^54:
+    //   max |t * Z[k]| <= 2^54 * 2^14 * (2^53)^2 = 2^174 << 2^196 (zero truncation, zero 64-bit overflow).
+    let literal LIMB_BITS = 28
+    let literal LIMB_BASE = 268435456
+    let literal LIMB_MASK = 268435455
+    let literal NUM_LIMBS = 7
+
+    // Division-free exact Euclidean div/mod for a >= 0, b > 0 (zero hardware div/idiv).
+    let divModNonNegRaw (a: int) (b: int) : int * int =
+        if a < b then (0, a)
+        else
+            let mutable rem = a
+            let mutable quot = 0
+            let mutable shift = 0
+            let mutable shiftedB = b
+            while shiftedB <= (rem >>> 1) do
+                shiftedB <- shiftedB <<< 1
+                shift <- shift + 1
+            while shift >= 0 do
+                quot <- quot <<< 1
+                if rem >= shiftedB then
+                    rem <- rem - shiftedB
+                    quot <- quot ||| 1
+                shiftedB <- shiftedB >>> 1
+                shift <- shift - 1
+            (quot, rem)
+
+    let divModNonNeg (a: int) (b: int) : Result<int * int, BfvError> =
+        if a < 0 || b <= 0 then
+            Error InvalidBfvParameters
+        else
+            Ok (divModNonNegRaw a b)
+
+    let computeDeltaAndRho (q: int) (t: int) : Result<int * int, BfvError> =
+        if t < 2 || q <= t || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        else
+            let (delta, rho) = divModNonNegRaw q t
+            Ok (delta, rho)
+
+    // Apply explicit rounding tie rule to signed ratio (isNeg, quot >= 0, rem in [0, den-1], den > 0).
+    let applyTieRule (tieRule: BfvRoundingTieRule) (isNeg: bool) (quot: int) (rem: int) (den: int) : int =
+        let twoRem = rem + rem
+        if twoRem < den then
+            if isNeg then 0 - quot else quot
+        elif twoRem > den then
+            let mag = quot + 1
+            if isNeg then 0 - mag else mag
+        else
+            // Exact half-way tie: 2 * rem == den
+            match tieRule with
+            | RoundHalfAwayFromZero ->
+                let mag = quot + 1
+                if isNeg then 0 - mag else mag
+            | RoundHalfToEven ->
+                let mag = if (quot &&& 1) <> 0 then quot + 1 else quot
+                if isNeg then 0 - mag else mag
+            | RoundHalfUp ->
+                // Floor(x + 1/2): +k.5 -> +(k+1); -k.5 -> -k.
+                if isNeg then 0 - quot else quot + 1
+
+    let roundSignedRatio (tieRule: BfvRoundingTieRule) (num: int) (den: int) : Result<int, BfvError> =
+        if den <= 0 || den > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        else
+            let isNeg = num < 0
+            let absNum = if isNeg then 0 - num else num
+            if absNum < 0 then
+                Error AccumulatorBoundExceeded
+            else
+                let (qDiv, rRem) = divModNonNegRaw absNum den
+                Ok (applyTieRule tieRule isNeg qDiv rRem den)
+
+    // Exact HelloFHE decode-margin fixture (t=17, q=173, Delta=10, rho=3, m=6, v=2 + perturbations & tie rules).
+    let decodeMarginFixture (tieRule: BfvRoundingTieRule) (q: int) (t: int) (m: int) (v: int) : Result<BfvDecodeMarginResult, BfvError> =
+        match computeDeltaAndRho q t with
+        | Error e -> Error e
+        | Ok (delta, rho) ->
+            if m < 0 || m >= t then
+                Error (NonCanonicalCoefficient m)
+            else
+                // Validate that t*v, rho*m, Delta*m + v, and t*rep stay well inside signed 64-bit int.
+                let absV = if v < 0 then 0 - v else v
+                if absV < 0 then
+                    Error AccumulatorBoundExceeded
+                else
+                    let bT = BfvRing.bitLengthPositive t
+                    let bQ = BfvRing.bitLengthPositive q
+                    let bV = BfvRing.bitLengthPositive absV
+                    if bT + bQ > 61 || bT + bV > 61 then
+                        Error AccumulatorBoundExceeded
+                    else
+                        let rawRep = delta * m + v
+                        match BfvRing.canonicalizeSignedModQ q rawRep with
+                        | Error e -> Error e
+                        | Ok repModQ ->
+                            // Representative for decoding: round(t * repModQ / q) mod t
+                            let scaledNum = t * repModQ
+                            match roundSignedRatio tieRule scaledNum q with
+                            | Error e -> Error e
+                            | Ok rounded ->
+                                match BfvRing.canonicalizeSignedModQ t rounded with
+                                | Error e -> Error e
+                                | Ok decodedMsg ->
+                                    let errNum = t * v - rho * m
+                                    let absErrNum = if errNum < 0 then 0 - errNum else errNum
+                                    let exactHolds = (absErrNum + absErrNum) < q
+                                    let consBound = t * absV + rho * m
+                                    let consHolds = (consBound + consBound) < q
+                                    Ok {
+                                        Delta = delta
+                                        Rho = rho
+                                        Representative = repModQ
+                                        ErrorNumerator = errNum
+                                        ExactConditionHolds = exactHolds
+                                        ConservativeConditionHolds = consHolds
+                                        DecodedMessage = decodedMsg
+                                        ExactDecodeMatches = (decodedMsg = m)
+                                    }
+
+    // -------------------------------------------------------------------------
+    // Exact 6-limb signed radix-2^28 big-integer arithmetic (zero div/idiv, zero FP)
+    // Layout of a single big integer at offset `off` in a flat int array:
+    //   limbs[off + 0 .. off + 5] = unsigned magnitude limbs (little-endian, each in [0, 2^28 - 1])
+    //   sign[slot] = 0 (non-negative) or 1 (negative)
+    // -------------------------------------------------------------------------
+
+    let bigSetZero (limbs: int array) (off: int) : unit =
+        let mutable k = 0
+        while k < NUM_LIMBS do
+            limbs.[off + k] <- 0
+            k <- k + 1
+
+    let bigIsZero (limbs: int array) (off: int) : bool =
+        let mutable z = true
+        let mutable k = 0
+        while k < NUM_LIMBS && z do
+            if limbs.[off + k] <> 0 then z <- false
+            k <- k + 1
+        z
+
+    let bigFromNonNegInt (v: int) (outLimbs: int array) (off: int) : unit =
+        bigSetZero outLimbs off
+        let mutable x = v
+        let mutable k = 0
+        while x > 0 && k < NUM_LIMBS do
+            outLimbs.[off + k] <- x &&& LIMB_MASK
+            x <- x >>> LIMB_BITS
+            k <- k + 1
+
+    // Exact product of two non-negative ints (each <= 2^54) into 6-limb radix-2^28 buffer (max 108 bits << 168 bits).
+    let bigMulNonNegInts (a: int) (b: int) (outLimbs: int array) (off: int) : unit =
+        let a0 = a &&& LIMB_MASK
+        let a1 = a >>> LIMB_BITS
+        let b0 = b &&& LIMB_MASK
+        let b1 = b >>> LIMB_BITS
+        let p00 = a0 * b0
+        let p01 = a0 * b1
+        let p10 = a1 * b0
+        let p11 = a1 * b1
+        // Limb 0
+        let l0 = p00 &&& LIMB_MASK
+        let c0 = p00 >>> LIMB_BITS
+        // Limb 1: c0 + (p01 low) + (p10 low)
+        let s1 = c0 + (p01 &&& LIMB_MASK) + (p10 &&& LIMB_MASK)
+        let l1 = s1 &&& LIMB_MASK
+        let c1 = (s1 >>> LIMB_BITS) + (p01 >>> LIMB_BITS) + (p10 >>> LIMB_BITS)
+        // Limb 2: c1 + (p11 low)
+        let s2 = c1 + (p11 &&& LIMB_MASK)
+        let l2 = s2 &&& LIMB_MASK
+        let c2 = (s2 >>> LIMB_BITS) + (p11 >>> LIMB_BITS)
+        // Limb 3..5
+        let l3 = c2 &&& LIMB_MASK
+        let l4 = (c2 >>> LIMB_BITS) &&& LIMB_MASK
+        let l5 = (c2 >>> (LIMB_BITS + LIMB_BITS)) &&& LIMB_MASK
+        outLimbs.[off] <- l0
+        outLimbs.[off + 1] <- l1
+        outLimbs.[off + 2] <- l2
+        outLimbs.[off + 3] <- l3
+        outLimbs.[off + 4] <- l4
+        outLimbs.[off + 5] <- l5
+        outLimbs.[off + 6] <- 0
+
+    // Compare unsigned magnitudes a[aOff..+5] vs b[bOff..+5]: returns -1, 0, or 1.
+    let bigCmpMag (a: int array) (aOff: int) (b: int array) (bOff: int) : int =
+        let mutable k = NUM_LIMBS - 1
+        let mutable res = 0
+        while k >= 0 && res = 0 do
+            let va = a.[aOff + k]
+            let vb = b.[bOff + k]
+            if va < vb then res <- -1
+            elif va > vb then res <- 1
+            k <- k - 1
+        res
+
+    // acc += addend (both unsigned 6-limb magnitudes)
+    let bigAddMagInPlace (acc: int array) (aOff: int) (addend: int array) (bOff: int) : unit =
+        let mutable carry = 0
+        let mutable k = 0
+        while k < NUM_LIMBS do
+            let s = acc.[aOff + k] + addend.[bOff + k] + carry
+            acc.[aOff + k] <- s &&& LIMB_MASK
+            carry <- s >>> LIMB_BITS
+            k <- k + 1
+
+    // dst = bigA - bigB assuming bigA >= bigB (unsigned 6-limb magnitudes)
+    let bigSubMagInto (dst: int array) (dOff: int) (a: int array) (aOff: int) (b: int array) (bOff: int) : unit =
+        let mutable borrow = 0
+        let mutable k = 0
+        while k < NUM_LIMBS do
+            let d = a.[aOff + k] - b.[bOff + k] - borrow
+            if d < 0 then
+                dst.[dOff + k] <- d + LIMB_BASE
+                borrow <- 1
+            else
+                dst.[dOff + k] <- d
+                borrow <- 0
+            k <- k + 1
+
+    // Signed accumulation: (accLimbs[slot], accSigns[slot]) += (termSign, termLimbs[0..5])
+    let bigSignedAccum (accLimbs: int array) (accSigns: int array) (slot: int) (termSign: int) (termLimbs: int array) : unit =
+        if not (bigIsZero termLimbs 0) then
+            let aOff = slot * NUM_LIMBS
+            if bigIsZero accLimbs aOff then
+                let mutable k = 0
+                while k < NUM_LIMBS do
+                    accLimbs.[aOff + k] <- termLimbs.[k]
+                    k <- k + 1
+                accSigns.[slot] <- termSign
+            elif accSigns.[slot] = termSign then
+                bigAddMagInPlace accLimbs aOff termLimbs 0
+            else
+                let cmp = bigCmpMag accLimbs aOff termLimbs 0
+                if cmp = 0 then
+                    bigSetZero accLimbs aOff
+                    accSigns.[slot] <- 0
+                elif cmp > 0 then
+                    bigSubMagInto accLimbs aOff accLimbs aOff termLimbs 0
+                else
+                    bigSubMagInto accLimbs aOff termLimbs 0 accLimbs aOff
+                    accSigns.[slot] <- termSign
+
+    // Multiply unsigned 6-limb magnitude by non-negative scalar t (0 <= t <= 2^28) in place (exact, zero overflow).
+    // For larger t (up to 2^54), split t into (tLo, tHi) in radix 2^28.
+    let bigMulByScalarInto (src: int array) (sOff: int) (scalar: int) (dst: int array) (dOff: int) : unit =
+        bigSetZero dst dOff
+        let sLo = scalar &&& LIMB_MASK
+        let sHi = scalar >>> LIMB_BITS
+        let mutable k = 0
+        let mutable carry = 0
+        while k < NUM_LIMBS do
+            let prod = src.[sOff + k] * sLo + carry
+            dst.[dOff + k] <- prod &&& LIMB_MASK
+            carry <- prod >>> LIMB_BITS
+            k <- k + 1
+        if sHi > 0 then
+            let hiBuf : int array = Array.zeroCreate NUM_LIMBS
+            k <- 0
+            carry <- 0
+            while k < NUM_LIMBS - 1 do
+                let prod = src.[sOff + k] * sHi + carry
+                hiBuf.[k + 1] <- prod &&& LIMB_MASK
+                carry <- prod >>> LIMB_BITS
+                k <- k + 1
+            bigAddMagInPlace dst dOff hiBuf 0
+            Octets.zeroize (View.ofArray hiBuf)
+
+    // Extract bit b (0 <= b < 168) of unsigned 6-limb magnitude without division.
+    let bigGetBit (limbs: int array) (off: int) (limbIdx: int) (bitInLimb: int) : int =
+        (limbs.[off + limbIdx] >>> bitInLimb) &&& 1
+
+    // Shift unsigned 6-limb magnitude left by 1 bit and OR in lowBit (0 or 1).
+    let bigShiftLeft1Or (limbs: int array) (off: int) (lowBit: int) : unit =
+        let mutable carry = lowBit
+        let mutable k = 0
+        while k < NUM_LIMBS do
+            let v = (limbs.[off + k] <<< 1) ||| carry
+            limbs.[off + k] <- v &&& LIMB_MASK
+            carry <- v >>> LIMB_BITS
+            k <- k + 1
+
+    // Exact binary long division of unsigned 6-limb magnitude by positive q <= 2^54 (ZERO hardware div/idiv!).
+    // Writes 6-limb quotient into quotOut[0..5] and returns exact scalar remainder r in [0, q-1].
+    let bigDivModByQ (numLimbs: int array) (nOff: int) (q: int) (quotOut: int array) : int =
+        bigSetZero quotOut 0
+        let mutable rem = 0
+        let mutable limbIdx = NUM_LIMBS - 1
+        while limbIdx >= 0 do
+            let mutable bitPos = LIMB_BITS - 1
+            while bitPos >= 0 do
+                let bit = bigGetBit numLimbs nOff limbIdx bitPos
+                // rem is always < q <= 2^54, so (rem <<< 1) ||| bit < 2^55 << 2^63!
+                rem <- (rem <<< 1) ||| bit
+                if rem >= q then
+                    rem <- rem - q
+                    quotOut.[limbIdx] <- quotOut.[limbIdx] ||| (1 <<< bitPos)
+                bitPos <- bitPos - 1
+            limbIdx <- limbIdx - 1
+        rem
+
+    // Reduce unsigned 6-limb quotient modulo q <= 2^54 (zero hardware div/idiv).
+    let bigModByQ (limbs: int array) (off: int) (q: int) : int =
+        let mutable rem = 0
+        let mutable limbIdx = NUM_LIMBS - 1
+        while limbIdx >= 0 do
+            let mutable bitPos = LIMB_BITS - 1
+            while bitPos >= 0 do
+                let bit = bigGetBit limbs off limbIdx bitPos
+                rem <- (rem <<< 1) ||| bit
+                if rem >= q then
+                    rem <- rem - q
+                bitPos <- bitPos - 1
+            limbIdx <- limbIdx - 1
+        rem
+
+    // Compute exact round(t * signedBig / q) mod q using explicit tieRule (zero premature reduction, zero div/idiv, zero FP).
+    let bigScaleRoundModQ (tieRule: BfvRoundingTieRule) (t: int) (q: int) (isNeg: bool) (zLimbs: int array) (zOff: int) : int =
+        let scaled : int array = Array.zeroCreate NUM_LIMBS
+        let quot : int array = Array.zeroCreate NUM_LIMBS
+        bigMulByScalarInto zLimbs zOff t scaled 0
+        let rem = bigDivModByQ scaled 0 q quot
+        let quotModQ = bigModByQ quot 0 q
+        let quotOdd = (quot.[0] &&& 1) <> 0
+        let twoRem = rem + rem
+        let roundUpMag =
+            if twoRem < q then false
+            elif twoRem > q then true
+            else
+                match tieRule with
+                | RoundHalfAwayFromZero -> true
+                | RoundHalfToEven -> quotOdd
+                | RoundHalfUp -> not isNeg
+        let adjMagModQ =
+            if roundUpMag then
+                let s = quotModQ + 1
+                if s >= q then s - q else s
+            else
+                quotModQ
+        let finalModQ =
+            if isNeg then
+                if adjMagModQ = 0 then 0 else q - adjMagModQ
+            else
+                adjMagModQ
+        Octets.zeroize (View.ofArray scaled)
+        Octets.zeroize (View.ofArray quot)
+        finalModQ
+
+    // Scalar exact lifted BFV scale/round: round(t * signedNum / q) mod q.
+    let scaleRoundExactScalar (tieRule: BfvRoundingTieRule) (t: int) (q: int) (signedNum: int) : Result<int, BfvError> =
+        if t < 2 || q <= t || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        else
+            let isNeg = signedNum < 0
+            let absNum = if isNeg then 0 - signedNum else signedNum
+            if absNum < 0 then
+                Error AccumulatorBoundExceeded
+            else
+                let zLimbs : int array = Array.zeroCreate NUM_LIMBS
+                bigFromNonNegInt absNum zLimbs 0
+                let res = bigScaleRoundModQ tieRule t q isNeg zLimbs 0
+                Octets.zeroize (View.ofArray zLimbs)
+                Ok res
+
+    // Exact lifted BFV multiplication scale/round over Z[X] / (X^N + 1):
+    //   1. Center-lift canonical inputs a, b in [0, q-1] to (-q/2, q/2].
+    //   2. Compute exact lifted negacyclic convolution Z = lift(a) * lift(b) in 6-limb signed radix-2^28 (ZERO premature mod q!).
+    //   3. For each coefficient k, compute exact round(t * Z[k] / q) mod q under tieRule.
+    let liftedBfvMulScaleRoundInto
+        (tieRule: BfvRoundingTieRule)
+        (degreeN: int)
+        (t: int)
+        (q: int)
+        (a: ReadOnlyView<int>)
+        (b: ReadOnlyView<int>)
+        (outScaledModQ: View<int>) : Result<unit, BfvError> =
+        if not (BfvRing.isPowerOfTwo degreeN) || t < 2 || q <= t || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif View.length a <> degreeN || View.length b <> degreeN || View.length outScaledModQ <> degreeN then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < degreeN && badIdx = -1 do
+                let va = a.[i]
+                let vb = b.[i]
+                if va < 0 || va >= q || vb < 0 || vb >= q then
+                    badIdx <- i
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (NonCanonicalCoefficient badIdx)
+            else
+                let halfQ = q >>> 1
+                let aMag : int array = Array.zeroCreate degreeN
+                let aSign : int array = Array.zeroCreate degreeN
+                let bMag : int array = Array.zeroCreate degreeN
+                let bSign : int array = Array.zeroCreate degreeN
+                i <- 0
+                while i < degreeN do
+                    let va = a.[i]
+                    if va > halfQ then
+                        aMag.[i] <- q - va
+                        aSign.[i] <- 1
+                    else
+                        aMag.[i] <- va
+                        aSign.[i] <- 0
+                    let vb = b.[i]
+                    if vb > halfQ then
+                        bMag.[i] <- q - vb
+                        bSign.[i] <- 1
+                    else
+                        bMag.[i] <- vb
+                        bSign.[i] <- 0
+                    i <- i + 1
+
+                let accLimbs : int array = Array.zeroCreate (degreeN * NUM_LIMBS)
+                let accSigns : int array = Array.zeroCreate degreeN
+                let termLimbs : int array = Array.zeroCreate NUM_LIMBS
+                i <- 0
+                while i < degreeN do
+                    let am = aMag.[i]
+                    let aS = aSign.[i]
+                    if am <> 0 then
+                        let mutable j = 0
+                        while j < degreeN do
+                            let bm = bMag.[j]
+                            if bm <> 0 then
+                                bigMulNonNegInts am bm termLimbs 0
+                                let sumIdx = i + j
+                                if sumIdx < degreeN then
+                                    bigSignedAccum accLimbs accSigns sumIdx (aS ^^^ bSign.[j]) termLimbs
+                                else
+                                    // Negacyclic fold: X^N = -1 flips the product sign!
+                                    bigSignedAccum accLimbs accSigns (sumIdx - degreeN) ((aS ^^^ bSign.[j]) ^^^ 1) termLimbs
+                            j <- j + 1
+                    i <- i + 1
+
+                i <- 0
+                while i < degreeN do
+                    outScaledModQ.[i] <- bigScaleRoundModQ tieRule t q (accSigns.[i] <> 0) accLimbs (i * NUM_LIMBS)
+                    i <- i + 1
+
+                Octets.zeroize (View.ofArray aMag)
+                Octets.zeroize (View.ofArray aSign)
+                Octets.zeroize (View.ofArray bMag)
+                Octets.zeroize (View.ofArray bSign)
+                Octets.zeroize (View.ofArray accLimbs)
+                Octets.zeroize (View.ofArray accSigns)
+                Octets.zeroize (View.ofArray termLimbs)
+                Ok ()
+
+    // Evaluate CRYPTO-ADL-13 / FHE-ADL-01 depth-1 BFV parameter profile (e.g., N=8192, t=65537, IACR 2024/463):
+    //   - Conservative depth-1 square+add noise budget requires:
+    //       log2(q) >= 2*ceil(log2(t)) + ceil(log2(N)) + ceil(log2(errBoundB)) + 4
+    //   - Lifted intermediate product N * (q/2)^2 requires bit-width:
+    //       ceil(log2(N)) + 2*(ciphertextLog2Q - 1)
+    //     which exceeds 62 bits for any cryptographically usable depth-1 modulus at N=8192, t=65537.
+    let evaluateDepth1Profile
+        (degreeN: int)
+        (plaintextT: int)
+        (errBoundB: int)
+        (ciphertextLog2Q: int)
+        (maxSecureLog2Q: int) : Result<BfvDepth1AdlEvaluation, BfvError> =
+        if not (BfvRing.isPowerOfTwo degreeN) || plaintextT < 2 || errBoundB <= 0 || ciphertextLog2Q <= 2 || maxSecureLog2Q <= 2 then
+            Error InvalidBfvParameters
+        else
+            let log2N = BfvRing.bitLengthPositive (degreeN - 1)
+            let log2T = BfvRing.bitLengthPositive (plaintextT - 1)
+            let log2B = BfvRing.bitLengthPositive errBoundB
+            // Depth-1 invariant noise after x*x + x: ~ t * N * B_err * 8 -> decoding needs q > 2*t * noise -> + 2*log2T + log2N + log2B + 4
+            let reqMinLog2Q = (log2T + log2T) + log2N + log2B + 4
+            let liftedBits = log2N + (ciphertextLog2Q - 1) + (ciphertextLog2Q - 1)
+            let fitsWord = ciphertextLog2Q <= 60
+            let liftedFitsWord = liftedBits <= 62
+            Ok {
+                DegreeN = degreeN
+                PlaintextModulusT = plaintextT
+                CiphertextLog2Q = ciphertextLog2Q
+                MaxSecureLog2Q = maxSecureLog2Q
+                SecurityAdmitted = ciphertextLog2Q <= maxSecureLog2Q
+                RequiredMinLog2Q = reqMinLog2Q
+                NoiseMarginHolds = ciphertextLog2Q >= reqMinLog2Q
+                ModulusFitsSingleSigned64Word = fitsWord
+                LiftedProductBits = liftedBits
+                LiftedProductFitsSingleSigned64Word = liftedFitsWord
+                RequiresMultiLimbOrRnsForMul = not liftedFitsWord
+            }

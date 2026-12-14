@@ -1,0 +1,338 @@
+///{ First-party Pure-NTU Clef BFV Negacyclic Polynomial Ring Kernel (#24).
+     Serves HelloFHE Increment 2 (CRYPTO-ADL-01, CRYPTO-ADL-03, CRYPTO-ADL-06, CRYPTO-ADL-13):
+       - Scalar schoolbook negacyclic polynomial multiplication over Z[X]/(X^N + 1) and Z_q[X]/(X^N + 1),
+         strictly preserving the signed fold at X^N = -1.
+       - Checked exact accumulator bound N * boundA * boundB (zero silent 64-bit signed overflow).
+       - Canonical [0, q-1] modular addition, subtraction, centered lifting [-floor(q/2), floor(q/2)],
+         and exact zero-division reduction for arbitrary positive moduli up to 2^54.
+     Signature-sealed, gradeZero, zero hardware division, zero floating point, zero exceptions.
+}///
+module Fidelity.Cryptography.Fhe.BfvRing
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+type BfvError =
+    | InvalidBfvParameters
+    | InvalidBfvLength
+    | AccumulatorBoundExceeded
+    | NonCanonicalCoefficient of int
+    | CoefficientBoundExceeded of int
+    | DecodeMarginExceeded
+
+signature
+    val isPowerOfTwo (n: int) : bool
+    val bitLengthPositive (x: int) : int
+    val validateAccumulatorBound (degreeN: int) (boundA: int) (boundB: int) : Result<int, BfvError>
+    val canonicalizeSignedModQ (q: int) (x: int) : Result<int, BfvError>
+    val centerLiftCoeff (q: int) (c: int) : Result<int, BfvError>
+    val polyAddModQInto (degreeN: int) (q: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError>
+    val polySubModQInto (degreeN: int) (q: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError>
+    val negacyclicMulExactInto (degreeN: int) (boundA: int) (boundB: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outExact: View<int>) : Result<unit, BfvError>
+    val negacyclicMulModQInto (degreeN: int) (q: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outModQ: View<int>) : Result<unit, BfvError>
+end
+
+module BfvRing : gradeZero =
+    let literal MAX_DEGREE_N = 16384
+    // Maximum single-word modulus q <= 2^54 so 2*q and signed centered lifts never overflow signed 64-bit int.
+    let literal MAX_SINGLE_WORD_Q = 18014398509481984
+    // Signed 64-bit safe accumulator ceiling (2^62) leaving full sign headroom for negacyclic sums.
+    let literal MAX_SAFE_ACCUM = 4611686018427387904
+
+    // Exact power-of-2 check for 1 <= n <= MAX_DEGREE_N (zero division).
+    let isPowerOfTwo (n: int) : bool =
+        n >= 1 && n <= MAX_DEGREE_N && (n &&& (n - 1)) = 0
+
+    // Bit-length of a non-negative integer (0 -> 0, 1 -> 1, 2..3 -> 2, ...). Zero hardware division.
+    let bitLengthPositive (x: int) : int =
+        if x <= 0 then 0
+        else
+            let mutable v = x
+            let mutable bits = 0
+            while v > 0 do
+                v <- v >>> 1
+                bits <- bits + 1
+            bits
+
+    // Division-free exact modulo for non-negative x and positive q <= 2^54: returns x mod q in [0, q-1].
+    let modNonNegByQ (x: int) (q: int) : int =
+        if x < q then x
+        else
+            let mutable rem = x
+            let mutable shift = 0
+            let mutable shiftedQ = q
+            while shiftedQ <= (rem >>> 1) do
+                shiftedQ <- shiftedQ <<< 1
+                shift <- shift + 1
+            while shift >= 0 do
+                if rem >= shiftedQ then
+                    rem <- rem - shiftedQ
+                shiftedQ <- shiftedQ >>> 1
+                shift <- shift - 1
+            rem
+
+    let canonicalizeSignedModQ (q: int) (x: int) : Result<int, BfvError> =
+        if q < 2 || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif x >= 0 then
+            Ok (modNonNegByQ x q)
+        else
+            // Handle negative x safely (avoiding -INT64_MIN overflow via +q shift if needed).
+            let mag =
+                if x = -9223372036854775808 then
+                    let r0 = modNonNegByQ 4611686018427387904 q
+                    modNonNegByQ (r0 + r0) q
+                else
+                    modNonNegByQ (0 - x) q
+            if mag = 0 then Ok 0 else Ok (q - mag)
+
+    // Centered lift of canonical c in [0, q-1] to (-q/2, q/2] (for odd q: [-(q-1)/2, (q-1)/2];
+    // for even q: [-q/2 + 1, q/2] where q/2 maps to +q/2).
+    let centerLiftCoeff (q: int) (c: int) : Result<int, BfvError> =
+        if q < 2 || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif c < 0 || c >= q then
+            Error (NonCanonicalCoefficient c)
+        else
+            let half = q >>> 1
+            if c > half then Ok (c - q) else Ok c
+
+    // Validate exact scalar accumulator bound N * boundA * boundB <= MAX_SAFE_ACCUM without 64-bit overflow!
+    let validateAccumulatorBound (degreeN: int) (boundA: int) (boundB: int) : Result<int, BfvError> =
+        if not (isPowerOfTwo degreeN) || boundA < 0 || boundB < 0 then
+            Error InvalidBfvParameters
+        elif boundA = 0 || boundB = 0 then
+            Ok 0
+        else
+            let bN = bitLengthPositive degreeN
+            let bA = bitLengthPositive boundA
+            let bB = bitLengthPositive boundB
+            // Quick overflow guard: bit-length sum > 63 cannot fit in MAX_SAFE_ACCUM = 2^62.
+            if bN + bA + bB > 63 then
+                Error AccumulatorBoundExceeded
+            elif bA + bB > 61 then
+                Error AccumulatorBoundExceeded
+            else
+                let prodAB = boundA * boundB
+                let bProd = bitLengthPositive prodAB
+                if bN + bProd > 63 then
+                    Error AccumulatorBoundExceeded
+                else
+                    let total = degreeN * prodAB
+                    if total < 0 || total > MAX_SAFE_ACCUM then
+                        Error AccumulatorBoundExceeded
+                    else
+                        Ok total
+
+    let polyAddModQInto (degreeN: int) (q: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError> =
+        if not (isPowerOfTwo degreeN) || q < 2 || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif View.length a <> degreeN || View.length b <> degreeN || View.length outPoly <> degreeN then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < degreeN && badIdx = -1 do
+                let va = a.[i]
+                let vb = b.[i]
+                if va < 0 || va >= q || vb < 0 || vb >= q then
+                    badIdx <- i
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (NonCanonicalCoefficient badIdx)
+            else
+                let tmp : int array = Array.zeroCreate degreeN
+                i <- 0
+                while i < degreeN do
+                    let sum = a.[i] + b.[i]
+                    let diff = sum - q
+                    let mask = if diff < 0 then q else 0
+                    tmp.[i] <- diff + mask
+                    i <- i + 1
+                i <- 0
+                while i < degreeN do
+                    outPoly.[i] <- tmp.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray tmp)
+                Ok ()
+
+    let polySubModQInto (degreeN: int) (q: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError> =
+        if not (isPowerOfTwo degreeN) || q < 2 || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif View.length a <> degreeN || View.length b <> degreeN || View.length outPoly <> degreeN then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < degreeN && badIdx = -1 do
+                let va = a.[i]
+                let vb = b.[i]
+                if va < 0 || va >= q || vb < 0 || vb >= q then
+                    badIdx <- i
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (NonCanonicalCoefficient badIdx)
+            else
+                let tmp : int array = Array.zeroCreate degreeN
+                i <- 0
+                while i < degreeN do
+                    let diff = a.[i] - b.[i]
+                    let mask = if diff < 0 then q else 0
+                    tmp.[i] <- diff + mask
+                    i <- i + 1
+                i <- 0
+                while i < degreeN do
+                    outPoly.[i] <- tmp.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray tmp)
+                Ok ()
+
+    // Exact lifted scalar schoolbook negacyclic polynomial multiplication in Z[X] / (X^N + 1).
+    // Strictly enforces |a[i]| <= boundA, |b[j]| <= boundB, and exact accumulator bound N * boundA * boundB <= 2^62.
+    // Preserves signed fold at X^N = -1: index (i + j) >= N subtracts a[i] * b[j] into slot (i + j - N).
+    let negacyclicMulExactInto
+        (degreeN: int)
+        (boundA: int)
+        (boundB: int)
+        (a: ReadOnlyView<int>)
+        (b: ReadOnlyView<int>)
+        (outExact: View<int>) : Result<unit, BfvError> =
+        if View.length a <> degreeN || View.length b <> degreeN || View.length outExact <> degreeN then
+            Error InvalidBfvLength
+        else
+            match validateAccumulatorBound degreeN boundA boundB with
+            | Error e -> Error e
+            | Ok _ ->
+                let mutable badIdx = -1
+                let mutable i = 0
+                while i < degreeN && badIdx = -1 do
+                    let va = a.[i]
+                    let vb = b.[i]
+                    if va < (0 - boundA) || va > boundA || vb < (0 - boundB) || vb > boundB then
+                        badIdx <- i
+                    i <- i + 1
+                if badIdx <> -1 then
+                    Error (CoefficientBoundExceeded badIdx)
+                else
+                    let acc : int array = Array.zeroCreate degreeN
+                    i <- 0
+                    while i < degreeN do
+                        let ai = a.[i]
+                        let mutable j = 0
+                        while j < degreeN do
+                            let prod = ai * b.[j]
+                            let sumIdx = i + j
+                            if sumIdx < degreeN then
+                                acc.[sumIdx] <- acc.[sumIdx] + prod
+                            else
+                                // Negacyclic fold: X^N == -1
+                                let folded = sumIdx - degreeN
+                                acc.[folded] <- acc.[folded] - prod
+                            j <- j + 1
+                        i <- i + 1
+                    i <- 0
+                    while i < degreeN do
+                        outExact.[i] <- acc.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray acc)
+                    Ok ()
+
+    // Modular negacyclic multiplication over Z_q[X] / (X^N + 1) using exact centered lifts.
+    // For moduli where N * (q/2)^2 fits inside 2^62, accumulates directly in signed 64-bit int and reduces once.
+    // For larger moduli (up to q <= 2^54), reduces per inner term via division-free exact mulModQ (zero 64-bit overflow!).
+    let mulModQNoOverflow (a: int) (b: int) (q: int) : int =
+        // Russian-peasant binary modular multiplication for 0 <= a, b < q <= 2^54 (zero 64-bit overflow, zero div).
+        let mutable res = 0
+        let mutable x = a
+        let mutable y = b
+        while y > 0 do
+            if (y &&& 1) <> 0 then
+                let s = res + x
+                res <- if s >= q then s - q else s
+            let d = x + x
+            x <- if d >= q then d - q else d
+            y <- y >>> 1
+        res
+
+    let negacyclicMulModQInto
+        (degreeN: int)
+        (q: int)
+        (a: ReadOnlyView<int>)
+        (b: ReadOnlyView<int>)
+        (outModQ: View<int>) : Result<unit, BfvError> =
+        if not (isPowerOfTwo degreeN) || q < 2 || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif View.length a <> degreeN || View.length b <> degreeN || View.length outModQ <> degreeN then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < degreeN && badIdx = -1 do
+                let va = a.[i]
+                let vb = b.[i]
+                if va < 0 || va >= q || vb < 0 || vb >= q then
+                    badIdx <- i
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (NonCanonicalCoefficient badIdx)
+            else
+                let halfQ = q >>> 1
+                let acc : int array = Array.zeroCreate degreeN
+                match validateAccumulatorBound degreeN halfQ halfQ with
+                | Ok _ ->
+                    // Fast exact single-accumulator path (zero intermediate reduction; single final reduction).
+                    let aLift : int array = Array.zeroCreate degreeN
+                    let bLift : int array = Array.zeroCreate degreeN
+                    i <- 0
+                    while i < degreeN do
+                        aLift.[i] <- if a.[i] > halfQ then a.[i] - q else a.[i]
+                        bLift.[i] <- if b.[i] > halfQ then b.[i] - q else b.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < degreeN do
+                        let ai = aLift.[i]
+                        let mutable j = 0
+                        while j < degreeN do
+                            let prod = ai * bLift.[j]
+                            let sumIdx = i + j
+                            if sumIdx < degreeN then
+                                acc.[sumIdx] <- acc.[sumIdx] + prod
+                            else
+                                let folded = sumIdx - degreeN
+                                acc.[folded] <- acc.[folded] - prod
+                            j <- j + 1
+                        i <- i + 1
+                    i <- 0
+                    while i < degreeN do
+                        match canonicalizeSignedModQ q acc.[i] with
+                        | Ok r -> outModQ.[i] <- r
+                        | Error _ -> outModQ.[i] <- 0
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray aLift)
+                    Octets.zeroize (View.ofArray bLift)
+                    Octets.zeroize (View.ofArray acc)
+                    Ok ()
+                | Error _ ->
+                    // Large single-word modulus path (q up to 2^54): overflow-free binary mulModQ preserving exact negacyclic fold.
+                    i <- 0
+                    while i < degreeN do
+                        let ai = a.[i]
+                        let mutable j = 0
+                        while j < degreeN do
+                            let prod = mulModQNoOverflow ai b.[j] q
+                            let sumIdx = i + j
+                            if sumIdx < degreeN then
+                                let s = acc.[sumIdx] + prod
+                                acc.[sumIdx] <- if s >= q then s - q else s
+                            else
+                                let folded = sumIdx - degreeN
+                                let d = acc.[folded] - prod
+                                acc.[folded] <- if d < 0 then d + q else d
+                            j <- j + 1
+                        i <- i + 1
+                    i <- 0
+                    while i < degreeN do
+                        outModQ.[i] <- acc.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray acc)
+                    Ok ()

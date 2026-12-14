@@ -24,6 +24,7 @@
     <Compile Include="SymmetricMbsSuite.fs" />
     <Compile Include="HybridTransportSuite.fs" />
     <Compile Include="MerkleSuite.fs" />
+    <Compile Include="BfvRingScaleSuite.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

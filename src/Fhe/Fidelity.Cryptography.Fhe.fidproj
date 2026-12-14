@@ -1,7 +1,7 @@
 [package]
 name = "Fidelity.Cryptography.Fhe"
 version = "0.2.0"
-description = "First-party BFV homomorphic encryption contracts for HelloFHE (CRYPTO-ADL-06, CRYPTO-ADL-11)"
+description = "First-party Pure-NTU Clef BFV FHE contracts and arithmetic kernels: negacyclic polynomial ring, decode-margin fixture, exact lifted multi-limb scale/round (#24, CRYPTO-ADL-01, CRYPTO-ADL-03, CRYPTO-ADL-06, CRYPTO-ADL-11, CRYPTO-ADL-13)"
 
 [compilation]
 target = "library"
@@ -17,5 +17,7 @@ Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Latti
 output = "fidelity_cryptography_fhe"
 output_kind = "library"
 sources = [
-    "Contracts.clef"
+    "Contracts.clef",
+    "BfvRing.clef",
+    "BfvScale.clef"
 ]

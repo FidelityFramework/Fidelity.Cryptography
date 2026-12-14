@@ -1,0 +1,22 @@
+[package]
+name = "Fidelity.Cryptography.BfvRingScaleTests"
+version = "0.1.0"
+description = "Native Clef verification runner for BFV negacyclic polynomial ring, decode-margin fixture, and exact lifted multi-limb scale/round (#24)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Fhe = { path = "../src/Fhe/Fidelity.Cryptography.Fhe.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.BfvRingScaleTests"
+output_kind = "executable"
+sources = [
+    "BfvRingScaleTests.clef"
+]
