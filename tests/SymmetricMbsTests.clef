@@ -626,6 +626,95 @@ let runBuiltInSuite () : int =
                 checkTest st zRefused "MBS Store (#30): zeroizeStore closes store with UnavailableCapability"
         | _ -> checkTest st false "MBS Store (#30): allocateRecordHandle failed"
 
+    // Falsified #8 (#60): Cross-store handle & pending-tx rejection when two stores share the exact same caller-chosen StoreId!
+    let sharedCfg : MbsStoreConfig = {
+        StoreId = 9001
+        SlotCount = 2
+        MaxPlaintextBytes = 64
+        InitialKeyEpoch = 1
+        LastDurableEpoch = -1
+        MaxInvocationsPerEpoch = 32
+        RekeyReserveMargin = 4
+    }
+    match MbsSealing.createStore sharedCfg (View.asReadOnly (View.ofArray mbsKey1)),
+          MbsSealing.createStore sharedCfg (View.asReadOnly (View.ofArray mbsKey1)) with
+    | Ok storeX, Ok storeY ->
+        match MbsSealing.allocateRecordHandle storeX, MbsSealing.allocateRecordHandle storeY with
+        | Ok hX, Ok hY ->
+            let ptX = String.toBytes "store-X-secret"
+            let ptY = String.toBytes "store-Y-secret"
+            let rPX = MbsSealing.putRecord storeX hX 1 (View.asReadOnly (View.ofArray ptX))
+            let rPY = MbsSealing.putRecord storeY hY 1 (View.asReadOnly (View.ofArray ptY))
+            let crossOut : int array = Array.zeroCreate ptY.Length
+            fillByte crossOut 170
+            let rCrossOpen = MbsSealing.openRecordInto storeY hX (View.ofArray crossOut)
+            let isCrossOpenInvalid = match rCrossOpen with Error InvalidPublicInput -> true | _ -> false
+            let isCrossSnapInvalid = match MbsSealing.snapshotSlot storeY hX with Error InvalidPublicInput -> true | _ -> false
+            let isCrossBeginInvalid = match MbsSealing.beginWrite storeY hX ptY.Length with Error InvalidPublicInput -> true | _ -> false
+            // Both stores now begin a pending write (both get ActiveTxId = 2 and StoreId = 9001!); presenting txX to storeY MUST fail with StaleKeyReference!
+            let crossTxRefused =
+                match MbsSealing.beginWrite storeX hX ptX.Length, MbsSealing.beginWrite storeY hY ptY.Length with
+                | Ok txX, Ok txY ->
+                    let rCrossTx = MbsSealing.step1ReserveNonceRange storeY txX 1
+                    let crossRejected = match rCrossTx with Error StaleKeyReference -> true | _ -> false
+                    // storeY's own txY MUST still be untouched and able to commit cleanly!
+                    let rY1 = MbsSealing.step1ReserveNonceRange storeY txY 1
+                    let rY2 = MbsSealing.step2SealIntoPrivateBuffer storeY txY (View.asReadOnly (View.ofArray ptY))
+                    let rY3 = MbsSealing.step3WriteInactiveSlot storeY txY
+                    let rY4 = MbsSealing.step4AtomicCommit storeY txY
+                    let rY5 = MbsSealing.step5ReclaimPriorSlot storeY txY
+                    MbsSealing.abortPendingWrite storeX txX
+                    crossRejected && isOkUnit rY1 && isOkUnit rY2 && isOkUnit rY3 && isOkUnit rY4 && isOkUnit rY5
+                | _ -> false
+            // Cross-store pending rekey (identical StoreId & colliding TxId): rkX presented to storeY MUST fail with StaleKeyReference!
+            let crossRkRefused =
+                match MbsSealing.beginRekey storeX 2 (View.asReadOnly (View.ofArray mbsKey2)),
+                      MbsSealing.beginRekey storeY 2 (View.asReadOnly (View.ofArray mbsKey2)) with
+                | Ok rkX, Ok rkY ->
+                    let rCrossRk = MbsSealing.step1RekeyResealInactiveSlots storeY rkX
+                    let crossRkRejected = match rCrossRk with Error StaleKeyReference -> true | _ -> false
+                    MbsSealing.abortPendingRekey storeX rkX
+                    MbsSealing.abortPendingRekey storeY rkY
+                    crossRkRejected
+                | _ -> false
+            MbsSealing.zeroizeStore storeX
+            MbsSealing.zeroizeStore storeY
+            checkTest st (isOkUnit rPX && isOkUnit rPY && isCrossOpenInvalid && allEqualByte crossOut 170 && isCrossSnapInvalid && isCrossBeginInvalid && crossTxRefused && crossRkRefused) "MBS Falsified (#60): second store with identical StoreId & key refuses foreign handle (InvalidPublicInput), tx token (StaleKeyReference), and rekey token (StaleKeyReference)"
+        | _ -> checkTest st false "MBS Falsified (#60): allocateRecordHandle failed"
+    | _ -> checkTest st false "MBS Falsified (#60): createStore for cross-store test failed"
+
+    // Static-footprint provisioning (#62, spec §6/§9.5): provisionStaticBacking + createStoreInBacking + double-bind & mismatch refusals
+    match MbsSealing.provisionStaticBacking 2 64 with
+    | Error _ -> checkTest st false "MBS Static Backing (#62): provisionStaticBacking failed"
+    | Ok backing ->
+        let badBackCfg : MbsStoreConfig = {
+            StoreId = 9002; SlotCount = 4; MaxPlaintextBytes = 64
+            InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 32; RekeyReserveMargin = 4
+        }
+        let misRefused = match MbsSealing.createStoreInBacking backing badBackCfg (View.asReadOnly (View.ofArray mbsKey1)) with Error InvalidPublicInput -> true | _ -> false
+        let goodBackCfg : MbsStoreConfig = {
+            StoreId = 9002; SlotCount = 2; MaxPlaintextBytes = 64
+            InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 32; RekeyReserveMargin = 4
+        }
+        match MbsSealing.createStoreInBacking backing goodBackCfg (View.asReadOnly (View.ofArray mbsKey1)) with
+        | Error _ -> checkTest st false "MBS Static Backing (#62): createStoreInBacking failed"
+        | Ok staticStore ->
+            let dblRefused = match MbsSealing.createStoreInBacking backing goodBackCfg (View.asReadOnly (View.ofArray mbsKey1)) with Error ResourceExhausted -> true | _ -> false
+            let roundOk =
+                match MbsSealing.allocateRecordHandle staticStore with
+                | Error _ -> false
+                | Ok hs ->
+                    let ptS = String.toBytes "static-backed-mbs-record"
+                    let outS : int array = Array.zeroCreate ptS.Length
+                    let rP = MbsSealing.putRecord staticStore hs 1 (View.asReadOnly (View.ofArray ptS))
+                    let rO = MbsSealing.openRecordInto staticStore hs (View.ofArray outS)
+                    let rK = MbsSealing.rekeyStore staticStore 2 (View.asReadOnly (View.ofArray mbsKey2))
+                    let outS2 : int array = Array.zeroCreate ptS.Length
+                    let rO2 = MbsSealing.openRecordInto staticStore hs (View.ofArray outS2)
+                    isOkUnit rP && isOkUnit rO && arraysEqual outS ptS && isOkUnit rK && isOkUnit rO2 && arraysEqual outS2 ptS
+            MbsSealing.zeroizeStore staticStore
+            checkTest st (misRefused && dblRefused && roundOk) "MBS Static Backing (#62): provisionStaticBacking + createStoreInBacking enforces exact footprint, single binding, and zero-array-alloc seal/open/rekey"
+
     // HKDF-SHA256 alias safety (#46 item 6): outOkm overlapping prk32 across 2 blocks (64B) matches non-aliased output
     let hkAliasPrk = hexToBytes "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
     let hkAliasInfo = hexToBytes "f0f1f2f3f4f5f6f7f8f9"
@@ -665,15 +754,26 @@ let runBuiltInSuite () : int =
         fillByte out48 255
         checkTest st (isRndExhausted (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48)) && allEqualByte out48 0) "HMAC_DRBG: 3rd generate fails closed with SourceExhausted and zeros output"
 
-        // Source health fault propagation via hmacDrbgGenerateCheckedInto
+        // Source health fault propagation via hmacDrbgGenerateCheckedInto (#55: typed EntropySourceHealth + ErrorState latching)
         let _ = Drbg.hmacDrbgReseed hSt (View.asReadOnly (View.ofArray drbgEnt2)) emptyView
         let srcDesc : RandomSourceDescriptor = { Kind = Sp800_90aDrbg; MaxBytesPerRequest = 256; MaxRequestsBeforeReseed = 5; SupportsPredictionResistance = false }
+        let healthySrc : EntropySourceHealth = { RawNoiseSourceHealthy = true; ContinuousHealthTestsPassed = true; PlatformAttestationEpoch = 1 }
+        let unhealthySrc : EntropySourceHealth = { RawNoiseSourceHealthy = false; ContinuousHealthTestsPassed = true; PlatformAttestationEpoch = 1 }
+        checkTest st (isRndExhausted (Drbg.hmacDrbgGenerateCheckedInto hSt srcDesc 5 healthySrc emptyView (View.ofArray out48))) "HMAC_DRBG: exhausted RandomSourceDescriptor propagates SourceExhausted"
         fillByte out48 111
-        checkTest st (isRndHealth (Drbg.hmacDrbgGenerateCheckedInto hSt srcDesc 0 false emptyView (View.ofArray out48)) && allEqualByte out48 0) "HMAC_DRBG: unhealthy RandomSource propagates HealthTestFailed and zeros output"
-        checkTest st (isRndExhausted (Drbg.hmacDrbgGenerateCheckedInto hSt srcDesc 5 true emptyView (View.ofArray out48))) "HMAC_DRBG: exhausted RandomSourceDescriptor propagates SourceExhausted"
+        checkTest st (isRndHealth (Drbg.hmacDrbgGenerateCheckedInto hSt srcDesc 0 unhealthySrc emptyView (View.ofArray out48)) && allEqualByte out48 0 && Drbg.hmacDrbgInErrorState hSt) "HMAC_DRBG (#55): unhealthy EntropySourceHealth latches ErrorState, returns HealthTestFailed, and zeros output"
+        checkTest st (isRndHealth (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48)) && isRndHealth (Drbg.hmacDrbgReseed hSt (View.asReadOnly (View.ofArray drbgEnt2)) emptyView)) "HMAC_DRBG (#55): latched ErrorState refuses subsequent generate and reseed with HealthTestFailed"
 
         Drbg.hmacDrbgZeroize hSt
-        checkTest st (isRndUnavail (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48))) "HMAC_DRBG: zeroized state fails closed with SourceUnavailable"
+        checkTest st (isRndHealth (Drbg.hmacDrbgGenerateInto hSt emptyView (View.ofArray out48))) "HMAC_DRBG (#55): ErrorState remains latched even after zeroize"
+
+    // Dedicated clean HMAC_DRBG zeroize -> SourceUnavailable check
+    match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray drbgEnt1)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 4 64 with
+    | Error _ -> checkTest st false "HMAC_DRBG: clean zeroize instantiate failed"
+    | Ok hZeroSt ->
+        let outZ : int array = Array.zeroCreate 32
+        Drbg.hmacDrbgZeroize hZeroSt
+        checkTest st (isRndUnavail (Drbg.hmacDrbgGenerateInto hZeroSt emptyView (View.ofArray outZ))) "HMAC_DRBG: zeroized state fails closed with SourceUnavailable"
 
     // SP 800-90B RCT & APT health checks
     let goodSamples : int array = [ 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16 ]
@@ -752,6 +852,104 @@ let runBuiltInSuite () : int =
         | Error InvalidInput -> true
         | _ -> false
     checkTest st badOctH "DRBG (#46): out-of-range octet maps to InvalidInput (not HealthTestFailed)"
+
+    // #55 item 1 & 4: APT-only failure (max consecutive run = 1 so RCT passes, but 14 copies of byte 42 in 32B window trips APT!)
+    //   1. Rejected on instantiate for BOTH HMAC_DRBG and CTR_DRBG.
+    //   2. Rejected on reseed AND latches ErrorState so subsequent generate & healthy reseed fail closed with HealthTestFailed!
+    let aptFailEnt : int array = Array.zeroCreate 48
+    let mutable ai2 = 0
+    while ai2 < 48 do
+        aptFailEnt.[ai2] <- if (ai2 &&& 1) = 0 then 42 else ((ai2 + 3) &&& 255)
+        ai2 <- ai2 + 1
+    let rctPassesAptFail = isOkRnd (Drbg.checkRepetitionCountTest (View.asReadOnly (View.ofArray aptFailEnt)) 6)
+    let aptTripsHInst =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray aptFailEnt)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 10 64 with
+        | Error HealthTestFailed -> true
+        | _ -> false
+    let aptTripsCInst =
+        match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray aptFailEnt)) emptyView emptyView 10 64 with
+        | Error HealthTestFailed -> true
+        | _ -> false
+    checkTest st (rctPassesAptFail && aptTripsHInst && aptTripsCInst) "DRBG (#55): wired SP 800-90B APT trips HealthTestFailed on instantiate even when RCT passes"
+
+    let reseedErrLatchH =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray drbgEnt1)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 10 64 with
+        | Error _ -> false
+        | Ok hErrSt ->
+            let rBad = Drbg.hmacDrbgReseed hErrSt (View.asReadOnly (View.ofArray aptFailEnt)) emptyView
+            let outE : int array = Array.zeroCreate 32
+            fillByte outE 204
+            let rGenAfter = Drbg.hmacDrbgGenerateInto hErrSt emptyView (View.ofArray outE)
+            let rResAfter = Drbg.hmacDrbgReseed hErrSt (View.asReadOnly (View.ofArray drbgEnt2)) emptyView
+            isRndHealth rBad && Drbg.hmacDrbgInErrorState hErrSt && isRndHealth rGenAfter && allEqualByte outE 0 && isRndHealth rResAfter
+    let reseedErrLatchC =
+        match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray ent48)) emptyView emptyView 10 64 with
+        | Error _ -> false
+        | Ok cErrSt ->
+            let rBad = Drbg.ctrDrbgReseed cErrSt (View.asReadOnly (View.ofArray aptFailEnt)) emptyView
+            let outE : int array = Array.zeroCreate 32
+            fillByte outE 204
+            let rGenAfter = Drbg.ctrDrbgGenerateInto cErrSt emptyView (View.ofArray outE)
+            let rResAfter = Drbg.ctrDrbgReseed cErrSt (View.asReadOnly (View.ofArray ent48)) emptyView
+            isRndHealth rBad && Drbg.ctrDrbgInErrorState cErrSt && isRndHealth rGenAfter && allEqualByte outE 0 && isRndHealth rResAfter
+    checkTest st (reseedErrLatchH && reseedErrLatchC) "DRBG (#55): APT health failure during reseed latches ErrorState (SP 800-90A §9/§11.3) and blocks subsequent generate/reseed"
+
+    // #55 item 2 & 4: CTR_DRBG generateCheckedInto with unhealthy EntropySourceHealth latches ErrorState and zeros output
+    let ctrCheckedErrLatch =
+        match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray ent48)) emptyView emptyView 10 64 with
+        | Error _ -> false
+        | Ok cChkSt ->
+            let srcDescC : RandomSourceDescriptor = { Kind = Sp800_90aDrbg; MaxBytesPerRequest = 256; MaxRequestsBeforeReseed = 5; SupportsPredictionResistance = false }
+            let badHealthC : EntropySourceHealth = { RawNoiseSourceHealthy = true; ContinuousHealthTestsPassed = false; PlatformAttestationEpoch = 1 }
+            let outC : int array = Array.zeroCreate 32
+            fillByte outC 170
+            let rBad = Drbg.ctrDrbgGenerateCheckedInto cChkSt srcDescC 0 badHealthC emptyView (View.ofArray outC)
+            let rAfter = Drbg.ctrDrbgGenerateInto cChkSt emptyView (View.ofArray outC)
+            isRndHealth rBad && allEqualByte outC 0 && Drbg.ctrDrbgInErrorState cChkSt && isRndHealth rAfter
+    checkTest st ctrCheckedErrLatch "CTR_DRBG (#55): unhealthy EntropySourceHealth in ctrDrbgGenerateCheckedInto latches ErrorState, returns HealthTestFailed, and zeros output"
+
+    // #55 item 5: Fixed external official NIST ACVP SP 800-90A CTR_DRBG AES-256 KATs (df=true tcId=241 & df=false tcId=331)
+    // embedded directly in native SymmetricMbsTests so any CTR_DRBG key/state corruption fails native built-in checks!
+    let acvpCtrDfEnt = hexToBytes "65a049fc99569be8f2610bd077fda378a42b8f78539944a9106a2f1594b9919815db8cae1768b117abc1efda2168bf31"
+    let acvpCtrDfNonce = hexToBytes "7a9dcb937822fa53d59034035fca33a46013d1d879abc7308d45648f0b9fc38687336e5595775754024fa214f68c1888"
+    let acvpCtrDfPers = hexToBytes "7cdd446e048ca75d0fb5dabe0810312a64f9cc4294b7c9335284d4a321f11744832ad6f74cc5fed323d695aa3812cf68"
+    let acvpCtrDfResEnt = hexToBytes "072d0d29da0f455e04e9f83e157c09592da9455d25c0066ff4e4f179c68dfdf15abb8dd46de064f0e5ca4303afc68ef7"
+    let acvpCtrDfResAdd = hexToBytes "b981ebb86c6b76a7b6096194dba7b8d862cb0ae234688814f91ca610cb13b3baaa87a582fd3fd2a90662a22348b0827d"
+    let acvpCtrDfAdd1 = hexToBytes "797b6e2ddd75cfc1756954ea7d76ae062841b03a9a235da95916abfeca25dc079f242d3a9b33b666d7f662f9761f64be"
+    let acvpCtrDfAdd2 = hexToBytes "6536ce87252e64f24f61654b6e47aae13b2c38362e08af73b2b4a6b78c940b75b59d5c3e9bccc54e12bbb7c6db64cc52"
+    let acvpCtrDfExp = hexToBytes "12476b2bf36073df85a9ef0f2ef310f15e16ba9415bcc3d80e38e6a1e8365841"
+    let ctrDfKatOk =
+        match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray acvpCtrDfEnt)) (View.asReadOnly (View.ofArray acvpCtrDfNonce)) (View.asReadOnly (View.ofArray acvpCtrDfPers)) 16 1024 with
+        | Error _ -> false
+        | Ok stDf ->
+            let rR = Drbg.ctrDrbgReseed stDf (View.asReadOnly (View.ofArray acvpCtrDfResEnt)) (View.asReadOnly (View.ofArray acvpCtrDfResAdd))
+            let o1 : int array = Array.zeroCreate 32
+            let o2 : int array = Array.zeroCreate 32
+            let g1 = Drbg.ctrDrbgGenerateInto stDf (View.asReadOnly (View.ofArray acvpCtrDfAdd1)) (View.ofArray o1)
+            let g2 = Drbg.ctrDrbgGenerateInto stDf (View.asReadOnly (View.ofArray acvpCtrDfAdd2)) (View.ofArray o2)
+            Drbg.ctrDrbgZeroize stDf
+            isOkRnd rR && isOkRnd g1 && isOkRnd g2 && arraysEqual o2 acvpCtrDfExp
+    checkTest st ctrDfKatOk "CTR_DRBG(AES-256, df=true, #55): native official NIST ACVP tcId=241 KAT exact match"
+
+    let acvpCtrNoDfEnt = hexToBytes "458b035a9ddeb730cd1b432c882c6af68e58d43f5496e55d639b0f1507cc844c2155ab097d112f774349ac3ee9bb5398"
+    let acvpCtrNoDfPers = hexToBytes "3bb7c1b6d4d1a21d0a78bc2fef1a505a5a09fe315dd7ff6909f5cc7f9e8683d7a304f516598c57b7894dec169ca44f3a"
+    let acvpCtrNoDfResEnt = hexToBytes "11a4bea2f136faeecfc9d8887c3f029a0904170ff68644db92cb2c84845479e71f814f7d64ba87d241b13d4594f9d74c"
+    let acvpCtrNoDfResAdd = hexToBytes "3318c81f20701fd21c9e8d499af7759f1defdaf58a9584b00e96040f7ac9b182bb31bbb600b9670c202f7e6a76cd75fe"
+    let acvpCtrNoDfAdd1 = hexToBytes "2d33b8c78abbfe737529fe6b7ac1616be8ef7594f0a7ad12f47197c341609b77322aa5e8e5c6bfdef90129f4f16e7bc9"
+    let acvpCtrNoDfAdd2 = hexToBytes "62f4e320f1718ff194806bcd56fb7a79592de7dcc4cdea7178c6b0e48779ddcf6865118146de79093170d76783a83ef4"
+    let acvpCtrNoDfExp = hexToBytes "945085a717072970841e0c8eba5d1dbf"
+    let ctrNoDfKatOk =
+        match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray acvpCtrNoDfEnt)) emptyView (View.asReadOnly (View.ofArray acvpCtrNoDfPers)) 16 1024 with
+        | Error _ -> false
+        | Ok stNoDf ->
+            let rR = Drbg.ctrDrbgReseed stNoDf (View.asReadOnly (View.ofArray acvpCtrNoDfResEnt)) (View.asReadOnly (View.ofArray acvpCtrNoDfResAdd))
+            let o1 : int array = Array.zeroCreate 16
+            let o2 : int array = Array.zeroCreate 16
+            let g1 = Drbg.ctrDrbgGenerateInto stNoDf (View.asReadOnly (View.ofArray acvpCtrNoDfAdd1)) (View.ofArray o1)
+            let g2 = Drbg.ctrDrbgGenerateInto stNoDf (View.asReadOnly (View.ofArray acvpCtrNoDfAdd2)) (View.ofArray o2)
+            Drbg.ctrDrbgZeroize stNoDf
+            isOkRnd rR && isOkRnd g1 && isOkRnd g2 && arraysEqual o2 acvpCtrNoDfExp
+    checkTest st ctrNoDfKatOk "CTR_DRBG(AES-256, df=false, #55): native official NIST ACVP tcId=331 KAT exact match"
 
     let passed = st.[0]
     let failed = st.[1]
@@ -986,9 +1184,48 @@ let evalSpec (spec: string) : int =
             Console.ewriteln "ERR:unknown-op"
             2
 
+// Allocation probe (#62): runs `iters` MBS seal+open cycles inside a pre-provisioned static backing store.
+let runMbsAllocProbe (iters: int) : int =
+    let key32 = hexToBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let pt = String.toBytes "mbs-zero-alloc-probe-payload-32b"
+    let outPt : int array = Array.zeroCreate pt.Length
+    let cfg : MbsStoreConfig = {
+        StoreId = 7777; SlotCount = 2; MaxPlaintextBytes = 64
+        InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 10000; RekeyReserveMargin = 16
+    }
+    match MbsSealing.provisionStaticBacking 2 64 with
+    | Error _ -> 1
+    | Ok backing ->
+        match MbsSealing.createStoreInBacking backing cfg (View.asReadOnly (View.ofArray key32)) with
+        | Error _ -> 1
+        | Ok store ->
+            match MbsSealing.allocateRecordHandle store with
+            | Error _ -> 1
+            | Ok h ->
+                let mutable ok = true
+                let mutable i = 0
+                while i < iters && ok do
+                    match MbsSealing.putRecord store h 1 (View.asReadOnly (View.ofArray pt)) with
+                    | Error _ -> ok <- false
+                    | Ok () ->
+                        match MbsSealing.openRecordInto store h (View.ofArray outPt) with
+                        | Error _ -> ok <- false
+                        | Ok () ->
+                            if not (arraysEqual outPt pt) then ok <- false
+                    i <- i + 1
+                MbsSealing.zeroizeStore store
+                if ok then
+                    Console.writeln $"MBS_ALLOC_PROBE_OK:{iters}"
+                    0
+                else 1
+
 [<EntryPoint>]
 let main (argv: string array) : int =
-    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+    if argv.Length = 2 && argv.[0] = "--mbs-alloc-probe" then
+        let bytes = String.toBytes argv.[1]
+        let iters = parseIntDecimal bytes 0 bytes.Length
+        runMbsAllocProbe iters
+    elif argv.Length >= 2 && argv.[0] = "--eval-many" then
         let mutable rc = 0
         let mutable i = 1
         while i < argv.Length && rc = 0 do

@@ -68,11 +68,17 @@ type MbsSlotSnapshot = {
 }
 
 signature
+    type MbsStaticBacking
     type MbsStore
     type MbsHandle
     type MbsPendingWrite
     type MbsPendingRekey
 
+    // Provision-time fixed-footprint backing region per clef-lang-spec/spec/modular-blob-storage.md §6 & §9.5 (#62).
+    // Separates provision-time sizing from store binding; on current Clef 0.5.0 host builds provisionStaticBacking
+    // allocates once at provision time (compiler static-storage placement & unboxed Result/record lowering tracked separately).
+    val provisionStaticBacking (slotCount: int) (maxPlaintextBytes: int) : Result<MbsStaticBacking, CryptoError>
+    val createStoreInBacking (backing: MbsStaticBacking) (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError>
     val createStore (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError>
     val snapshotStore (store: MbsStore) : MbsStoreSnapshot
     val snapshotSlot (store: MbsStore) (handle: MbsHandle) : Result<MbsSlotSnapshot, CryptoError>
@@ -113,7 +119,36 @@ module MbsSealing : gradeZero =
     let literal MAX_PLAINTEXT_CAP = 65536
     let literal W32 = 4294967295
 
+    // Fixed-footprint program-lifetime storage backing provisioned ahead of store binding (spec §6/§9.5, #62).
+    // Holds all slot buffers, staging regions, index metadata, crypto scratch, per-instance identity token,
+    // and zero-length sentinel so neither seal, open, nor rekey allocates arrays at run time.
+    type MbsStaticBacking = {
+        SlotCount: int
+        MaxPlaintextBytes: int
+        MaxEnvelopeBytes: int
+        InstanceToken: int array
+        SealingKey32: int array
+        PrivateStagingBuf: int array
+        OpenStagingBuf: int array
+        SlotBufA: int array
+        SlotBufB: int array
+        SlotAllocated: int array
+        SlotOccupied: int array
+        SlotRecordId: int array
+        SlotGeneration: int array
+        SlotKeyEpoch: int array
+        SlotPlaintextLen: int array
+        SlotActiveBuf: int array
+        SlotActiveLen: int array
+        SlotInactiveLen: int array
+        SlotNeedsReclaim: int array
+        CryptoScratch: Aes256GcmMbsScratch
+        EmptyBuf: int array
+        mutable Bound: bool
+    }
+
     type MbsStore = {
+        InstanceToken: int array
         StoreId: int
         SlotCount: int
         MaxPlaintextBytes: int
@@ -135,6 +170,8 @@ module MbsSealing : gradeZero =
         SlotActiveLen: int array
         SlotInactiveLen: int array
         SlotNeedsReclaim: int array
+        CryptoScratch: Aes256GcmMbsScratch
+        EmptyBuf: int array
         mutable KeyEpoch: int
         mutable HighestAttemptedEpoch: int
         mutable DurableHighWaterMark: int
@@ -148,12 +185,14 @@ module MbsSealing : gradeZero =
     }
 
     type MbsHandle = {
+        OwnerToken: int array
         StoreId: int
         SlotIndex: int
         RecordId: int
     }
 
     type MbsPendingWrite = {
+        OwnerToken: int array
         StoreId: int
         TxId: int
         SlotIndex: int
@@ -168,6 +207,7 @@ module MbsSealing : gradeZero =
     }
 
     type MbsPendingRekey = {
+        OwnerToken: int array
         StoreId: int
         TxId: int
         NewKeyEpoch: int
@@ -203,10 +243,21 @@ module MbsSealing : gradeZero =
     let slotBufferOf (store: MbsStore) (bufSel: int) : int array =
         if bufSel = 0 then store.SlotBufA else store.SlotBufB
 
+    // Non-caller-chosen, zero-global-state exact store-instance identity check (#60, spec §3/§9.6):
+    // each provisioned MbsStore owns a distinct 1-word InstanceToken cell; two-phase toggle (1 -> 2 -> 0)
+    // distinguishes identical StoreId/key/RecordId/TxId tokens from another store instance with 100% certainty.
+    let isSameStoreInstance (store: MbsStore) (ownerToken: int array) : bool =
+        store.InstanceToken.[0] <- 1
+        let ok1 = ownerToken.[0] = 1
+        store.InstanceToken.[0] <- 2
+        let ok2 = ownerToken.[0] = 2
+        store.InstanceToken.[0] <- 0
+        ok1 && ok2
+
     let validateHandle (store: MbsStore) (handle: MbsHandle) : Result<int, CryptoError> =
         if store.Zeroized then
             Error UnavailableCapability
-        elif handle.StoreId <> store.StoreId then
+        elif not (isSameStoreInstance store handle.OwnerToken) || handle.StoreId <> store.StoreId then
             Error InvalidPublicInput
         elif handle.SlotIndex < 0 || handle.SlotIndex >= store.SlotCount then
             Error InvalidPublicInput
@@ -218,19 +269,52 @@ module MbsSealing : gradeZero =
     let validateTx (store: MbsStore) (tx: MbsPendingWrite) (expectedPhase: MbsWritePhase) : Result<unit, CryptoError> =
         if store.Zeroized then
             Error UnavailableCapability
-        elif tx.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> tx.TxId then
+        elif not (isSameStoreInstance store tx.OwnerToken) || tx.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> tx.TxId then
             Error StaleKeyReference
         elif tx.Phase <> expectedPhase then
             Error InvalidPublicInput
         else
             Ok ()
 
-    let createStore (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError> =
-        if View.length initialKey32 <> KEY_LEN then
+    let provisionStaticBacking (slotCount: int) (maxPlaintextBytes: int) : Result<MbsStaticBacking, CryptoError> =
+        if slotCount <= 0 || slotCount > MAX_SLOTS || maxPlaintextBytes <= 0 || maxPlaintextBytes > MAX_PLAINTEXT_CAP then
+            Error InvalidPublicInput
+        else
+            let maxEnv = maxPlaintextBytes + MBS_OVERHEAD
+            let totalSlotBytes = slotCount * maxEnv
+            Ok {
+                SlotCount = slotCount
+                MaxPlaintextBytes = maxPlaintextBytes
+                MaxEnvelopeBytes = maxEnv
+                InstanceToken = Array.zeroCreate 1
+                SealingKey32 = Array.zeroCreate KEY_LEN
+                PrivateStagingBuf = Array.zeroCreate maxEnv
+                OpenStagingBuf = Array.zeroCreate maxPlaintextBytes
+                SlotBufA = Array.zeroCreate totalSlotBytes
+                SlotBufB = Array.zeroCreate totalSlotBytes
+                SlotAllocated = Array.zeroCreate slotCount
+                SlotOccupied = Array.zeroCreate slotCount
+                SlotRecordId = Array.zeroCreate slotCount
+                SlotGeneration = Array.zeroCreate slotCount
+                SlotKeyEpoch = Array.zeroCreate slotCount
+                SlotPlaintextLen = Array.zeroCreate slotCount
+                SlotActiveBuf = Array.zeroCreate slotCount
+                SlotActiveLen = Array.zeroCreate slotCount
+                SlotInactiveLen = Array.zeroCreate slotCount
+                SlotNeedsReclaim = Array.zeroCreate slotCount
+                CryptoScratch = Aes256Gcm.createMbsScratch ()
+                EmptyBuf = Array.zeroCreate 0
+                Bound = false
+            }
+
+    let createStoreInBacking (backing: MbsStaticBacking) (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError> =
+        if backing.Bound then
+            Error ResourceExhausted
+        elif View.length initialKey32 <> KEY_LEN then
             Error InvalidLength
         elif cfg.StoreId < 0
-             || cfg.SlotCount <= 0 || cfg.SlotCount > MAX_SLOTS
-             || cfg.MaxPlaintextBytes <= 0 || cfg.MaxPlaintextBytes > MAX_PLAINTEXT_CAP
+             || cfg.SlotCount <> backing.SlotCount
+             || cfg.MaxPlaintextBytes <> backing.MaxPlaintextBytes
              || cfg.RekeyReserveMargin <= 0 || cfg.RekeyReserveMargin >= cfg.MaxInvocationsPerEpoch then
             Error InvalidPublicInput
         else
@@ -241,32 +325,33 @@ module MbsSealing : gradeZero =
                 match Aes256Gcm.createMbsNonceBudget cfg.InitialKeyEpoch cfg.LastDurableEpoch cfg.MaxInvocationsPerEpoch with
                 | Error e -> Error e
                 | Ok budget ->
-                    let maxEnv = cfg.MaxPlaintextBytes + MBS_OVERHEAD
-                    let totalSlotBytes = cfg.SlotCount * maxEnv
-                    let keyArr : int array = Array.zeroCreate KEY_LEN
-                    copyRoToArr keyArr 0 initialKey32 0 KEY_LEN
+                    backing.Bound <- true
+                    copyRoToArr backing.SealingKey32 0 initialKey32 0 KEY_LEN
                     Ok {
+                        InstanceToken = backing.InstanceToken
                         StoreId = cfg.StoreId
-                        SlotCount = cfg.SlotCount
-                        MaxPlaintextBytes = cfg.MaxPlaintextBytes
-                        MaxEnvelopeBytes = maxEnv
+                        SlotCount = backing.SlotCount
+                        MaxPlaintextBytes = backing.MaxPlaintextBytes
+                        MaxEnvelopeBytes = backing.MaxEnvelopeBytes
                         MaxInvocations = cfg.MaxInvocationsPerEpoch
                         RekeyReserveMargin = cfg.RekeyReserveMargin
-                        SealingKey32 = keyArr
-                        PrivateStagingBuf = Array.zeroCreate maxEnv
-                        OpenStagingBuf = Array.zeroCreate cfg.MaxPlaintextBytes
-                        SlotBufA = Array.zeroCreate totalSlotBytes
-                        SlotBufB = Array.zeroCreate totalSlotBytes
-                        SlotAllocated = Array.zeroCreate cfg.SlotCount
-                        SlotOccupied = Array.zeroCreate cfg.SlotCount
-                        SlotRecordId = Array.zeroCreate cfg.SlotCount
-                        SlotGeneration = Array.zeroCreate cfg.SlotCount
-                        SlotKeyEpoch = Array.zeroCreate cfg.SlotCount
-                        SlotPlaintextLen = Array.zeroCreate cfg.SlotCount
-                        SlotActiveBuf = Array.zeroCreate cfg.SlotCount
-                        SlotActiveLen = Array.zeroCreate cfg.SlotCount
-                        SlotInactiveLen = Array.zeroCreate cfg.SlotCount
-                        SlotNeedsReclaim = Array.zeroCreate cfg.SlotCount
+                        SealingKey32 = backing.SealingKey32
+                        PrivateStagingBuf = backing.PrivateStagingBuf
+                        OpenStagingBuf = backing.OpenStagingBuf
+                        SlotBufA = backing.SlotBufA
+                        SlotBufB = backing.SlotBufB
+                        SlotAllocated = backing.SlotAllocated
+                        SlotOccupied = backing.SlotOccupied
+                        SlotRecordId = backing.SlotRecordId
+                        SlotGeneration = backing.SlotGeneration
+                        SlotKeyEpoch = backing.SlotKeyEpoch
+                        SlotPlaintextLen = backing.SlotPlaintextLen
+                        SlotActiveBuf = backing.SlotActiveBuf
+                        SlotActiveLen = backing.SlotActiveLen
+                        SlotInactiveLen = backing.SlotInactiveLen
+                        SlotNeedsReclaim = backing.SlotNeedsReclaim
+                        CryptoScratch = backing.CryptoScratch
+                        EmptyBuf = backing.EmptyBuf
                         KeyEpoch = cfg.InitialKeyEpoch
                         HighestAttemptedEpoch = cfg.InitialKeyEpoch
                         DurableHighWaterMark = 0
@@ -278,6 +363,14 @@ module MbsSealing : gradeZero =
                         NextTxId = 1
                         Zeroized = false
                     }
+
+    let createStore (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError> =
+        if View.length initialKey32 <> KEY_LEN then
+            Error InvalidLength
+        else
+            match provisionStaticBacking cfg.SlotCount cfg.MaxPlaintextBytes with
+            | Error e -> Error e
+            | Ok backing -> createStoreInBacking backing cfg initialKey32
 
     let snapshotStore (store: MbsStore) : MbsStoreSnapshot =
         let mutable activeCount = 0
@@ -346,7 +439,7 @@ module MbsSealing : gradeZero =
                 store.SlotNeedsReclaim.[freeIdx] <- 0
                 store.SlotPlaintextLen.[freeIdx] <- 0
                 store.SlotKeyEpoch.[freeIdx] <- store.KeyEpoch
-                Ok { StoreId = store.StoreId; SlotIndex = freeIdx; RecordId = recId }
+                Ok { OwnerToken = store.InstanceToken; StoreId = store.StoreId; SlotIndex = freeIdx; RecordId = recId }
 
     let beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
         match validateHandle store handle with
@@ -366,6 +459,7 @@ module MbsSealing : gradeZero =
                 let targetBuf = 1 - store.SlotActiveBuf.[idx]
                 let targetGen = store.SlotGeneration.[idx] + 1
                 Ok {
+                    OwnerToken = store.InstanceToken
                     StoreId = store.StoreId
                     TxId = txId
                     SlotIndex = idx
@@ -383,7 +477,7 @@ module MbsSealing : gradeZero =
         tx.Phase
 
     let abortPendingWrite (store: MbsStore) (tx: MbsPendingWrite) : unit =
-        if tx.StoreId = store.StoreId && store.HasActiveTx && store.ActiveTxId = tx.TxId then
+        if isSameStoreInstance store tx.OwnerToken && tx.StoreId = store.StoreId && store.HasActiveTx && store.ActiveTxId = tx.TxId then
             Octets.zeroize (View.ofArray store.PrivateStagingBuf)
             // If Step 3 wrote an uncommitted inactive buffer (and Step 4 has NOT committed), erase it.
             if tx.Phase = Phase3InactiveSlotDurable then
@@ -450,7 +544,7 @@ module MbsSealing : gradeZero =
                         KeyEpoch = tx.TargetKeyEpoch
                     }
                     let envSlice = View.slice 0 (tx.EnvelopeLen - 1) (View.ofArray store.PrivateStagingBuf)
-                    let sealRes = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray store.SealingKey32)) rng id plaintext envSlice
+                    let sealRes = Aes256Gcm.sealMbsEnvelopeWithScratchInto store.CryptoScratch (View.asReadOnly (View.ofArray store.SealingKey32)) rng id plaintext envSlice
                     match sealRes with
                     | Error e ->
                         abortPendingWrite store tx
@@ -545,11 +639,10 @@ module MbsSealing : gradeZero =
                 Octets.zeroize (View.ofArray store.OpenStagingBuf)
                 let openRes : Result<unit, CryptoError> =
                     if ptLen = 0 then
-                        let emptyOut : int array = Array.zeroCreate 0
-                        Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) id candidateEnvelope (View.ofArray emptyOut)
+                        Aes256Gcm.openMbsEnvelopeWithScratchInto store.CryptoScratch (View.asReadOnly (View.ofArray store.SealingKey32)) id candidateEnvelope (View.ofArray store.EmptyBuf)
                     else
                         let stageSlice = View.slice 0 (ptLen - 1) (View.ofArray store.OpenStagingBuf)
-                        match Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) id candidateEnvelope stageSlice with
+                        match Aes256Gcm.openMbsEnvelopeWithScratchInto store.CryptoScratch (View.asReadOnly (View.ofArray store.SealingKey32)) id candidateEnvelope stageSlice with
                         | Error e -> Error e
                         | Ok () ->
                             // Authentication succeeded: release plaintext from dedicated open staging into caller output.
@@ -703,6 +796,7 @@ module MbsSealing : gradeZero =
                             let keyCopy : int array = Array.zeroCreate KEY_LEN
                             copyRoToArr keyCopy 0 newKey32 0 KEY_LEN
                             Ok {
+                                OwnerToken = store.InstanceToken
                                 StoreId = store.StoreId
                                 TxId = txId
                                 NewKeyEpoch = newKeyEpoch
@@ -716,14 +810,15 @@ module MbsSealing : gradeZero =
     let step1RekeyResealInactiveSlots (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
         if store.Zeroized then
             Error UnavailableCapability
-        elif rk.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> rk.TxId || rk.Completed then
+        elif not (isSameStoreInstance store rk.OwnerToken) || rk.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> rk.TxId || rk.Completed then
             Error StaleKeyReference
         elif rk.Resealed then
             Error InvalidPublicInput
         else
+            // Reuse store.OpenStagingBuf (exclusively owned while HasActiveTx holds rekey) + store.CryptoScratch:
+            // zero per-rekey ptScratch or per-slot array allocation (spec §6/§9.5, #62).
             let mutable hasErr = false
             let mutable firstErr = DeviceFault
-            let ptScratch : int array = Array.zeroCreate store.MaxPlaintextBytes
             let mutable i = 0
             while i < store.SlotCount && not hasErr do
                 if store.SlotOccupied.[i] <> 0 then
@@ -740,11 +835,10 @@ module MbsSealing : gradeZero =
                     }
                     let openRes : Result<unit, CryptoError> =
                         if ptLen = 0 then
-                            let emptyOut : int array = Array.zeroCreate 0
-                            Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) oldId actView (View.ofArray emptyOut)
+                            Aes256Gcm.openMbsEnvelopeWithScratchInto store.CryptoScratch (View.asReadOnly (View.ofArray store.SealingKey32)) oldId actView (View.ofArray store.EmptyBuf)
                         else
-                            let ptSlice = View.slice 0 (ptLen - 1) (View.ofArray ptScratch)
-                            Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) oldId actView ptSlice
+                            let ptSlice = View.slice 0 (ptLen - 1) (View.ofArray store.OpenStagingBuf)
+                            Aes256Gcm.openMbsEnvelopeWithScratchInto store.CryptoScratch (View.asReadOnly (View.ofArray store.SealingKey32)) oldId actView ptSlice
                     match openRes with
                     | Error e ->
                         hasErr <- true
@@ -761,19 +855,18 @@ module MbsSealing : gradeZero =
                         let targetArr = slotBufferOf store targetSel
                         zeroizeSlice targetArr actOff store.MaxEnvelopeBytes
                         let envOut = View.slice actOff (actOff + envLen - 1) (View.ofArray targetArr)
-                        let emptyPt : int array = Array.zeroCreate 0
                         let ptRo =
                             if ptLen = 0 then
-                                View.asReadOnly (View.ofArray emptyPt)
+                                View.asReadOnly (View.ofArray store.EmptyBuf)
                             else
-                                View.asReadOnly (View.slice 0 (ptLen - 1) (View.ofArray ptScratch))
-                        match Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray rk.NewKey32)) rk.RekeyRange newId ptRo envOut with
+                                View.asReadOnly (View.slice 0 (ptLen - 1) (View.ofArray store.OpenStagingBuf))
+                        match Aes256Gcm.sealMbsEnvelopeWithScratchInto store.CryptoScratch (View.asReadOnly (View.ofArray rk.NewKey32)) rk.RekeyRange newId ptRo envOut with
                         | Error e ->
                             hasErr <- true
                             firstErr <- e
                         | Ok () ->
                             store.SlotInactiveLen.[i] <- envLen
-                    Octets.zeroize (View.ofArray ptScratch)
+                    Octets.zeroize (View.ofArray store.OpenStagingBuf)
                 i <- i + 1
             if hasErr then
                 Octets.zeroize (View.ofArray rk.NewKey32)
@@ -795,7 +888,7 @@ module MbsSealing : gradeZero =
     let step2RekeyAtomicCommit (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
         if store.Zeroized then
             Error UnavailableCapability
-        elif rk.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> rk.TxId || rk.Completed then
+        elif not (isSameStoreInstance store rk.OwnerToken) || rk.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> rk.TxId || rk.Completed then
             Error StaleKeyReference
         elif not rk.Resealed then
             Error InvalidPublicInput
@@ -827,7 +920,7 @@ module MbsSealing : gradeZero =
             Ok ()
 
     let abortPendingRekey (store: MbsStore) (rk: MbsPendingRekey) : unit =
-        if rk.StoreId = store.StoreId && store.HasActiveTx && store.ActiveTxId = rk.TxId && not rk.Completed then
+        if isSameStoreInstance store rk.OwnerToken && rk.StoreId = store.StoreId && store.HasActiveTx && store.ActiveTxId = rk.TxId && not rk.Completed then
             Octets.zeroize (View.ofArray rk.NewKey32)
             let mutable i = 0
             while i < store.SlotCount do
@@ -913,6 +1006,7 @@ module MbsSealing : gradeZero =
         Octets.zeroize (View.ofArray store.OpenStagingBuf)
         Octets.zeroize (View.ofArray store.SlotBufA)
         Octets.zeroize (View.ofArray store.SlotBufB)
+        Aes256Gcm.zeroizeMbsScratch store.CryptoScratch
         store.HasActiveTx <- false
         store.ActiveTxId <- 0
         store.Zeroized <- true

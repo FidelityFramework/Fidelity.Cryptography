@@ -13,6 +13,15 @@ open Fidelity.Cryptography.Core.RandomSource
 open Fidelity.Cryptography.Mac.HmacSha256
 open Fidelity.Cryptography.Symmetric.Aes256Gcm
 
+// Platform/TRNG continuous health attestation supplied across the Fidelity.Platform noise-source boundary (#55).
+// Raw-sample SP 800-90B continuous health tests belong to the hardware/OS entropy provider; Drbg additionally
+// enforces conditioned-input RCT + APT on instantiate/reseed and latches ErrorState per SP 800-90A §9/§11.3.
+type EntropySourceHealth = {
+    RawNoiseSourceHealthy: bool
+    ContinuousHealthTestsPassed: bool
+    PlatformAttestationEpoch: int
+}
+
 signature
     type HmacDrbgState
     type CtrDrbgState
@@ -21,14 +30,16 @@ signature
     val hmacDrbgInstantiate (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<HmacDrbgState, RandomError>
     val hmacDrbgReseed (st: HmacDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError>
     val hmacDrbgGenerateInto (st: HmacDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
-    val hmacDrbgGenerateCheckedInto (st: HmacDrbgState) (sourceDesc: RandomSourceDescriptor) (sourceRequestsIssued: int) (sourceHealthy: bool) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
+    val hmacDrbgGenerateCheckedInto (st: HmacDrbgState) (sourceDesc: RandomSourceDescriptor) (sourceRequestsIssued: int) (sourceHealth: EntropySourceHealth) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
     val hmacDrbgReseedCounter (st: HmacDrbgState) : int
+    val hmacDrbgInErrorState (st: HmacDrbgState) : bool
     val hmacDrbgZeroize (st: HmacDrbgState) : unit
     val ctrDrbgInstantiate (useDerivationFunction: bool) (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<CtrDrbgState, RandomError>
     val ctrDrbgReseed (st: CtrDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError>
     val ctrDrbgGenerateInto (st: CtrDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
-    val ctrDrbgGenerateCheckedInto (st: CtrDrbgState) (sourceDesc: RandomSourceDescriptor) (sourceRequestsIssued: int) (sourceHealthy: bool) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
+    val ctrDrbgGenerateCheckedInto (st: CtrDrbgState) (sourceDesc: RandomSourceDescriptor) (sourceRequestsIssued: int) (sourceHealth: EntropySourceHealth) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError>
     val ctrDrbgReseedCounter (st: CtrDrbgState) : int
+    val ctrDrbgInErrorState (st: CtrDrbgState) : bool
     val ctrDrbgZeroize (st: CtrDrbgState) : unit
 end
 module Drbg : gradeZero =
@@ -41,8 +52,16 @@ module Drbg : gradeZero =
     let literal MAX_SP800_90A_REQ_BYTES = 65536
     // SP 800-90A Table 2/3 maximum reseed interval = 2^48.
     let literal MAX_SP800_90A_RESEED_INTERVAL = 281474976710656
-    // SP 800-90B §4.4.1 Repetition Count Test cutoff for octet-granularity 256-bit entropy input.
-    let literal ENTROPY_RCT_CUTOFF = 8
+    // SP 800-90B §4.4.1 / §4.4.2 conditioned-input health parameters (#55):
+    //   Claimed conservative min-entropy H = 4 bits/octet, false-positive bound alpha = 2^-20:
+    //     - RCT cutoff: C = 1 + ceil(-log2(alpha) / H) = 1 + ceil(20 / 4) = 6.
+    //     - APT window: W = 32 octets (matches MIN_ENTROPY_BYTES), cutoff C = 13
+    //       (for p = 2^-H = 1/16, P(1 + Bin(31, 1/16) >= 13) ~ 2^-21.8 < 2^-20).
+    //   Raw noise-source continuous SP 800-90B tests remain at the Fidelity.Platform boundary
+    //   and are attested via EntropySourceHealth in *GenerateCheckedInto.
+    let literal ENTROPY_RCT_CUTOFF = 6
+    let literal ENTROPY_APT_WINDOW = 32
+    let literal ENTROPY_APT_CUTOFF = 13
 
     type HmacDrbgState = {
         K: int array
@@ -50,6 +69,7 @@ module Drbg : gradeZero =
         MaxReseedInterval: int
         MaxBytesPerRequest: int
         mutable ReseedCounter: int
+        mutable ErrorState: bool
         mutable Zeroized: bool
     }
 
@@ -60,6 +80,7 @@ module Drbg : gradeZero =
         MaxReseedInterval: int
         MaxBytesPerRequest: int
         mutable ReseedCounter: int
+        mutable ErrorState: bool
         mutable Zeroized: bool
     }
 
@@ -108,6 +129,15 @@ module Drbg : gradeZero =
 
     let validateOctetsOk (v: ReadOnlyView<int>) : bool =
         Octets.findInvalidOctet v = -1
+
+    // Combined SP 800-90B conditioned-input RCT + APT check wired into all instantiate/reseed paths (#55).
+    let checkEntropyInputHealth (entropy: ReadOnlyView<int>) : Result<unit, RandomError> =
+        match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+        | Error err -> Error err
+        | Ok () -> checkAdaptiveProportionTest entropy ENTROPY_APT_WINDOW ENTROPY_APT_CUTOFF
+
+    let isSourceHealthAttested (h: EntropySourceHealth) : bool =
+        h.RawNoiseSourceHealthy && h.ContinuousHealthTestsPassed && h.PlatformAttestationEpoch > 0
 
     // =========================================================================
     // SP 800-90A Rev. 1 §10.1.2 HMAC_DRBG (SHA-256)
@@ -183,13 +213,20 @@ module Drbg : gradeZero =
     let hmacDrbgReseedCounter (st: HmacDrbgState) : int =
         st.ReseedCounter
 
+    let hmacDrbgInErrorState (st: HmacDrbgState) : bool =
+        st.ErrorState
+
+    let hmacDrbgEnterErrorState (st: HmacDrbgState) : unit =
+        st.ErrorState <- true
+        hmacDrbgZeroize st
+
     let hmacDrbgInstantiate (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<HmacDrbgState, RandomError> =
         if View.length entropy < MIN_ENTROPY_BYTES || View.length nonce < MIN_NONCE_BYTES || maxReseedInterval <= 0 || maxReseedInterval > MAX_SP800_90A_RESEED_INTERVAL || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
             Error InvalidRequestLength
         elif not (validateOctetsOk entropy) || not (validateOctetsOk nonce) || not (validateOctetsOk personalization) then
             Error InvalidInput
         else
-            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+            match checkEntropyInputHealth entropy with
             | Error err -> Error err
             | Ok () ->
                 let kArr : int array = Array.zeroCreate HMAC_OUT_LEN
@@ -204,29 +241,35 @@ module Drbg : gradeZero =
                     MaxReseedInterval = maxReseedInterval
                     MaxBytesPerRequest = maxBytesPerRequest
                     ReseedCounter = 1
+                    ErrorState = false
                     Zeroized = false
                 }
                 match hmacDrbgUpdate3 st entropy nonce personalization with
                 | Error err ->
-                    hmacDrbgZeroize st
+                    hmacDrbgEnterErrorState st
                     Error err
                 | Ok () -> Ok st
 
     let hmacDrbgReseed (st: HmacDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError> =
-        if st.Zeroized then
+        if st.ErrorState then
+            Error HealthTestFailed
+        elif st.Zeroized then
             Error SourceUnavailable
         elif View.length entropy < MIN_ENTROPY_BYTES then
             Error InvalidRequestLength
         elif not (validateOctetsOk entropy) || not (validateOctetsOk additionalInput) then
             Error InvalidInput
         else
-            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
-            | Error err -> Error err
+            match checkEntropyInputHealth entropy with
+            | Error err ->
+                // SP 800-90A §9/§11.3: health test failure enters latched error state and zeroizes working state (#55).
+                hmacDrbgEnterErrorState st
+                Error err
             | Ok () ->
                 let empty : int array = Array.zeroCreate 0
                 match hmacDrbgUpdate3 st entropy additionalInput (View.asReadOnly (View.ofArray empty)) with
                 | Error err ->
-                    hmacDrbgZeroize st
+                    hmacDrbgEnterErrorState st
                     Error err
                 | Ok () ->
                     st.ReseedCounter <- 1
@@ -234,7 +277,10 @@ module Drbg : gradeZero =
 
     let hmacDrbgGenerateInto (st: HmacDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError> =
         let reqLen = View.length outBytes
-        if st.Zeroized then
+        if st.ErrorState then
+            Octets.zeroize outBytes
+            Error HealthTestFailed
+        elif st.Zeroized then
             Octets.zeroize outBytes
             Error SourceUnavailable
         elif st.ReseedCounter <= 0 || st.ReseedCounter > st.MaxReseedInterval then
@@ -257,7 +303,7 @@ module Drbg : gradeZero =
             match preRes with
             | Error err ->
                 Octets.zeroize outBytes
-                hmacDrbgZeroize st
+                hmacDrbgEnterErrorState st
                 Error err
             | Ok () ->
                 let mutable written = 0
@@ -279,29 +325,30 @@ module Drbg : gradeZero =
                 match stepErr with
                 | Some err ->
                     Octets.zeroize outBytes
-                    hmacDrbgZeroize st
+                    hmacDrbgEnterErrorState st
                     Error err
                 | None ->
                     match hmacDrbgUpdate3 st additionalInput emptyView emptyView with
                     | Error err ->
                         Octets.zeroize outBytes
-                        hmacDrbgZeroize st
+                        hmacDrbgEnterErrorState st
                         Error err
                     | Ok () ->
                         st.ReseedCounter <- st.ReseedCounter + 1
                         Ok ()
 
-    // Caller supplies platform TRNG/OS health attestation (sourceHealthy) alongside RandomSourceDescriptor;
-    // RCT on entropy inputs is additionally enforced inside hmacDrbgInstantiate/hmacDrbgReseed (#46 item 5).
+    // Caller supplies Fidelity.Platform EntropySourceHealth attestation alongside RandomSourceDescriptor;
+    // RCT + APT on conditioned entropy inputs are additionally enforced in instantiate/reseed (#55).
     let hmacDrbgGenerateCheckedInto
         (st: HmacDrbgState)
         (sourceDesc: RandomSourceDescriptor)
         (sourceRequestsIssued: int)
-        (sourceHealthy: bool)
+        (sourceHealth: EntropySourceHealth)
         (additionalInput: ReadOnlyView<int>)
         (outBytes: View<int>) : Result<unit, RandomError> =
-        if not sourceHealthy then
+        if not (isSourceHealthAttested sourceHealth) then
             Octets.zeroize outBytes
+            hmacDrbgEnterErrorState st
             Error HealthTestFailed
         else
             let req : RandomRequest = { ByteCount = View.length outBytes; RequirePredictionResistance = false }
@@ -499,6 +546,13 @@ module Drbg : gradeZero =
     let ctrDrbgReseedCounter (st: CtrDrbgState) : int =
         st.ReseedCounter
 
+    let ctrDrbgInErrorState (st: CtrDrbgState) : bool =
+        st.ErrorState
+
+    let ctrDrbgEnterErrorState (st: CtrDrbgState) : unit =
+        st.ErrorState <- true
+        ctrDrbgZeroize st
+
     let ctrDrbgInstantiate (useDerivationFunction: bool) (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<CtrDrbgState, RandomError> =
         if maxReseedInterval <= 0 || maxReseedInterval > MAX_SP800_90A_RESEED_INTERVAL || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
             Error InvalidRequestLength
@@ -509,7 +563,7 @@ module Drbg : gradeZero =
         elif (not useDerivationFunction) && (View.length entropy <> CTR_SEED_LEN || View.length personalization > CTR_SEED_LEN || View.length nonce <> 0) then
             Error InvalidRequestLength
         else
-            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+            match checkEntropyInputHealth entropy with
             | Error err -> Error err
             | Ok () ->
                 let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
@@ -536,18 +590,21 @@ module Drbg : gradeZero =
                         MaxReseedInterval = maxReseedInterval
                         MaxBytesPerRequest = maxBytesPerRequest
                         ReseedCounter = 1
+                        ErrorState = false
                         Zeroized = false
                     }
                     let uRes = ctrDrbgUpdate st seed48
                     Octets.zeroize (View.ofArray seed48)
                     match uRes with
                     | Error err ->
-                        ctrDrbgZeroize st
+                        ctrDrbgEnterErrorState st
                         Error err
                     | Ok () -> Ok st
 
     let ctrDrbgReseed (st: CtrDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError> =
-        if st.Zeroized then
+        if st.ErrorState then
+            Error HealthTestFailed
+        elif st.Zeroized then
             Error SourceUnavailable
         elif not (validateOctetsOk entropy) || not (validateOctetsOk additionalInput) then
             Error InvalidInput
@@ -556,8 +613,11 @@ module Drbg : gradeZero =
         elif (not st.UseDerivationFunction) && (View.length entropy <> CTR_SEED_LEN || View.length additionalInput > CTR_SEED_LEN) then
             Error InvalidRequestLength
         else
-            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
-            | Error err -> Error err
+            match checkEntropyInputHealth entropy with
+            | Error err ->
+                // SP 800-90A §9/§11.3: health test failure enters latched error state and zeroizes working state (#55).
+                ctrDrbgEnterErrorState st
+                Error err
             | Ok () ->
                 let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
                 let seedRes =
@@ -581,7 +641,7 @@ module Drbg : gradeZero =
                     Octets.zeroize (View.ofArray seed48)
                     match uRes with
                     | Error err ->
-                        ctrDrbgZeroize st
+                        ctrDrbgEnterErrorState st
                         Error err
                     | Ok () ->
                         st.ReseedCounter <- 1
@@ -589,7 +649,10 @@ module Drbg : gradeZero =
 
     let ctrDrbgGenerateInto (st: CtrDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError> =
         let reqLen = View.length outBytes
-        if st.Zeroized then
+        if st.ErrorState then
+            Octets.zeroize outBytes
+            Error HealthTestFailed
+        elif st.Zeroized then
             Octets.zeroize outBytes
             Error SourceUnavailable
         elif st.ReseedCounter <= 0 || st.ReseedCounter > st.MaxReseedInterval then
@@ -629,7 +692,7 @@ module Drbg : gradeZero =
             | Error err ->
                 Octets.zeroize (View.ofArray add48)
                 Octets.zeroize outBytes
-                ctrDrbgZeroize st
+                ctrDrbgEnterErrorState st
                 Error err
             | Ok () ->
                 let blk16 : int array = Array.zeroCreate CTR_BLOCK_LEN
@@ -655,7 +718,7 @@ module Drbg : gradeZero =
                 | Some err ->
                     Octets.zeroize (View.ofArray add48)
                     Octets.zeroize outBytes
-                    ctrDrbgZeroize st
+                    ctrDrbgEnterErrorState st
                     Error err
                 | None ->
                     let postRes = ctrDrbgUpdate st add48
@@ -663,23 +726,24 @@ module Drbg : gradeZero =
                     match postRes with
                     | Error err ->
                         Octets.zeroize outBytes
-                        ctrDrbgZeroize st
+                        ctrDrbgEnterErrorState st
                         Error err
                     | Ok () ->
                         st.ReseedCounter <- st.ReseedCounter + 1
                         Ok ()
 
-    // Caller supplies platform TRNG/OS health attestation (sourceHealthy) alongside RandomSourceDescriptor;
-    // RCT on entropy inputs is additionally enforced inside ctrDrbgInstantiate/ctrDrbgReseed (#46 item 5).
+    // Caller supplies Fidelity.Platform EntropySourceHealth attestation alongside RandomSourceDescriptor;
+    // RCT + APT on conditioned entropy inputs are additionally enforced in instantiate/reseed (#55).
     let ctrDrbgGenerateCheckedInto
         (st: CtrDrbgState)
         (sourceDesc: RandomSourceDescriptor)
         (sourceRequestsIssued: int)
-        (sourceHealthy: bool)
+        (sourceHealth: EntropySourceHealth)
         (additionalInput: ReadOnlyView<int>)
         (outBytes: View<int>) : Result<unit, RandomError> =
-        if not sourceHealthy then
+        if not (isSourceHealthAttested sourceHealth) then
             Octets.zeroize outBytes
+            ctrDrbgEnterErrorState st
             Error HealthTestFailed
         else
             let req : RandomRequest = { ByteCount = View.length outBytes; RequirePredictionResistance = false }

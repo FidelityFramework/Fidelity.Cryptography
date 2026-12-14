@@ -421,15 +421,67 @@ let runBuiltInSuite () : int =
         let _ = SlhDsa.signPureInternal SlhDsaSha2_128f (View.asReadOnly (View.ofArray slhSk)) (View.asReadOnly (View.ofArray tr)) (View.asReadOnly (View.ofArray trustCtx)) None (View.ofArray outSlhSig)
         ()
 
+    let bootLmkPrf = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 5 0 4
+
+    // #58 item 2: createWalletTrustState MUST verify bootstrap landmark consistency against initialRoot32!
+    let badBootLmkRoot : int array = Array.zeroCreate 32
+    copyRange badBootLmkRoot 0 ksLmk1Root 0 32
+    badBootLmkRoot.[0] <- badBootLmkRoot.[0] ^^^ 1
+    let rBadBootRoot =
+        match MerkleTree.createWalletTrustState
+                KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) budget
+                AnchorMlDsa65 (View.asReadOnly (View.ofArray mlPk))
+                (Some (SlhDsaSha2_128f, View.asReadOnly (View.ofArray slhPk)))
+                1 5 (View.asReadOnly (View.ofArray ksRoot5))
+                1 1 0 4 (View.asReadOnly (View.ofArray badBootLmkRoot)) (View.asReadOnly (View.ofArray bootLmkPrf)) with
+        | Error AuthenticationFailed -> true
+        | _ -> false
+    checkTest st rBadBootRoot "Falsified wallet bootstrap (#58): inconsistent landmarkRoot32 rejected with AuthenticationFailed"
+
+    let badBootPrf : int array = Array.zeroCreate bootLmkPrf.Length
+    copyRange badBootPrf 0 bootLmkPrf 0 bootLmkPrf.Length
+    badBootPrf.[0] <- badBootPrf.[0] ^^^ 1
+    let rBadBootPrf =
+        match MerkleTree.createWalletTrustState
+                KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) budget
+                AnchorMlDsa65 (View.asReadOnly (View.ofArray mlPk))
+                (Some (SlhDsaSha2_128f, View.asReadOnly (View.ofArray slhPk)))
+                1 5 (View.asReadOnly (View.ofArray ksRoot5))
+                1 1 0 4 (View.asReadOnly (View.ofArray ksLmk1Root)) (View.asReadOnly (View.ofArray badBootPrf)) with
+        | Error AuthenticationFailed -> true
+        | _ -> false
+    checkTest st rBadBootPrf "Falsified wallet bootstrap (#58): corrupted bootstrap consistency proof rejected with AuthenticationFailed"
+
+    let emptyBootPrf : int array = Array.zeroCreate 0
+    let rTruncBootPrf =
+        match MerkleTree.createWalletTrustState
+                KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) budget
+                AnchorMlDsa65 (View.asReadOnly (View.ofArray mlPk))
+                (Some (SlhDsaSha2_128f, View.asReadOnly (View.ofArray slhPk)))
+                1 5 (View.asReadOnly (View.ofArray ksRoot5))
+                1 1 0 4 (View.asReadOnly (View.ofArray ksLmk1Root)) (View.asReadOnly (View.ofArray emptyBootPrf)) with
+        | Error InvalidLength -> true
+        | _ -> false
+    checkTest st rTruncBootPrf "Falsified wallet bootstrap (#58): truncated bootstrap consistency proof rejected with InvalidLength"
+
+    // Pre-build a VALIDLY dual-PQ-signed epoch-1 bundle (so signature verification cannot mask stale-epoch replay at epoch 2, #58 item 1).
+    let tr1 : int array = Array.zeroCreate 154
+    let _ = MerkleTree.encodeCheckpointTranscriptInto KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 1 5 1 1 0 4 (View.asReadOnly (View.ofArray ksRoot5)) (View.asReadOnly (View.ofArray ksLmk1Root)) (View.ofArray tr1)
+    let mlSig1 : int array = Array.zeroCreate mlP.SignatureBytes
+    let slhSig1 : int array = Array.zeroCreate slhP.SignatureBytes
+    signTranscript tr1 mlSig1 slhSig1
+
     match MerkleTree.createWalletTrustState
             KeyStationDelegationLog
             MerkleSha256
             (View.asReadOnly (View.ofArray logIdA))
+            budget
             AnchorMlDsa65
             (View.asReadOnly (View.ofArray mlPk))
             (Some (SlhDsaSha2_128f, View.asReadOnly (View.ofArray slhPk)))
             1 5 (View.asReadOnly (View.ofArray ksRoot5))
-            1 1 0 4 (View.asReadOnly (View.ofArray ksLmk1Root)) with
+            1 1 0 4 (View.asReadOnly (View.ofArray ksLmk1Root))
+            (View.asReadOnly (View.ofArray bootLmkPrf)) with
     | Error _ -> checkTest st false "EK-RA6M5 wallet: createWalletTrustState failed"
     | Ok wallet ->
         let tr2 : int array = Array.zeroCreate 154
@@ -496,6 +548,22 @@ let runBuiltInSuite () : int =
         let _ = MerkleTree.readWalletCurrentRootInto wallet (View.ofArray curRootAfter)
         let _ = MerkleTree.readWalletLandmarkRootInto wallet (View.ofArray curLmkAfter)
         checkTest st (isOkUnit rApply && snapAfter.Epoch = 2 && snapAfter.TreeSize = 9 && snapAfter.ActiveLandmarkId = 2 && snapAfter.MinAcceptedLandmarkId = 2 && arraysEqual curRootAfter ksRoot9 && arraysEqual curLmkAfter ksLmk2Root) "EK-RA6M5 wallet: valid dual-PQ (ML-DSA-65 + SLH-DSA-SHA2-128f) offline trust-update installs atomically"
+
+        // #58 item 1: Replay controls using VALIDLY dual-PQ-signed bundles (signature verification CANNOT mask monotonicity!):
+        //   (a) Re-applying the exact same validly dual-PQ-signed epoch-2 bundle after epoch 2 is installed -> StaleKeyReference
+        //   (b) Applying a validly dual-PQ-signed epoch-1 bundle at epoch 2 -> StaleKeyReference
+        let rReplay2 = MerkleTree.verifyAndApplyTrustUpdate wallet budget 2 9 (View.asReadOnly (View.ofArray ksRoot9)) 2 2 4 8 (View.asReadOnly (View.ofArray ksLmk2Root)) (View.asReadOnly (View.ofArray emptyBootPrf)) (View.asReadOnly (View.ofArray lmkPrf)) (View.asReadOnly (View.ofArray mlSig2)) (Some (View.asReadOnly (View.ofArray slhSig2)))
+        let rReplay1 = MerkleTree.verifyAndApplyTrustUpdate wallet budget 1 5 (View.asReadOnly (View.ofArray ksRoot5)) 1 1 0 4 (View.asReadOnly (View.ofArray ksLmk1Root)) (View.asReadOnly (View.ofArray emptyBootPrf)) (View.asReadOnly (View.ofArray bootLmkPrf)) (View.asReadOnly (View.ofArray mlSig1)) (Some (View.asReadOnly (View.ofArray slhSig1)))
+        let snapPostReplay = MerkleTree.snapshotWalletTrustState wallet
+        let rootPostReplay : int array = Array.zeroCreate 32
+        let lmkPostReplay : int array = Array.zeroCreate 32
+        let _ = MerkleTree.readWalletCurrentRootInto wallet (View.ofArray rootPostReplay)
+        let _ = MerkleTree.readWalletLandmarkRootInto wallet (View.ofArray lmkPostReplay)
+        let stateIntact =
+            snapPostReplay.Epoch = 2 && snapPostReplay.TreeSize = 9 && snapPostReplay.ActiveLandmarkId = 2
+            && snapPostReplay.MinAcceptedLandmarkId = 2 && snapPostReplay.LandmarkStart = 4 && snapPostReplay.LandmarkEnd = 8
+            && arraysEqual rootPostReplay ksRoot9 && arraysEqual lmkPostReplay ksLmk2Root
+        checkTest st (isErrTag rReplay2 "StaleKeyReference" && isErrTag rReplay1 "StaleKeyReference" && stateIntact) "Falsified wallet replay (#58): validly dual-PQ-signed epoch-2 replay and epoch-1 bundle both refused with StaleKeyReference and state 100% unchanged"
 
         // Landmark-relative (signatureless) presentation for leaf 6 inside [4, 8)
         let lmkInc6 = buildInclusionProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 4 8 6

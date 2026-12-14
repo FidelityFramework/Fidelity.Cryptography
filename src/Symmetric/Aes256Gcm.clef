@@ -22,6 +22,9 @@ type MbsRecordIdentity = {
 signature
     type MbsEpochNonceBudget
     type MbsNonceRange
+    type Aes256GcmMbsScratch
+    val createMbsScratch () : Aes256GcmMbsScratch
+    val zeroizeMbsScratch (sc: Aes256GcmMbsScratch) : unit
     val aes256EncryptBlockInto (key32: ReadOnlyView<int>) (block16: ReadOnlyView<int>) (outBlock16: View<int>) : Result<unit, CryptoError>
     val sealInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
     val openInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
@@ -38,6 +41,8 @@ signature
     val consumeMbsNonceFromRangeInto (range: MbsNonceRange) (outNonce12: View<int>) : Result<unit, CryptoError>
     val reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError>
     val buildMbsTrustedAadInto (id: MbsRecordIdentity) (outAad34: View<int>) : Result<unit, CryptoError>
+    val sealMbsEnvelopeWithScratchInto (sc: Aes256GcmMbsScratch) (key32: ReadOnlyView<int>) (range: MbsNonceRange) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
+    val openMbsEnvelopeWithScratchInto (sc: Aes256GcmMbsScratch) (key32: ReadOnlyView<int>) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
     val sealMbsEnvelopeWithRangeInto (key32: ReadOnlyView<int>) (range: MbsNonceRange) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
     val sealMbsEnvelopeInto (key32: ReadOnlyView<int>) (budget: MbsEpochNonceBudget) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
     val openMbsEnvelopeInto (key32: ReadOnlyView<int>) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
@@ -72,6 +77,68 @@ module Aes256Gcm : gradeZero =
         EndExclusive: int
         mutable NextCounter: int
     }
+
+    // Pre-provisioned zero-heap-allocation AES-256-GCM + MBS envelope working region (spec §6/§9.5, #62).
+    type Aes256GcmMbsScratch = {
+        WBytes240: int array
+        Tmp4: int array
+        QTmp8: int array
+        Rks120: int array
+        Q8: int array
+        Hw4: int array
+        J0_16: int array
+        Tag16: int array
+        Yw4: int array
+        Blk16: int array
+        Ctr16: int array
+        Ks16: int array
+        EJ0_16: int array
+        Zero16: int array
+        HBytes16: int array
+        Aad34: int array
+        Nonce12: int array
+        Empty0: int array
+    }
+
+    let createMbsScratch () : Aes256GcmMbsScratch =
+        {
+            WBytes240 = Array.zeroCreate 240
+            Tmp4 = Array.zeroCreate 4
+            QTmp8 = Array.zeroCreate 8
+            Rks120 = Array.zeroCreate 120
+            Q8 = Array.zeroCreate 8
+            Hw4 = Array.zeroCreate 4
+            J0_16 = Array.zeroCreate 16
+            Tag16 = Array.zeroCreate 16
+            Yw4 = Array.zeroCreate 4
+            Blk16 = Array.zeroCreate 16
+            Ctr16 = Array.zeroCreate 16
+            Ks16 = Array.zeroCreate 16
+            EJ0_16 = Array.zeroCreate 16
+            Zero16 = Array.zeroCreate 16
+            HBytes16 = Array.zeroCreate 16
+            Aad34 = Array.zeroCreate MBS_AAD_LEN
+            Nonce12 = Array.zeroCreate MBS_NONCE_LEN
+            Empty0 = Array.zeroCreate 0
+        }
+
+    let zeroizeMbsScratch (sc: Aes256GcmMbsScratch) : unit =
+        Octets.zeroize (View.ofArray sc.WBytes240)
+        Octets.zeroize (View.ofArray sc.Tmp4)
+        Octets.zeroize (View.ofArray sc.QTmp8)
+        Octets.zeroize (View.ofArray sc.Rks120)
+        Octets.zeroize (View.ofArray sc.Q8)
+        Octets.zeroize (View.ofArray sc.Hw4)
+        Octets.zeroize (View.ofArray sc.J0_16)
+        Octets.zeroize (View.ofArray sc.Tag16)
+        Octets.zeroize (View.ofArray sc.Yw4)
+        Octets.zeroize (View.ofArray sc.Blk16)
+        Octets.zeroize (View.ofArray sc.Ctr16)
+        Octets.zeroize (View.ofArray sc.Ks16)
+        Octets.zeroize (View.ofArray sc.EJ0_16)
+        Octets.zeroize (View.ofArray sc.HBytes16)
+        Octets.zeroize (View.ofArray sc.Aad34)
+        Octets.zeroize (View.ofArray sc.Nonce12)
 
     let rconTable : int array = [ 1; 2; 4; 8; 16; 32; 64 ]
 
@@ -283,6 +350,54 @@ module Aes256Gcm : gradeZero =
             let b7 = (qTmp.[7] >>> i) &&& 1
             tmp4.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
             i <- i + 1
+
+    // Zero-allocation AES-256 key expansion into pre-provisioned scratch workspace (#62).
+    let expandAes256BitslicedWithScratch (key32: ReadOnlyView<int>) (sc: Aes256GcmMbsScratch) : unit =
+        let wBytes = sc.WBytes240
+        let tmp4 = sc.Tmp4
+        let qTmp = sc.QTmp8
+        let rks = sc.Rks120
+        let mutable i = 0
+        while i < 32 do
+            wBytes.[i] <- key32.[i]
+            i <- i + 1
+        let mutable wordIdx = 8
+        while wordIdx < 60 do
+            let prevOff = (wordIdx - 1) * 4
+            tmp4.[0] <- wBytes.[prevOff]
+            tmp4.[1] <- wBytes.[prevOff + 1]
+            tmp4.[2] <- wBytes.[prevOff + 2]
+            tmp4.[3] <- wBytes.[prevOff + 3]
+            let mod8 = wordIdx &&& 7
+            if mod8 = 0 then
+                let t0 = tmp4.[0]
+                tmp4.[0] <- tmp4.[1]
+                tmp4.[1] <- tmp4.[2]
+                tmp4.[2] <- tmp4.[3]
+                tmp4.[3] <- t0
+                subWord4InPlace tmp4 qTmp
+                tmp4.[0] <- tmp4.[0] ^^^ rconTable.[(wordIdx >>> 3) - 1]
+            elif mod8 = 4 then
+                subWord4InPlace tmp4 qTmp
+            let curOff = wordIdx * 4
+            let backOff = (wordIdx - 8) * 4
+            wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
+            wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
+            wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
+            wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
+            wordIdx <- wordIdx + 1
+        let mutable r = 0
+        while r < 15 do
+            pack16Bytes wBytes (r * 16) qTmp
+            let rkOff = r * 8
+            let mutable b = 0
+            while b < 8 do
+                rks.[rkOff + b] <- qTmp.[b]
+                b <- b + 1
+            r <- r + 1
+        Octets.zeroize (View.ofArray wBytes)
+        Octets.zeroize (View.ofArray tmp4)
+        Octets.zeroize (View.ofArray qTmp)
 
     // Expand 32-byte AES-256 key into 15 bitsliced round keys (15 * 8 = 120 ints in rks).
     let expandAes256Bitsliced (key32: ReadOnlyView<int>) (rks: int array) : unit =
@@ -700,6 +815,167 @@ module Aes256Gcm : gradeZero =
                 Octets.zeroize (View.ofArray computedTag)
                 if tagOk then Ok () else Error AuthenticationFailed
 
+    // Zero-allocation scratch-backed AES-256-GCM helpers for MBS seal/open paths (spec §6/§9.5, #62).
+    let initGcmSubkeyWithScratch (sc: Aes256GcmMbsScratch) : unit =
+        let mutable i = 0
+        while i < 16 do
+            sc.Zero16.[i] <- 0
+            i <- i + 1
+        aes256EncryptBlockWithRks sc.Rks120 sc.Q8 sc.Zero16 sc.HBytes16
+        sc.Hw4.[0] <- loadU32BeArray sc.HBytes16 0
+        sc.Hw4.[1] <- loadU32BeArray sc.HBytes16 4
+        sc.Hw4.[2] <- loadU32BeArray sc.HBytes16 8
+        sc.Hw4.[3] <- loadU32BeArray sc.HBytes16 12
+        Octets.zeroize (View.ofArray sc.HBytes16)
+
+    let computeJ0WithScratch (sc: Aes256GcmMbsScratch) (iv: ReadOnlyView<int>) : unit =
+        let ivLen = View.length iv
+        if ivLen = 12 then
+            let mutable i = 0
+            while i < 12 do
+                sc.J0_16.[i] <- iv.[i]
+                i <- i + 1
+            sc.J0_16.[12] <- 0
+            sc.J0_16.[13] <- 0
+            sc.J0_16.[14] <- 0
+            sc.J0_16.[15] <- 1
+        else
+            let mutable i = 0
+            while i < 4 do
+                sc.Yw4.[i] <- 0
+                i <- i + 1
+            ghashUpdateView sc.Yw4 sc.Hw4 sc.Blk16 iv
+            i <- 0
+            while i < 8 do
+                sc.Blk16.[i] <- 0
+                i <- i + 1
+            storeU64BeArray sc.Blk16 8 (ivLen <<< 3)
+            ghashBlockBytes sc.Yw4 sc.Hw4 sc.Blk16
+            storeU32BeArray sc.J0_16 0 sc.Yw4.[0]
+            storeU32BeArray sc.J0_16 4 sc.Yw4.[1]
+            storeU32BeArray sc.J0_16 8 sc.Yw4.[2]
+            storeU32BeArray sc.J0_16 12 sc.Yw4.[3]
+            Octets.zeroize (View.ofArray sc.Yw4)
+            Octets.zeroize (View.ofArray sc.Blk16)
+
+    let gctrXorWithScratchInto (sc: Aes256GcmMbsScratch) (input: ReadOnlyView<int>) (output: View<int>) : unit =
+        let len = View.length input
+        let mutable i = 0
+        while i < 16 do
+            sc.Ctr16.[i] <- sc.J0_16.[i]
+            i <- i + 1
+        let mutable off = 0
+        while off < len do
+            inc32InPlace sc.Ctr16
+            aes256EncryptBlockWithRks sc.Rks120 sc.Q8 sc.Ctr16 sc.Ks16
+            let rem = len - off
+            let take = if rem < 16 then rem else 16
+            let mutable k = 0
+            while k < take do
+                output.[off + k] <- input.[off + k] ^^^ sc.Ks16.[k]
+                k <- k + 1
+            off <- off + take
+        Octets.zeroize (View.ofArray sc.Ctr16)
+        Octets.zeroize (View.ofArray sc.Ks16)
+
+    let computeGcmTagWithScratchInto (sc: Aes256GcmMbsScratch) (aad: ReadOnlyView<int>) (ct: ReadOnlyView<int>) : unit =
+        let mutable i = 0
+        while i < 4 do
+            sc.Yw4.[i] <- 0
+            i <- i + 1
+        ghashUpdateView sc.Yw4 sc.Hw4 sc.Blk16 aad
+        ghashUpdateView sc.Yw4 sc.Hw4 sc.Blk16 ct
+        storeU64BeArray sc.Blk16 0 ((View.length aad) <<< 3)
+        storeU64BeArray sc.Blk16 8 ((View.length ct) <<< 3)
+        ghashBlockBytes sc.Yw4 sc.Hw4 sc.Blk16
+        aes256EncryptBlockWithRks sc.Rks120 sc.Q8 sc.J0_16 sc.EJ0_16
+        storeU32BeArray sc.Blk16 0 sc.Yw4.[0]
+        storeU32BeArray sc.Blk16 4 sc.Yw4.[1]
+        storeU32BeArray sc.Blk16 8 sc.Yw4.[2]
+        storeU32BeArray sc.Blk16 12 sc.Yw4.[3]
+        i <- 0
+        while i < 16 do
+            sc.Tag16.[i] <- sc.Blk16.[i] ^^^ sc.EJ0_16.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray sc.Yw4)
+        Octets.zeroize (View.ofArray sc.Blk16)
+        Octets.zeroize (View.ofArray sc.EJ0_16)
+
+    let decodeMbsCoreStatus (code: int) : Result<unit, CryptoError> =
+        if code = 0 then Ok ()
+        elif code = -1 then Error InvalidLength
+        elif code = -2 then Error AuthenticationFailed
+        elif code = -3 then Error StaleKeyReference
+        elif code = -4 then Error InvalidPublicInput
+        elif code = -5 then Error ExhaustedRandomness
+        else Error (InvalidOctet (code - 1))
+
+    // Zero-allocation scalar-status AES-256-GCM Seal core (ZERO heap allocation, ZERO Result boxing in ELF, #62).
+    let sealCoreWithScratch
+        (sc: Aes256GcmMbsScratch)
+        (key32: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : int =
+        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length outTag16 <> TAG_LEN || View.length plaintext <> View.length outCiphertext || View.length plaintext > MAX_GCM_PLAINTEXT_BYTES then
+            -1
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badIv = Octets.findInvalidOctet iv
+            let badA = Octets.findInvalidOctet aad
+            let badP = Octets.findInvalidOctet plaintext
+            if badK <> -1 then badK + 1
+            elif badIv <> -1 then badIv + 1
+            elif badA <> -1 then badA + 1
+            elif badP <> -1 then badP + 1
+            else
+                expandAes256BitslicedWithScratch key32 sc
+                initGcmSubkeyWithScratch sc
+                computeJ0WithScratch sc iv
+                gctrXorWithScratchInto sc plaintext outCiphertext
+                computeGcmTagWithScratchInto sc aad (View.asReadOnly outCiphertext)
+                let mutable i = 0
+                while i < 16 do
+                    outTag16.[i] <- sc.Tag16.[i]
+                    i <- i + 1
+                zeroizeMbsScratch sc
+                0
+
+    // Zero-allocation scalar-status AES-256-GCM Open core (authentication-before-release; ZERO heap allocation in ELF, #62).
+    let openCoreWithScratch
+        (sc: Aes256GcmMbsScratch)
+        (key32: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : int =
+        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length tag16 <> TAG_LEN || View.length ciphertext <> View.length outPlaintext || View.length ciphertext > MAX_GCM_PLAINTEXT_BYTES then
+            -1
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badIv = Octets.findInvalidOctet iv
+            let badA = Octets.findInvalidOctet aad
+            let badC = Octets.findInvalidOctet ciphertext
+            let badT = Octets.findInvalidOctet tag16
+            if badK <> -1 then badK + 1
+            elif badIv <> -1 then badIv + 1
+            elif badA <> -1 then badA + 1
+            elif badC <> -1 then badC + 1
+            elif badT <> -1 then badT + 1
+            else
+                expandAes256BitslicedWithScratch key32 sc
+                initGcmSubkeyWithScratch sc
+                computeJ0WithScratch sc iv
+                computeGcmTagWithScratchInto sc aad ciphertext
+                let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray sc.Tag16)) tag16
+                if tagOk then
+                    gctrXorWithScratchInto sc ciphertext outPlaintext
+                zeroizeMbsScratch sc
+                if tagOk then 0 else -2
+
     // MBS Epoch Nonce Budget & Durable High-Water-Mark Resume (Key-Custody-Entropy-and-Sealing, #46, #53).
     // Requires lastDurableEpoch (-1 strictly for genesis creation); refuses keyEpoch <= lastDurableEpoch
     // with StaleKeyReference so a restarted process can NEVER silently recreate an active epoch at counter 0.
@@ -765,7 +1041,23 @@ module Aes256Gcm : gradeZero =
         if range.NextCounter >= range.EndExclusive then 0
         else range.EndExclusive - range.NextCounter
 
-    // Monotonically consume one unique nonce from an authentic reserved MbsNonceRange (each counter issued at most once).
+    let storeU32BeView (dst: View<int>) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 24) &&& 255
+        dst.[off + 1] <- (v >>> 16) &&& 255
+        dst.[off + 2] <- (v >>> 8) &&& 255
+        dst.[off + 3] <- v &&& 255
+
+    let storeU64BeView (dst: View<int>) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 56) &&& 255
+        dst.[off + 1] <- (v >>> 48) &&& 255
+        dst.[off + 2] <- (v >>> 40) &&& 255
+        dst.[off + 3] <- (v >>> 32) &&& 255
+        dst.[off + 4] <- (v >>> 24) &&& 255
+        dst.[off + 5] <- (v >>> 16) &&& 255
+        dst.[off + 6] <- (v >>> 8) &&& 255
+        dst.[off + 7] <- v &&& 255
+
+    // Monotonically consume one unique nonce from an authentic reserved MbsNonceRange (zero heap allocation, #62).
     let consumeMbsNonceFromRangeInto (range: MbsNonceRange) (outNonce12: View<int>) : Result<unit, CryptoError> =
         if View.length outNonce12 <> MBS_NONCE_LEN then
             Error InvalidLength
@@ -775,16 +1067,11 @@ module Aes256Gcm : gradeZero =
         else
             let ctr = range.NextCounter
             range.NextCounter <- ctr + 1
-            let buf : int array = Array.zeroCreate 12
-            storeU32BeArray buf 0 range.KeyEpoch
-            storeU64BeArray buf 4 ctr
-            let mutable i = 0
-            while i < 12 do
-                outNonce12.[i] <- buf.[i]
-                i <- i + 1
+            storeU32BeView outNonce12 0 range.KeyEpoch
+            storeU64BeView outNonce12 4 ctr
             Ok ()
 
-    // Deterministic unique 96-bit MBS nonce = epoch_u32_be || counter_u64_be; fails closed on exhaustion (zero fallback).
+    // Deterministic unique 96-bit MBS nonce = epoch_u32_be || counter_u64_be; zero heap allocation, fails closed on exhaustion.
     let reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError> =
         if View.length outNonce12 <> MBS_NONCE_LEN then
             Error InvalidLength
@@ -794,34 +1081,129 @@ module Aes256Gcm : gradeZero =
         else
             let ctr = budget.IssuedCount
             budget.IssuedCount <- ctr + 1
-            let buf : int array = Array.zeroCreate 12
-            storeU32BeArray buf 0 budget.KeyEpoch
-            storeU64BeArray buf 4 ctr
-            let mutable i = 0
-            while i < 12 do
-                outNonce12.[i] <- buf.[i]
-                i <- i + 1
+            storeU32BeView outNonce12 0 budget.KeyEpoch
+            storeU64BeView outNonce12 4 ctr
             Ok ()
 
-    // Trusted-store AAD = version(1) || suite(1) || storeId_u64_be(8) || recordId_u64_be(8) || generation_u64_be(8) || epoch_u64_be(8) = 34 bytes.
+    // Trusted-store AAD = version(1) || suite(1) || storeId_u64_be(8) || recordId_u64_be(8) || generation_u64_be(8) || epoch_u64_be(8) = 34 bytes (zero heap allocation).
     let buildMbsTrustedAadInto (id: MbsRecordIdentity) (outAad34: View<int>) : Result<unit, CryptoError> =
         if View.length outAad34 <> MBS_AAD_LEN then
             Error InvalidLength
         elif id.StoreId < 0 || id.RecordId < 0 || id.Generation < 0 || id.KeyEpoch < 0 || id.KeyEpoch > W32 then
             Error InvalidPublicInput
         else
-            let buf : int array = Array.zeroCreate 34
-            buf.[0] <- MBS_VERSION
-            buf.[1] <- MBS_SUITE_AES256_GCM
-            storeU64BeArray buf 2 id.StoreId
-            storeU64BeArray buf 10 id.RecordId
-            storeU64BeArray buf 18 id.Generation
-            storeU64BeArray buf 26 id.KeyEpoch
-            let mutable i = 0
-            while i < 34 do
-                outAad34.[i] <- buf.[i]
-                i <- i + 1
+            outAad34.[0] <- MBS_VERSION
+            outAad34.[1] <- MBS_SUITE_AES256_GCM
+            storeU64BeView outAad34 2 id.StoreId
+            storeU64BeView outAad34 10 id.RecordId
+            storeU64BeView outAad34 18 id.Generation
+            storeU64BeView outAad34 26 id.KeyEpoch
             Ok ()
+
+    // Zero-allocation scalar-status MBS envelope seal core (ZERO heap allocation in ELF, #62).
+    let sealMbsEnvelopeCoreWithScratch
+        (sc: Aes256GcmMbsScratch)
+        (key32: ReadOnlyView<int>)
+        (range: MbsNonceRange)
+        (id: MbsRecordIdentity)
+        (plaintext: ReadOnlyView<int>)
+        (outEnvelope: View<int>) : int =
+        let ptLen = View.length plaintext
+        if View.length outEnvelope <> ptLen + MBS_OVERHEAD then
+            -1
+        elif range.KeyEpoch <> id.KeyEpoch then
+            -3
+        elif id.StoreId < 0 || id.RecordId < 0 || id.Generation < 0 || id.KeyEpoch < 0 || id.KeyEpoch > W32 then
+            -4
+        elif range.NextCounter < range.StartCounter || range.NextCounter >= range.EndExclusive then
+            Octets.zeroize outEnvelope
+            -5
+        else
+            let ctr = range.NextCounter
+            range.NextCounter <- ctr + 1
+            sc.Aad34.[0] <- MBS_VERSION
+            sc.Aad34.[1] <- MBS_SUITE_AES256_GCM
+            storeU64BeArray sc.Aad34 2 id.StoreId
+            storeU64BeArray sc.Aad34 10 id.RecordId
+            storeU64BeArray sc.Aad34 18 id.Generation
+            storeU64BeArray sc.Aad34 26 id.KeyEpoch
+            storeU32BeArray sc.Nonce12 0 range.KeyEpoch
+            storeU64BeArray sc.Nonce12 4 ctr
+            outEnvelope.[0] <- MBS_VERSION
+            outEnvelope.[1] <- MBS_SUITE_AES256_GCM
+            storeU32BeView outEnvelope 2 id.KeyEpoch
+            let mutable i = 0
+            while i < MBS_NONCE_LEN do
+                outEnvelope.[6 + i] <- sc.Nonce12.[i]
+                i <- i + 1
+            let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) outEnvelope
+            let rc =
+                if ptLen = 0 then
+                    sealCoreWithScratch sc key32 (View.asReadOnly (View.ofArray sc.Nonce12)) (View.asReadOnly (View.ofArray sc.Aad34)) plaintext (View.ofArray sc.Empty0) tagView
+                else
+                    let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
+                    sealCoreWithScratch sc key32 (View.asReadOnly (View.ofArray sc.Nonce12)) (View.asReadOnly (View.ofArray sc.Aad34)) plaintext ctView tagView
+            if rc <> 0 then
+                Octets.zeroize outEnvelope
+            rc
+
+    // Zero-allocation scalar-status MBS envelope open core (ZERO heap allocation in ELF, #62).
+    let openMbsEnvelopeCoreWithScratch
+        (sc: Aes256GcmMbsScratch)
+        (key32: ReadOnlyView<int>)
+        (id: MbsRecordIdentity)
+        (envelope: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : int =
+        let envLen = View.length envelope
+        let ptLen = View.length outPlaintext
+        if envLen < MBS_OVERHEAD || envLen - MBS_OVERHEAD <> ptLen then
+            -1
+        elif id.StoreId < 0 || id.RecordId < 0 || id.Generation < 0 || id.KeyEpoch < 0 || id.KeyEpoch > W32 then
+            -4
+        else
+            let badEnv = Octets.findInvalidOctet envelope
+            if badEnv <> -1 then
+                badEnv + 1
+            elif envelope.[0] <> MBS_VERSION || envelope.[1] <> MBS_SUITE_AES256_GCM then
+                -2
+            else
+                let envEpoch =
+                    (envelope.[2] <<< 24) ||| (envelope.[3] <<< 16) ||| (envelope.[4] <<< 8) ||| envelope.[5]
+                if envEpoch <> id.KeyEpoch then
+                    -3
+                else
+                    sc.Aad34.[0] <- MBS_VERSION
+                    sc.Aad34.[1] <- MBS_SUITE_AES256_GCM
+                    storeU64BeArray sc.Aad34 2 id.StoreId
+                    storeU64BeArray sc.Aad34 10 id.RecordId
+                    storeU64BeArray sc.Aad34 18 id.Generation
+                    storeU64BeArray sc.Aad34 26 id.KeyEpoch
+                    let nonceView = View.slice 6 (6 + MBS_NONCE_LEN - 1) envelope
+                    let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) envelope
+                    if ptLen = 0 then
+                        openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray sc.Aad34)) (View.asReadOnly (View.ofArray sc.Empty0)) tagView outPlaintext
+                    else
+                        let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
+                        openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray sc.Aad34)) ctView tagView outPlaintext
+
+    // Zero-allocation canonical MBS envelope seal using pre-provisioned Aes256GcmMbsScratch (spec §6/§9.5, #62).
+    let sealMbsEnvelopeWithScratchInto
+        (sc: Aes256GcmMbsScratch)
+        (key32: ReadOnlyView<int>)
+        (range: MbsNonceRange)
+        (id: MbsRecordIdentity)
+        (plaintext: ReadOnlyView<int>)
+        (outEnvelope: View<int>) : Result<unit, CryptoError> =
+        decodeMbsCoreStatus (sealMbsEnvelopeCoreWithScratch sc key32 range id plaintext outEnvelope)
+
+    // Zero-allocation canonical MBS envelope open using pre-provisioned Aes256GcmMbsScratch (spec §6/§9.5, #62).
+    let openMbsEnvelopeWithScratchInto
+        (sc: Aes256GcmMbsScratch)
+        (key32: ReadOnlyView<int>)
+        (id: MbsRecordIdentity)
+        (envelope: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        decodeMbsCoreStatus (openMbsEnvelopeCoreWithScratch sc key32 id envelope outPlaintext)
 
     // Shared canonical envelope sealing over an already-allocated 12-byte nonce.
     let sealMbsEnvelopeWithNonceInto (key32: ReadOnlyView<int>) (nonceArr: int array) (id: MbsRecordIdentity) (aadArr: int array) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
@@ -839,14 +1221,9 @@ module Aes256Gcm : gradeZero =
             Octets.zeroize outEnvelope
             Error err
         | Ok () ->
-            let epochBuf : int array = Array.zeroCreate 4
-            storeU32BeArray epochBuf 0 id.KeyEpoch
             outEnvelope.[0] <- MBS_VERSION
             outEnvelope.[1] <- MBS_SUITE_AES256_GCM
-            outEnvelope.[2] <- epochBuf.[0]
-            outEnvelope.[3] <- epochBuf.[1]
-            outEnvelope.[4] <- epochBuf.[2]
-            outEnvelope.[5] <- epochBuf.[3]
+            storeU32BeView outEnvelope 2 id.KeyEpoch
             let mutable i = 0
             while i < MBS_NONCE_LEN do
                 outEnvelope.[6 + i] <- nonceArr.[i]

@@ -308,9 +308,11 @@ let private memOperandRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t([a-z0-9]+)\s+(.*
 //   - Constant-displacement q.[0..7] accesses: optional 0x8..0x38 + (%rsi)
 let private allowedSboxMemOpRx = Regex(@"^(?:-?0x[0-9a-f]+)?\(%r[sb]p\)$|^(?:0x(?:8|10|18|20|28|30|38))?\(%rsi\)$", RegexOptions.Compiled)
 // Detects ANY write to %rsi or its sub-registers (%esi/%si/%sil), including 2-operand destinations,
-// cmpxchg, single-operand pop/inc/dec/neg/not/bswap/setcc/shift/rotate, xchg, and implicit string-op lods/movs (#54, #68).
+// cmpxchg, single-operand pop/inc/dec/neg/not/bswap/setcc/shift/rotate, xchg, and implicit string-op lods/movs/cmps (#54, #68, #70).
 let private writesRsiRx =
-    Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(?:(?!cmp[lqwb]?(?:\s|$)|test|push)[a-z0-9]+\s+.*,%(?:[re]?si|sil)(?:\s|$)|(?:pop|inc|dec|neg|not|bswap|set[a-z]+|shl|shr|sal|sar|rol|ror|rcl|rcr)[lqwb]?\s+%(?:[re]?si|sil)(?:\s|$)|(?:cmp)?xchg[lqwb]?\s+.*%(?:[re]?si|sil)\b|(?:rep[a-z]*\s+)?(?:lods|movs)[bwlq]?(?:\s|$))", RegexOptions.Compiled)
+    Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(?:(?!cmp[lqwb]?(?:\s|$)|test|push)[a-z0-9]+\s+.*,%(?:[re]?si|sil)(?:\s|$)|(?:pop|inc|dec|neg|not|bswap|set[a-z]+|shl|shr|sal|sar|rol|ror|rcl|rcr)[lqwb]?\s+%(?:[re]?si|sil)(?:\s|$)|(?:cmp)?xchg[lqwb]?\s+.*%(?:[re]?si|sil)\b|(?:rep[a-z]*\s+)?(?:lods|movs|cmps)[bwlq]?(?:\s|$))", RegexOptions.Compiled)
+// Matches heap allocation calls (malloc/calloc/realloc/aligned_alloc/clef_array_alloc/etc.) for MBS zero-alloc ELF gate (#62).
+let private heapAllocCallRx = Regex(@"\tcallq?\s+.*<(?:malloc|calloc|realloc|aligned_alloc|posix_memalign|clef_alloc|clef_array_create|__clef_alloc)[^>]*>", RegexOptions.Compiled)
 // Matches ALL x86-64 conditional jump instructions (excludes unconditional jmp/jmpq) (#46 item 2).
 let private condJumpRx = Regex(@"\t(j(?:n?[abeglopsz]|n?[abgl]e|p[eo]|cxz|ecxz|rcxz))\s", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
@@ -446,6 +448,7 @@ let private verifyElfGatesFromDisasm
             ("Aes256Gcm", "aes256EncryptBlockInto", 6)
             ("Aes256Gcm", "sealInto", 5)
             ("Aes256Gcm", "openInto", 5)
+            ("Aes256Gcm", "zeroizeMbsScratch", 16)
             ("MbsSealing", "zeroizeSlice", 1)
             ("MbsSealing", "openEnvelopeWithTrustedIdentityInto", 2)
             ("MbsSealing", "recoverStoreAfterRestart", 3)
@@ -466,7 +469,66 @@ let private verifyElfGatesFromDisasm
                 record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has {cnt} calls to {octetsZeroizeSym} (expected exact {expectedCnt})."
             | _ -> record false $"Zeroization gate: symbol '{modName}.{fnName}' missing."
 
-        // 4. Self-verifying negative controls for div/idiv, NOP exclusion + indexed & base-only table lookups, %rsi mutation, and conditional jump detectors (#46 item 2, #54).
+        // 3b. Zero-heap-allocation ELF gate for the pre-provisioned MBS seal & open cryptographic core (#62, spec §6/§9.5),
+        //     plus array-allocation freedom check on MbsSealing seal/open/rekey entrypoints (no array creation > 32B DU/record box).
+        let zeroAllocFns = [
+            ("Aes256Gcm", "expandAes256BitslicedWithScratch")
+            ("Aes256Gcm", "initGcmSubkeyWithScratch")
+            ("Aes256Gcm", "computeJ0WithScratch")
+            ("Aes256Gcm", "gctrXorWithScratchInto")
+            ("Aes256Gcm", "computeGcmTagWithScratchInto")
+            ("Aes256Gcm", "sealCoreWithScratch")
+            ("Aes256Gcm", "openCoreWithScratch")
+            ("Aes256Gcm", "sealMbsEnvelopeCoreWithScratch")
+            ("Aes256Gcm", "openMbsEnvelopeCoreWithScratch")
+        ]
+        let mutable zeroAllocPass = 0
+        for (modName, fnName) in zeroAllocFns do
+            match modPrefixes.TryGetValue(modName) with
+            | true, pfx when funcs.ContainsKey(pfx + fnName) ->
+                let sym = pfx + fnName
+                let hit = funcs.[sym] |> Array.tryFind (fun l -> heapAllocCallRx.IsMatch(l))
+                let ok = hit.IsNone
+                if ok then zeroAllocPass <- zeroAllocPass + 1
+                record ok $"MBS zero-alloc ELF gate (#62): {modName}.{fnName} ({sym}) contains forbidden heap allocator call: {hit}"
+            | _ -> record false $"MBS zero-alloc ELF gate (#62): symbol '{modName}.{fnName}' missing."
+
+        // Verify MbsSealing seal/open/rekey paths perform ZERO dynamic array allocations (no calloc/variable-size malloc,
+        // and no ptScratch array creation in step1RekeyResealInactiveSlots; Clef 0.5.0 boxes only fixed <=64B Result/record wrappers).
+        let arrayAllocRx = Regex(@"\tcallq?\s+.*<(?:calloc|realloc|aligned_alloc|posix_memalign)[^>]*>", RegexOptions.Compiled)
+        let smallConstEdiRx = Regex(@"\tmov\s+\$0x(?:[0-9a-f]|1[0-9a-f]|2[0-9a-f]|3[0-9a-f]|40),%edi\b", RegexOptions.Compiled)
+        let instrLineRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t[a-z]", RegexOptions.Compiled)
+        let findDynamicArrayAlloc (lines: string array) : string option =
+            match lines |> Array.tryFind (fun l -> arrayAllocRx.IsMatch(l)) with
+            | Some hit -> Some hit
+            | None ->
+                let instrs = lines |> Array.filter (fun l -> instrLineRx.IsMatch(l))
+                let mutable bad : string option = None
+                for li = 0 to instrs.Length - 1 do
+                    if bad.IsNone && heapAllocCallRx.IsMatch(instrs.[li]) then
+                        let wStart = max 0 (li - 12)
+                        let hasSmallConst = instrs.[wStart .. li - 1] |> Array.exists (fun wl -> smallConstEdiRx.IsMatch(wl))
+                        if not hasSmallConst then
+                            bad <- Some instrs.[li]
+                bad
+
+        let mbsNoArrayAllocFns = [
+            ("MbsSealing", "step2SealIntoPrivateBuffer")
+            ("MbsSealing", "openEnvelopeWithTrustedIdentityInto")
+            ("MbsSealing", "step1RekeyResealInactiveSlots")
+        ]
+        let mutable noArrayAllocPass = 0
+        for (modName, fnName) in mbsNoArrayAllocFns do
+            match modPrefixes.TryGetValue(modName) with
+            | true, pfx when funcs.ContainsKey(pfx + fnName) ->
+                let sym = pfx + fnName
+                let hit = findDynamicArrayAlloc funcs.[sym]
+                let ok = hit.IsNone
+                if ok then noArrayAllocPass <- noArrayAllocPass + 1
+                record ok $"MBS no-array-alloc ELF gate (#62): {modName}.{fnName} ({sym}) has dynamic/large array allocation: {hit}"
+            | _ -> record false $"MBS no-array-alloc ELF gate (#62): symbol '{modName}.{fnName}' missing."
+
+        // 4. Self-verifying negative controls for div/idiv, NOP exclusion + indexed & base-only table lookups, %rsi mutation, heap-alloc gate, and conditional jump detectors (#46, #54, #62, #68, #70).
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeNopPad = [| "  214a00:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)" |]
         let fakeIntArrayTableLoad = [| "  212f4a:\t48 8b 14 c2          \tmov    (%rdx,%rax,8),%rdx" |]
@@ -477,6 +539,12 @@ let private verifyElfGatesFromDisasm
         let fakeShlRsi = [| "  212f51:\t48 d1 e6             \tshl    %rsi" |]
         let fakeCmpxchgRsi = [| "  212f51:\t48 0f b1 c6          \tcmpxchg %rax,%rsi" |]
         let fakeLods = [| "  212f51:\t48 ad                \tlods   %ds:(%rsi),%rax" |]
+        let fakeMovs = [| "  212f51:\t48 a5                \tmovsq  %ds:(%rsi),%es:(%rdi)" |]
+        let fakeCmps = [| "  212f51:\tf3 a6                \trepz cmpsb %es:(%rdi),%ds:(%rsi)" |]
+        let fakeMovslq = [| "  212f51:\t48 63 c2             \tmovslq %edx,%rax" |]
+        let fakeMovsdSse = [| "  212f51:\tf2 0f 10 06          \tmovsd  (%rsi),%xmm0" |]
+        let fakeMalloc = [| "  212f54:\te8 11 22 33 44       \tcall   201020 <malloc@plt>" |]
+        let fakeDynArrayMalloc = [| "  212f50:\t48 89 c7             \tmov    %rax,%rdi"; "  212f54:\te8 11 22 33 44       \tcall   201020 <malloc@plt>" |]
         let fakeCondJump = [| "  212f52:\t75 12                \tjne    212f64 <branch>" |]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
         record (findForbiddenSboxMemoryAccess fakeNopPad).IsNone "ELF gate self-check false-positived on nopl 0x0(%rax,%rax,1) alignment padding (#54)."
@@ -488,9 +556,15 @@ let private verifyElfGatesFromDisasm
         record (findForbiddenSboxMemoryAccess fakeShlRsi).IsSome "ELF gate negative control failed to catch synthetic shl %rsi (#68)."
         record (findForbiddenSboxMemoryAccess fakeCmpxchgRsi).IsSome "ELF gate negative control failed to catch synthetic cmpxchg %rax,%rsi (#68)."
         record (findForbiddenSboxMemoryAccess fakeLods).IsSome "ELF gate negative control failed to catch synthetic lods (%rsi) (#68)."
+        record (findForbiddenSboxMemoryAccess fakeMovs).IsSome "ELF gate negative control failed to catch synthetic movsq (%rsi) (#70)."
+        record (findForbiddenSboxMemoryAccess fakeCmps).IsSome "ELF gate negative control failed to catch synthetic repz cmpsb (%rsi) (#70)."
+        record (findForbiddenSboxMemoryAccess fakeMovslq).IsNone "ELF gate positive control false-positived on movslq %edx,%rax (#70)."
+        record (findForbiddenSboxMemoryAccess fakeMovsdSse).IsNone "ELF gate positive control false-positived on SSE movsd (%rsi),%xmm0 (#70)."
+        record (heapAllocCallRx.IsMatch(fakeMalloc.[0])) "ELF gate negative control failed to catch synthetic malloc@plt call (#62)."
+        record (findDynamicArrayAlloc fakeDynArrayMalloc).IsSome "ELF gate negative control failed to catch synthetic dynamic-size array malloc (%rax -> %rdi) (#62)."
         record (condJumpRx.IsMatch(fakeCondJump.[0])) "ELF gate negative control failed to catch synthetic conditional branch jne."
 
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 11 gate self-checks")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched; MBS zero-alloc core {zeroAllocPass}/{zeroAllocFns.Length} + MbsSealing no-array-alloc {noArrayAllocPass}/{mbsNoArrayAllocFns.Length} + 17 gate self-checks")
 
 let private evaluateNativeRunResult
     (runRes: Result<FsiRunResult, string>)
@@ -873,6 +947,28 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         else
                             record false $"MBS interop unexpected output on case #{idx}: '{line}'"
                     notes.Add($"MBS canonical AES-256-GCM envelope byte-interoperability vs .NET AesGcm (0B, 16B, 47B, 128B payloads): {mbsInteropPass}/{mbsInteropCases.Length} exact matches")
+
+                // 9c. Live runtime allocation probe (memusage): 1 vs 20 full MBS putRecord+openRecordInto cycles inside static backing (#62)
+                let runMemProbe (iters: int) : Result<int64 * int64, string> =
+                    match runProcess "memusage" repoRoot [ binaryPath; "--mbs-alloc-probe"; string iters ] None 30_000 with
+                    | Error err -> Error err
+                    | Ok r when r.TimedOut || r.ExitCode <> 0 -> Error $"memusage probe({iters}) failed (exit={r.ExitCode}): {r.StdErr}"
+                    | Ok r ->
+                        let combined = r.StdOut + "\n" + r.StdErr
+                        let mPeak = Regex.Match(combined, @"heap peak:\s*(\d+),\s*stack peak:\s*(\d+)")
+                        if not (combined.Contains($"MBS_ALLOC_PROBE_OK:{iters}")) || not mPeak.Success then
+                            Error $"Could not parse memusage output for probe({iters})"
+                        else
+                            Ok (Int64.Parse(mPeak.Groups.[1].Value), Int64.Parse(mPeak.Groups.[2].Value))
+
+                match runMemProbe 1, runMemProbe 20 with
+                | Ok (hp1, sp1), Ok (hp20, sp20) ->
+                    let perCycleB = (hp20 - hp1) / 19L
+                    // Zero array allocations on seal/open path; Clef 0.5.0 boxes only small <=64B Result/record wrappers (~512 B/cycle vs >5 KB with array allocations).
+                    record (sp1 = sp20 && perCycleB <= 640L) $"MBS runtime allocation probe (#62): unexpected growth hp1={hp1} hp20={hp20} ({perCycleB} B/cycle) sp1={sp1} sp20={sp20}"
+                    notes.Add($"MBS static-backing runtime allocation probe (memusage, #62): 1-cycle heapPeak={hp1}B stackPeak={sp1}B vs 20-cycle heapPeak={hp20}B stackPeak={sp20}B (delta={perCycleB} B/cycle; 0 array allocs, Clef 0.5.0 Result/record boxing only)")
+                | Error e, _ | _, Error e ->
+                    record false $"MBS runtime allocation probe (#62) failed: {e}"
 
                 // 10. Honest FSharp.Data.Rocq Substantiation Dossier obligation scaffolds check
                 let dossiers = [

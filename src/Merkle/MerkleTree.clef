@@ -182,6 +182,7 @@ signature
         (domain: MerkleProtocolDomain)
         (suite: MerkleHashSuite)
         (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
         (anchorAlg: WalletAnchorAlgorithm)
         (primaryAnchorPk: ReadOnlyView<int>)
         (cosignerOpt: Option<SlhDsaParameterSet * ReadOnlyView<int>>)
@@ -192,7 +193,8 @@ signature
         (minAcceptedLandmarkId: int)
         (landmarkStart: int)
         (landmarkEnd: int)
-        (landmarkRoot32: ReadOnlyView<int>) : Result<WalletTrustState, CryptoError>
+        (landmarkRoot32: ReadOnlyView<int>)
+        (bootstrapLandmarkProofFlat: ReadOnlyView<int>) : Result<WalletTrustState, CryptoError>
 
     val snapshotWalletTrustState (state: WalletTrustState) : WalletTrustSnapshot
     val readWalletCurrentRootInto (state: WalletTrustState) (outRoot32: View<int>) : Result<unit, CryptoError>
@@ -1099,6 +1101,7 @@ module MerkleTree : gradeZero =
         (domain: MerkleProtocolDomain)
         (suite: MerkleHashSuite)
         (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
         (anchorAlg: WalletAnchorAlgorithm)
         (primaryAnchorPk: ReadOnlyView<int>)
         (cosignerOpt: Option<SlhDsaParameterSet * ReadOnlyView<int>>)
@@ -1109,7 +1112,8 @@ module MerkleTree : gradeZero =
         (minAcceptedLandmarkId: int)
         (landmarkStart: int)
         (landmarkEnd: int)
-        (landmarkRoot32: ReadOnlyView<int>) : Result<WalletTrustState, CryptoError> =
+        (landmarkRoot32: ReadOnlyView<int>)
+        (bootstrapLandmarkProofFlat: ReadOnlyView<int>) : Result<WalletTrustState, CryptoError> =
         let expPkLen = expectedAnchorPkLen anchorAlg
         if View.length logId32 <> HASH_LEN || View.length initialRoot32 <> HASH_LEN || View.length landmarkRoot32 <> HASH_LEN || View.length primaryAnchorPk <> expPkLen then
             Error InvalidLength
@@ -1125,49 +1129,53 @@ module MerkleTree : gradeZero =
             elif badRoot <> -1 then Error (InvalidOctet badRoot)
             elif badLRoot <> -1 then Error (InvalidOctet badLRoot)
             else
-                let cosignerCheck : Result<bool * SlhDsaParameterSet * int array, CryptoError> =
-                    match cosignerOpt with
-                    | None -> Ok (false, SlhDsaSha2_192f, Array.zeroCreate 0)
-                    | Some (slhParam, slhPk) ->
-                        let sp = slhDsaParamsOf slhParam
-                        if View.length slhPk <> sp.PublicKeyBytes then
-                            Error InvalidLength
-                        else
-                            let badSlh = Octets.findInvalidOctet slhPk
-                            if badSlh <> -1 then Error (InvalidOctet badSlh)
-                            else
-                                let cp : int array = Array.zeroCreate sp.PublicKeyBytes
-                                copyRoToArr cp 0 slhPk 0 sp.PublicKeyBytes
-                                Ok (true, slhParam, cp)
-                match cosignerCheck with
+                // Verify bootstrap landmark subtree [landmarkStart, landmarkEnd) is consistent with initialRoot32 (#58).
+                match verifyDomainSubtreeConsistency domain suite logId32 budget initialTreeSize landmarkStart landmarkEnd bootstrapLandmarkProofFlat landmarkRoot32 initialRoot32 with
                 | Error e -> Error e
-                | Ok (hasCos, cosParam, cosPkArr) ->
-                    let logArr : int array = Array.zeroCreate HASH_LEN
-                    let pkArr : int array = Array.zeroCreate expPkLen
-                    let rootArr : int array = Array.zeroCreate HASH_LEN
-                    let lRootArr : int array = Array.zeroCreate HASH_LEN
-                    copyRoToArr logArr 0 logId32 0 HASH_LEN
-                    copyRoToArr pkArr 0 primaryAnchorPk 0 expPkLen
-                    copyRoToArr rootArr 0 initialRoot32 0 HASH_LEN
-                    copyRoToArr lRootArr 0 landmarkRoot32 0 HASH_LEN
-                    Ok {
-                        Domain = domain
-                        HashSuite = suite
-                        LogId32 = logArr
-                        AnchorAlg = anchorAlg
-                        PrimaryAnchorPk = pkArr
-                        HasCosigner = hasCos
-                        CosignerParam = cosParam
-                        CosignerPk = cosPkArr
-                        CurrentRoot32 = rootArr
-                        ActiveLandmarkRoot32 = lRootArr
-                        CurrentEpoch = initialEpoch
-                        CurrentTreeSize = initialTreeSize
-                        ActiveLandmarkId = initialLandmarkId
-                        MinAcceptedLandmarkId = minAcceptedLandmarkId
-                        LandmarkStart = landmarkStart
-                        LandmarkEnd = landmarkEnd
-                    }
+                | Ok () ->
+                    let cosignerCheck : Result<bool * SlhDsaParameterSet * int array, CryptoError> =
+                        match cosignerOpt with
+                        | None -> Ok (false, SlhDsaSha2_192f, Array.zeroCreate 0)
+                        | Some (slhParam, slhPk) ->
+                            let sp = slhDsaParamsOf slhParam
+                            if View.length slhPk <> sp.PublicKeyBytes then
+                                Error InvalidLength
+                            else
+                                let badSlh = Octets.findInvalidOctet slhPk
+                                if badSlh <> -1 then Error (InvalidOctet badSlh)
+                                else
+                                    let cp : int array = Array.zeroCreate sp.PublicKeyBytes
+                                    copyRoToArr cp 0 slhPk 0 sp.PublicKeyBytes
+                                    Ok (true, slhParam, cp)
+                    match cosignerCheck with
+                    | Error e -> Error e
+                    | Ok (hasCos, cosParam, cosPkArr) ->
+                        let logArr : int array = Array.zeroCreate HASH_LEN
+                        let pkArr : int array = Array.zeroCreate expPkLen
+                        let rootArr : int array = Array.zeroCreate HASH_LEN
+                        let lRootArr : int array = Array.zeroCreate HASH_LEN
+                        copyRoToArr logArr 0 logId32 0 HASH_LEN
+                        copyRoToArr pkArr 0 primaryAnchorPk 0 expPkLen
+                        copyRoToArr rootArr 0 initialRoot32 0 HASH_LEN
+                        copyRoToArr lRootArr 0 landmarkRoot32 0 HASH_LEN
+                        Ok {
+                            Domain = domain
+                            HashSuite = suite
+                            LogId32 = logArr
+                            AnchorAlg = anchorAlg
+                            PrimaryAnchorPk = pkArr
+                            HasCosigner = hasCos
+                            CosignerParam = cosParam
+                            CosignerPk = cosPkArr
+                            CurrentRoot32 = rootArr
+                            ActiveLandmarkRoot32 = lRootArr
+                            CurrentEpoch = initialEpoch
+                            CurrentTreeSize = initialTreeSize
+                            ActiveLandmarkId = initialLandmarkId
+                            MinAcceptedLandmarkId = minAcceptedLandmarkId
+                            LandmarkStart = landmarkStart
+                            LandmarkEnd = landmarkEnd
+                        }
 
     let snapshotWalletTrustState (state: WalletTrustState) : WalletTrustSnapshot =
         {
