@@ -633,11 +633,14 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
         let wpBase =
             Path.Combine(repoRoot, "artifacts/upstream-cache/wycheproof-classical-and-aead/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1")
 
-        // 2. Build all 4 composable libraries independently (CRYPTO-ADL-11) + SymmetricMbsTests executable.
+        // 2. Build all composable libraries independently (CRYPTO-ADL-11, #59) + SymmetricMbsTests executable.
         let buildTargets = [
+            "../Fidelity.Platform/Contracts/Fidelity.Platform.DurableStorage.fidproj"
+            "../Fidelity.Platform/Environments/Linux/x86_64/Storage/Fidelity.Platform.Storage.Linux.fidproj"
             "src/Mac/Fidelity.Cryptography.Mac.fidproj"
             "src/Kdf/Fidelity.Cryptography.Kdf.fidproj"
             "src/Symmetric/Fidelity.Cryptography.Symmetric.fidproj"
+            "src/Symmetric/Fidelity.Cryptography.Mbs.Linux.fidproj"
             "src/Random/Fidelity.Cryptography.Random.fidproj"
             "tests/SymmetricMbsTests.fidproj"
         ]
@@ -1011,6 +1014,51 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                     notes.Add($"MBS 0L memusage gate live fault-injection negative (#71): caught intentional per-cycle heap alloc (total {fht1}B->{fht20}B, peak {fhp1}B->{fhp20}B, mallocs {fmc1}->{fmc20}, +{faultPerCycleB} B/cycle)")
                 | Error e, _ | _, Error e ->
                     record false $"MBS 0L memusage gate fault-injection negative (#71) failed to run: {e}"
+
+                // 9e. Platform-backed durable persistence, §9.10 freshness, and real power-cut store-discard rebuild tests (#59).
+                let durableDir = Path.Combine(Path.GetTempPath(), $"clef-mbs-59-{Guid.NewGuid():N}")
+                Directory.CreateDirectory(durableDir) |> ignore
+                try
+                    match runProcess binaryPath repoRoot [ "--mbs-durable-powercut-probe"; durableDir ] None 60_000 with
+                    | Ok r when not r.TimedOut && r.ExitCode = 0 ->
+                        let mDur = Regex.Match(r.StdOut, @"MbsDurablePowercutProbe:\s+(\d+)\s+passed,\s+(\d+)\s+failed")
+                        let expectedDurChecks = 43
+                        if mDur.Success && Int32.Parse(mDur.Groups.[2].Value) = 0 && Int32.Parse(mDur.Groups.[1].Value) = expectedDurChecks then
+                            let durPass = Int32.Parse(mDur.Groups.[1].Value)
+                            passed <- passed + durPass
+                            let liveStoreDir = Path.Combine(durableDir, "live_store")
+                            let storeBinPath = Path.Combine(liveStoreDir, "store.bin")
+                            let fileExistsOk = File.Exists(storeBinPath) && (FileInfo(storeBinPath).Length > 88L)
+                            record fileExistsOk $"MBS durable persistence (#59): persisted store.bin missing or empty at '{storeBinPath}'."
+                            // Real cross-OS-process restart verification (brand-new process opens persisted store strictly from disk)
+                            match runProcess binaryPath repoRoot [ "--mbs-durable-reopen-check"; liveStoreDir ] None 30_000 with
+                            | Ok r2 when not r2.TimedOut && r2.ExitCode = 0 && r2.StdOut.Contains("MBS_DURABLE_REOPEN_OK") ->
+                                record true ""
+                                // External disk bit-flip fault-injection negative across OS process boundary
+                                let raw = File.ReadAllBytes(storeBinPath)
+                                raw.[raw.Length - 1] <- raw.[raw.Length - 1] ^^^ 0x01uy
+                                File.WriteAllBytes(storeBinPath, raw)
+                                match runProcess binaryPath repoRoot [ "--mbs-durable-reopen-check"; liveStoreDir ] None 30_000 with
+                                | Ok r3 when not r3.TimedOut && r3.ExitCode = 2 && r3.StdOut.Contains("MBS_DURABLE_REOPEN_REJECTED") ->
+                                    record true ""
+                                    notes.Add($"MBS Platform-backed durable persistence & power-cut rebuild (#59): {durPass}/{durPass} native checks + real cross-process restart recovery + external disk tamper fault-injection negative passed (store.bin={raw.Length} B)")
+                                | Ok r3 ->
+                                    record false $"MBS durable external tamper negative (#59) failed (exit={r3.ExitCode}): {r3.StdOut}{r3.StdErr}"
+                                | Error e ->
+                                    record false $"MBS durable external tamper negative (#59) error: {e}"
+                            | Ok r2 ->
+                                record false $"MBS durable cross-process reopen (#59) failed (exit={r2.ExitCode}): {r2.StdOut}{r2.StdErr}"
+                            | Error e ->
+                                record false $"MBS durable cross-process reopen (#59) error: {e}"
+                        else
+                            record false $"MBS durable power-cut probe (#59) parse/fail: {r.StdOut}{r.StdErr}"
+                    | Ok r ->
+                        record false $"MBS durable power-cut probe (#59) failed (exit={r.ExitCode}): {r.StdOut}{r.StdErr}"
+                    | Error e ->
+                        record false $"MBS durable power-cut probe (#59) error: {e}"
+                finally
+                    if Directory.Exists(durableDir) then
+                        try Directory.Delete(durableDir, true) with _ -> ()
 
                 // 10. Honest FSharp.Data.Rocq Substantiation Dossier obligation scaffolds check
                 let dossiers = [

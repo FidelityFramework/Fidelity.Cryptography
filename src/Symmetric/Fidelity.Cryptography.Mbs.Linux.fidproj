@@ -1,0 +1,25 @@
+[package]
+name = "Fidelity.Cryptography.Mbs.Linux"
+version = "0.2.0"
+description = "Platform-backed durable Modular Blob Storage (MBS) store controller binding MbsSealing to Fidelity.Platform.Storage.Linux POSIX atomic persistence (#59)."
+
+[compilation]
+target = "library"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "./Fidelity.Cryptography.Symmetric.fidproj" }
+Fidelity.Platform.DurableStorage = { path = "../../../Fidelity.Platform/Contracts/Fidelity.Platform.DurableStorage.fidproj" }
+Fidelity.Platform.Storage.Linux = { path = "../../../Fidelity.Platform/Environments/Linux/x86_64/Storage/Fidelity.Platform.Storage.Linux.fidproj" }
+
+[build]
+output = "fidelity_cryptography_mbs_linux"
+output_kind = "library"
+sources = [
+    "MbsDurableStore.clef"
+]

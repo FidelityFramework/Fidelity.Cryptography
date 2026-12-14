@@ -1,0 +1,410 @@
+///{ Platform-backed Durable Modular Blob Storage (MBS) Store Controller (#59).
+     Binds pure-NTU MbsSealing to Fidelity.Platform.Storage.Linux.PosixDurableStore:
+       - Initial creation (`createDurableStore`) takes NO caller `LastDurableEpoch` and refuses to overwrite
+         an existing persisted store directory (`store.bin` already present -> fail closed).
+       - Restart/recovery (`openDurableStore`) takes ONLY `(dirPath, key32)` and loads `KeyEpoch`,
+         `HighestAttemptedEpoch`, `DurableHighWaterMark`, slot index, and committed envelopes STRICTLY
+         from authenticated persisted `store.bin` (zero caller epoch/HWM trust).
+       - Durable persistence barriers:
+           * Step 1 (`step1ReserveDurable`): atomically persists updated `DurableHighWaterMark` to `store.bin`
+             (creat/write/fsync/rename + dir fsync) BEFORE Step 2 sealing is permitted.
+           * Step 3 (`step3WriteStageDurable`): atomically persists inactive-slot ciphertext to `stage.bin`.
+           * Step 4 (`step4CommitDurable`): atomically publishes new slot index, generation, active-buf,
+             and sealed ciphertext to `store.bin`.
+           * Step 5 (`step5ReclaimDurable`): removes `stage.bin` and clears `NeedsReclaim` in `store.bin`.
+           * `beginRekeyDurable`: atomically persists `HighestAttemptedEpoch = newKeyEpoch` to `store.bin`
+             BEFORE `step1RekeyResealDurable` can reseal any slot.
+           * `step2RekeyCommitDurable`: atomically switches `store.bin` to `(newKeyEpoch, newKey32)` in one
+             atomic POSIX rename.
+       - Exposes §9.10 `TargetFreshnessStatement` directly from `Fidelity.Platform.Storage.Linux.PosixDurableStore`.
+}///
+module Fidelity.Cryptography.Symmetric.MbsDurableStore
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.MbsSealing
+open Fidelity.Platform.Contracts.DurableStorage
+open Fidelity.Platform.Storage.Linux.PosixDurableStore
+
+/// Initial creation parameters for a brand-new durable MBS store.
+/// Deliberately carries NO `LastDurableEpoch` field: existing stores MUST be opened via `openDurableStore`,
+/// which loads epoch and nonce high-water mark strictly from persisted storage (#59).
+type MbsDurableCreateConfig = {
+    StoreId: int
+    SlotCount: int
+    MaxPlaintextBytes: int
+    InitialKeyEpoch: int
+    MaxInvocationsPerEpoch: int
+    RekeyReserveMargin: int
+}
+
+signature
+    type MbsDurableStore
+
+    val targetFreshness () : TargetFreshnessStatement
+    val createDurableStore (dirPath: string) (cfg: MbsDurableCreateConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsDurableStore, CryptoError>
+    val openDurableStore (dirPath: string) (key32: ReadOnlyView<int>) : Result<MbsDurableStore, CryptoError>
+
+    val snapshotDurableStore (ds: MbsDurableStore) : MbsStoreSnapshot
+    val snapshotDurableSlot (ds: MbsDurableStore) (handle: MbsHandle) : Result<MbsSlotSnapshot, CryptoError>
+    val durablePersistSeq (ds: MbsDurableStore) : int
+    val recoverDurableHandle (ds: MbsDurableStore) (recordId: int) : Result<MbsHandle, CryptoError>
+    val allocateDurableHandle (ds: MbsDurableStore) : Result<MbsHandle, CryptoError>
+
+    val beginWriteDurable (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError>
+    val step1ReserveDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError>
+    val step2SealDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val step3WriteStageDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
+    val step4CommitDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
+    val step5ReclaimDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
+    val abortPendingWriteDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : unit
+
+    val putRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val openRecordDurableInto (ds: MbsDurableStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val evictRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) : Result<unit, CryptoError>
+
+    val beginRekeyDurable (ds: MbsDurableStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<MbsPendingRekey, CryptoError>
+    val step1RekeyResealDurable (ds: MbsDurableStore) (rk: MbsPendingRekey) : Result<unit, CryptoError>
+    val step2RekeyCommitDurable (ds: MbsDurableStore) (rk: MbsPendingRekey) : Result<unit, CryptoError>
+    val abortPendingRekeyDurable (ds: MbsDurableStore) (rk: MbsPendingRekey) : unit
+    val rekeyStoreDurable (ds: MbsDurableStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    /// Zeroizes and discards the in-memory MbsStore instance WITHOUT deleting persisted disk files
+    /// (models sudden power cut or process exit so recovery MUST rebuild from persisted state only).
+    val closeAndDiscardInMemory (ds: MbsDurableStore) : unit
+end
+
+module MbsDurableStore : gradeZero =
+    let literal IO_BUF_LEN = 8192
+    let storeFileName = "store.bin"
+    let stageFileName = "stage.bin"
+
+    // Static `.bss` serialization buffer (zero per-call heap allocation for durable store I/O)
+    let persistIoBuf : int array = Array.zeroCreate IO_BUF_LEN
+
+    type MbsDurableStore = {
+        DirPath: string
+        Inner: MbsStore
+        mutable Closed: bool
+        mutable Step1FrontierPersisted: bool
+        mutable RekeyFrontierPersisted: bool
+    }
+
+    let mapStorageErr (e: DurableStorageError) : CryptoError =
+        match e with
+        | StorageInvalidArgument -> InvalidPublicInput
+        | StorageNotFound -> UnavailableCapability
+        | StorageIoFailure -> DeviceFault
+        | StorageCorruptedRecord -> AuthenticationFailed
+        | StorageIntegrityMismatch -> AuthenticationFailed
+        | StorageRollbackDetected -> AuthenticationFailed
+        | StorageCapabilityUnavailable -> UnavailableCapability
+        | StorageCapacityExceeded -> InvalidLength
+
+    let zeroIoBuf (n: int) : unit =
+        let limit = if n > IO_BUF_LEN then IO_BUF_LEN else n
+        let mutable i = 0
+        while i < limit do
+            persistIoBuf.[i] <- 0
+            i <- i + 1
+
+    let persistStoreAtomically (dirPath: string) (inner: MbsStore) (exclusiveCreate: bool) : Result<unit, CryptoError> =
+        let nextSeq = MbsSealing.persistSeqOf inner + 1
+        match MbsSealing.serializeStoreInto inner nextSeq (View.ofArray persistIoBuf) with
+        | Error e ->
+            zeroIoBuf IO_BUF_LEN
+            Error e
+        | Ok writtenLen ->
+            let ro = View.asReadOnly (View.slice 0 (writtenLen - 1) (View.ofArray persistIoBuf))
+            let wRes =
+                if exclusiveCreate then PosixDurableStore.atomicCreateNewFile dirPath storeFileName ro writtenLen
+                else PosixDurableStore.atomicWriteFile dirPath storeFileName ro writtenLen
+            zeroIoBuf writtenLen
+            match wRes with
+            | Ok () -> Ok ()
+            | Error se -> Error (mapStorageErr se)
+
+    let targetFreshness () : TargetFreshnessStatement =
+        PosixDurableStore.targetFreshness ()
+
+    let createDurableStore
+        (dirPath: string)
+        (cfg: MbsDurableCreateConfig)
+        (initialKey32: ReadOnlyView<int>) : Result<MbsDurableStore, CryptoError> =
+        if cfg.InitialKeyEpoch <= 0 then
+            Error InvalidPublicInput
+        else
+            match PosixDurableStore.ensureDirectory dirPath with
+            | Error se -> Error (mapStorageErr se)
+            | Ok () ->
+                // Fail closed on both existing store.bin AND any non-ENOENT error (EMFILE/EACCES/ENOMEM, #59 M1),
+                // then publish via kernel-atomic link(tmp, store.bin) (EEXIST -> fail closed, zero TOCTOU race).
+                match PosixDurableStore.checkFileAbsent dirPath storeFileName with
+                | Error se -> Error (mapStorageErr se)
+                | Ok false -> Error InvalidPublicInput
+                | Ok true ->
+                    let mbsCfg : MbsStoreConfig = {
+                        StoreId = cfg.StoreId
+                        SlotCount = cfg.SlotCount
+                        MaxPlaintextBytes = cfg.MaxPlaintextBytes
+                        InitialKeyEpoch = cfg.InitialKeyEpoch
+                        LastDurableEpoch = 0
+                        MaxInvocationsPerEpoch = cfg.MaxInvocationsPerEpoch
+                        RekeyReserveMargin = cfg.RekeyReserveMargin
+                    }
+                    match MbsSealing.createStore mbsCfg initialKey32 with
+                    | Error e -> Error e
+                    | Ok inner ->
+                        match persistStoreAtomically dirPath inner true with
+                        | Error e ->
+                            MbsSealing.zeroizeStore inner
+                            Error e
+                        | Ok () ->
+                            let _ = PosixDurableStore.removeFileIfExists dirPath stageFileName
+                            Ok {
+                                DirPath = dirPath
+                                Inner = inner
+                                Closed = false
+                                Step1FrontierPersisted = false
+                                RekeyFrontierPersisted = false
+                            }
+
+    let openDurableStore (dirPath: string) (key32: ReadOnlyView<int>) : Result<MbsDurableStore, CryptoError> =
+        match PosixDurableStore.readFileInto dirPath storeFileName (View.ofArray persistIoBuf) IO_BUF_LEN with
+        | Error se ->
+            zeroIoBuf IO_BUF_LEN
+            Error (mapStorageErr se)
+        | Ok readLen ->
+            if readLen <= 0 then
+                zeroIoBuf IO_BUF_LEN
+                Error AuthenticationFailed
+            else
+                let ro = View.asReadOnly (View.slice 0 (readLen - 1) (View.ofArray persistIoBuf))
+                let rehydRes = MbsSealing.rehydrateStore ro readLen key32
+                zeroIoBuf readLen
+                match rehydRes with
+                | Error e -> Error e
+                | Ok inner ->
+                    // Purge any leftover stage.bin from an interrupted Step 3 or pre-Step-5 crash.
+                    let rmRes = PosixDurableStore.removeFileIfExists dirPath stageFileName
+                    match rmRes with
+                    | Error se ->
+                        MbsSealing.zeroizeStore inner
+                        Error (mapStorageErr se)
+                    | Ok () ->
+                        // If a prior crash occurred right after Step 4 (before Step 5 reclaim),
+                        // complete Step 5 reclamation durably now.
+                        let finalizeRes =
+                            if MbsSealing.anySlotNeedsReclaim inner then
+                                MbsSealing.clearAllNeedsReclaim inner
+                                persistStoreAtomically dirPath inner false
+                            else
+                                Ok ()
+                        match finalizeRes with
+                        | Error e ->
+                            MbsSealing.zeroizeStore inner
+                            Error e
+                        | Ok () ->
+                            Ok {
+                                DirPath = dirPath
+                                Inner = inner
+                                Closed = false
+                                Step1FrontierPersisted = false
+                                RekeyFrontierPersisted = false
+                            }
+
+    let snapshotDurableStore (ds: MbsDurableStore) : MbsStoreSnapshot =
+        MbsSealing.snapshotStore ds.Inner
+
+    let snapshotDurableSlot (ds: MbsDurableStore) (handle: MbsHandle) : Result<MbsSlotSnapshot, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else MbsSealing.snapshotSlot ds.Inner handle
+
+    let durablePersistSeq (ds: MbsDurableStore) : int =
+        if ds.Closed then 0
+        else MbsSealing.persistSeqOf ds.Inner
+
+    let recoverDurableHandle (ds: MbsDurableStore) (recordId: int) : Result<MbsHandle, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else MbsSealing.recoverHandleByRecordId ds.Inner recordId
+
+    let allocateDurableHandle (ds: MbsDurableStore) : Result<MbsHandle, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else
+            match MbsSealing.allocateRecordHandle ds.Inner with
+            | Error e -> Error e
+            | Ok h ->
+                match persistStoreAtomically ds.DirPath ds.Inner false with
+                | Error e -> Error e
+                | Ok () -> Ok h
+
+    let beginWriteDurable (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else
+            ds.Step1FrontierPersisted <- false
+            MbsSealing.beginWrite ds.Inner handle plaintextLen
+
+    let step1ReserveDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else
+            match MbsSealing.step1ReserveNonceRange ds.Inner tx reservationCount with
+            | Error e -> Error e
+            | Ok () ->
+                // §9.9 mandatory durability barrier: persist updated DurableHighWaterMark BEFORE Step 2 sealing!
+                match persistStoreAtomically ds.DirPath ds.Inner false with
+                | Error e ->
+                    MbsSealing.abortPendingWrite ds.Inner tx
+                    ds.Step1FrontierPersisted <- false
+                    Error e
+                | Ok () ->
+                    ds.Step1FrontierPersisted <- true
+                    Ok ()
+
+    let step2SealDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        elif not ds.Step1FrontierPersisted then Error InvalidPublicInput
+        else MbsSealing.step2SealIntoPrivateBuffer ds.Inner tx plaintext
+
+    let step3WriteStageDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        elif not ds.Step1FrontierPersisted then Error InvalidPublicInput
+        else
+            match MbsSealing.step3WriteInactiveSlot ds.Inner tx with
+            | Error e -> Error e
+            | Ok () ->
+                match MbsSealing.serializePendingStageInto ds.Inner tx (View.ofArray persistIoBuf) with
+                | Error e ->
+                    zeroIoBuf IO_BUF_LEN
+                    Error e
+                | Ok stLen ->
+                    let ro = View.asReadOnly (View.slice 0 (stLen - 1) (View.ofArray persistIoBuf))
+                    let wRes = PosixDurableStore.atomicWriteFile ds.DirPath stageFileName ro stLen
+                    zeroIoBuf stLen
+                    match wRes with
+                    | Ok () -> Ok ()
+                    | Error se -> Error (mapStorageErr se)
+
+    let step4CommitDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        elif not ds.Step1FrontierPersisted then Error InvalidPublicInput
+        else
+            match MbsSealing.step4AtomicCommit ds.Inner tx with
+            | Error e -> Error e
+            | Ok () ->
+                // §9.9 mandatory Step 4 atomic publication barrier: durably commit new slot index, generation, active-buf & envelope.
+                persistStoreAtomically ds.DirPath ds.Inner false
+
+    let step5ReclaimDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else
+            match MbsSealing.step5ReclaimPriorSlot ds.Inner tx with
+            | Error e -> Error e
+            | Ok () ->
+                ds.Step1FrontierPersisted <- false
+                match PosixDurableStore.removeFileIfExists ds.DirPath stageFileName with
+                | Error se -> Error (mapStorageErr se)
+                | Ok () -> persistStoreAtomically ds.DirPath ds.Inner false
+
+    let abortPendingWriteDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : unit =
+        if not ds.Closed then
+            ds.Step1FrontierPersisted <- false
+            MbsSealing.abortPendingWrite ds.Inner tx
+            let _ = PosixDurableStore.removeFileIfExists ds.DirPath stageFileName
+            ()
+
+    let putRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match beginWriteDurable ds handle (View.length plaintext) with
+        | Error e -> Error e
+        | Ok tx ->
+            match step1ReserveDurable ds tx reservationCount with
+            | Error e ->
+                abortPendingWriteDurable ds tx
+                Error e
+            | Ok () ->
+                match step2SealDurable ds tx plaintext with
+                | Error e ->
+                    abortPendingWriteDurable ds tx
+                    Error e
+                | Ok () ->
+                    match step3WriteStageDurable ds tx with
+                    | Error e ->
+                        abortPendingWriteDurable ds tx
+                        Error e
+                    | Ok () ->
+                        match step4CommitDurable ds tx with
+                        | Error e ->
+                            abortPendingWriteDurable ds tx
+                            Error e
+                        | Ok () ->
+                            step5ReclaimDurable ds tx
+
+    let openRecordDurableInto (ds: MbsDurableStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else MbsSealing.openRecordInto ds.Inner handle outPlaintext
+
+    let evictRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else
+            match MbsSealing.evictRecord ds.Inner handle with
+            | Error e -> Error e
+            | Ok () -> persistStoreAtomically ds.DirPath ds.Inner false
+
+    let beginRekeyDurable (ds: MbsDurableStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<MbsPendingRekey, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        else
+            ds.RekeyFrontierPersisted <- false
+            match MbsSealing.beginRekey ds.Inner newKeyEpoch newKey32 with
+            | Error e -> Error e
+            | Ok rk ->
+                // §9.9 mandatory durability barrier: persist HighestAttemptedEpoch BEFORE any slot reseal!
+                match persistStoreAtomically ds.DirPath ds.Inner false with
+                | Error e ->
+                    MbsSealing.abortPendingRekey ds.Inner rk
+                    ds.RekeyFrontierPersisted <- false
+                    Error e
+                | Ok () ->
+                    ds.RekeyFrontierPersisted <- true
+                    Ok rk
+
+    let step1RekeyResealDurable (ds: MbsDurableStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        elif not ds.RekeyFrontierPersisted then Error InvalidPublicInput
+        else MbsSealing.step1RekeyResealInactiveSlots ds.Inner rk
+
+    let step2RekeyCommitDurable (ds: MbsDurableStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
+        if ds.Closed then Error UnavailableCapability
+        elif not ds.RekeyFrontierPersisted then Error InvalidPublicInput
+        else
+            match MbsSealing.step2RekeyAtomicCommit ds.Inner rk with
+            | Error e -> Error e
+            | Ok () ->
+                ds.RekeyFrontierPersisted <- false
+                // Atomically commit new KeyEpoch, new HWM, and resealed envelopes authenticated under newKey32.
+                persistStoreAtomically ds.DirPath ds.Inner false
+
+    let abortPendingRekeyDurable (ds: MbsDurableStore) (rk: MbsPendingRekey) : unit =
+        if not ds.Closed then
+            ds.RekeyFrontierPersisted <- false
+            MbsSealing.abortPendingRekey ds.Inner rk
+
+    let rekeyStoreDurable (ds: MbsDurableStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match beginRekeyDurable ds newKeyEpoch newKey32 with
+        | Error e -> Error e
+        | Ok rk ->
+            match step1RekeyResealDurable ds rk with
+            | Error e ->
+                abortPendingRekeyDurable ds rk
+                Error e
+            | Ok () ->
+                match step2RekeyCommitDurable ds rk with
+                | Error e ->
+                    abortPendingRekeyDurable ds rk
+                    Error e
+                | Ok () -> Ok ()
+
+    let closeAndDiscardInMemory (ds: MbsDurableStore) : unit =
+        if not ds.Closed then
+            ds.Closed <- true
+            ds.Step1FrontierPersisted <- false
+            ds.RekeyFrontierPersisted <- false
+            MbsSealing.zeroizeStore ds.Inner

@@ -8,7 +8,10 @@ open Fidelity.Cryptography.Kdf.HkdfSha256
 open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
 open Fidelity.Cryptography.Symmetric.Aes256Gcm
 open Fidelity.Cryptography.Symmetric.MbsSealing
+open Fidelity.Cryptography.Symmetric.MbsDurableStore
 open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Platform.Contracts.DurableStorage
+open Fidelity.Platform.Storage.Linux.PosixDurableStore
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then
@@ -1382,10 +1385,377 @@ let runMbsTableExhaustProbe () : int =
         0
     else 1
 
+// Platform-backed MBS durable persistence & real power-cut store-discard rebuild suite (#59).
+// Exercises Fidelity.Platform.Storage.Linux (creat/write/fsync/rename + dir fsync) across every
+// 5-step boundary, mid-rekey crash, §9.10 target freshness statements, and tamper/truncation negatives.
+let runMbsDurablePowercutProbe (baseDir: string) : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Per-target §9.10 freshness statements (authentication alone SHALL NOT claim rollback resistance)
+    let linuxF = MbsDurableStore.targetFreshness ()
+    let raF = DurableStorage.ekRa6m5DataFlashSce9Freshness
+    let rpmbF = DurableStorage.sweetPotatoEmmcRpmbFreshness
+    let sdF = DurableStorage.sweetPotatoMicroSdFreshness
+    checkTest st (linuxF.TargetId = "linux-x86_64-posix" && (not linuxF.TrustedMonotonicStatePresent) && (not linuxF.RollbackResistanceClaimed)) "mbs-durable-freshness-linux-explicit-no-rollback"
+    checkTest st (DurableStorage.isValidFreshnessStatement linuxF && (not (DurableStorage.claimsRollbackResistanceWithoutTrustedState linuxF))) "mbs-durable-freshness-linux-valid"
+    checkTest st (DurableStorage.isValidFreshnessStatement raF && (not raF.TrustedMonotonicStatePresent) && (not raF.RollbackResistanceClaimed)) "mbs-durable-freshness-ra6m5-valid"
+    checkTest st (DurableStorage.isValidFreshnessStatement rpmbF && rpmbF.TrustedMonotonicStatePresent && rpmbF.RollbackResistanceClaimed) "mbs-durable-freshness-rpmb-valid"
+    checkTest st (DurableStorage.isValidFreshnessStatement sdF && (not sdF.TrustedMonotonicStatePresent) && (not sdF.RollbackResistanceClaimed)) "mbs-durable-freshness-microsd-valid"
+    let bogusFreshness : TargetFreshnessStatement = {
+        TargetId = "bogus-target"
+        Medium = "Plain flash"
+        AtomicCommitMechanism = "Rename"
+        Freshness = FilesystemAtomicOnlyNoRollbackProtection
+        TrustedMonotonicStatePresent = false
+        TrustedStateSource = "None"
+        RecoveryPolicy = "None"
+        RollbackResistanceClaimed = true
+    }
+    checkTest st (DurableStorage.claimsRollbackResistanceWithoutTrustedState bogusFreshness && (not (DurableStorage.isValidFreshnessStatement bogusFreshness))) "mbs-durable-freshness-rejects-rollback-without-trusted-state"
+
+    // Shared test keys & payloads
+    let key1 = hexToBytes "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30"
+    let key2 = hexToBytes "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+    let key3 = hexToBytes "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50"
+    let badKey = hexToBytes "fffefffdfffefffdfffefffdfffefffdfffefffdfffefffdfffefffdfffefffd"
+    let v1 = hexToBytes "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+    let v2 = hexToBytes "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"
+    let v3 = hexToBytes "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0"
+    let v4 = hexToBytes "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0"
+    let out16 : int array = Array.zeroCreate 16
+
+    let storeDir = $"{baseDir}/live_store"
+    let createCfg : MbsDurableCreateConfig = {
+        StoreId = 5901
+        SlotCount = 4
+        MaxPlaintextBytes = 64
+        InitialKeyEpoch = 1
+        MaxInvocationsPerEpoch = 100
+        RekeyReserveMargin = 10
+    }
+
+    // 2. Create durable store -> immediate power cut BEFORE first Step 1 (HWM = 0, #59 B1) -> reopen ->
+    //    allocate handle -> immediate power cut BEFORE first Step 1 (HWM = 0, #59 B1) -> reopen -> write v1.
+    let mutable rec1Id = -1
+    match MbsDurableStore.createDurableStore storeDir createCfg (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-create"
+    | Ok dsInit ->
+        checkTest st (PosixDurableStore.fileExists storeDir "store.bin") "mbs-durable-store-bin-exists-on-disk"
+        // Power cut immediately after createDurableStore (HWM = 0, zero handles allocated)
+        MbsDurableStore.closeAndDiscardInMemory dsInit
+
+    // Reopen newly created HWM=0 store cleanly (#59 B1 positive control 1)
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-reopen-fresh-hwm0-store"
+    | Ok dsAfterCreate ->
+        let s0 = MbsDurableStore.snapshotDurableStore dsAfterCreate
+        checkTest st (s0.KeyEpoch = 1 && s0.DurableHighWaterMark = 0 && s0.ActiveRecordCount = 0) "mbs-durable-fresh-hwm0-state"
+        match MbsDurableStore.allocateDurableHandle dsAfterCreate with
+        | Error _ -> checkTest st false "mbs-durable-alloc-handle"
+        | Ok hAlloc ->
+            rec1Id <- MbsSealing.handleRecordId hAlloc
+        // Power cut immediately after allocateDurableHandle (HWM = 0, 1 empty allocated slot)
+        MbsDurableStore.closeAndDiscardInMemory dsAfterCreate
+
+    // Reopen handle-allocated HWM=0 store cleanly (#59 B1 positive control 2) and write v1
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-reopen-allocated-hwm0-store"
+    | Ok ds0 ->
+        let s1 = MbsDurableStore.snapshotDurableStore ds0
+        checkTest st (s1.KeyEpoch = 1 && s1.DurableHighWaterMark = 0) "mbs-durable-allocated-hwm0-state"
+        match MbsDurableStore.recoverDurableHandle ds0 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-allocated-hwm0-handle"
+        | Ok h1 ->
+            let p1Ok =
+                match MbsDurableStore.putRecordDurable ds0 h1 1 (View.asReadOnly (View.ofArray v1)) with
+                | Ok () -> true
+                | Error _ -> false
+            checkTest st p1Ok "mbs-durable-put-v1"
+        MbsDurableStore.closeAndDiscardInMemory ds0
+
+    let overwriteRejected =
+        match MbsDurableStore.createDurableStore storeDir createCfg (View.asReadOnly (View.ofArray key1)) with
+        | Error InvalidPublicInput -> true
+        | _ -> false
+    checkTest st overwriteRejected "mbs-durable-create-refuses-existing-store-dir"
+
+    // Kernel-atomic link(2) exclusive-create negative control at PosixDurableStore layer (#59 M1)
+    let atomicLinkRejectsExisting =
+        match PosixDurableStore.atomicCreateNewFile storeDir "store.bin" (View.asReadOnly (View.ofArray v1)) 16 with
+        | Error StorageInvalidArgument -> true
+        | _ -> false
+    checkTest st atomicLinkRejectsExisting "mbs-durable-posix-atomic-create-rejects-existing-eexist"
+
+    // 3. Power cut AFTER Step 1 (DurableHighWaterMark persisted to store.bin BEFORE Step 2)
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-reopen-before-step1-crash"
+    | Ok ds1 ->
+        let snapBefore = MbsDurableStore.snapshotDurableStore ds1
+        checkTest st (snapBefore.KeyEpoch = 1 && snapBefore.DurableHighWaterMark = 1) "mbs-durable-reopen-loaded-epoch-and-hwm-from-disk"
+        match MbsDurableStore.recoverDurableHandle ds1 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-h1-step1"
+        | Ok h1 ->
+            let rd1 = MbsDurableStore.openRecordDurableInto ds1 h1 (View.ofArray out16)
+            checkTest st ((match rd1 with | Ok () -> arraysEqual out16 v1 | Error _ -> false)) "mbs-durable-open-v1-after-discard"
+            match MbsDurableStore.beginWriteDurable ds1 h1 16 with
+            | Error _ -> checkTest st false "mbs-durable-begin-step1-crash"
+            | Ok tx ->
+                let s1Ok =
+                    match MbsDurableStore.step1ReserveDurable ds1 tx 5 with
+                    | Ok () -> true
+                    | Error _ -> false
+                checkTest st s1Ok "mbs-durable-step1-reserve-5"
+                // POWER CUT: discard in-memory MbsStore completely BEFORE Step 2!
+                MbsDurableStore.closeAndDiscardInMemory ds1
+
+    // Rebuild brand-new MbsStore strictly from disk after Step 1 power cut
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-rebuild-after-step1-crash"
+    | Ok ds2 ->
+        let snap2 = MbsDurableStore.snapshotDurableStore ds2
+        // Unused 5 reserved nonces MUST remain permanently burned (HWM = 6, loaded strictly from disk)
+        checkTest st (snap2.KeyEpoch = 1 && snap2.DurableHighWaterMark = 6) "mbs-durable-step1-crash-burned-unused-nonces"
+        match MbsDurableStore.recoverDurableHandle ds2 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-h1-after-step1-crash"
+        | Ok h1 ->
+            let rd = MbsDurableStore.openRecordDurableInto ds2 h1 (View.ofArray out16)
+            checkTest st ((match rd with | Ok () -> arraysEqual out16 v1 | Error _ -> false)) "mbs-durable-step1-crash-preserves-v1"
+            // Write v2 cleanly (HWM advances 6 -> 7)
+            let p2Ok =
+                match MbsDurableStore.putRecordDurable ds2 h1 1 (View.asReadOnly (View.ofArray v2)) with
+                | Ok () -> true
+                | Error _ -> false
+            checkTest st p2Ok "mbs-durable-put-v2-after-step1-recovery"
+            checkTest st ((MbsDurableStore.snapshotDurableStore ds2).DurableHighWaterMark = 7) "mbs-durable-hwm-7-after-v2"
+
+            // 4. Power cut AFTER Step 3 (stage.bin written & fsync'd, BEFORE Step 4 commit!)
+            match MbsDurableStore.beginWriteDurable ds2 h1 16 with
+            | Error _ -> checkTest st false "mbs-durable-begin-step3-crash"
+            | Ok tx3 ->
+                let r1 = MbsDurableStore.step1ReserveDurable ds2 tx3 3
+                let r2 = match r1 with | Ok () -> MbsDurableStore.step2SealDurable ds2 tx3 (View.asReadOnly (View.ofArray v3)) | Error e -> Error e
+                let r3 = match r2 with | Ok () -> MbsDurableStore.step3WriteStageDurable ds2 tx3 | Error e -> Error e
+                checkTest st ((match r3 with | Ok () -> true | Error _ -> false)) "mbs-durable-steps-1-to-3-before-crash"
+                checkTest st (PosixDurableStore.fileExists storeDir "stage.bin") "mbs-durable-stage-bin-present-after-step3"
+                // POWER CUT BEFORE STEP 4: discard entire in-memory MbsStore!
+                MbsDurableStore.closeAndDiscardInMemory ds2
+
+    // Rebuild brand-new MbsStore strictly from disk after Step 3 power cut
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-rebuild-after-step3-crash"
+    | Ok ds3 ->
+        let snap3 = MbsDurableStore.snapshotDurableStore ds3
+        checkTest st (not (PosixDurableStore.fileExists storeDir "stage.bin")) "mbs-durable-step3-crash-purges-stage-bin"
+        checkTest st (snap3.KeyEpoch = 1 && snap3.DurableHighWaterMark = 10) "mbs-durable-step3-crash-preserves-hwm-10"
+        match MbsDurableStore.recoverDurableHandle ds3 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-h1-after-step3-crash"
+        | Ok h1 ->
+            let rd = MbsDurableStore.openRecordDurableInto ds3 h1 (View.ofArray out16)
+            checkTest st ((match rd with | Ok () -> arraysEqual out16 v2 | Error _ -> false)) "mbs-durable-step3-crash-preserves-committed-v2"
+
+            // 5. Power cut AFTER Step 4 (commit.bin/store.bin atomically updated, BEFORE Step 5 reclaim!)
+            match MbsDurableStore.beginWriteDurable ds3 h1 16 with
+            | Error _ -> checkTest st false "mbs-durable-begin-step4-crash"
+            | Ok tx4 ->
+                let r1 = MbsDurableStore.step1ReserveDurable ds3 tx4 2
+                let r2 = match r1 with | Ok () -> MbsDurableStore.step2SealDurable ds3 tx4 (View.asReadOnly (View.ofArray v4)) | Error e -> Error e
+                let r3 = match r2 with | Ok () -> MbsDurableStore.step3WriteStageDurable ds3 tx4 | Error e -> Error e
+                let r4 = match r3 with | Ok () -> MbsDurableStore.step4CommitDurable ds3 tx4 | Error e -> Error e
+                checkTest st ((match r4 with | Ok () -> true | Error _ -> false)) "mbs-durable-steps-1-to-4-before-crash"
+                checkTest st (PosixDurableStore.fileExists storeDir "stage.bin") "mbs-durable-stage-bin-still-present-before-step5"
+                // POWER CUT AFTER STEP 4, BEFORE STEP 5: discard entire in-memory MbsStore!
+                MbsDurableStore.closeAndDiscardInMemory ds3
+
+    // Rebuild brand-new MbsStore strictly from disk after Step 4 power cut -> v4 MUST be recovered & stage.bin purged!
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-rebuild-after-step4-crash"
+    | Ok ds4 ->
+        let snap4 = MbsDurableStore.snapshotDurableStore ds4
+        checkTest st (not (PosixDurableStore.fileExists storeDir "stage.bin")) "mbs-durable-step4-crash-completes-step5-purge"
+        checkTest st (snap4.KeyEpoch = 1 && snap4.DurableHighWaterMark = 12) "mbs-durable-step4-crash-hwm-12"
+        match MbsDurableStore.recoverDurableHandle ds4 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-h1-after-step4-crash"
+        | Ok h1 ->
+            let rd = MbsDurableStore.openRecordDurableInto ds4 h1 (View.ofArray out16)
+            checkTest st ((match rd with | Ok () -> arraysEqual out16 v4 | Error _ -> false)) "mbs-durable-step4-crash-recovers-committed-v4"
+
+        // 6. Power cut MID-REKEY (after beginRekeyDurable persisted HighestAttemptedEpoch=2 + step1RekeyResealDurable, BEFORE commit!)
+        match MbsDurableStore.beginRekeyDurable ds4 2 (View.asReadOnly (View.ofArray key2)) with
+        | Error _ -> checkTest st false "mbs-durable-begin-rekey-epoch2"
+        | Ok rk ->
+            let rsOk =
+                match MbsDurableStore.step1RekeyResealDurable ds4 rk with
+                | Ok () -> true
+                | Error _ -> false
+            checkTest st rsOk "mbs-durable-rekey-step1-reseal"
+            // POWER CUT MID-REKEY: discard entire in-memory MbsStore BEFORE step2RekeyCommitDurable!
+            MbsDurableStore.closeAndDiscardInMemory ds4
+
+    // Rebuild brand-new MbsStore strictly from disk after mid-rekey power cut
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+    | Error _ -> checkTest st false "mbs-durable-rebuild-after-mid-rekey-crash"
+    | Ok ds5 ->
+        let snap5 = MbsDurableStore.snapshotDurableStore ds5
+        checkTest st (snap5.KeyEpoch = 1 && snap5.HighestAttemptedEpoch = 2) "mbs-durable-mid-rekey-crash-persisted-highest-epoch-2"
+        match MbsDurableStore.recoverDurableHandle ds5 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-h1-after-mid-rekey-crash"
+        | Ok h1 ->
+            let rd = MbsDurableStore.openRecordDurableInto ds5 h1 (View.ofArray out16)
+            checkTest st ((match rd with | Ok () -> arraysEqual out16 v4 | Error _ -> false)) "mbs-durable-mid-rekey-crash-preserves-v4-under-key1"
+        // Aborted epoch 2 MUST be refused after power-cut rebuild with exact reason StaleKeyReference!
+        let reusedEpoch2 =
+            match MbsDurableStore.beginRekeyDurable ds5 2 (View.asReadOnly (View.ofArray key2)) with
+            | Error StaleKeyReference -> true
+            | _ -> false
+        checkTest st reusedEpoch2 "mbs-durable-mid-rekey-crash-rejects-aborted-epoch2"
+        // Rekeying into epoch 3 MUST succeed and survive another power cut under key3!
+        let rk3Ok =
+            match MbsDurableStore.rekeyStoreDurable ds5 3 (View.asReadOnly (View.ofArray key3)) with
+            | Ok () -> true
+            | Error _ -> false
+        checkTest st rk3Ok "mbs-durable-rekey-to-epoch3"
+        MbsDurableStore.closeAndDiscardInMemory ds5
+
+    // Old key1 MUST fail closed after epoch-3 commit; key3 MUST open cleanly with epoch=3 and exact v4
+    let oldKeyRejected =
+        match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key1)) with
+        | Error AuthenticationFailed -> true
+        | _ -> false
+    checkTest st oldKeyRejected "mbs-durable-post-rekey-old-key1-rejected"
+
+    let wrongKeyRejected =
+        match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray badKey)) with
+        | Error AuthenticationFailed -> true
+        | _ -> false
+    checkTest st wrongKeyRejected "mbs-durable-wrong-key-rejected"
+
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key3)) with
+    | Error _ -> checkTest st false "mbs-durable-rebuild-under-key3"
+    | Ok ds6 ->
+        let snap6 = MbsDurableStore.snapshotDurableStore ds6
+        checkTest st (snap6.KeyEpoch = 3 && snap6.HighestAttemptedEpoch = 3 && snap6.DurableHighWaterMark = 1) "mbs-durable-epoch3-persisted-state"
+        match MbsDurableStore.recoverDurableHandle ds6 rec1Id with
+        | Error _ -> checkTest st false "mbs-durable-recover-h1-epoch3"
+        | Ok h1 ->
+            let rd = MbsDurableStore.openRecordDurableInto ds6 h1 (View.ofArray out16)
+            checkTest st ((match rd with | Ok () -> arraysEqual out16 v4 | Error _ -> false)) "mbs-durable-epoch3-recovers-v4"
+        MbsDurableStore.closeAndDiscardInMemory ds6
+
+    // 7. Tamper, truncation, and missing-store negatives on persisted store.bin
+    let missingRejected =
+        match MbsDurableStore.openDurableStore $"{baseDir}/nonexistent_store" (View.asReadOnly (View.ofArray key3)) with
+        | Error UnavailableCapability -> true
+        | _ -> false
+    checkTest st missingRejected "mbs-durable-missing-store-rejected"
+
+    let rawBuf : int array = Array.zeroCreate 8192
+    match PosixDurableStore.readFileInto storeDir "store.bin" (View.ofArray rawBuf) 8192 with
+    | Error _ -> checkTest st false "mbs-durable-read-raw-for-tamper"
+    | Ok rawLen ->
+        // Header bit-flip (KeyEpoch/HWM tampering)
+        let tamperHdrDir = $"{baseDir}/tamper_hdr"
+        let _ = PosixDurableStore.ensureDirectory tamperHdrDir
+        rawBuf.[36] <- rawBuf.[36] ^^^ 1
+        let _ = PosixDurableStore.atomicWriteFile tamperHdrDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
+        rawBuf.[36] <- rawBuf.[36] ^^^ 1
+        let tamperHdrRejected =
+            match MbsDurableStore.openDurableStore tamperHdrDir (View.asReadOnly (View.ofArray key3)) with
+            | Error AuthenticationFailed -> true
+            | _ -> false
+        checkTest st tamperHdrRejected "mbs-durable-header-bitflip-rejected"
+
+        // Ciphertext payload bit-flip inside store.bin (byte before MAC)
+        let tamperEnvDir = $"{baseDir}/tamper_env"
+        let _ = PosixDurableStore.ensureDirectory tamperEnvDir
+        let envByteIdx = rawLen - 40
+        rawBuf.[envByteIdx] <- rawBuf.[envByteIdx] ^^^ 1
+        let _ = PosixDurableStore.atomicWriteFile tamperEnvDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
+        rawBuf.[envByteIdx] <- rawBuf.[envByteIdx] ^^^ 1
+        let tamperEnvRejected =
+            match MbsDurableStore.openDurableStore tamperEnvDir (View.asReadOnly (View.ofArray key3)) with
+            | Error AuthenticationFailed -> true
+            | _ -> false
+        checkTest st tamperEnvRejected "mbs-durable-ciphertext-bitflip-rejected"
+
+        // Exact-reason negative (#59 B1): valid derived-subkey HMAC over store.bin with HWM > maxInv MUST fail closed with AuthenticationFailed
+        let oobHwmDir = $"{baseDir}/oob_hwm_store"
+        let _ = PosixDurableStore.ensureDirectory oobHwmDir
+        let saved44 = rawBuf.[44]
+        let saved45 = rawBuf.[45]
+        // maxInv = 100; set DurableHighWaterMark = 101 (> maxInv) and re-sign with real derived MAC subkey
+        rawBuf.[44] <- 101
+        rawBuf.[45] <- 0
+        let kdfLbl : int array = [| 77; 66; 83; 45; 77; 65; 67; 45; 83; 85; 66; 75; 69; 89; 45; 49 |]
+        let domTag : int array = [| 77; 66; 83; 45; 83; 84; 79; 82; 69; 45; 86; 49; 0; 0; 0; 0 |]
+        let derivedK : int array = Array.zeroCreate 32
+        let newMac : int array = Array.zeroCreate 32
+        let _ = HmacSha256.computeInto (View.asReadOnly (View.ofArray key3)) (View.asReadOnly (View.ofArray kdfLbl)) (View.ofArray derivedK)
+        let payEnd = rawLen - 33
+        let _ = HmacSha256.compute2Into (View.asReadOnly (View.ofArray derivedK)) (View.asReadOnly (View.ofArray domTag)) (View.asReadOnly (View.slice 0 payEnd (View.ofArray rawBuf))) (View.ofArray newMac)
+        let mutable mi = 0
+        while mi < 32 do
+            rawBuf.[rawLen - 32 + mi] <- newMac.[mi]
+            mi <- mi + 1
+        let _ = PosixDurableStore.atomicWriteFile oobHwmDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
+        rawBuf.[44] <- saved44
+        rawBuf.[45] <- saved45
+        let oobHwmRejected =
+            match MbsDurableStore.openDurableStore oobHwmDir (View.asReadOnly (View.ofArray key3)) with
+            | Error AuthenticationFailed -> true
+            | _ -> false
+        checkTest st oobHwmRejected "mbs-durable-valid-mac-hwm-exceeds-maxinv-rejected"
+
+        // Truncated store.bin (40 bytes)
+        let truncDir = $"{baseDir}/trunc_store"
+        let _ = PosixDurableStore.ensureDirectory truncDir
+        let _ = PosixDurableStore.atomicWriteFile truncDir "store.bin" (View.asReadOnly (View.slice 0 39 (View.ofArray rawBuf))) 40
+        let truncRejected =
+            match MbsDurableStore.openDurableStore truncDir (View.asReadOnly (View.ofArray key3)) with
+            | Error InvalidLength -> true
+            | Error AuthenticationFailed -> true
+            | _ -> false
+        checkTest st truncRejected "mbs-durable-truncated-file-rejected"
+
+    Console.writeln $"MbsDurablePowercutProbe: {st.[0]} passed, {st.[1]} failed"
+    if st.[1] = 0 then 0 else 1
+
+// Independent OS-process restart verifier (#59): opens a persisted store created by a previous process
+// strictly via openDurableStore(storeDir, key3) and verifies epoch=3, HWM=1, and plaintext=v4.
+let runMbsDurableReopenCheck (storeDir: string) : int =
+    let key3 = hexToBytes "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50"
+    let v4 = hexToBytes "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0"
+    let out16 : int array = Array.zeroCreate 16
+    match MbsDurableStore.openDurableStore storeDir (View.asReadOnly (View.ofArray key3)) with
+    | Error _ ->
+        Console.writeln "MBS_DURABLE_REOPEN_REJECTED"
+        2
+    | Ok ds ->
+        let snap = MbsDurableStore.snapshotDurableStore ds
+        let ok =
+            if snap.KeyEpoch = 3 && snap.HighestAttemptedEpoch = 3 && snap.DurableHighWaterMark = 1 then
+                match MbsDurableStore.recoverDurableHandle ds 1 with
+                | Error _ -> false
+                | Ok h ->
+                    match MbsDurableStore.openRecordDurableInto ds h (View.ofArray out16) with
+                    | Ok () -> arraysEqual out16 v4
+                    | Error _ -> false
+            else false
+        MbsDurableStore.closeAndDiscardInMemory ds
+        if ok then
+            Console.writeln "MBS_DURABLE_REOPEN_OK"
+            0
+        else
+            Console.writeln "MBS_DURABLE_REOPEN_MISMATCH"
+            1
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length = 1 && argv.[0] = "--mbs-table-exhaust-probe" then
         runMbsTableExhaustProbe ()
+    elif argv.Length = 2 && argv.[0] = "--mbs-durable-powercut-probe" then
+        runMbsDurablePowercutProbe argv.[1]
+    elif argv.Length = 2 && argv.[0] = "--mbs-durable-reopen-check" then
+        runMbsDurableReopenCheck argv.[1]
     elif argv.Length = 2 && argv.[0] = "--mbs-provision-probe" then
         let bytes = String.toBytes argv.[1]
         let cnt = parseIntDecimal bytes 0 bytes.Length

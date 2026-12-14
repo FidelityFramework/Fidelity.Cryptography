@@ -11,6 +11,8 @@ word_size = 64
 
 [dependencies]
 Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../Mac/Fidelity.Cryptography.Mac.fidproj" }
 
 [build]
 output = "fidelity_cryptography_symmetric"
