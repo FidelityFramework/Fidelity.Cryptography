@@ -722,6 +722,12 @@
           "localPath": null
         },
         {
+          "path": "falcon_ref/ntrugen_filters.py",
+          "bytes": 4579,
+          "sha256": "54eda386f293c15308229347d05de2f32db0483cdf29cbd9a5de772997647e4a",
+          "localPath": null
+        },
+        {
           "path": "scripts/sign_KAT.py",
           "bytes": 622095,
           "sha256": "cbfc06b67b95b82b465541052cbf909ef33c830a4b1d2fe9282829ba0aa608bd",
@@ -747,6 +753,12 @@
           "path": "README.md",
           "bytes": 9199,
           "sha256": "1cb45fefdbc4feaf4b5134a6491b1294f2dc3f3984b2d02331a612fa70d6033b",
+          "localPath": null
+        },
+        {
+          "path": "ntrugen/src/ng_falcon.c",
+          "bytes": 16959,
+          "sha256": "997b0b8e38a9e392caacea2873a576cfcc1f22fb0d9509695f0cfa2bf6120c2b",
           "localPath": null
         }
       ]

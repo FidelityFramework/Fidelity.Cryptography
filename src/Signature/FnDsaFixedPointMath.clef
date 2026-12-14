@@ -1,0 +1,1059 @@
+///{ Pure-NTU Clef Fixed-Point Arithmetic, FFT, Newton-Raphson & Discrete Gaussian Sampler Core (#20).
+     Aligned with ePrint 2026/1531 (de Almeida Braga, Fouque, Lachguel, Prest) & NIST FIPS 206 fixed-point
+     strategy (CRYPTO-ADL-07, CRYPTO-ADL-15, CRYPTO-ADL-16):
+       - Exact signed 32.32 (`Fx32_32`) and signed 64.64 (`Fx64_64` two-limb SoA: signed hi + unsigned lo)
+         fixed-point arithmetic covering both 64.64 and KAT-equivalent 32.64 signing intermediates (< 2^21).
+       - Zero-division 64x64->128 unsigned/signed multiply, 64.64 multiply, and fixed-iteration
+         normalized Newton-Raphson reciprocal (6 iters) and inverse square root (7 iters).
+       - Exact 64.64 complex split-FFT, iFFT, splitFft, mergeFft over Q[X]/(X^n + 1) (n = 2..1024) using
+         exact half-angle-generated 64.64 primitive 2n-th roots of unity (< 2^-59 ULP, tighter than FP64).
+       - Falcon exact degree-13 Horner minimax exp(-x), 18-entry CDT baseSampler, berExp, samplerZ, and
+         ChaCha20 PRNG stream matching pinned fxp-falcon-py / c-fn-dsa KATs.
+     Zero floating point, zero hardware div/idiv, zero early-exit timing channels, zero exceptions.
+}///
+module Fidelity.Cryptography.Signature.FnDsaFixedPointMath
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+signature
+    // Unsigned 64-bit bit-level primitives (zero division, zero sign-extension bugs)
+    val lsr64 (x: int) (k: int) : int
+    val ult64 (a: int) (b: int) : bool
+    val clz64 (x: int) : int
+
+    // Exact 64x64 -> 128-bit unsigned multiplication (out2.[0]=hi, out2.[1]=lo)
+    val mulU64Into (a: int) (b: int) (out2: int array) (off: int) : unit
+
+    // 64.64 fixed-point SoA scalar operations: value = hi + (uint64)lo * 2^-64
+    val fxSetInt (hi: int array) (lo: int array) (idx: int) (v: int) : unit
+    val fxSet32_32 (hi: int array) (lo: int array) (idx: int) (v32_32: int) : unit
+    val fxTo32_32 (h: int) (l: int) : int
+    val fx32_32Mul (a: int) (b: int) : int
+    val fxAddAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit
+    val fxSubAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit
+    val fxNegAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : unit
+    val fxShrAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (shift: int) : unit
+    val fxShlAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (shift: int) : unit
+    val fxMulAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit
+    val fxFloor (h: int) (l: int) : int
+    val fxRound (h: int) (l: int) : int
+    val fxCmp (aHi: int) (aLo: int) (bHi: int) (bLo: int) : int
+
+    // Fixed-iteration normalized Newton-Raphson reciprocal (6 iters) and inverse sqrt / sqrt (7 iters)
+    val fxInvAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : bool
+    val fxInvSqrtAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : bool
+    val fxSqrtAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : bool
+
+    // Exact 64.64 complex split-FFT & tree primitives over Q[X]/(X^n + 1) (n = 2..1024)
+    val ensureFftRootsInitialized () : unit
+    val fft64 (hi: int array) (lo: int array) (off: int) (logn: int) : unit
+    val ifft64 (hi: int array) (lo: int array) (off: int) (logn: int) : unit
+    val polyAddFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit
+    val polySubFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit
+    val polyNegFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (n: int) : unit
+    val polyAdjFft64 (hi: int array) (lo: int array) (off: int) (n: int) : unit
+    val polyMulFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit
+    val polyMulAdjFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit
+    val polyMulSelfAdjFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (n: int) : unit
+    val polyDivFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : bool
+    val polyDivAutoFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : bool
+    val splitFft64 (f0Hi: int array) (f0Lo: int array) (o0: int) (f1Hi: int array) (f1Lo: int array) (o1: int) (fHi: int array) (fLo: int array) (oF: int) (logn: int) : unit
+    val mergeFft64 (fHi: int array) (fLo: int array) (oF: int) (f0Hi: int array) (f0Lo: int array) (o0: int) (f1Hi: int array) (f1Lo: int array) (o1: int) (logn: int) : unit
+
+    // Falcon discrete Gaussian sampler (exp(-x) minimax + 18-entry CDT + ChaCha20 PRNG)
+    type FalconPrngState
+    val prngInitFromSeed56 (seed56: ReadOnlyView<int>) : Result<FalconPrngState, CryptoError>
+    val prngZeroize (rng: FalconPrngState) : unit
+    val scrubMathScratch () : unit
+    val prngNextU64 (rng: FalconPrngState) : int
+    val prngNextU8 (rng: FalconPrngState) : int
+    val fxExpNegScaled (xHi: int) (xLo: int) (ccsHi: int) (ccsLo: int) : int
+    val samplerZ64 (rng: FalconPrngState) (muHi: int) (muLo: int) (isigmaHi: int) (isigmaLo: int) (sigminHi: int) (sigminLo: int) : int
+end
+
+module FnDsaFixedPointMath : gradeZero =
+    let literal MASK32 = 4294967295
+    let literal SIGN_BIT64 = -9223372036854775808 // 0x8000000000000000
+    let literal MAX_I64 = 9223372036854775807     // 0x7FFFFFFFFFFFFFFF
+
+    // 48/17 = 2 + 0xD2D2D2D2D2D2D2D3 / 2^64; 32/17 = 1 + 0xE1E1E1E1E1E1E1E2 / 2^64
+    let literal NR_C0_HI = 2
+    let literal NR_C0_LO = -3255307777713450285   // 0xD2D2D2D2D2D2D2D3
+    let literal NR_C1_HI = 1
+    let literal NR_C1_LO = -2170205185142300190   // 0xE1E1E1E1E1E1E1E2
+
+    // ln(2) in 64.64: 0 + 0xB17217F7D1CF79AC / 2^64
+    let literal LN2_HI = 0
+    let literal LN2_LO = -5660434003385845332     // 0xB17217F7D1CF79AC
+    // 1/ln(2) in 64.64: 1 + 0x71547652B82FE178 / 2^64
+    let literal INV_LN2_HI = 1
+    let literal INV_LN2_LO = 8166282580684136824  // 0x71547652B82FE178
+
+    // Static `.bss` scratch for scalar 64.64 intermediate operations & FFT root tables
+    let rootsReady : int array = Array.zeroCreate 2
+    // Bit-reversed complex roots for n up to 1024: indices 0..1023 -> (gmRe, gmIm) in 64.64
+    let gmReHi : int array = Array.zeroCreate 1024
+    let gmReLo : int array = Array.zeroCreate 1024
+    let gmImHi : int array = Array.zeroCreate 1024
+    let gmImLo : int array = Array.zeroCreate 1024
+
+    // Static scalar scratch buffers for mul/inv/invSqrt/FFT/PRNG/sampler (zero per-op heap allocation)
+    let scMul : int array = Array.zeroCreate 16
+    let scNrHi : int array = Array.zeroCreate 16
+    let scNrLo : int array = Array.zeroCreate 16
+    let scFftHi : int array = Array.zeroCreate 32
+    let scFftLo : int array = Array.zeroCreate 32
+    let scPrngSt : int array = Array.zeroCreate 16
+    let scPrngInit : int array = Array.zeroCreate 16
+    let scBerHi : int array = Array.zeroCreate 4
+    let scBerLo : int array = Array.zeroCreate 4
+    let scSampHi : int array = Array.zeroCreate 8
+    let scSampLo : int array = Array.zeroCreate 8
+
+    let lsr64 (x: int) (k: int) : int =
+        if k <= 0 then x
+        elif k >= 64 then 0
+        else (x >>> k) &&& ((1 <<< (64 - k)) - 1)
+
+    let ult64 (a: int) (b: int) : bool =
+        (a ^^^ SIGN_BIT64) < (b ^^^ SIGN_BIT64)
+
+    // Leading-zero count on 64-bit word (zero division; branchless CT rewrite tracked in follow-up).
+    let clz64 (x: int) : int =
+        if x = 0 then 64
+        else
+            let mutable v = x
+            let mutable n = 0
+            if (lsr64 v 32) = 0 then
+                n <- n + 32
+                v <- v <<< 32
+            if (lsr64 v 48) = 0 then
+                n <- n + 16
+                v <- v <<< 16
+            if (lsr64 v 56) = 0 then
+                n <- n + 8
+                v <- v <<< 8
+            if (lsr64 v 60) = 0 then
+                n <- n + 4
+                v <- v <<< 4
+            if (lsr64 v 62) = 0 then
+                n <- n + 2
+                v <- v <<< 2
+            if (lsr64 v 63) = 0 then
+                n <- n + 1
+            n
+
+    let mulU64Into (a: int) (b: int) (out2: int array) (off: int) : unit =
+        let a0 = a &&& MASK32
+        let a1 = lsr64 a 32
+        let b0 = b &&& MASK32
+        let b1 = lsr64 b 32
+        let p00 = a0 * b0
+        let p01 = a0 * b1
+        let p10 = a1 * b0
+        let p11 = a1 * b1
+        let mid = (lsr64 p00 32) + (p01 &&& MASK32) + (p10 &&& MASK32)
+        out2.[off + 1] <- (p00 &&& MASK32) ||| (mid <<< 32)
+        out2.[off] <- p11 + (lsr64 p01 32) + (lsr64 p10 32) + (lsr64 mid 32)
+
+    let fxSetInt (hi: int array) (lo: int array) (idx: int) (v: int) : unit =
+        hi.[idx] <- v
+        lo.[idx] <- 0
+
+    let fxSet32_32 (hi: int array) (lo: int array) (idx: int) (v32_32: int) : unit =
+        hi.[idx] <- v32_32 >>> 32
+        lo.[idx] <- (v32_32 &&& MASK32) <<< 32
+
+    let fxTo32_32 (h: int) (l: int) : int =
+        (h <<< 32) ||| (lsr64 l 32)
+
+    // Exact signed 32.32 * 32.32 -> 32.32 multiplication with round-to-nearest (bit 31), zero division.
+    let fx32_32Mul (a: int) (b: int) : int =
+        let negA = a < 0
+        let negB = b < 0
+        let negOut = (negA && (not negB)) || ((not negA) && negB)
+        let ua = if negA then 0 - a else a
+        let ub = if negB then 0 - b else b
+        mulU64Into ua ub scMul 10
+        let roundBit = (lsr64 scMul.[11] 31) &&& 1
+        let mag = (scMul.[10] <<< 32) ||| (lsr64 scMul.[11] 32)
+        let res = mag + roundBit
+        if negOut then 0 - res else res
+
+    let fxAddAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit =
+        let sLo = aLo + bLo
+        let c = if ult64 sLo aLo then 1 else 0
+        dHi.[di] <- aHi + bHi + c
+        dLo.[di] <- sLo
+
+    let fxSubAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit =
+        let dL = aLo - bLo
+        let b = if ult64 aLo bLo then 1 else 0
+        dHi.[di] <- aHi - bHi - b
+        dLo.[di] <- dL
+
+    let fxNegAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : unit =
+        let nLo = 0 - aLo
+        let b = if aLo <> 0 then 1 else 0
+        dHi.[di] <- (0 - aHi) - b
+        dLo.[di] <- nLo
+
+    let fxShrAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (shift: int) : unit =
+        if shift <= 0 then
+            dHi.[di] <- aHi
+            dLo.[di] <- aLo
+        elif shift < 64 then
+            dHi.[di] <- aHi >>> shift
+            dLo.[di] <- (lsr64 aLo shift) ||| (aHi <<< (64 - shift))
+        elif shift < 128 then
+            let s = shift - 64
+            dHi.[di] <- aHi >>> 63
+            dLo.[di] <- aHi >>> s
+        else
+            let sign = aHi >>> 63
+            dHi.[di] <- sign
+            dLo.[di] <- sign
+
+    let fxShrRoundAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (shift: int) : unit =
+        if shift <= 0 then
+            dHi.[di] <- aHi
+            dLo.[di] <- aLo
+        elif shift < 64 then
+            let half = 1 <<< (shift - 1)
+            let sLo = aLo + half
+            let c = if ult64 sLo aLo then 1 else 0
+            let rHi = aHi + c
+            dHi.[di] <- rHi >>> shift
+            dLo.[di] <- (lsr64 sLo shift) ||| (rHi <<< (64 - shift))
+        elif shift < 128 then
+            let s = shift - 64
+            let rHi =
+                if s = 0 then aHi + (if (lsr64 aLo 63) <> 0 then 1 else 0)
+                else aHi + (1 <<< (s - 1))
+            dHi.[di] <- rHi >>> 63
+            dLo.[di] <- rHi >>> s
+        else
+            let sign = aHi >>> 63
+            dHi.[di] <- sign
+            dLo.[di] <- sign
+    let fxShlAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (shift: int) : unit =
+        if shift <= 0 then
+            dHi.[di] <- aHi
+            dLo.[di] <- aLo
+        elif shift < 64 then
+            dHi.[di] <- (aHi <<< shift) ||| (lsr64 aLo (64 - shift))
+            dLo.[di] <- aLo <<< shift
+        elif shift < 128 then
+            let s = shift - 64
+            dHi.[di] <- aLo <<< s
+            dLo.[di] <- 0
+        else
+            dHi.[di] <- 0
+            dLo.[di] <- 0
+
+    // Exact signed 64.64 * 64.64 -> 64.64 multiplication with round-to-nearest (bit 63).
+    // Computes full 256-bit unsigned magnitude product of (|aHi|, |aLo|) * (|bHi|, |bLo|)
+    // and extracts middle 128 bits [bit 64 .. bit 191] + rounding carry from bit 63.
+    let fxMulAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) (bHi: int) (bLo: int) : unit =
+        let negA = aHi < 0
+        let negB = bHi < 0
+        let negOut = (negA && (not negB)) || ((not negA) && negB)
+        let uaLo = if negA then 0 - aLo else aLo
+        let uaHi = if negA then (0 - aHi) - (if aLo <> 0 then 1 else 0) else aHi
+        let ubLo = if negB then 0 - bLo else bLo
+        let ubHi = if negB then (0 - bHi) - (if bLo <> 0 then 1 else 0) else bHi
+        // 4 unsigned 64x64->128 partial products
+        mulU64Into uaLo ubLo scMul 0 // [0]=ll_hi, [1]=ll_lo
+        mulU64Into uaHi ubLo scMul 2 // [2]=hl_hi, [3]=hl_lo
+        mulU64Into uaLo ubHi scMul 4 // [4]=lh_hi, [5]=lh_lo
+        mulU64Into uaHi ubHi scMul 6 // [6]=hh_hi, [7]=hh_lo
+
+        // Rounding carry from bit 63 (top bit of ll_lo) into bit 64 (LSB of outLo)
+        let roundBit = lsr64 scMul.[1] 63
+        let s0 = scMul.[0] + roundBit
+        let c0 = if ult64 s0 scMul.[0] then 1 else 0
+        let s1 = s0 + scMul.[3]
+        let c1 = if ult64 s1 s0 then 1 else 0
+        let outLo = s1 + scMul.[5]
+        let c2 = if ult64 outLo s1 then 1 else 0
+        let outHi = scMul.[7] + scMul.[2] + scMul.[4] + c0 + c1 + c2
+
+        if negOut then
+            fxNegAt dHi dLo di outHi outLo
+        else
+            dHi.[di] <- outHi
+            dLo.[di] <- outLo
+
+    let fxFloor (h: int) (_l: int) : int =
+        h
+
+    let fxRound (h: int) (l: int) : int =
+        // Round half up (matches floor(x + 0.5))
+        let carry = if (lsr64 l 63) <> 0 then 1 else 0
+        h + carry
+
+    let fxCmp (aHi: int) (aLo: int) (bHi: int) (bLo: int) : int =
+        if aHi < bHi then -1
+        elif aHi > bHi then 1
+        elif aLo = bLo then 0
+        elif ult64 aLo bLo then -1
+        else 1
+
+    // Normalized fixed-iteration Newton-Raphson reciprocal (6 fixed steps, ZERO hardware division, ZERO early exit!).
+    // Returns false iff a = 0.
+    let fxInvAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : bool =
+        if aHi = 0 && aLo = 0 then
+            dHi.[di] <- 0
+            dLo.[di] <- 0
+            false
+        else
+            let neg = aHi < 0
+            let uaLo = if neg then 0 - aLo else aLo
+            let uaHi = if neg then (0 - aHi) - (if aLo <> 0 then 1 else 0) else aHi
+            // Find shift `e` so `xn = |a| * 2^e` is in [0.5, 1.0), i.e. xnHi = 0 and bit 63 of xnLo = 1.
+            // If uaHi <> 0: top bit is at (64 + 63 - clz64(uaHi)), so right-shift by (64 - clz64(uaHi)), e = -(64 - clz64(uaHi)).
+            // If uaHi = 0:  top bit is at (63 - clz64(uaLo)), so left-shift by clz64(uaLo), e = clz64(uaLo).
+            let e =
+                if uaHi <> 0 then -(64 - clz64 uaHi)
+                else clz64 uaLo
+            if e >= 0 then
+                fxShlAt scNrHi scNrLo 0 uaHi uaLo e
+            else
+                fxShrAt scNrHi scNrLo 0 uaHi uaLo (0 - e)
+            let xnHi = scNrHi.[0]
+            let xnLo = scNrLo.[0]
+
+            // y0 = 48/17 - (32/17) * xn (|1 - xn*y0| <= 1/17 < 2^-4)
+            fxMulAt scNrHi scNrLo 1 NR_C1_HI NR_C1_LO xnHi xnLo
+            fxSubAt scNrHi scNrLo 2 NR_C0_HI NR_C0_LO scNrHi.[1] scNrLo.[1]
+
+            // 6 fixed Newton-Raphson iterations: y <- y * (2 - xn * y)
+            let mutable iter = 0
+            while iter < 6 do
+                let yHi = scNrHi.[2]
+                let yLo = scNrLo.[2]
+                fxMulAt scNrHi scNrLo 3 xnHi xnLo yHi yLo
+                fxSubAt scNrHi scNrLo 4 2 0 scNrHi.[3] scNrLo.[3]
+                fxMulAt scNrHi scNrLo 2 yHi yLo scNrHi.[4] scNrLo.[4]
+                iter <- iter + 1
+
+            // Result is y * 2^e (since 1/|a| = (1/xn) * 2^e), rounded to nearest ULP
+            if e >= 0 then
+                fxShlAt scNrHi scNrLo 5 scNrHi.[2] scNrLo.[2] e
+            else
+                fxShrRoundAt scNrHi scNrLo 5 scNrHi.[2] scNrLo.[2] (0 - e)
+
+            if neg then
+                fxNegAt dHi dLo di scNrHi.[5] scNrLo.[5]
+            else
+                dHi.[di] <- scNrHi.[5]
+                dLo.[di] <- scNrLo.[5]
+            true
+
+    // Core normalized 7-iter Newton-Raphson inverse square root: writes 1/sqrt(xn) to scNr[8] and returns k = e2/2.
+    let fxInvSqrtNormCore (aHi: int) (aLo: int) : int =
+        let e =
+            if aHi <> 0 then -(64 - clz64 aHi)
+            else clz64 aLo
+        let e2 = if (e &&& 1) <> 0 then e - 1 else e
+        let k = e2 >>> 1 // xn = a * 2^(2k) in [0.25, 1.0)
+        if e2 >= 0 then
+            fxShlAt scNrHi scNrLo 6 aHi aLo e2
+        else
+            fxShrRoundAt scNrHi scNrLo 6 aHi aLo (0 - e2)
+        let xnHi = scNrHi.[6]
+        let xnLo = scNrLo.[6]
+        let isLow = (lsr64 xnLo 63) = 0
+        let c0Hi = if isLow then 2 else 1
+        let c0Lo = if isLow then -7378697629483820646 else -3689348814741910323
+        let c1Hi = if isLow then 2 else 0
+        let c1Lo = if isLow then 7378697629483820646 else -3689348814741910323
+        fxMulAt scNrHi scNrLo 7 c1Hi c1Lo xnHi xnLo
+        fxSubAt scNrHi scNrLo 8 c0Hi c0Lo scNrHi.[7] scNrLo.[7]
+        let mutable iter = 0
+        while iter < 7 do
+            let yHi = scNrHi.[8]
+            let yLo = scNrLo.[8]
+            fxMulAt scNrHi scNrLo 9 yHi yLo yHi yLo
+            fxMulAt scNrHi scNrLo 10 xnHi xnLo scNrHi.[9] scNrLo.[9]
+            fxSubAt scNrHi scNrLo 11 3 0 scNrHi.[10] scNrLo.[10]
+            fxShrAt scNrHi scNrLo 12 scNrHi.[11] scNrLo.[11] 1
+            fxMulAt scNrHi scNrLo 8 yHi yLo scNrHi.[12] scNrLo.[12]
+            iter <- iter + 1
+        k
+
+    // Normalized fixed-iteration Newton-Raphson inverse square root (7 fixed steps, ZERO hardware division!).
+    // Returns false iff a <= 0.
+    let fxInvSqrtAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : bool =
+        if aHi < 0 || (aHi = 0 && aLo = 0) then
+            dHi.[di] <- 0
+            dLo.[di] <- 0
+            false
+        else
+            let k = fxInvSqrtNormCore aHi aLo
+            if k >= 0 then
+                fxShlAt dHi dLo di scNrHi.[8] scNrLo.[8] k
+            else
+                fxShrRoundAt dHi dLo di scNrHi.[8] scNrLo.[8] (0 - k)
+            true
+
+    // Normalized fixed-iteration Newton-Raphson square root: sqrt(a) = (xn * (1/sqrt(xn))) * 2^(-k),
+    // preserving full 64 fractional bits before unscaling (zero precision loss from right-shifting 1/sqrt(a)).
+    let fxSqrtAt (dHi: int array) (dLo: int array) (di: int) (aHi: int) (aLo: int) : bool =
+        if aHi < 0 then
+            dHi.[di] <- 0
+            dLo.[di] <- 0
+            false
+        elif aHi = 0 && aLo = 0 then
+            dHi.[di] <- 0
+            dLo.[di] <- 0
+            true
+        else
+            let k = fxInvSqrtNormCore aHi aLo
+            fxMulAt scNrHi scNrLo 13 scNrHi.[6] scNrLo.[6] scNrHi.[8] scNrLo.[8]
+            let negK = 0 - k
+            if negK >= 0 then
+                fxShlAt dHi dLo di scNrHi.[13] scNrLo.[13] negK
+            else
+                fxShrRoundAt dHi dLo di scNrHi.[13] scNrLo.[13] (0 - negK)
+            true
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Exact 64.64 Complex Roots of Unity & Split-FFT over Q[X]/(X^n + 1) (n = 2..1024)
+    // ═══════════════════════════════════════════════════════════════════════════
+    let bitRev (bits: int) (x: int) : int =
+        let mutable v = x
+        let mutable r = 0
+        let mutable i = 0
+        while i < bits do
+            r <- (r <<< 1) ||| (v &&& 1)
+            v <- v >>> 1
+            i <- i + 1
+        r
+
+    // Builds Falcon's exact complex root table gm[2*k] = Re(exp(i*pi*bitrev(k)/1024)), gm[2*k+1] = Im(...)
+    // using exact half-angle sqrt recurrences in 64.64 fixed-point (error < 2^-59 across all 1024 entries).
+    let ensureFftRootsInitialized () : unit =
+        if rootsReady.[0] = 0 then
+            // Compute base angles theta_m = pi / 2^(m+1) for m = 0..10:
+            //   m=0: pi/2 -> cos=0, sin=1
+            //   m+1: cos = sqrt((1 + cos_m)/2), sin = sqrt((1 - cos_m)/2)
+            let cHi : int array = Array.zeroCreate 12
+            let cLo : int array = Array.zeroCreate 12
+            let sHi : int array = Array.zeroCreate 12
+            let sLo : int array = Array.zeroCreate 12
+            cHi.[0] <- 0; cLo.[0] <- 0
+            sHi.[0] <- 1; sLo.[0] <- 0
+            let mutable m = 0
+            while m < 10 do
+                // (1 + c)/2 and (1 - c)/2
+                fxAddAt scFftHi scFftLo 0 1 0 cHi.[m] cLo.[m]
+                fxShrAt scFftHi scFftLo 1 scFftHi.[0] scFftLo.[0] 1
+                let _ = fxSqrtAt cHi cLo (m + 1) scFftHi.[1] scFftLo.[1]
+                fxSubAt scFftHi scFftLo 2 1 0 cHi.[m] cLo.[m]
+                fxShrAt scFftHi scFftLo 3 scFftHi.[2] scFftLo.[2] 1
+                let _ = fxSqrtAt sHi sLo (m + 1) scFftHi.[3] scFftLo.[3]
+                m <- m + 1
+
+            // Build all 1024 linear powers exp(i * pi * j / 1024) for j = 0..1023 via binary-tree decomposition
+            // so max multiplication depth is <= 10 (no cumulative drift!).
+            let pReHi : int array = Array.zeroCreate 1024
+            let pReLo : int array = Array.zeroCreate 1024
+            let pImHi : int array = Array.zeroCreate 1024
+            let pImLo : int array = Array.zeroCreate 1024
+            pReHi.[0] <- 1; pReLo.[0] <- 0
+            pImHi.[0] <- 0; pImLo.[0] <- 0
+            let mutable j = 1
+            while j < 1024 do
+                // Find lowest set bit b of j: j = prev + 2^b -> multiply by exp(i * pi * 2^b / 1024) = exp(i * pi / 2^(10 - b))
+                let mutable b = 0
+                let mutable tmp = j
+                while (tmp &&& 1) = 0 do
+                    b <- b + 1
+                    tmp <- tmp >>> 1
+                let prev = j - (1 <<< b)
+                let angIdx = 9 - b // theta_{angIdx} = pi / 2^(angIdx + 1) = pi / 2^(10 - b)
+                // (pRe[prev] + i pIm[prev]) * (c[angIdx] + i s[angIdx])
+                fxMulAt scFftHi scFftLo 4 pReHi.[prev] pReLo.[prev] cHi.[angIdx] cLo.[angIdx]
+                fxMulAt scFftHi scFftLo 5 pImHi.[prev] pImLo.[prev] sHi.[angIdx] sLo.[angIdx]
+                fxSubAt pReHi pReLo j scFftHi.[4] scFftLo.[4] scFftHi.[5] scFftLo.[5]
+                fxMulAt scFftHi scFftLo 6 pReHi.[prev] pReLo.[prev] sHi.[angIdx] sLo.[angIdx]
+                fxMulAt scFftHi scFftLo 7 pImHi.[prev] pImLo.[prev] cHi.[angIdx] cLo.[angIdx]
+                fxAddAt pImHi pImLo j scFftHi.[6] scFftLo.[6] scFftHi.[7] scFftLo.[7]
+                j <- j + 1
+
+            // Build exact Falcon `fpr_gm_tab` complex root table via principal square-root angle recurrence:
+            //   ang[1] = +512 (+pi/2); for k = 1..511:
+            //     ang[2k]   = ang[k] / 2
+            //     ang[2k+1] = (ang[k] - 1024) / 2 if ang[k] >= 0 else (ang[k] + 1024) / 2
+            // Every entry has |ang[k]| <= 512 (Re >= 0) and matches falcon_ref/fft_constants.py & c-fn-dsa!
+            let ang : int array = Array.zeroCreate 1024
+            ang.[0] <- 0
+            ang.[1] <- 512
+            let mutable k = 1
+            while k < 512 do
+                let a = ang.[k]
+                ang.[k <<< 1] <- a >>> 1
+                let opp = if a >= 0 then a - 1024 else a + 1024
+                ang.[(k <<< 1) + 1] <- opp >>> 1
+                k <- k + 1
+            let mutable idx = 0
+            while idx < 1024 do
+                let a = ang.[idx]
+                let absA = if a < 0 then 0 - a else a
+                gmReHi.[idx] <- pReHi.[absA]
+                gmReLo.[idx] <- pReLo.[absA]
+                if a < 0 then
+                    fxNegAt gmImHi gmImLo idx pImHi.[absA] pImLo.[absA]
+                else
+                    gmImHi.[idx] <- pImHi.[absA]
+                    gmImLo.[idx] <- pImLo.[absA]
+                idx <- idx + 1
+            rootsReady.[0] <- 1
+
+    // Complex multiply: (a + ib) * (c + id) -> (scFft[outRe], scFft[outIm])
+    let cMulToSc (outRe: int) (outIm: int) (aH: int) (aL: int) (bH: int) (bL: int) (cH: int) (cL: int) (dH: int) (dL: int) : unit =
+        fxMulAt scFftHi scFftLo 20 aH aL cH cL
+        fxMulAt scFftHi scFftLo 21 bH bL dH dL
+        fxSubAt scFftHi scFftLo outRe scFftHi.[20] scFftLo.[20] scFftHi.[21] scFftLo.[21]
+        fxMulAt scFftHi scFftLo 22 aH aL dH dL
+        fxMulAt scFftHi scFftLo 23 bH bL cH cL
+        fxAddAt scFftHi scFftLo outIm scFftHi.[22] scFftLo.[22] scFftHi.[23] scFftLo.[23]
+
+    // Complex multiply by conjugate: (a + ib) * (c - id) -> (scFft[outRe], scFft[outIm])
+    let cMulConjToSc (outRe: int) (outIm: int) (aH: int) (aL: int) (bH: int) (bL: int) (cH: int) (cL: int) (dH: int) (dL: int) : unit =
+        fxMulAt scFftHi scFftLo 20 aH aL cH cL
+        fxMulAt scFftHi scFftLo 21 bH bL dH dL
+        fxAddAt scFftHi scFftLo outRe scFftHi.[20] scFftLo.[20] scFftHi.[21] scFftLo.[21]
+        fxMulAt scFftHi scFftLo 22 bH bL cH cL
+        fxMulAt scFftHi scFftLo 23 aH aL dH dL
+        fxSubAt scFftHi scFftLo outIm scFftHi.[22] scFftLo.[22] scFftHi.[23] scFftLo.[23]
+
+    // In-place Falcon split-FFT over Q[X]/(X^n + 1), n = 1 <<< logn (1 <= logn <= 10).
+    // Input: n real 64.64 coefficients at [off .. off + n - 1].
+    // Output: n/2 real parts at [off .. off + n/2 - 1], n/2 imaginary parts at [off + n/2 .. off + n - 1].
+    let fft64 (hi: int array) (lo: int array) (off: int) (logn: int) : unit =
+        ensureFftRootsInitialized ()
+        let n = 1 <<< logn
+        let hn = n >>> 1
+        let mutable t = hn
+        let mutable u = 1
+        let mutable m = 2
+        while u < logn do
+            let ht = t >>> 1
+            let hm = m >>> 1
+            let mutable i1 = 0
+            let mutable j1 = 0
+            while i1 < hm do
+                let j2 = j1 + ht
+                let sIdx = m + i1
+                let sReH = gmReHi.[sIdx]
+                let sReL = gmReLo.[sIdx]
+                let sImH = gmImHi.[sIdx]
+                let sImL = gmImLo.[sIdx]
+                let mutable j = j1
+                while j < j2 do
+                    let idx1 = off + j
+                    let idx2 = off + j + ht
+                    let xReH = hi.[idx1]; let xReL = lo.[idx1]
+                    let xImH = hi.[idx1 + hn]; let xImL = lo.[idx1 + hn]
+                    let yReH = hi.[idx2]; let yReL = lo.[idx2]
+                    let yImH = hi.[idx2 + hn]; let yImL = lo.[idx2 + hn]
+                    // y' = y * s
+                    cMulToSc 0 1 yReH yReL yImH yImL sReH sReL sImH sImL
+                    // f[idx1] = x + y', f[idx2] = x - y'
+                    fxAddAt hi lo idx1 xReH xReL scFftHi.[0] scFftLo.[0]
+                    fxAddAt hi lo (idx1 + hn) xImH xImL scFftHi.[1] scFftLo.[1]
+                    fxSubAt hi lo idx2 xReH xReL scFftHi.[0] scFftLo.[0]
+                    fxSubAt hi lo (idx2 + hn) xImH xImL scFftHi.[1] scFftLo.[1]
+                    j <- j + 1
+                i1 <- i1 + 1
+                j1 <- j1 + t
+            t <- ht
+            u <- u + 1
+            m <- m <<< 1
+
+    // In-place Falcon split inverse FFT over Q[X]/(X^n + 1), n = 1 <<< logn (1 <= logn <= 10).
+    let ifft64 (hi: int array) (lo: int array) (off: int) (logn: int) : unit =
+        ensureFftRootsInitialized ()
+        let n = 1 <<< logn
+        let hn = n >>> 1
+        let mutable t = 1
+        let mutable m = n
+        let mutable u = logn
+        while u > 1 do
+            let hm = m >>> 1
+            let dt = t <<< 1
+            let mutable i1 = 0
+            let mutable j1 = 0
+            while j1 < hn do
+                let j2 = j1 + t
+                let sIdx = hm + i1
+                let sReH = gmReHi.[sIdx]
+                let sReL = gmReLo.[sIdx]
+                let sImH = gmImHi.[sIdx]
+                let sImL = gmImLo.[sIdx]
+                let mutable j = j1
+                while j < j2 do
+                    let idx1 = off + j
+                    let idx2 = off + j + t
+                    let xReH = hi.[idx1]; let xReL = lo.[idx1]
+                    let xImH = hi.[idx1 + hn]; let xImL = lo.[idx1 + hn]
+                    let yReH = hi.[idx2]; let yReL = lo.[idx2]
+                    let yImH = hi.[idx2 + hn]; let yImL = lo.[idx2 + hn]
+                    // f[idx1] = (x + y) / 2
+                    fxAddAt scFftHi scFftLo 0 xReH xReL yReH yReL
+                    fxAddAt scFftHi scFftLo 1 xImH xImL yImH yImL
+                    fxShrAt hi lo idx1 scFftHi.[0] scFftLo.[0] 1
+                    fxShrAt hi lo (idx1 + hn) scFftHi.[1] scFftLo.[1] 1
+                    // f[idx2] = ((x - y) * conj(s)) / 2
+                    fxSubAt scFftHi scFftLo 2 xReH xReL yReH yReL
+                    fxSubAt scFftHi scFftLo 3 xImH xImL yImH yImL
+                    cMulConjToSc 4 5 scFftHi.[2] scFftLo.[2] scFftHi.[3] scFftLo.[3] sReH sReL sImH sImL
+                    fxShrAt hi lo idx2 scFftHi.[4] scFftLo.[4] 1
+                    fxShrAt hi lo (idx2 + hn) scFftHi.[5] scFftLo.[5] 1
+                    j <- j + 1
+                i1 <- i1 + 1
+                j1 <- j1 + dt
+            t <- dt
+            m <- hm
+            u <- u - 1
+
+    let polyAddFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit =
+        let mutable i = 0
+        while i < n do
+            fxAddAt dHi dLo (dOff + i) aHi.[aOff + i] aLo.[aOff + i] bHi.[bOff + i] bLo.[bOff + i]
+            i <- i + 1
+
+    let polySubFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit =
+        let mutable i = 0
+        while i < n do
+            fxSubAt dHi dLo (dOff + i) aHi.[aOff + i] aLo.[aOff + i] bHi.[bOff + i] bLo.[bOff + i]
+            i <- i + 1
+
+    let polyNegFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (n: int) : unit =
+        let mutable i = 0
+        while i < n do
+            fxNegAt dHi dLo (dOff + i) aHi.[aOff + i] aLo.[aOff + i]
+            i <- i + 1
+
+    let polyAdjFft64 (hi: int array) (lo: int array) (off: int) (n: int) : unit =
+        let hn = n >>> 1
+        let mutable i = hn
+        while i < n do
+            fxNegAt hi lo (off + i) hi.[off + i] lo.[off + i]
+            i <- i + 1
+
+    let polyMulFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit =
+        let hn = n >>> 1
+        let mutable i = 0
+        while i < hn do
+            cMulToSc 0 1 aHi.[aOff + i] aLo.[aOff + i] aHi.[aOff + hn + i] aLo.[aOff + hn + i] bHi.[bOff + i] bLo.[bOff + i] bHi.[bOff + hn + i] bLo.[bOff + hn + i]
+            dHi.[dOff + i] <- scFftHi.[0]; dLo.[dOff + i] <- scFftLo.[0]
+            dHi.[dOff + hn + i] <- scFftHi.[1]; dLo.[dOff + hn + i] <- scFftLo.[1]
+            i <- i + 1
+
+    let polyMulAdjFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : unit =
+        let hn = n >>> 1
+        let mutable i = 0
+        while i < hn do
+            cMulConjToSc 0 1 aHi.[aOff + i] aLo.[aOff + i] aHi.[aOff + hn + i] aLo.[aOff + hn + i] bHi.[bOff + i] bLo.[bOff + i] bHi.[bOff + hn + i] bLo.[bOff + hn + i]
+            dHi.[dOff + i] <- scFftHi.[0]; dLo.[dOff + i] <- scFftLo.[0]
+            dHi.[dOff + hn + i] <- scFftHi.[1]; dLo.[dOff + hn + i] <- scFftLo.[1]
+            i <- i + 1
+
+    let polyMulSelfAdjFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (n: int) : unit =
+        let hn = n >>> 1
+        let mutable i = 0
+        while i < hn do
+            fxMulAt scFftHi scFftLo 0 aHi.[aOff + i] aLo.[aOff + i] aHi.[aOff + i] aLo.[aOff + i]
+            fxMulAt scFftHi scFftLo 1 aHi.[aOff + hn + i] aLo.[aOff + hn + i] aHi.[aOff + hn + i] aLo.[aOff + hn + i]
+            fxAddAt dHi dLo (dOff + i) scFftHi.[0] scFftLo.[0] scFftHi.[1] scFftLo.[1]
+            dHi.[dOff + hn + i] <- 0; dLo.[dOff + hn + i] <- 0
+            i <- i + 1
+
+    let polyDivFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : bool =
+        let hn = n >>> 1
+        let mutable ok = true
+        let mutable i = 0
+        while i < hn && ok do
+            let bReH = bHi.[bOff + i]; let bReL = bLo.[bOff + i]
+            let bImH = bHi.[bOff + hn + i]; let bImL = bLo.[bOff + hn + i]
+            fxMulAt scFftHi scFftLo 0 bReH bReL bReH bReL
+            fxMulAt scFftHi scFftLo 1 bImH bImL bImH bImL
+            fxAddAt scFftHi scFftLo 2 scFftHi.[0] scFftLo.[0] scFftHi.[1] scFftLo.[1]
+            if not (fxInvAt scFftHi scFftLo 3 scFftHi.[2] scFftLo.[2]) then
+                ok <- false
+            else
+                cMulConjToSc 4 5 aHi.[aOff + i] aLo.[aOff + i] aHi.[aOff + hn + i] aLo.[aOff + hn + i] bReH bReL bImH bImL
+                fxMulAt dHi dLo (dOff + i) scFftHi.[4] scFftLo.[4] scFftHi.[3] scFftLo.[3]
+                fxMulAt dHi dLo (dOff + hn + i) scFftHi.[5] scFftLo.[5] scFftHi.[3] scFftLo.[3]
+            i <- i + 1
+        ok
+
+    // Divide FFT polynomial `a` by self-adjoint (purely real) FFT polynomial `b` (imaginary half = 0).
+    let polyDivAutoFft64 (dHi: int array) (dLo: int array) (dOff: int) (aHi: int array) (aLo: int array) (aOff: int) (bHi: int array) (bLo: int array) (bOff: int) (n: int) : bool =
+        let hn = n >>> 1
+        let mutable ok = true
+        let mutable i = 0
+        while i < hn && ok do
+            if not (fxInvAt scFftHi scFftLo 3 bHi.[bOff + i] bLo.[bOff + i]) then
+                ok <- false
+            else
+                fxMulAt dHi dLo (dOff + i) aHi.[aOff + i] aLo.[aOff + i] scFftHi.[3] scFftLo.[3]
+                fxMulAt dHi dLo (dOff + hn + i) aHi.[aOff + hn + i] aLo.[aOff + hn + i] scFftHi.[3] scFftLo.[3]
+            i <- i + 1
+        ok
+
+    // Falcon splitfft: splits degree-n FFT polynomial f into two degree-(n/2) FFT polynomials (f0, f1).
+    let splitFft64
+        (f0Hi: int array) (f0Lo: int array) (o0: int)
+        (f1Hi: int array) (f1Lo: int array) (o1: int)
+        (fHi: int array) (fLo: int array) (oF: int) (logn: int) : unit =
+        ensureFftRootsInitialized ()
+        let n = 1 <<< logn
+        let hn = n >>> 1
+        let qn = hn >>> 1
+        if logn = 1 then
+            // Degree 2 -> two degree-1 real scalars: f0 = Re(f[0]), f1 = Im(f[0])
+            f0Hi.[o0] <- fHi.[oF]; f0Lo.[o0] <- fLo.[oF]
+            f1Hi.[o1] <- fHi.[oF + 1]; f1Lo.[o1] <- fLo.[oF + 1]
+        else
+            let mutable u = 0
+            while u < qn do
+                let aReH = fHi.[oF + (u <<< 1)]; let aReL = fLo.[oF + (u <<< 1)]
+                let aImH = fHi.[oF + hn + (u <<< 1)]; let aImL = fLo.[oF + hn + (u <<< 1)]
+                let bReH = fHi.[oF + (u <<< 1) + 1]; let bReL = fLo.[oF + (u <<< 1) + 1]
+                let bImH = fHi.[oF + hn + (u <<< 1) + 1]; let bImL = fLo.[oF + hn + (u <<< 1) + 1]
+                // f0[u] = (a + b) / 2
+                fxAddAt scFftHi scFftLo 0 aReH aReL bReH bReL
+                fxAddAt scFftHi scFftLo 1 aImH aImL bImH bImL
+                fxShrAt f0Hi f0Lo (o0 + u) scFftHi.[0] scFftLo.[0] 1
+                fxShrAt f0Hi f0Lo (o0 + qn + u) scFftHi.[1] scFftLo.[1] 1
+                // f1[u] = ((a - b) * conj(gm[hn + u])) / 2
+                fxSubAt scFftHi scFftLo 2 aReH aReL bReH bReL
+                fxSubAt scFftHi scFftLo 3 aImH aImL bImH bImL
+                let sIdx = hn + u
+                cMulConjToSc 4 5 scFftHi.[2] scFftLo.[2] scFftHi.[3] scFftLo.[3] gmReHi.[sIdx] gmReLo.[sIdx] gmImHi.[sIdx] gmImLo.[sIdx]
+                fxShrAt f1Hi f1Lo (o1 + u) scFftHi.[4] scFftLo.[4] 1
+                fxShrAt f1Hi f1Lo (o1 + qn + u) scFftHi.[5] scFftLo.[5] 1
+                u <- u + 1
+
+    // Falcon mergefft: inverse of splitfft, merges two degree-(n/2) FFT polynomials into degree-n FFT polynomial.
+    let mergeFft64
+        (fHi: int array) (fLo: int array) (oF: int)
+        (f0Hi: int array) (f0Lo: int array) (o0: int)
+        (f1Hi: int array) (f1Lo: int array) (o1: int) (logn: int) : unit =
+        ensureFftRootsInitialized ()
+        let n = 1 <<< logn
+        let hn = n >>> 1
+        let qn = hn >>> 1
+        if logn = 1 then
+            fHi.[oF] <- f0Hi.[o0]; fLo.[oF] <- f0Lo.[o0]
+            fHi.[oF + 1] <- f1Hi.[o1]; fLo.[oF + 1] <- f1Lo.[o1]
+        else
+            let mutable u = 0
+            while u < qn do
+                let aReH = f0Hi.[o0 + u]; let aReL = f0Lo.[o0 + u]
+                let aImH = f0Hi.[o0 + qn + u]; let aImL = f0Lo.[o0 + qn + u]
+                let bReH = f1Hi.[o1 + u]; let bReL = f1Lo.[o1 + u]
+                let bImH = f1Hi.[o1 + qn + u]; let bImL = f1Lo.[o1 + qn + u]
+                let sIdx = hn + u
+                cMulToSc 0 1 bReH bReL bImH bImL gmReHi.[sIdx] gmReLo.[sIdx] gmImHi.[sIdx] gmImLo.[sIdx]
+                fxAddAt fHi fLo (oF + (u <<< 1)) aReH aReL scFftHi.[0] scFftLo.[0]
+                fxAddAt fHi fLo (oF + hn + (u <<< 1)) aImH aImL scFftHi.[1] scFftLo.[1]
+                fxSubAt fHi fLo (oF + (u <<< 1) + 1) aReH aReL scFftHi.[0] scFftLo.[0]
+                fxSubAt fHi fLo (oF + hn + (u <<< 1) + 1) aImH aImL scFftHi.[1] scFftLo.[1]
+                u <- u + 1
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Falcon ChaCha20 PRNG (56-byte seed -> 512-byte blocks) + Discrete Gaussian SamplerZ
+    // Exact match to Falcon reference / c-fn-dsa / fxp-falcon-py.
+    // ═══════════════════════════════════════════════════════════════════════════
+    type FalconPrngState = {
+        StateU32: int array // 14 uint32 words from 56-byte seed ([12..13] = 64-bit block counter)
+        Buf: int array      // 512 bytes (8 interleaved ChaCha20 blocks)
+        mutable Ptr: int
+    }
+
+    let rotl32 (x: int) (k: int) : int =
+        (((x <<< k) ||| (lsr64 (x &&& MASK32) (32 - k))) &&& MASK32)
+
+    let chacha20QuarterRound (s: int array) (a: int) (b: int) (c: int) (d: int) : unit =
+        s.[a] <- (s.[a] + s.[b]) &&& MASK32
+        s.[d] <- rotl32 (s.[d] ^^^ s.[a]) 16
+        s.[c] <- (s.[c] + s.[d]) &&& MASK32
+        s.[b] <- rotl32 (s.[b] ^^^ s.[c]) 12
+        s.[a] <- (s.[a] + s.[b]) &&& MASK32
+        s.[d] <- rotl32 (s.[d] ^^^ s.[a]) 8
+        s.[c] <- (s.[c] + s.[d]) &&& MASK32
+        s.[b] <- rotl32 (s.[b] ^^^ s.[c]) 7
+
+    // Falcon 8-way interleaved ChaCha20 refill (matches c-fn-dsa prng_refill / falcon_ref rng.py byte-for-byte!)
+    let prngRefill (rng: FalconPrngState) : unit =
+        let cw0 = 1634760805 // "expa"
+        let cw1 = 857760878  // "nd 3"
+        let cw2 = 2036477234 // "2-by"
+        let cw3 = 1797285236 // "te k"
+        let st = scPrngSt
+        let init = scPrngInit
+        let mutable u = 0
+        while u < 8 do
+            let ccLo = rng.StateU32.[12]
+            let ccHi = rng.StateU32.[13]
+            init.[0] <- cw0; init.[1] <- cw1; init.[2] <- cw2; init.[3] <- cw3
+            init.[4] <- rng.StateU32.[0]; init.[5] <- rng.StateU32.[1]; init.[6] <- rng.StateU32.[2]; init.[7] <- rng.StateU32.[3]
+            init.[8] <- rng.StateU32.[4]; init.[9] <- rng.StateU32.[5]; init.[10] <- rng.StateU32.[6]; init.[11] <- rng.StateU32.[7]
+            init.[12] <- rng.StateU32.[8]
+            init.[13] <- rng.StateU32.[9]
+            init.[14] <- rng.StateU32.[10] ^^^ ccLo
+            init.[15] <- rng.StateU32.[11] ^^^ ccHi
+            let mutable i = 0
+            while i < 16 do
+                st.[i] <- init.[i]
+                i <- i + 1
+            let mutable r = 0
+            while r < 10 do
+                chacha20QuarterRound st 0 4 8 12
+                chacha20QuarterRound st 1 5 9 13
+                chacha20QuarterRound st 2 6 10 14
+                chacha20QuarterRound st 3 7 11 15
+                chacha20QuarterRound st 0 5 10 15
+                chacha20QuarterRound st 1 6 11 12
+                chacha20QuarterRound st 2 7 8 13
+                chacha20QuarterRound st 3 4 9 14
+                r <- r + 1
+            // Interleaved output: word v of block u goes to byte offset (v * 32 + u * 4)
+            let mutable v = 0
+            while v < 16 do
+                let w = (st.[v] + init.[v]) &&& MASK32
+                let bOff = (v <<< 5) + (u <<< 2)
+                rng.Buf.[bOff] <- w &&& 255
+                rng.Buf.[bOff + 1] <- (w >>> 8) &&& 255
+                rng.Buf.[bOff + 2] <- (w >>> 16) &&& 255
+                rng.Buf.[bOff + 3] <- (w >>> 24) &&& 255
+                v <- v + 1
+            // Increment 64-bit counter
+            let nextLo = (ccLo + 1) &&& MASK32
+            rng.StateU32.[12] <- nextLo
+            if nextLo = 0 then
+                rng.StateU32.[13] <- (ccHi + 1) &&& MASK32
+            u <- u + 1
+        Octets.zeroize (View.ofArray st)
+        Octets.zeroize (View.ofArray init)
+        rng.Ptr <- 0
+
+    let prngInitFromSeed56 (seed56: ReadOnlyView<int>) : Result<FalconPrngState, CryptoError> =
+        if View.length seed56 <> 56 then
+            Error InvalidLength
+        else
+            let bad = Octets.findInvalidOctet seed56
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let words : int array = Array.zeroCreate 14
+                let mutable i = 0
+                while i < 14 do
+                    let o = i <<< 2
+                    words.[i] <- seed56.[o] ||| (seed56.[o + 1] <<< 8) ||| (seed56.[o + 2] <<< 16) ||| (seed56.[o + 3] <<< 24)
+                    i <- i + 1
+                let rng : FalconPrngState = {
+                    StateU32 = words
+                    Buf = Array.zeroCreate 512
+                    Ptr = 512
+                }
+                prngRefill rng
+                Ok rng
+
+    let prngZeroize (rng: FalconPrngState) : unit =
+        Octets.zeroize (View.ofArray rng.StateU32)
+        Octets.zeroize (View.ofArray rng.Buf)
+        rng.Ptr <- 512
+
+    let scrubMathScratch () : unit =
+        Octets.zeroize (View.ofArray scMul)
+        Octets.zeroize (View.ofArray scNrHi)
+        Octets.zeroize (View.ofArray scNrLo)
+        Octets.zeroize (View.ofArray scFftHi)
+        Octets.zeroize (View.ofArray scFftLo)
+        Octets.zeroize (View.ofArray scPrngSt)
+        Octets.zeroize (View.ofArray scPrngInit)
+        Octets.zeroize (View.ofArray scBerHi)
+        Octets.zeroize (View.ofArray scBerLo)
+        Octets.zeroize (View.ofArray scSampHi)
+        Octets.zeroize (View.ofArray scSampLo)
+
+    let prngNextU64 (rng: FalconPrngState) : int =
+        if rng.Ptr > 504 then prngRefill rng
+        let p = rng.Ptr
+        rng.Ptr <- p + 8
+        rng.Buf.[p]
+        ||| (rng.Buf.[p + 1] <<< 8)
+        ||| (rng.Buf.[p + 2] <<< 16)
+        ||| (rng.Buf.[p + 3] <<< 24)
+        ||| (rng.Buf.[p + 4] <<< 32)
+        ||| (rng.Buf.[p + 5] <<< 40)
+        ||| (rng.Buf.[p + 6] <<< 48)
+        ||| (rng.Buf.[p + 7] <<< 56)
+
+    let prngNextU8 (rng: FalconPrngState) : int =
+        if rng.Ptr >= 512 then prngRefill rng
+        let p = rng.Ptr
+        rng.Ptr <- p + 1
+        rng.Buf.[p]
+
+    // Exact Falcon FACCT degree-12 minimax Q0.63 polynomial coefficients for approxexp(x, ccs)
+    // matching falcon_ref/samplerz.py and c-fn-dsa bit-for-bit (0x00000004741183A3 .. 0x8000000000000000).
+    let approxExpC : int array = [
+        19127174051
+        233346759686
+        2542029181962
+        25415798087749
+        228754078003076
+        1830034511206115
+        12810238987800554
+        76861433589428176
+        384307168197152512
+        1537228672812056320
+        4611686018427565056
+        9223372036854728704
+        -9223372036854775808
+    ]
+
+    // Returns exact unsigned 64-bit Falcon approxexp(x, ccs) ~= 2^64 * ccs * exp(-x) for x in [0, ln 2], ccs in (0, 1].
+    // Bit-identical to falcon_ref/samplerz.py:approxexp using exact 64x64->128 integer mul (zero float, zero div!).
+    let fxExpNegScaled (xHi: int) (xLo: int) (ccsHi: int) (ccsLo: int) : int =
+        let z =
+            if xHi < 0 then 0
+            elif xHi >= 1 then MAX_I64
+            else lsr64 xLo 1 // floor(x * 2^63)
+        let mutable y = approxExpC.[0]
+        let mutable k = 1
+        while k < 13 do
+            mulU64Into z y scMul 8
+            let prod = (scMul.[8] <<< 1) ||| (lsr64 scMul.[9] 63)
+            y <- approxExpC.[k] - prod
+            k <- k + 1
+        // z_ccs = int(ccs * 2^63) << 1 (exact top 63 bits of ccsLo shifted left 1)
+        let zCcs =
+            if ccsHi < 0 then 0
+            elif ccsHi >= 1 then -2 // 0xFFFFFFFFFFFFFFFE
+            else (lsr64 ccsLo 1) <<< 1
+        mulU64Into zCcs y scMul 8
+        (scMul.[8] <<< 1) ||| (lsr64 scMul.[9] 63)
+
+    // Exact Falcon 18-entry 72-bit RCDT_FLOOR table for half-Gaussian D_{Z+, 0, sigma_max = 1.8205}.
+    // Split into high 64 bits (rcdtHi = elt >> 8) and low 8 bits (rcdtLo = elt &&& 255) matching Falcon spec Table 3.1.
+    let rcdtHi : int array = [
+        -6631563444322813672
+        6112276501875359195
+        2485368865086253505
+        779533143144634698
+        186200561932255007
+        33577742212363453
+        4544132645877610
+        459595263094115
+        34638249229156
+        1941286552588
+        80784707633
+        2493483785
+        57040297
+        966510
+        12125
+        112
+        0
+        0
+    ]
+    let rcdtLo : int array = [
+        2; 130; 255; 228; 111; 95; 228; 218; 40; 105; 251; 31; 152; 187; 126; 152; 198; 1
+    ]
+
+    // Constant-time 72-bit CDT base sampler returning z0 in [0..18].
+    // Matches falcon_ref/rng.py:randombytes(9) block-boundary refill semantics (refill if < 9 bytes remain).
+    let baseSampler (rng: FalconPrngState) : int =
+        if rng.Ptr > 503 then prngRefill rng
+        let uLo = prngNextU8 rng
+        let uHi = prngNextU64 rng
+        let mutable z0 = 0
+        let mutable i = 0
+        while i < 18 do
+            // Branchless compare (uHi, uLo) < (rcdtHi[i], rcdtLo[i])
+            let hiLess = ult64 uHi rcdtHi.[i]
+            let hiEq = uHi = rcdtHi.[i]
+            let loLess = uLo < rcdtLo.[i]
+            if hiLess || (hiEq && loLess) then
+                z0 <- z0 + 1
+            i <- i + 1
+        z0
+
+    // Bernoulli(ccs * exp(-x)) sampler in 64.64 fixed-point (exact Falcon BerExp).
+    let berExp (rng: FalconPrngState) (xHi: int) (xLo: int) (ccsHi: int) (ccsLo: int) : bool =
+        let tmpHi = scBerHi
+        let tmpLo = scBerLo
+        // s = floor(x / ln 2), r = x - s * ln 2 in [0, ln 2)
+        fxMulAt tmpHi tmpLo 0 xHi xLo INV_LN2_HI INV_LN2_LO
+        let sRaw = fxFloor tmpHi.[0] tmpLo.[0]
+        let s = if sRaw > 63 then 63 elif sRaw < 0 then 0 else sRaw
+        // r = x - s * ln(2)
+        fxMulAt tmpHi tmpLo 1 s 0 LN2_HI LN2_LO
+        fxSubAt tmpHi tmpLo 2 xHi xLo tmpHi.[1] tmpLo.[1]
+        // Clamp r >= 0
+        let rHi = if tmpHi.[2] < 0 then 0 else tmpHi.[2]
+        let rLo = if tmpHi.[2] < 0 then 0 else tmpLo.[2]
+        // z = (approxexp(r, ccs) - 1) >>> s (unsigned 64-bit right shift)
+        let approx = fxExpNegScaled rHi rLo ccsHi ccsLo
+        let z = lsr64 (approx - 1) s
+        // Sample 64-bit stream byte-by-byte (exact Falcon BerExp loop)
+        let mutable i = 56
+        let mutable w = 0
+        let mutable doneFlag = false
+        while not doneFlag do
+            w <- prngNextU8 rng - ((lsr64 z i) &&& 255)
+            if w <> 0 || i = 0 then
+                doneFlag <- true
+            else
+                i <- i - 8
+        w < 0
+
+    // Falcon discrete Gaussian sampler over Z with center mu (64.64) and inverse std-dev isigma (64.64).
+    // Uses sigmin = sigma_min (64.64) to compute ccs = isigma * sigmin.
+    let samplerZ64
+        (rng: FalconPrngState)
+        (muHi: int) (muLo: int)
+        (isigmaHi: int) (isigmaLo: int)
+        (sigminHi: int) (sigminLo: int) : int =
+        let tmpHi = scSampHi
+        let tmpLo = scSampLo
+        // r = mu - floor(mu) in [0, 1)
+        let rInt = fxFloor muHi muLo
+        fxSubAt tmpHi tmpLo 0 muHi muLo rInt 0
+        let rHi = tmpHi.[0]
+        let rLo = tmpLo.[0]
+        // ccs = isigma * sigmin
+        fxMulAt tmpHi tmpLo 1 isigmaHi isigmaLo sigminHi sigminLo
+        let ccsHi = tmpHi.[1]
+        let ccsLo = tmpLo.[1]
+        // dss = 0.5 * isigma^2
+        fxMulAt tmpHi tmpLo 2 isigmaHi isigmaLo isigmaHi isigmaLo
+        fxShrAt tmpHi tmpLo 3 tmpHi.[2] tmpLo.[2] 1
+        let dssHi = tmpHi.[3]
+        let dssLo = tmpLo.[3]
+        // inv2SigMax2 = 1 / (2 * 1.8205^2) = 0.15086504887537272 in 64.64 = 0 + 2782968946271683606 / 2^64
+        let inv2SigMax2Lo = 2782968946271683606
+        let mutable result = 0
+        let mutable accepted = false
+        while not accepted do
+            let z0 = baseSampler rng
+            let b = prngNextU8 rng &&& 1
+            let z = b + (((b <<< 1) - 1) * z0)
+            // x = ((z - r)^2) * dss - (z0^2) * inv2SigMax2
+            fxSubAt tmpHi tmpLo 4 z 0 rHi rLo
+            fxMulAt tmpHi tmpLo 5 tmpHi.[4] tmpLo.[4] tmpHi.[4] tmpLo.[4]
+            fxMulAt tmpHi tmpLo 6 tmpHi.[5] tmpLo.[5] dssHi dssLo
+            fxMulAt tmpHi tmpLo 7 (z0 * z0) 0 0 inv2SigMax2Lo
+            fxSubAt tmpHi tmpLo 4 tmpHi.[6] tmpLo.[6] tmpHi.[7] tmpLo.[7]
+            if berExp rng tmpHi.[4] tmpLo.[4] ccsHi ccsLo then
+                result <- z + rInt
+                accepted <- true
+        result

@@ -28,6 +28,7 @@
     <Compile Include="SlhDsaAcvpSuite.fs" />
     <Compile Include="PrimitiveDossierSuite.fs" />
     <Compile Include="FnDsaKatSuite.fs" />
+    <Compile Include="FnDsaFixedPointSuite.fs" />
     <Compile Include="SymmetricMbsSuite.fs" />
     <Compile Include="HybridTransportSuite.fs" />
     <Compile Include="MerkleSuite.fs" />

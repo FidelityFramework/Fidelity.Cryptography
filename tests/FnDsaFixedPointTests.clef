@@ -1,0 +1,637 @@
+module Fidelity.Cryptography.Tests.FnDsaFixedPointTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaFixedPointMath
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let len = (endExclusive - startIdx) >>> 1
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        let hi = hexNibble raw.[startIdx + (i <<< 1)]
+        let lo = hexNibble raw.[startIdx + (i <<< 1) + 1]
+        out.[i] <- (hi <<< 4) ||| lo
+        i <- i + 1
+    out
+
+let hexSliceToPoly16 (raw: int array) (startIdx: int) (endExclusive: int) : int array =
+    let bs = hexSliceToBytes raw startIdx endExclusive
+    let n = bs.Length >>> 1
+    let poly : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        let u16 = (bs.[i <<< 1] <<< 8) ||| bs.[(i <<< 1) + 1]
+        poly.[i] <- u16 - 32768
+        i <- i + 1
+    poly
+
+let bytesToHex (bytes: int array) : string =
+    let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+    let out : int array = Array.zeroCreate (bytes.Length <<< 1)
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        out.[i <<< 1] <- digits.[(b >>> 4) &&& 15]
+        out.[(i <<< 1) + 1] <- digits.[b &&& 15]
+        i <- i + 1
+    String.fromBytes out
+
+let poly16ToHex (poly: int array) : string =
+    let bs : int array = Array.zeroCreate (poly.Length <<< 1)
+    let mutable i = 0
+    while i < poly.Length do
+        let u16 = poly.[i] + 32768
+        bs.[i <<< 1] <- (u16 >>> 8) &&& 255
+        bs.[(i <<< 1) + 1] <- u16 &&& 255
+        i <- i + 1
+    bytesToHex bs
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endExclusive: int) (target: string) : bool =
+    let tb = String.toBytes target
+    if endExclusive - startIdx <> tb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < tb.Length && ok do
+            if bytes.[startIdx + i] <> tb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let parseIntDec (bytes: int array) (startIdx: int) (endExclusive: int) : int =
+    let mutable acc = 0
+    let mutable i = startIdx
+    while i < endExclusive do
+        acc <- acc * 10 + (bytes.[i] - 48)
+        i <- i + 1
+    acc
+
+let parseParam (bytes: int array) (s: int) (e: int) : FnDsaParameterSet =
+    if sliceEqualsAscii bytes s e "512" then FnDsa512Param else FnDsa1024Param
+
+let admitToTag (o: NtruKeyCheckOutcome) : string =
+    match o with
+    | NtruKeyAdmitted -> "admitted"
+    | RejectInvalidDimension -> "reject-dim"
+    | RejectCoefficientBound -> "reject-coef"
+    | RejectNtruEquation -> "reject-ntru-eq"
+    | RejectNonInvertibleF -> "reject-non-inv-f"
+    | RejectGammaFg -> "reject-gamma-fg"
+    | RejectGammaHybrid -> "reject-gamma-hybrid"
+    | RejectGsNorm -> "reject-gs-norm"
+    | RejectGammaFG -> "reject-gamma-FG"
+    | RejectGammaRoot -> "reject-gamma-root"
+    | RejectFfLdlFailed -> "reject-ffldl"
+
+let verifyToTag (o: VerifyOutcome) : string =
+    match o with
+    | SignatureValid -> "valid"
+    | SignatureInvalid -> "invalid"
+    | MalformedPublicKey -> "malformed-pk"
+    | MalformedSignature -> "malformed-sig"
+    | InvalidContextLength -> "bad-ctx"
+    | VerifyUnavailable -> "unavail"
+
+let signErrToTag (e: SignError) : string =
+    match e with
+    | InvalidSecretKeyLength -> "bad-sk-len"
+    | InvalidPublicKeyOutputLength -> "bad-pk-len"
+    | InvalidSignatureOutputLength -> "bad-sig-len"
+    | InvalidSeedLength -> "bad-seed-len"
+    | InvalidExternalMuLength -> "bad-mu-len"
+    | InvalidSignContextLength -> "bad-ctx-len"
+    | InvalidPreHashAlgorithm -> "bad-prehash"
+    | InvalidSignOctet _ -> "bad-octet"
+    | MalformedSecretKey -> "malformed-sk"
+    | RejectionLimitExceeded -> "rejected"
+    | EntropyFailure -> "entropy-fail"
+    | SignUnavailable -> "unavail"
+
+// Check |x - y| <= epsLo (when epsHi = 0) in 64.64
+let fxClose (aH: int) (aL: int) (bH: int) (bL: int) (epsLo: int) : bool =
+    let dH : int array = Array.zeroCreate 2
+    let dL : int array = Array.zeroCreate 2
+    FnDsaFixedPointMath.fxSubAt dH dL 0 aH aL bH bL
+    if dH.[0] < 0 then
+        FnDsaFixedPointMath.fxNegAt dH dL 0 dH.[0] dL.[0]
+    dH.[0] = 0 && FnDsaFixedPointMath.ult64 dL.[0] epsLo
+
+let runBuiltInMathSuite () : int =
+    let st : int array = Array.zeroCreate 2
+    let h : int array = Array.zeroCreate 16
+    let l : int array = Array.zeroCreate 16
+
+    // 1. Unsigned primitives & 64x64->128 multiply
+    checkTest st (FnDsaFixedPointMath.clz64 0 = 64 && FnDsaFixedPointMath.clz64 1 = 63 && FnDsaFixedPointMath.clz64 (-9223372036854775808) = 0) "math: clz64 boundary values"
+    let m2 : int array = Array.zeroCreate 2
+    FnDsaFixedPointMath.mulU64Into 4294967296 4294967296 m2 0
+    checkTest st (m2.[0] = 1 && m2.[1] = 0) "math: mulU64Into 2^32 * 2^32 = 2^64"
+    FnDsaFixedPointMath.mulU64Into (-1) (-1) m2 0
+    checkTest st (m2.[0] = -2 && m2.[1] = 1) "math: mulU64Into (2^64-1)^2 = (2^64-2)*2^64 + 1"
+
+    // 2. Signed 32.32 and 64.64 arithmetic
+    let p32 = FnDsaFixedPointMath.fx32_32Mul (3 <<< 32) (-(5 <<< 31)) // 3 * (-2.5) = -7.5
+    checkTest st (p32 = (-(15 <<< 31))) "math: fx32_32Mul 3.0 * (-2.5) = -7.5 exact"
+    FnDsaFixedPointMath.fxMulAt h l 0 (-7) 0 13 0
+    checkTest st (h.[0] = -91 && l.[0] = 0) "math: fxMulAt (-7) * 13 = -91 exact"
+    FnDsaFixedPointMath.fxSetInt h l 1 (-2)
+    l.[1] <- -4611686018427387904 // -2 + 0.75 = -1.25
+    checkTest st (FnDsaFixedPointMath.fxFloor h.[1] l.[1] = -2 && FnDsaFixedPointMath.fxRound h.[1] l.[1] = -1) "math: fxFloor/fxRound negative fractional (-1.25)"
+
+    // 3. Fixed-iteration Newton-Raphson reciprocal (6 iters, zero div)
+    let ok0 = FnDsaFixedPointMath.fxInvAt h l 2 0 0
+    checkTest st (not ok0) "nr: fxInvAt(0) returns false"
+    let ok3 = FnDsaFixedPointMath.fxInvAt h l 2 3 0
+    FnDsaFixedPointMath.fxMulAt h l 3 3 0 h.[2] l.[2]
+    checkTest st (ok3 && fxClose h.[3] l.[3] 1 0 64) "nr: 3 * fxInvAt(3) within 64 ULP of 1.0 (< 2^-58)"
+    let okQ = FnDsaFixedPointMath.fxInvAt h l 4 12289 0
+    FnDsaFixedPointMath.fxMulAt h l 5 12289 0 h.[4] l.[4]
+    checkTest st (okQ && fxClose h.[5] l.[5] 1 0 8192) "nr: 12289 * fxInvAt(12289) within <=0.5 ULP of 1/12289 (< 2^-51)"
+    let okNeg = FnDsaFixedPointMath.fxInvAt h l 6 (-165) 0
+    FnDsaFixedPointMath.fxMulAt h l 7 (-165) 0 h.[6] l.[6]
+    checkTest st (okNeg && fxClose h.[7] l.[7] 1 0 256) "nr: (-165) * fxInvAt(-165) within 2^-56 of 1.0"
+
+    // 4. Fixed-iteration Newton-Raphson inverse sqrt & sqrt (7 iters, zero div)
+    let okNegSq = FnDsaFixedPointMath.fxSqrtAt h l 8 (-1) 0
+    checkTest st (not okNegSq) "nr: fxSqrtAt(-1) returns false"
+    let okSq2 = FnDsaFixedPointMath.fxSqrtAt h l 8 2 0
+    FnDsaFixedPointMath.fxMulAt h l 9 h.[8] l.[8] h.[8] l.[8]
+    checkTest st (okSq2 && fxClose h.[9] l.[9] 2 0 64) "nr: fxSqrtAt(2)^2 within 64 ULP of 2.0"
+    let okSqQ = FnDsaFixedPointMath.fxSqrtAt h l 10 12289 0
+    FnDsaFixedPointMath.fxMulAt h l 11 h.[10] l.[10] h.[10] l.[10]
+    checkTest st (okSqQ && fxClose h.[11] l.[11] 12289 0 65536) "nr: fxSqrtAt(12289)^2 within < 2^-48 of 12289"
+    let okInvSq = FnDsaFixedPointMath.fxInvSqrtAt h l 12 16822 0
+    FnDsaFixedPointMath.fxMulAt h l 13 h.[12] l.[12] h.[12] l.[12]
+    FnDsaFixedPointMath.fxMulAt h l 14 16822 0 h.[13] l.[13]
+    checkTest st (okInvSq && fxClose h.[14] l.[14] 1 0 4096) "nr: 16822 * fxInvSqrtAt(16822)^2 within 2^-52 of 1.0"
+
+    // 5. 64.64 FFT / iFFT / splitFft / mergeFft / polyMulFft exact negacyclic schoolbook check (n=16 & n=512)
+    let a16 : int array = [ 3; -7; 11; -2; 5; 0; -9; 4; 1; -6; 8; -3; 2; 7; -5; 6 ]
+    let b16 : int array = [ -4; 2; 9; -1; 6; -8; 3; 5; -2; 7; -3; 1; 4; -6; 2; -5 ]
+    let ref16 : int array = Array.zeroCreate 16
+    let mutable ii = 0
+    while ii < 16 do
+        let mutable jj = 0
+        while jj < 16 do
+            let prod = a16.[ii] * b16.[jj]
+            let idx = ii + jj
+            if idx < 16 then ref16.[idx] <- ref16.[idx] + prod
+            else ref16.[idx - 16] <- ref16.[idx - 16] - prod
+            jj <- jj + 1
+        ii <- ii + 1
+    let faH : int array = Array.zeroCreate 16
+    let faL : int array = Array.zeroCreate 16
+    let fbH : int array = Array.zeroCreate 16
+    let fbL : int array = Array.zeroCreate 16
+    let fcH : int array = Array.zeroCreate 16
+    let fcL : int array = Array.zeroCreate 16
+    let mutable k = 0
+    while k < 16 do
+        faH.[k] <- a16.[k]; fbH.[k] <- b16.[k]
+        k <- k + 1
+    FnDsaFixedPointMath.fft64 faH faL 0 4
+    FnDsaFixedPointMath.fft64 fbH fbL 0 4
+    FnDsaFixedPointMath.polyMulFft64 fcH fcL 0 faH faL 0 fbH fbL 0 16
+    FnDsaFixedPointMath.ifft64 fcH fcL 0 4
+    let mutable convOk = true
+    let mutable c = 0
+    while c < 16 && convOk do
+        if FnDsaFixedPointMath.fxRound fcH.[c] fcL.[c] <> ref16.[c] then convOk <- false
+        c <- c + 1
+    checkTest st convOk "fft64: n=16 polyMulFft64 + ifft64 matches exact negacyclic schoolbook convolution"
+
+    // splitFft64 + mergeFft64 exact round-trip at n=16
+    let s0H : int array = Array.zeroCreate 8
+    let s0L : int array = Array.zeroCreate 8
+    let s1H : int array = Array.zeroCreate 8
+    let s1L : int array = Array.zeroCreate 8
+    let mrgH : int array = Array.zeroCreate 16
+    let mrgL : int array = Array.zeroCreate 16
+    FnDsaFixedPointMath.splitFft64 s0H s0L 0 s1H s1L 0 faH faL 0 4
+    FnDsaFixedPointMath.mergeFft64 mrgH mrgL 0 s0H s0L 0 s1H s1L 0 4
+    let mutable smOk = true
+    let mutable u = 0
+    while u < 16 && smOk do
+        if not (fxClose mrgH.[u] mrgL.[u] faH.[u] faL.[u] 65536) then smOk <- false
+        u <- u + 1
+    checkTest st smOk "fft64: n=16 splitFft64 -> mergeFft64 exact round-trip"
+
+    // n=512 FFT -> iFFT round-trip exact recovery of integers
+    let p512H : int array = Array.zeroCreate 512
+    let p512L : int array = Array.zeroCreate 512
+    let mutable r = 0
+    while r < 512 do
+        p512H.[r] <- ((r * 37 + 13) &&& 255) - 128
+        r <- r + 1
+    FnDsaFixedPointMath.fft64 p512H p512L 0 9
+    FnDsaFixedPointMath.ifft64 p512H p512L 0 9
+    let mutable rt512Ok = true
+    let mutable r2 = 0
+    while r2 < 512 && rt512Ok do
+        let expV = ((r2 * 37 + 13) &&& 255) - 128
+        if FnDsaFixedPointMath.fxRound p512H.[r2] p512L.[r2] <> expV then rt512Ok <- false
+        r2 <- r2 + 1
+    checkTest st rt512Ok "fft64: n=512 forward -> inverse exact integer round-trip"
+
+    // n=1024 FFT -> iFFT round-trip exact recovery of integers
+    let p1024H : int array = Array.zeroCreate 1024
+    let p1024L : int array = Array.zeroCreate 1024
+    let mutable t = 0
+    while t < 1024 do
+        p1024H.[t] <- ((t * 53 + 7) &&& 255) - 128
+        t <- t + 1
+    FnDsaFixedPointMath.fft64 p1024H p1024L 0 10
+    FnDsaFixedPointMath.ifft64 p1024H p1024L 0 10
+    let mutable rt1024Ok = true
+    let mutable t2 = 0
+    while t2 < 1024 && rt1024Ok do
+        let expV = ((t2 * 53 + 7) &&& 255) - 128
+        if FnDsaFixedPointMath.fxRound p1024H.[t2] p1024L.[t2] <> expV then rt1024Ok <- false
+        t2 <- t2 + 1
+    checkTest st rt1024Ok "fft64: n=1024 forward -> inverse exact integer round-trip"
+
+    // 6. PRNG + approxexp + samplerZ determinism & invalid seed length negative
+    let badSeed : int array = Array.zeroCreate 32
+    let badRngOk =
+        match FnDsaFixedPointMath.prngInitFromSeed56 (View.asReadOnly (View.ofArray badSeed)) with
+        | Error InvalidLength -> true
+        | _ -> false
+    checkTest st badRngOk "prng: invalid seed length (32 != 56) rejected"
+    let goodSeed : int array = Array.zeroCreate 56
+    let mutable si = 0
+    while si < 56 do
+        goodSeed.[si] <- (si * 7 + 3) &&& 255
+        si <- si + 1
+    let sampOk =
+        match FnDsaFixedPointMath.prngInitFromSeed56 (View.asReadOnly (View.ofArray goodSeed)),
+              FnDsaFixedPointMath.prngInitFromSeed56 (View.asReadOnly (View.ofArray goodSeed)) with
+        | Ok rA, Ok rB ->
+            let zA = FnDsaFixedPointMath.samplerZ64 rA 3 0 0 (-6600000000000000000) 1 5125127102003630802
+            let zB = FnDsaFixedPointMath.samplerZ64 rB 3 0 0 (-6600000000000000000) 1 5125127102003630802
+            FnDsaFixedPointMath.prngZeroize rA
+            FnDsaFixedPointMath.prngZeroize rB
+            zA = zB
+        | _ -> false
+    checkTest st sampOk "samplerZ64: deterministic under identical 56-byte ChaCha20 seed"
+
+    FnDsaFixedPointMath.scrubMathScratch ()
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"FnDsaFixedPointTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let len = bytes.Length
+    let colons : int array = Array.zeroCreate 16
+    let mutable cCount = 0
+    let mutable i = 0
+    while i < len && cCount < 16 do
+        if bytes.[i] = 58 then
+            colons.[cCount] <- i
+            cCount <- cCount + 1
+        i <- i + 1
+    if cCount < 2 then
+        Console.ewriteln "ERR:malformed-spec"
+        2
+    else
+        let opEnd = colons.[0]
+        let param = parseParam bytes (colons.[0] + 1) colons.[1]
+        let p = fnDsaParamsOf param
+        if sliceEqualsAscii bytes 0 opEnd "key-check" && cCount = 5 then
+            let f = hexSliceToPoly16 bytes (colons.[1] + 1) colons.[2]
+            let g = hexSliceToPoly16 bytes (colons.[2] + 1) colons.[3]
+            let bigF = hexSliceToPoly16 bytes (colons.[3] + 1) colons.[4]
+            let bigG = hexSliceToPoly16 bytes (colons.[4] + 1) len
+            let outcome =
+                FnDsaFixedPoint.checkNtruKeyAdmissibility
+                    param
+                    (View.asReadOnly (View.ofArray f))
+                    (View.asReadOnly (View.ofArray g))
+                    (View.asReadOnly (View.ofArray bigF))
+                    (View.asReadOnly (View.ofArray bigG))
+            let tag = admitToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "key-check-thresh" && cCount = 9 then
+            let gFgSq = parseIntDec bytes (colons.[1] + 1) colons.[2]
+            let gHybSq = parseIntDec bytes (colons.[2] + 1) colons.[3]
+            let gFGSq = parseIntDec bytes (colons.[3] + 1) colons.[4]
+            let gRootSq = parseIntDec bytes (colons.[4] + 1) colons.[5]
+            let f = hexSliceToPoly16 bytes (colons.[5] + 1) colons.[6]
+            let g = hexSliceToPoly16 bytes (colons.[6] + 1) colons.[7]
+            let bigF = hexSliceToPoly16 bytes (colons.[7] + 1) colons.[8]
+            let bigG = hexSliceToPoly16 bytes (colons.[8] + 1) len
+            let outcome =
+                FnDsaFixedPoint.checkNtruKeyWithThresholds
+                    param gFgSq gHybSq gFGSq gRootSq
+                    (View.asReadOnly (View.ofArray f))
+                    (View.asReadOnly (View.ofArray g))
+                    (View.asReadOnly (View.ofArray bigF))
+                    (View.asReadOnly (View.ofArray bigG))
+            let tag = admitToTag outcome
+            Console.writeln $"OK:{tag}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "sign-kat" && cCount = 10 then
+            let profile = if sliceEqualsAscii bytes (colons.[1] + 1) colons.[2] "ipd" then FnDsaIpdV1 else FalconRound3
+            let modeStrict = sliceEqualsAscii bytes (colons.[2] + 1) colons.[3] "admitted"
+            let f = hexSliceToPoly16 bytes (colons.[3] + 1) colons.[4]
+            let g = hexSliceToPoly16 bytes (colons.[4] + 1) colons.[5]
+            let bigF = hexSliceToPoly16 bytes (colons.[5] + 1) colons.[6]
+            let bigG = hexSliceToPoly16 bytes (colons.[6] + 1) colons.[7]
+            let msg = hexSliceToBytes bytes (colons.[7] + 1) colons.[8]
+            let nonce = hexSliceToBytes bytes (colons.[8] + 1) colons.[9]
+            let seed = hexSliceToBytes bytes (colons.[9] + 1) len
+            let admit =
+                FnDsaFixedPoint.checkNtruKeyAdmissibility
+                    param
+                    (View.asReadOnly (View.ofArray f))
+                    (View.asReadOnly (View.ofArray g))
+                    (View.asReadOnly (View.ofArray bigF))
+                    (View.asReadOnly (View.ofArray bigG))
+            let admitTag = admitToTag admit
+            let ekRes =
+                if modeStrict then
+                    FnDsaFixedPoint.expandAdmittedSecretKey param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG))
+                else
+                    FnDsaFixedPoint.expandKatSecretKeyUnfiltered param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG))
+            match ekRes with
+            | Error rej ->
+                let rtag = admitToTag rej
+                Console.writeln $"ERR:expand:{rtag}"
+                0
+            | Ok ek ->
+                let scratch = FnDsaFixedPoint.createSignScratch param
+                let s2Out : int array = Array.zeroCreate p.N
+                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                let pkOut : int array = Array.zeroCreate p.PublicKeyBytes
+                let ctxEmpty : int array = Array.zeroCreate 0
+                let _ = FnDsaFixedPoint.exportPublicKeyInto ek profile (View.ofArray pkOut)
+                let signRes =
+                    FnDsaFixedPoint.signDeterministicKatInto
+                        ek profile
+                        (View.asReadOnly (View.ofArray msg))
+                        (View.asReadOnly (View.ofArray ctxEmpty))
+                        (View.asReadOnly (View.ofArray nonce))
+                        (View.asReadOnly (View.ofArray seed))
+                        scratch
+                        (View.ofArray s2Out)
+                        (View.ofArray sigOut)
+                match signRes with
+                | Error se ->
+                    FnDsaFixedPoint.zeroizeExpandedKey ek
+                    let stag = signErrToTag se
+                    Console.writeln $"ERR:sign:{admitTag}:{stag}"
+                    0
+                | Ok () ->
+                    let vOut =
+                        FnDsaVerify.verify
+                            param profile
+                            (View.asReadOnly (View.ofArray pkOut))
+                            (View.asReadOnly (View.ofArray msg))
+                            (View.asReadOnly (View.ofArray ctxEmpty))
+                            (View.asReadOnly (View.ofArray sigOut))
+                    let vTag = verifyToTag vOut
+                    let s2Hex = poly16ToHex s2Out
+                    let sigHex = bytesToHex sigOut
+                    FnDsaFixedPoint.zeroizeExpandedKey ek
+                    Console.writeln $"OK:{admitTag}:{vTag}:{s2Hex}:{sigHex}"
+                    0
+        elif sliceEqualsAscii bytes 0 opEnd "drbg-seal-e2e" && cCount = 5 then
+            let f = hexSliceToPoly16 bytes (colons.[1] + 1) colons.[2]
+            let g = hexSliceToPoly16 bytes (colons.[2] + 1) colons.[3]
+            let bigF = hexSliceToPoly16 bytes (colons.[3] + 1) colons.[4]
+            let bigG = hexSliceToPoly16 bytes (colons.[4] + 1) len
+            match FnDsaFixedPoint.expandAdmittedSecretKey param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG)) with
+            | Error rej ->
+                let rtag = admitToTag rej
+                Console.writeln $"ERR:admit:{rtag}"
+                0
+            | Ok ek ->
+                let st : int array = Array.zeroCreate 2
+                // 1. Sealed expanded-key round-trip + tamper/version/AAD/unfiltered negatives (CRYPTO-ADL-08)
+                let wrapKey : int array = Array.zeroCreate 32
+                let iv12 : int array = Array.zeroCreate 12
+                let aad : int array = [ 75; 69; 89; 45; 48; 49 ]
+                let mutable wi = 0
+                while wi < 32 do
+                    wrapKey.[wi] <- (wi * 11 + 5) &&& 255
+                    wi <- wi + 1
+                let mutable vi = 0
+                while vi < 12 do
+                    iv12.[vi] <- (vi * 13 + 7) &&& 255
+                    vi <- vi + 1
+                let sealedLen = FnDsaFixedPoint.sealedExpandedKeyLength param
+                let sealedBuf : int array = Array.zeroCreate sealedLen
+                let sealOk =
+                    match FnDsaFixedPoint.sealExpandedKeyInto ek (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray iv12)) (View.asReadOnly (View.ofArray aad)) (View.ofArray sealedBuf) with
+                    | Ok () -> true
+                    | Error _ -> false
+                checkTest st sealOk "custody: sealExpandedKeyInto admitted key succeeds"
+
+                // Tamper ciphertext byte -> AuthenticationFailed
+                let badCt : int array = Array.zeroCreate sealedLen
+                let mutable bi = 0
+                while bi < sealedLen do
+                    badCt.[bi] <- sealedBuf.[bi]
+                    bi <- bi + 1
+                badCt.[60] <- badCt.[60] ^^^ 1
+                let tamperCtRej =
+                    match FnDsaFixedPoint.openExpandedKey param (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray badCt)) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st tamperCtRej "custody: tampered ciphertext rejected with AuthenticationFailed"
+
+                // Tamper filterId header byte -> AuthenticationFailed
+                let badFilter : int array = Array.zeroCreate sealedLen
+                let mutable fi2 = 0
+                while fi2 < sealedLen do
+                    badFilter.[fi2] <- sealedBuf.[fi2]
+                    fi2 <- fi2 + 1
+                badFilter.[10] <- 2
+                let tamperFilterRej =
+                    match FnDsaFixedPoint.openExpandedKey param (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray badFilter)) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st tamperFilterRej "custody: tampered filterSetVersion id rejected"
+
+                // Wrong AAD -> AuthenticationFailed
+                let badAad : int array = [ 75; 69; 89; 45; 48; 50 ]
+                let wrongAadRej =
+                    match FnDsaFixedPoint.openExpandedKey param (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray badAad)) (View.asReadOnly (View.ofArray sealedBuf)) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st wrongAadRej "custody: mismatched keyIdAad rejected"
+
+                // Wrong wrapping key -> AuthenticationFailed
+                let badWrapKey : int array = Array.zeroCreate 32
+                let mutable bwi = 0
+                while bwi < 32 do
+                    badWrapKey.[bwi] <- wrapKey.[bwi]
+                    bwi <- bwi + 1
+                badWrapKey.[0] <- badWrapKey.[0] ^^^ 1
+                let wrongKeyRej =
+                    match FnDsaFixedPoint.openExpandedKey param (View.asReadOnly (View.ofArray badWrapKey)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray sealedBuf)) with
+                    | Error AuthenticationFailed -> true
+                    | _ -> false
+                checkTest st wrongKeyRej "custody: mismatched wrappingKey32 rejected"
+
+                // Wrong expectedParam -> InvalidLength (blob size mismatch)
+                let otherParam =
+                    match param with
+                    | FnDsa512Param -> FnDsa1024Param
+                    | FnDsa1024Param -> FnDsa512Param
+                let wrongParamRej =
+                    match FnDsaFixedPoint.openExpandedKey otherParam (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray sealedBuf)) with
+                    | Error InvalidLength -> true
+                    | _ -> false
+                checkTest st wrongParamRej "custody: mismatched expectedParam rejected"
+
+                // Unfiltered KAT key refused by sealExpandedKeyInto
+                let unfiltSealRej =
+                    match FnDsaFixedPoint.expandKatSecretKeyUnfiltered param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG)) with
+                    | Ok ekU ->
+                        let tmpS : int array = Array.zeroCreate sealedLen
+                        let rU =
+                            match FnDsaFixedPoint.sealExpandedKeyInto ekU (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray iv12)) (View.asReadOnly (View.ofArray aad)) (View.ofArray tmpS) with
+                            | Error AuthenticationFailed -> true
+                            | _ -> false
+                        FnDsaFixedPoint.zeroizeExpandedKey ekU
+                        rU
+                    | Error _ -> false
+                checkTest st unfiltSealRej "custody: unfiltered KAT key refused by sealExpandedKeyInto"
+
+                // Positive openExpandedKey + SP 800-90A CTR_DRBG signing (both FnDsaIpdV1 and FalconRound3!)
+                match FnDsaFixedPoint.openExpandedKey param (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray sealedBuf)) with
+                | Error _ ->
+                    checkTest st false "custody: openExpandedKey round-trip failed"
+                | Ok ekOpened ->
+                    checkTest st (FnDsaFixedPoint.expandedKeyFilterVersion ekOpened = FnDsaFixedPoint.currentFilterSetVersion ()) "custody: opened key preserves filterSetVersion tag"
+                    let ent : int array = Array.zeroCreate 48
+                    let nonceDrbg : int array = Array.zeroCreate 16
+                    let pers : int array = [ 70; 78; 68; 83; 65 ]
+                    let mutable ei = 0
+                    while ei < 48 do
+                        ent.[ei] <- ((ei * 37 + 19) ^^^ (ei <<< 2)) &&& 255
+                        ei <- ei + 1
+                    let mutable ni = 0
+                    while ni < 16 do
+                        nonceDrbg.[ni] <- (ni * 29 + 3) &&& 255
+                        ni <- ni + 1
+                    match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonceDrbg)) (View.asReadOnly (View.ofArray pers)) 100 4096 with
+                    | Error _ ->
+                        checkTest st false "drbg: ctrDrbgInstantiate failed"
+                    | Ok drbg ->
+                        let sc = FnDsaFixedPoint.createSignScratch param
+                        let msg : int array = [ 70; 105; 100; 101; 108; 105; 116; 121; 45; 70; 78; 68; 83; 65 ]
+                        let ctxIpd : int array = [ 108; 97; 114; 112; 45; 118; 49 ]
+                        let ctxEmpty : int array = Array.zeroCreate 0
+                        let pkIpd : int array = Array.zeroCreate p.PublicKeyBytes
+                        let pkR3 : int array = Array.zeroCreate p.PublicKeyBytes
+                        let sigIpd : int array = Array.zeroCreate p.SignatureBytes
+                        let sigR3 : int array = Array.zeroCreate p.SignatureBytes
+                        let _ = FnDsaFixedPoint.exportPublicKeyInto ekOpened FnDsaIpdV1 (View.ofArray pkIpd)
+                        let _ = FnDsaFixedPoint.exportPublicKeyInto ekOpened FalconRound3 (View.ofArray pkR3)
+
+                        let signIpdOk =
+                            match FnDsaFixedPoint.signWithDrbgInto ekOpened FnDsaIpdV1 drbg (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxIpd)) sc (View.ofArray sigIpd) with
+                            | Ok () -> true
+                            | Error _ -> false
+                        checkTest st signIpdOk "drbg-sign: FnDsaIpdV1 signing succeeds"
+                        let vIpd = FnDsaVerify.verifyIpd param (View.asReadOnly (View.ofArray pkIpd)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxIpd)) (View.asReadOnly (View.ofArray sigIpd))
+                        checkTest st (match vIpd with | SignatureValid -> true | _ -> false) "drbg-sign: FnDsaVerify.verifyIpd accepts FnDsaIpdV1 signature"
+
+                        // Tampered message rejected
+                        let badMsg : int array = Array.zeroCreate msg.Length
+                        let mutable mi = 0
+                        while mi < msg.Length do
+                            badMsg.[mi] <- msg.[mi]
+                            mi <- mi + 1
+                        badMsg.[0] <- badMsg.[0] ^^^ 1
+                        let vBadMsg = FnDsaVerify.verifyIpd param (View.asReadOnly (View.ofArray pkIpd)) (View.asReadOnly (View.ofArray badMsg)) (View.asReadOnly (View.ofArray ctxIpd)) (View.asReadOnly (View.ofArray sigIpd))
+                        checkTest st (match vBadMsg with | SignatureInvalid -> true | _ -> false) "drbg-sign: FnDsaVerify.verifyIpd rejects tampered message"
+
+                        let signR3Ok =
+                            match FnDsaFixedPoint.signWithDrbgInto ekOpened FalconRound3 drbg (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxEmpty)) sc (View.ofArray sigR3) with
+                            | Ok () -> true
+                            | Error _ -> false
+                        checkTest st signR3Ok "drbg-sign: FalconRound3 signing succeeds"
+                        let vR3 = FnDsaVerify.verifyRound3 param (View.asReadOnly (View.ofArray pkR3)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigR3))
+                        checkTest st (match vR3 with | SignatureValid -> true | _ -> false) "drbg-sign: FnDsaVerify.verifyRound3 accepts FalconRound3 signature"
+
+                        // Cross-profile separation: Round3 sig rejected by IPD verifier
+                        let vCross = FnDsaVerify.verifyIpd param (View.asReadOnly (View.ofArray pkIpd)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxEmpty)) (View.asReadOnly (View.ofArray sigR3))
+                        checkTest st (match vCross with | SignatureValid -> false | _ -> true) "drbg-sign: cross-profile Round3 sig rejected by FnDsaIpdV1 verifier"
+
+                        // QuantaKrypto Aug 2026 non-mutation invariant across multiple rejection attempts
+                        let n40 : int array = Array.zeroCreate 40
+                        let sA56 : int array = Array.zeroCreate 56
+                        let sB56 : int array = Array.zeroCreate 56
+                        let mutable qi = 0
+                        while qi < 56 do
+                            sA56.[qi] <- (qi * 3 + 1) &&& 255
+                            sB56.[qi] <- (qi * 5 + 9) &&& 255
+                            if qi < 40 then n40.[qi] <- (qi * 7 + 2) &&& 255
+                            qi <- qi + 1
+                        let nonMutOk = FnDsaFixedPoint.verifyTargetNonMutationAcrossAttempts ekOpened FnDsaIpdV1 (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxIpd)) (View.asReadOnly (View.ofArray n40)) (View.asReadOnly (View.ofArray sA56)) (View.asReadOnly (View.ofArray sB56)) sc
+                        checkTest st nonMutOk "quantakrypto: root target (t0Root, t1Root) bitwise invariant across rejection attempts"
+
+                        // Unfiltered KAT key refused by production signWithDrbgInto with MalformedSecretKey
+                        let unfiltSignRej =
+                            match FnDsaFixedPoint.expandKatSecretKeyUnfiltered param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG)) with
+                            | Ok ekUnfilt ->
+                                let tmpSigU : int array = Array.zeroCreate p.SignatureBytes
+                                let rU =
+                                    match FnDsaFixedPoint.signWithDrbgInto ekUnfilt FnDsaIpdV1 drbg (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxIpd)) sc (View.ofArray tmpSigU) with
+                                    | Error MalformedSecretKey -> true
+                                    | _ -> false
+                                FnDsaFixedPoint.zeroizeExpandedKey ekUnfilt
+                                rU
+                            | Error _ -> false
+                        checkTest st unfiltSignRej "drbg-sign: unfiltered KAT key refused by signWithDrbgInto with MalformedSecretKey"
+
+                        // Zero-fallback DRBG error-state fault injection: zeroize DRBG then require EntropyFailure
+                        Drbg.ctrDrbgZeroize drbg
+                        let entFailOk =
+                            match FnDsaFixedPoint.signWithDrbgInto ekOpened FnDsaIpdV1 drbg (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxIpd)) sc (View.ofArray sigIpd) with
+                            | Error EntropyFailure -> true
+                            | _ -> false
+                        checkTest st entFailOk "drbg-fault: zeroized/errored CTR_DRBG returns EntropyFailure (zero fallback)"
+
+                    FnDsaFixedPoint.zeroizeExpandedKey ekOpened
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+                Console.writeln $"OK:{st.[0]}:{st.[1]}"
+                if st.[1] = 0 then 0 else 1
+        else
+            Console.ewriteln "ERR:unknown-op"
+            2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInMathSuite ()

@@ -1,0 +1,1649 @@
+///{ First-party Pure-NTU Clef Fixed-Point Falcon / FN-DSA Signer & Key Custody Core (#20).
+     Aligned with ePrint 2026/1531 (de Almeida Braga, Fouque, Lachguel, Prest), Fixing on Falcon,
+     and NIST's FIPS 206 fixed-point strategy (32.32 keygen checks, 64.64 / KAT-equivalent 32.64
+     signing; CRYPTO-ADL-04, CRYPTO-ADL-07, CRYPTO-ADL-08, CRYPTO-ADL-14, CRYPTO-ADL-15, CRYPTO-ADL-16):
+       - All four ePrint 2026/1531 NTRUGen rejection predicates (gamma_{f,g}, gamma_hybrid + GS norm,
+         gamma_{F,G}, gamma_root) plus exact NTRU equation f*G - g*F = q mod (X^n + 1) and f mod q
+         invertibility, returning explicit typed rejection reasons.
+       - Flat caller-owned / zero-heap-recursion ffLDL* decomposition (symplectic root D_11 = q^2/D_00
+         and reformulated internal D_11 = G_11 - adj(L_10)*G_10) and ffSampling64.
+       - QuantaKrypto Aug 2026 audit invariant: zero in-place mutation of rejection-loop inputs (t0, t1).
+       - Canonical AES-256-GCM sealed expanded-key custody tagged with (paramSet, filterSetVersion)
+         and domain-separated HMAC-SHA256 wrapping subkey (CRYPTO-ADL-08).
+       - Dual explicit wire profiles (FnDsaIpdV1 and FalconRound3, CRYPTO-ADL-14), deterministic KAT
+         hooks (CRYPTO-ADL-04), and SP 800-90A CTR_DRBG signing with zero fallback.
+     Zero floating point, zero hardware div/idiv, deterministic zeroization on every exit path.
+}///
+module Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Lattice.Contracts
+open Fidelity.Cryptography.Lattice.Modular
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaFixedPointMath
+
+type NtruKeyCheckOutcome =
+    | NtruKeyAdmitted
+    | RejectInvalidDimension
+    | RejectCoefficientBound
+    | RejectNtruEquation
+    | RejectNonInvertibleF
+    | RejectGammaFg
+    | RejectGammaHybrid
+    | RejectGsNorm
+    | RejectGammaFG
+    | RejectGammaRoot
+    | RejectFfLdlFailed
+
+type FnDsaKeyMetrics = {
+    MaxNormFgSq32_32: int
+    MaxAlphaHybridSq32_32: int
+    MaxNormFGSq32_32: int
+    MaxNormRootSq32_32: int
+    GsNormSq32_32: int
+}
+
+signature
+    type FnDsaExpandedKey
+    type FnDsaSignScratch
+
+    val currentFilterSetVersion () : string
+    val sealedExpandedKeyLength (param: FnDsaParameterSet) : int
+    val createSignScratch (param: FnDsaParameterSet) : FnDsaSignScratch
+    val zeroizeSignScratch (sc: FnDsaSignScratch) : unit
+
+    // Pure-NTU NTRUGen admission predicates (all 4 ePrint 2026/1531 checks pinned to fixed-point-c@ad1e5bf7/ntrugen/src/ng_falcon.c + NTRU eq + f invertibility)
+    val checkNtruKeyAdmissibility
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : NtruKeyCheckOutcome
+
+    // Parameterized threshold evaluator (used by checkNtruKeyAdmissibility and boundary fault-injection controls)
+    val checkNtruKeyWithThresholds
+        (param: FnDsaParameterSet)
+        (gammaFgSq: int)
+        (gammaHybridSq: int)
+        (gammaFGSq: int)
+        (gammaRootSq: int)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : NtruKeyCheckOutcome
+
+    val measureNtruKeyMetrics
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaKeyMetrics, NtruKeyCheckOutcome>
+
+    // Key expansion & public-key derivation (zero division, pure Barrett Fermat inverse mod 12289)
+    val derivePublicKeyInto
+        (param: FnDsaParameterSet)
+        (profile: FnDsaWireProfile)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (outPk: View<int>) : Result<unit, SignError>
+
+    val expandAdmittedSecretKey
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaExpandedKey, NtruKeyCheckOutcome>
+
+    // Explicit KAT-only expansion for pinned Round-3 sign_KAT vectors predating ePrint 2026/1531 filters.
+    // Tagged "kat-oracle-unfiltered" and refused by sealExpandedKeyInto.
+    val expandKatSecretKeyUnfiltered
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaExpandedKey, NtruKeyCheckOutcome>
+
+    val expandedKeyParam (ek: FnDsaExpandedKey) : FnDsaParameterSet
+    val expandedKeyFilterVersion (ek: FnDsaExpandedKey) : string
+    val exportPublicKeyInto (ek: FnDsaExpandedKey) (profile: FnDsaWireProfile) (outPk: View<int>) : Result<unit, SignError>
+    val zeroizeExpandedKey (ek: FnDsaExpandedKey) : unit
+
+    // Canonical sealed expanded-key custody (CRYPTO-ADL-08): AES-256-GCM + domain-separated HMAC subkey
+    val sealExpandedKeyInto
+        (ek: FnDsaExpandedKey)
+        (wrappingKey32: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>)
+        (keyIdAad: ReadOnlyView<int>)
+        (outSealed: View<int>) : Result<unit, CryptoError>
+
+    val openExpandedKey
+        (expectedParam: FnDsaParameterSet)
+        (wrappingKey32: ReadOnlyView<int>)
+        (keyIdAad: ReadOnlyView<int>)
+        (sealedBlob: ReadOnlyView<int>) : Result<FnDsaExpandedKey, CryptoError>
+
+    // Signature compression (explicit FnDsaIpdV1 LSB-first vs FalconRound3 MSB-first)
+    val compressSignatureInto
+        (param: FnDsaParameterSet)
+        (profile: FnDsaWireProfile)
+        (nonce40: ReadOnlyView<int>)
+        (s2: ReadOnlyView<int>)
+        (outSig: View<int>) : bool
+
+    // Deterministic KAT signing hook (CRYPTO-ADL-04): single attempt with explicit nonce40 + prngSeed56
+    val signDeterministicKatInto
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (nonce40: ReadOnlyView<int>)
+        (prngSeed56: ReadOnlyView<int>)
+        (scratch: FnDsaSignScratch)
+        (outS2: View<int>)
+        (outSig: View<int>) : Result<unit, SignError>
+
+    // Production SP 800-90A CTR_DRBG signing (zero fallback, QuantaKrypto non-mutation, full scrub on exit)
+    val signWithDrbgInto
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (drbg: CtrDrbgState)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (scratch: FnDsaSignScratch)
+        (outSig: View<int>) : Result<unit, SignError>
+
+    // QuantaKrypto Aug 2026 audit verification hook: runs `attempts` sampling trials and proves
+    // the precomputed root target (t0Root, t1Root) is bitwise invariant across all rejection iterations.
+    val verifyTargetNonMutationAcrossAttempts
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (nonce40: ReadOnlyView<int>)
+        (seedA56: ReadOnlyView<int>)
+        (seedB56: ReadOnlyView<int>)
+        (scratch: FnDsaSignScratch) : bool
+end
+
+module FnDsaFixedPoint : gradeZero =
+    let literal FN_Q = 12289
+    let literal FN_Q_SQ = 151019521 // 12289^2
+    let literal FN_NONCE_LEN = 40
+    let literal FN_PRNG_SEED_LEN = 56
+    let literal FN_HVK_LEN = 64
+    let literal FN_MU_LEN = 64
+    let literal FN_SIG_HDR_BASE = 48
+    let literal FN_B_INF_IPD = 840
+    let literal FN_B_INF_R3 = 2047
+    let literal FN_COEF_LIMIT = 127
+    let literal MAX_SIGN_ATTEMPTS = 64
+
+    // Exact 64.64 constants matching Falcon / FIPS 206 / ePrint 2026/1531
+    let literal INV_Q_HI = 0
+    let literal INV_Q_LO = 1501077717772768 // 1 / 12289
+
+    let literal SIGMA_512_HI = 165
+    let literal SIGMA_512_LO = -4858555419024884412 // 165.7366171829776
+    let literal SIGMIN_512_HI = 1
+    let literal SIGMIN_512_LO = 5125127102003630802 // 1.2778336969128337
+
+    let literal SIGMA_1024_HI = 168
+    let literal SIGMA_1024_LO = 7167878028747357494 // 168.38857144654395
+    let literal SIGMIN_1024_HI = 1
+    let literal SIGMIN_1024_LO = 5502300989869672086 // 1.298280334344292
+
+    // Stock Falcon GS norm bound: 1.17^2 * 12289 = 16822.4121
+    let literal GS_BOUND_HI = 16822
+    let literal GS_BOUND_LO = 7601903232775706221
+
+    // Pinned Type-1 ePrint 2026/1531 NTRUGen squared norm thresholds from
+    // artifacts/upstream-cache/fixed-point-fndsa-fixed-point-c/ad1e5bf7714d53230ad457364db8a46a1b459c94/ntrugen/src/ng_falcon.c:
+    //   fxr_gamma_fg_sqr      = 256^2  = 65536     (lines 52-63)
+    //   fxr_q_gamma_hybrid2   = q*4^2  (gamma_hybrid^2 = 16; lines 12-37)
+    //   fxr_gamma_FG_sqr      = 4096^2 = 16777216  (lines 65-76)
+    //   fxr_gamma_root_sqr    = 32^2   = 1024      (lines 39-50)
+    // Note: ng_falcon.c applies these conservative uniform bounds to n=512 and n=1024
+    // (explicitly noting n=1024 threshold tuning remains open upstream).
+    let literal GAMMA_FG_SQ = 65536
+    let literal GAMMA_HYBRID_SQ = 16
+    let literal GAMMA_FG_UP_SQ = 16777216
+    let literal GAMMA_ROOT_SQ = 1024
+
+    let literal FILTER_ID_ADMITTED = 1
+    let literal SEAL_HEADER_LEN = 16
+    let literal SEAL_PLAIN_HDR_LEN = 16
+    let literal SEAL_IV_LEN = 12
+    let literal SEAL_TAG_LEN = 16
+    let literal SEAL_VERSION = 1
+
+    // ASCII "FNDSASEL" and "FNDSAEXP" and HMAC domain label "FN-DSA-EXPANDED-KEY-SEAL-V1"
+    let sealMagic : int array = [ 70; 78; 68; 83; 65; 83; 69; 76 ]
+    let expMagic : int array = [ 70; 78; 68; 83; 65; 69; 88; 80 ]
+    let sealSubkeyDomain : int array = [
+        70; 78; 45; 68; 83; 65; 45; 69; 88; 80; 65; 78; 68; 69; 68; 45;
+        75; 69; 89; 45; 83; 69; 65; 76; 45; 86; 49
+    ]
+
+    type FnDsaExpandedKey = {
+        Param: FnDsaParameterSet
+        FilterSetVersion: string
+        IsAdmitted: bool
+        // Raw secret polynomials (f, g, F, G) retained in sealed-custody object and zeroized on teardown
+        FSmall: int array
+        GSmall: int array
+        FBig: int array
+        GBig: int array
+        // Basis B0 = [[g, -f], [G, -F]] in 64.64 FFT form (each length n)
+        B0aHi: int array
+        B0aLo: int array
+        B0bHi: int array
+        B0bLo: int array
+        B0cHi: int array
+        B0cLo: int array
+        B0dHi: int array
+        B0dLo: int array
+        // Flat normalized ffLDL* tree (length (logn + 1) * n); leaves store isigma = sqrt(D_leaf) / sigma
+        TreeHi: int array
+        TreeLo: int array
+        // Precomputed encoded public keys + hashed public key for FIPS 206 IPD
+        PublicKeyIpd: int array
+        PublicKeyRound3: int array
+        Hvk64: int array
+    }
+
+    type FnDsaSignScratch = {
+        Param: FnDsaParameterSet
+        N: int
+        LogN: int
+        // Precomputed immutable root targets for QuantaKrypto non-mutation across rejection iterations
+        T0RootHi: int array
+        T0RootLo: int array
+        T1RootHi: int array
+        T1RootLo: int array
+        // Per-attempt working buffers (length n)
+        T0WorkHi: int array
+        T0WorkLo: int array
+        T1WorkHi: int array
+        T1WorkLo: int array
+        Z0Hi: int array
+        Z0Lo: int array
+        Z1Hi: int array
+        Z1Lo: int array
+        V0Hi: int array
+        V0Lo: int array
+        V1Hi: int array
+        V1Lo: int array
+        // Recursive ffSampling workspace (length 8 * n)
+        RecWsHi: int array
+        RecWsLo: int array
+        // Integer signature buffers
+        CPoly: int array
+        S0: int array
+        S1: int array
+        Nonce40: int array
+        PrngSeed56: int array
+        Mu64: int array
+    }
+
+    let currentFilterSetVersion () : string =
+        "fixed-point-c-ad1e5bf7-fx64.64-v1"
+
+    let sealedExpandedKeyLength (param: FnDsaParameterSet) : int =
+        let p = fnDsaParamsOf param
+        let plainLen = SEAL_PLAIN_HDR_LEN + (p.N <<< 2)
+        SEAL_HEADER_LEN + SEAL_IV_LEN + plainLen + SEAL_TAG_LEN
+
+    let createSignScratch (param: FnDsaParameterSet) : FnDsaSignScratch =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        {
+            Param = param
+            N = n
+            LogN = p.LogN
+            T0RootHi = Array.zeroCreate n
+            T0RootLo = Array.zeroCreate n
+            T1RootHi = Array.zeroCreate n
+            T1RootLo = Array.zeroCreate n
+            T0WorkHi = Array.zeroCreate n
+            T0WorkLo = Array.zeroCreate n
+            T1WorkHi = Array.zeroCreate n
+            T1WorkLo = Array.zeroCreate n
+            Z0Hi = Array.zeroCreate n
+            Z0Lo = Array.zeroCreate n
+            Z1Hi = Array.zeroCreate n
+            Z1Lo = Array.zeroCreate n
+            V0Hi = Array.zeroCreate n
+            V0Lo = Array.zeroCreate n
+            V1Hi = Array.zeroCreate n
+            V1Lo = Array.zeroCreate n
+            RecWsHi = Array.zeroCreate (n <<< 3)
+            RecWsLo = Array.zeroCreate (n <<< 3)
+            CPoly = Array.zeroCreate n
+            S0 = Array.zeroCreate n
+            S1 = Array.zeroCreate n
+            Nonce40 = Array.zeroCreate FN_NONCE_LEN
+            PrngSeed56 = Array.zeroCreate FN_PRNG_SEED_LEN
+            Mu64 = Array.zeroCreate FN_MU_LEN
+        }
+
+    let zeroizeSignScratch (sc: FnDsaSignScratch) : unit =
+        Octets.zeroize (View.ofArray sc.T0RootHi)
+        Octets.zeroize (View.ofArray sc.T0RootLo)
+        Octets.zeroize (View.ofArray sc.T1RootHi)
+        Octets.zeroize (View.ofArray sc.T1RootLo)
+        Octets.zeroize (View.ofArray sc.T0WorkHi)
+        Octets.zeroize (View.ofArray sc.T0WorkLo)
+        Octets.zeroize (View.ofArray sc.T1WorkHi)
+        Octets.zeroize (View.ofArray sc.T1WorkLo)
+        Octets.zeroize (View.ofArray sc.Z0Hi)
+        Octets.zeroize (View.ofArray sc.Z0Lo)
+        Octets.zeroize (View.ofArray sc.Z1Hi)
+        Octets.zeroize (View.ofArray sc.Z1Lo)
+        Octets.zeroize (View.ofArray sc.V0Hi)
+        Octets.zeroize (View.ofArray sc.V0Lo)
+        Octets.zeroize (View.ofArray sc.V1Hi)
+        Octets.zeroize (View.ofArray sc.V1Lo)
+        Octets.zeroize (View.ofArray sc.RecWsHi)
+        Octets.zeroize (View.ofArray sc.RecWsLo)
+        Octets.zeroize (View.ofArray sc.CPoly)
+        Octets.zeroize (View.ofArray sc.S0)
+        Octets.zeroize (View.ofArray sc.S1)
+        Octets.zeroize (View.ofArray sc.Nonce40)
+        Octets.zeroize (View.ofArray sc.PrngSeed56)
+        Octets.zeroize (View.ofArray sc.Mu64)
+        FnDsaFixedPointMath.scrubMathScratch ()
+
+    let barrettFor (param: FnDsaParameterSet) : BarrettLimbContract =
+        match param with
+        | FnDsa512Param -> Modular.fnDsa512Barrett ()
+        | FnDsa1024Param -> Modular.fnDsa1024Barrett ()
+
+    let sigmaHiFor (param: FnDsaParameterSet) : int =
+        match param with
+        | FnDsa512Param -> SIGMA_512_HI
+        | FnDsa1024Param -> SIGMA_1024_HI
+
+    let sigmaLoFor (param: FnDsaParameterSet) : int =
+        match param with
+        | FnDsa512Param -> SIGMA_512_LO
+        | FnDsa1024Param -> SIGMA_1024_LO
+
+    let sigminHiFor (param: FnDsaParameterSet) : int =
+        match param with
+        | FnDsa512Param -> SIGMIN_512_HI
+        | FnDsa1024Param -> SIGMIN_1024_HI
+
+    let sigminLoFor (param: FnDsaParameterSet) : int =
+        match param with
+        | FnDsa512Param -> SIGMIN_512_LO
+        | FnDsa1024Param -> SIGMIN_1024_LO
+
+    // Pure-Barrett Fermat modular inverse a^(q - 2) mod 12289 (q - 2 = 12287 = 0x2FFF, zero division!).
+    // Returns 0 iff a = 0 mod q.
+    let modInvQ (b: BarrettLimbContract) (a: int) : int =
+        if a = 0 then 0
+        else
+            let mutable res = 1
+            let mutable cur = a
+            let mutable exp = FN_Q - 2 // 12287
+            while exp > 0 do
+                if (exp &&& 1) <> 0 then
+                    res <- Modular.barrettMulRaw b res cur
+                cur <- Modular.barrettMulRaw b cur cur
+                exp <- exp >>> 1
+            res
+
+    let toCanonicalModQ (x: int) : int =
+        let mutable v = x
+        while v < 0 do
+            v <- v + FN_Q
+        while v >= FN_Q do
+            v <- v - FN_Q
+        v
+
+    // Exact integer negacyclic check: f * G - g * F == q mod (X^n + 1).
+    let checkNtruEquationExact
+        (n: int)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : bool =
+        let acc : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            let fi = f.[i]
+            let gi = g.[i]
+            let mutable j = 0
+            while j < n do
+                let prod = (fi * bigG.[j]) - (gi * bigF.[j])
+                let idx = i + j
+                if idx < n then
+                    acc.[idx] <- acc.[idx] + prod
+                else
+                    acc.[idx - n] <- acc.[idx - n] - prod
+                j <- j + 1
+            i <- i + 1
+        let mutable ok = acc.[0] = FN_Q
+        let mutable k = 1
+        while k < n && ok do
+            if acc.[k] <> 0 then
+                ok <- false
+            k <- k + 1
+        Octets.zeroize (View.ofArray acc)
+        ok
+
+    let encodePublicKeyFromArray (p: FnDsaParams) (profile: FnDsaWireProfile) (hArr: int array) (outPk: View<int>) : unit =
+        outPk.[0] <- p.LogN
+        let mutable i = 0
+        let mutable j = 1
+        match profile with
+        | FnDsaIpdV1 ->
+            while i < p.N do
+                let h0 = hArr.[i]
+                let h1 = hArr.[i + 1]
+                let h2 = hArr.[i + 2]
+                let h3 = hArr.[i + 3]
+                outPk.[j]     <- h0 &&& 255
+                outPk.[j + 1] <- (h0 >>> 8) ||| ((h1 &&& 3) <<< 6)
+                outPk.[j + 2] <- (h1 >>> 2) &&& 255
+                outPk.[j + 3] <- (h1 >>> 10) ||| ((h2 &&& 15) <<< 4)
+                outPk.[j + 4] <- (h2 >>> 4) &&& 255
+                outPk.[j + 5] <- (h2 >>> 12) ||| ((h3 &&& 63) <<< 2)
+                outPk.[j + 6] <- (h3 >>> 6) &&& 255
+                i <- i + 4
+                j <- j + 7
+        | FalconRound3 ->
+            while i < p.N do
+                let h0 = hArr.[i]
+                let h1 = hArr.[i + 1]
+                let h2 = hArr.[i + 2]
+                let h3 = hArr.[i + 3]
+                outPk.[j]     <- (h0 >>> 6) &&& 255
+                outPk.[j + 1] <- ((h0 &&& 63) <<< 2) ||| ((h1 >>> 12) &&& 3)
+                outPk.[j + 2] <- (h1 >>> 4) &&& 255
+                outPk.[j + 3] <- ((h1 &&& 15) <<< 4) ||| ((h2 >>> 10) &&& 15)
+                outPk.[j + 4] <- (h2 >>> 2) &&& 255
+                outPk.[j + 5] <- ((h2 &&& 3) <<< 6) ||| ((h3 >>> 8) &&& 63)
+                outPk.[j + 6] <- h3 &&& 255
+                i <- i + 4
+                j <- j + 7
+
+    let computePublicKeyPolys
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (hNtt: int array)
+        (hCoef: int array) : bool =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let b = barrettFor param
+        let fNtt : int array = Array.zeroCreate n
+        let gNtt : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            fNtt.[i] <- toCanonicalModQ f.[i]
+            gNtt.[i] <- toCanonicalModQ g.[i]
+            i <- i + 1
+        let r1 = FnDsaVerify.nttForward param (View.ofArray fNtt)
+        let r2 = FnDsaVerify.nttForward param (View.ofArray gNtt)
+        let mutable ok =
+            match r1, r2 with
+            | SignatureValid, SignatureValid -> true
+            | _ -> false
+        let mutable k = 0
+        while k < n && ok do
+            if fNtt.[k] = 0 then
+                ok <- false
+            else
+                let invF = modInvQ b fNtt.[k]
+                let hk = Modular.barrettMulRaw b gNtt.[k] invF
+                hNtt.[k] <- hk
+                hCoef.[k] <- hk
+            k <- k + 1
+        if ok then
+            let r3 = FnDsaVerify.nttInverse param (View.ofArray hCoef)
+            match r3 with
+            | SignatureValid -> ()
+            | _ -> ok <- false
+        Octets.zeroize (View.ofArray fNtt)
+        Octets.zeroize (View.ofArray gNtt)
+        ok
+
+    let derivePublicKeyInto
+        (param: FnDsaParameterSet)
+        (profile: FnDsaWireProfile)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (outPk: View<int>) : Result<unit, SignError> =
+        let p = fnDsaParamsOf param
+        if View.length f <> p.N || View.length g <> p.N then
+            Error MalformedSecretKey
+        elif View.length outPk <> p.PublicKeyBytes then
+            Error InvalidPublicKeyOutputLength
+        else
+            let hNtt : int array = Array.zeroCreate p.N
+            let hCoef : int array = Array.zeroCreate p.N
+            let ok = computePublicKeyPolys param f g hNtt hCoef
+            if not ok then
+                Octets.zeroize outPk
+                Octets.zeroize (View.ofArray hNtt)
+                Octets.zeroize (View.ofArray hCoef)
+                Error MalformedSecretKey
+            else
+                match profile with
+                | FnDsaIpdV1 -> encodePublicKeyFromArray p FnDsaIpdV1 hNtt outPk
+                | FalconRound3 -> encodePublicKeyFromArray p FalconRound3 hCoef outPk
+                Octets.zeroize (View.ofArray hNtt)
+                Octets.zeroize (View.ofArray hCoef)
+                Ok ()
+
+    // Compute exact 64.64 FFT norms & check all 4 pinned ng_falcon.c NTRUGen rejection predicates + GS norm.
+    let evaluateNtruKeyWithThresholds
+        (param: FnDsaParameterSet)
+        (gammaFgSq: int)
+        (gammaHybridSq: int)
+        (gammaFGSq: int)
+        (gammaRootSq: int)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaKeyMetrics, NtruKeyCheckOutcome> =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let hn = n >>> 1
+        let logn = p.LogN
+        if View.length f <> n || View.length g <> n || View.length bigF <> n || View.length bigG <> n then
+            Error RejectInvalidDimension
+        else
+            // Check 0a: int8 secret-key encoding bound |coef| <= 127 (FG_COEF_LIMIT)
+            let mutable coefOk = true
+            let mutable ci = 0
+            while ci < n && coefOk do
+                let cf = f.[ci]; let cg = g.[ci]; let cF = bigF.[ci]; let cG = bigG.[ci]
+                if cf < -FN_COEF_LIMIT || cf > FN_COEF_LIMIT
+                   || cg < -FN_COEF_LIMIT || cg > FN_COEF_LIMIT
+                   || cF < -FN_COEF_LIMIT || cF > FN_COEF_LIMIT
+                   || cG < -FN_COEF_LIMIT || cG > FN_COEF_LIMIT then
+                    coefOk <- false
+                ci <- ci + 1
+            if not coefOk then
+                Error RejectCoefficientBound
+            elif not (checkNtruEquationExact n f g bigF bigG) then
+                Error RejectNtruEquation
+            else
+                // Check 0c: f invertible mod q
+                let hNttTmp : int array = Array.zeroCreate n
+                let hCoefTmp : int array = Array.zeroCreate n
+                let invOk = computePublicKeyPolys param f g hNttTmp hCoefTmp
+                Octets.zeroize (View.ofArray hNttTmp)
+                Octets.zeroize (View.ofArray hCoefTmp)
+                if not invOk then
+                    Error RejectNonInvertibleF
+                else
+                    // Compute 64.64 FFTs of f, g, F, G
+                    let fHi : int array = Array.zeroCreate n
+                    let fLo : int array = Array.zeroCreate n
+                    let gHi : int array = Array.zeroCreate n
+                    let gLo : int array = Array.zeroCreate n
+                    let bigFHi : int array = Array.zeroCreate n
+                    let bigFLo : int array = Array.zeroCreate n
+                    let bigGHi : int array = Array.zeroCreate n
+                    let bigGLo : int array = Array.zeroCreate n
+                    let mutable i = 0
+                    while i < n do
+                        fHi.[i] <- f.[i]; gHi.[i] <- g.[i]
+                        bigFHi.[i] <- bigF.[i]; bigGHi.[i] <- bigG.[i]
+                        i <- i + 1
+                    FnDsaFixedPointMath.fft64 fHi fLo 0 logn
+                    FnDsaFixedPointMath.fft64 gHi gLo 0 logn
+                    FnDsaFixedPointMath.fft64 bigFHi bigFLo 0 logn
+                    FnDsaFixedPointMath.fft64 bigGHi bigGLo 0 logn
+
+                    let scHi : int array = Array.zeroCreate 16
+                    let scLo : int array = Array.zeroCreate 16
+                    let uHi : int array = Array.zeroCreate n
+                    let uLo : int array = Array.zeroCreate n
+
+                    // Check 1b: max(||FFT(f)||_inf, ||FFT(g)||_inf) <= gamma_fg (256 per ng_falcon.c)
+                    let mutable maxFgSqH = 0
+                    let mutable maxFgSqL = 0
+                    // Check 2: alpha_hybrid^2 = max_zeta max(u/q, q/u) <= 16 AND gs_norm <= 1.17^2 * q
+                    let mutable maxAlphaSqH = 0
+                    let mutable maxAlphaSqL = 0
+                    let mutable sumUH = 0
+                    let mutable sumUL = 0
+                    let mutable sumQ2InvUH = 0
+                    let mutable sumQ2InvUL = 0
+                    let mutable hybridOk = true
+
+                    let mutable k = 0
+                    while k < hn do
+                        // |f(zeta)|^2
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 0 fHi.[k] fLo.[k] fHi.[k] fLo.[k]
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 1 fHi.[hn + k] fLo.[hn + k] fHi.[hn + k] fLo.[hn + k]
+                        FnDsaFixedPointMath.fxAddAt scHi scLo 2 scHi.[0] scLo.[0] scHi.[1] scLo.[1]
+                        if FnDsaFixedPointMath.fxCmp scHi.[2] scLo.[2] maxFgSqH maxFgSqL > 0 then
+                            maxFgSqH <- scHi.[2]; maxFgSqL <- scLo.[2]
+                        // |g(zeta)|^2
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 3 gHi.[k] gLo.[k] gHi.[k] gLo.[k]
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 4 gHi.[hn + k] gLo.[hn + k] gHi.[hn + k] gLo.[hn + k]
+                        FnDsaFixedPointMath.fxAddAt scHi scLo 5 scHi.[3] scLo.[3] scHi.[4] scLo.[4]
+                        if FnDsaFixedPointMath.fxCmp scHi.[5] scLo.[5] maxFgSqH maxFgSqL > 0 then
+                            maxFgSqH <- scHi.[5]; maxFgSqL <- scLo.[5]
+                        // u(zeta) = |f(zeta)|^2 + |g(zeta)|^2
+                        FnDsaFixedPointMath.fxAddAt uHi uLo k scHi.[2] scLo.[2] scHi.[5] scLo.[5]
+                        uHi.[hn + k] <- 0; uLo.[hn + k] <- 0
+
+                        // u(zeta) / q
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 6 uHi.[k] uLo.[k] INV_Q_HI INV_Q_LO
+                        if FnDsaFixedPointMath.fxCmp scHi.[6] scLo.[6] maxAlphaSqH maxAlphaSqL > 0 then
+                            maxAlphaSqH <- scHi.[6]; maxAlphaSqL <- scLo.[6]
+                        // q / u(zeta) and q^2 / u(zeta)
+                        if not (FnDsaFixedPointMath.fxInvAt scHi scLo 7 uHi.[k] uLo.[k]) then
+                            hybridOk <- false
+                        else
+                            FnDsaFixedPointMath.fxMulAt scHi scLo 8 FN_Q 0 scHi.[7] scLo.[7]
+                            if FnDsaFixedPointMath.fxCmp scHi.[8] scLo.[8] maxAlphaSqH maxAlphaSqL > 0 then
+                                maxAlphaSqH <- scHi.[8]; maxAlphaSqL <- scLo.[8]
+                            FnDsaFixedPointMath.fxMulAt scHi scLo 9 FN_Q_SQ 0 scHi.[7] scLo.[7]
+                            FnDsaFixedPointMath.fxAddAt scHi scLo 10 sumQ2InvUH sumQ2InvUL scHi.[9] scLo.[9]
+                            sumQ2InvUH <- scHi.[10]; sumQ2InvUL <- scLo.[10]
+                        FnDsaFixedPointMath.fxAddAt scHi scLo 11 sumUH sumUL uHi.[k] uLo.[k]
+                        sumUH <- scHi.[11]; sumUL <- scLo.[11]
+                        k <- k + 1
+
+                    // Average over hn pairs (since conjugates have identical u(zeta), avg over n = sum over hn / hn = shr (logn - 1))
+                    FnDsaFixedPointMath.fxShrAt scHi scLo 12 sumUH sumUL (logn - 1)
+                    FnDsaFixedPointMath.fxShrAt scHi scLo 13 sumQ2InvUH sumQ2InvUL (logn - 1)
+                    let gsNormH =
+                        if FnDsaFixedPointMath.fxCmp scHi.[12] scLo.[12] scHi.[13] scLo.[13] >= 0 then scHi.[12] else scHi.[13]
+                    let gsNormL =
+                        if FnDsaFixedPointMath.fxCmp scHi.[12] scLo.[12] scHi.[13] scLo.[13] >= 0 then scLo.[12] else scLo.[13]
+
+                    // Check 3: max(||FFT(F)||_inf, ||FFT(G)||_inf) <= gamma_FG
+                    let mutable maxFGSqH = 0
+                    let mutable maxFGSqL = 0
+                    let mutable j = 0
+                    while j < hn do
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 0 bigFHi.[j] bigFLo.[j] bigFHi.[j] bigFLo.[j]
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 1 bigFHi.[hn + j] bigFLo.[hn + j] bigFHi.[hn + j] bigFLo.[hn + j]
+                        FnDsaFixedPointMath.fxAddAt scHi scLo 2 scHi.[0] scLo.[0] scHi.[1] scLo.[1]
+                        if FnDsaFixedPointMath.fxCmp scHi.[2] scLo.[2] maxFGSqH maxFGSqL > 0 then
+                            maxFGSqH <- scHi.[2]; maxFGSqL <- scLo.[2]
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 3 bigGHi.[j] bigGLo.[j] bigGHi.[j] bigGLo.[j]
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 4 bigGHi.[hn + j] bigGLo.[hn + j] bigGHi.[hn + j] bigGLo.[hn + j]
+                        FnDsaFixedPointMath.fxAddAt scHi scLo 5 scHi.[3] scLo.[3] scHi.[4] scLo.[4]
+                        if FnDsaFixedPointMath.fxCmp scHi.[5] scLo.[5] maxFGSqH maxFGSqL > 0 then
+                            maxFGSqH <- scHi.[5]; maxFGSqL <- scLo.[5]
+                        j <- j + 1
+
+                    // Check 4: ||FFT(L_10_root)||_inf <= gamma_root (= 32 per ng_falcon.c)
+                    // L_10_root = (F*adj(f) + G*adj(g)) / (|f|^2 + |g|^2)
+                    let t1Hi : int array = Array.zeroCreate n
+                    let t1Lo : int array = Array.zeroCreate n
+                    let t2Hi : int array = Array.zeroCreate n
+                    let t2Lo : int array = Array.zeroCreate n
+                    let kRootHi : int array = Array.zeroCreate n
+                    let kRootLo : int array = Array.zeroCreate n
+                    FnDsaFixedPointMath.polyMulAdjFft64 t1Hi t1Lo 0 bigFHi bigFLo 0 fHi fLo 0 n
+                    FnDsaFixedPointMath.polyMulAdjFft64 t2Hi t2Lo 0 bigGHi bigGLo 0 gHi gLo 0 n
+                    FnDsaFixedPointMath.polyAddFft64 t1Hi t1Lo 0 t1Hi t1Lo 0 t2Hi t2Lo 0 n
+                    let divRootOk = FnDsaFixedPointMath.polyDivAutoFft64 kRootHi kRootLo 0 t1Hi t1Lo 0 uHi uLo 0 n
+                    let mutable maxRootSqH = 0
+                    let mutable maxRootSqL = 0
+                    let mutable r = 0
+                    while r < hn do
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 0 kRootHi.[r] kRootLo.[r] kRootHi.[r] kRootLo.[r]
+                        FnDsaFixedPointMath.fxMulAt scHi scLo 1 kRootHi.[hn + r] kRootLo.[hn + r] kRootHi.[hn + r] kRootLo.[hn + r]
+                        FnDsaFixedPointMath.fxAddAt scHi scLo 2 scHi.[0] scLo.[0] scHi.[1] scLo.[1]
+                        if FnDsaFixedPointMath.fxCmp scHi.[2] scLo.[2] maxRootSqH maxRootSqL > 0 then
+                            maxRootSqH <- scHi.[2]; maxRootSqL <- scLo.[2]
+                        r <- r + 1
+
+                    // Scrub all temporary secret FFT buffers before returning verdict
+                    Octets.zeroize (View.ofArray fHi); Octets.zeroize (View.ofArray fLo)
+                    Octets.zeroize (View.ofArray gHi); Octets.zeroize (View.ofArray gLo)
+                    Octets.zeroize (View.ofArray bigFHi); Octets.zeroize (View.ofArray bigFLo)
+                    Octets.zeroize (View.ofArray bigGHi); Octets.zeroize (View.ofArray bigGLo)
+                    Octets.zeroize (View.ofArray uHi); Octets.zeroize (View.ofArray uLo)
+                    Octets.zeroize (View.ofArray t1Hi); Octets.zeroize (View.ofArray t1Lo)
+                    Octets.zeroize (View.ofArray t2Hi); Octets.zeroize (View.ofArray t2Lo)
+                    Octets.zeroize (View.ofArray kRootHi); Octets.zeroize (View.ofArray kRootLo)
+                    Octets.zeroize (View.ofArray scHi); Octets.zeroize (View.ofArray scLo)
+                    FnDsaFixedPointMath.scrubMathScratch ()
+
+                    // Exact ng_falcon.c comparison semantics:
+                    //   vect_check_norm_inf_fft: reject iff bound < norm_C_sqr  (admit <= gamma^2)
+                    //   check_alpha_hybrid:      reject iff !(x < q*gamma^2) || !(q/gamma^2 < x) (strict < gamma_hybrid^2)
+                    //   gs_norm (alpha_gpv):     reject iff gs_norm > 1.17^2 * q (distinct RejectGsNorm tag)
+                    let res : Result<FnDsaKeyMetrics, NtruKeyCheckOutcome> =
+                        if FnDsaFixedPointMath.fxCmp maxFgSqH maxFgSqL gammaFgSq 0 > 0 then
+                            Error RejectGammaFg
+                        elif (not hybridOk)
+                             || FnDsaFixedPointMath.fxCmp maxAlphaSqH maxAlphaSqL gammaHybridSq 0 >= 0 then
+                            Error RejectGammaHybrid
+                        elif FnDsaFixedPointMath.fxCmp gsNormH gsNormL GS_BOUND_HI GS_BOUND_LO > 0 then
+                            Error RejectGsNorm
+                        elif FnDsaFixedPointMath.fxCmp maxFGSqH maxFGSqL gammaFGSq 0 > 0 then
+                            Error RejectGammaFG
+                        elif (not divRootOk) || FnDsaFixedPointMath.fxCmp maxRootSqH maxRootSqL gammaRootSq 0 > 0 then
+                            Error RejectGammaRoot
+                        else
+                            Ok {
+                                MaxNormFgSq32_32 = FnDsaFixedPointMath.fxTo32_32 maxFgSqH maxFgSqL
+                                MaxAlphaHybridSq32_32 = FnDsaFixedPointMath.fxTo32_32 maxAlphaSqH maxAlphaSqL
+                                MaxNormFGSq32_32 = FnDsaFixedPointMath.fxTo32_32 maxFGSqH maxFGSqL
+                                MaxNormRootSq32_32 = FnDsaFixedPointMath.fxTo32_32 maxRootSqH maxRootSqL
+                                GsNormSq32_32 = FnDsaFixedPointMath.fxTo32_32 gsNormH gsNormL
+                            }
+                    res
+
+    let checkNtruKeyWithThresholds
+        (param: FnDsaParameterSet)
+        (gammaFgSq: int)
+        (gammaHybridSq: int)
+        (gammaFGSq: int)
+        (gammaRootSq: int)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : NtruKeyCheckOutcome =
+        match evaluateNtruKeyWithThresholds param gammaFgSq gammaHybridSq gammaFGSq gammaRootSq f g bigF bigG with
+        | Ok _ -> NtruKeyAdmitted
+        | Error rej -> rej
+
+    let checkNtruKeyAdmissibility
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : NtruKeyCheckOutcome =
+        checkNtruKeyWithThresholds param GAMMA_FG_SQ GAMMA_HYBRID_SQ GAMMA_FG_UP_SQ GAMMA_ROOT_SQ f g bigF bigG
+
+    let measureNtruKeyMetrics
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaKeyMetrics, NtruKeyCheckOutcome> =
+        evaluateNtruKeyWithThresholds param GAMMA_FG_SQ GAMMA_HYBRID_SQ GAMMA_FG_UP_SQ GAMMA_ROOT_SQ f g bigF bigG
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Recursive Flat ffLDL* Decomposition + Leaf Normalization (zero heap allocs)
+    // ═══════════════════════════════════════════════════════════════════════════
+    let rec ffLdlRec
+        (treeHi: int array) (treeLo: int array) (treeOff: int)
+        (g00Hi: int array) (g00Lo: int array) (o00: int)
+        (g01Hi: int array) (g01Lo: int array) (o01: int)
+        (g11Hi: int array) (g11Lo: int array) (o11: int)
+        (wsHi: int array) (wsLo: int array) (wsOff: int)
+        (lognCur: int) (isRoot: bool)
+        (invSigH: int) (invSigL: int) : bool =
+        let m = 1 <<< lognCur
+        let hm = m >>> 1
+        // Compute G10 = adj(G01) into ws[wsOff .. wsOff + m - 1]
+        let g10Off = wsOff
+        let mutable i = 0
+        while i < m do
+            wsHi.[g10Off + i] <- g01Hi.[o01 + i]
+            wsLo.[g10Off + i] <- g01Lo.[o01 + i]
+            i <- i + 1
+        FnDsaFixedPointMath.polyAdjFft64 wsHi wsLo g10Off m
+        // L10 = G10 / G00 stored directly into tree[treeOff .. treeOff + m - 1]
+        if not (FnDsaFixedPointMath.polyDivAutoFft64 treeHi treeLo treeOff wsHi wsLo g10Off g00Hi g00Lo o00 m) then
+            false
+        else
+            // Compute D11 into ws[d11Off .. d11Off + m - 1]
+            let d11Off = wsOff + m
+            let mutable d11Ok = true
+            if isRoot then
+                // Symplectic NTRU root: D_11 = q^2 / G_00 (zero catastrophic cancellation, ePrint 2026/1531)
+                let mutable k = 0
+                while k < hm && d11Ok do
+                    if not (FnDsaFixedPointMath.fxInvAt wsHi wsLo (d11Off + k) g00Hi.[o00 + k] g00Lo.[o00 + k]) then
+                        d11Ok <- false
+                    else
+                        FnDsaFixedPointMath.fxMulAt wsHi wsLo (d11Off + k) FN_Q_SQ 0 wsHi.[d11Off + k] wsLo.[d11Off + k]
+                        wsHi.[d11Off + hm + k] <- 0
+                        wsLo.[d11Off + hm + k] <- 0
+                    k <- k + 1
+            else
+                // Reformulated internal D_11 = G_11 - L_10 * G_01 (avoids squaring L_10, keeps intermediate m low)
+                FnDsaFixedPointMath.polyMulFft64 wsHi wsLo d11Off treeHi treeLo treeOff g01Hi g01Lo o01 m
+                FnDsaFixedPointMath.polySubFft64 wsHi wsLo d11Off g11Hi g11Lo o11 wsHi wsLo d11Off m
+                let mutable k = 0
+                while k < hm do
+                    wsHi.[d11Off + hm + k] <- 0
+                    wsLo.[d11Off + hm + k] <- 0
+                    k <- k + 1
+            if not d11Ok then
+                false
+            elif lognCur = 1 then
+                // Bottom of recursion: D00[0] and D11[0] are real positive scalars -> normalize leaves to isigma = sqrt(D) * (1/sigma)
+                let leaf0Off = treeOff + 2
+                let leaf1Off = treeOff + 3
+                let s0Ok = FnDsaFixedPointMath.fxSqrtAt treeHi treeLo leaf0Off g00Hi.[o00] g00Lo.[o00]
+                let s1Ok = FnDsaFixedPointMath.fxSqrtAt treeHi treeLo leaf1Off wsHi.[d11Off] wsLo.[d11Off]
+                if (not s0Ok) || (not s1Ok) then
+                    false
+                else
+                    FnDsaFixedPointMath.fxMulAt treeHi treeLo leaf0Off treeHi.[leaf0Off] treeLo.[leaf0Off] invSigH invSigL
+                    FnDsaFixedPointMath.fxMulAt treeHi treeLo leaf1Off treeHi.[leaf1Off] treeLo.[leaf1Off] invSigH invSigL
+                    true
+            else
+                // Split D00 -> (d00, d01) and D11 -> (d10, d11), then recurse on T0 and T1
+                let d00Off = wsOff + (m <<< 1)
+                let d01Off = d00Off + hm
+                let d10Off = d01Off + hm
+                let d11SubOff = d10Off + hm
+                let nextWsOff = d11SubOff + hm
+                FnDsaFixedPointMath.splitFft64 wsHi wsLo d00Off wsHi wsLo d01Off g00Hi g00Lo o00 lognCur
+                FnDsaFixedPointMath.splitFft64 wsHi wsLo d10Off wsHi wsLo d11SubOff wsHi wsLo d11Off lognCur
+                let childSize = lognCur * hm
+                let t0Off = treeOff + m
+                let t1Off = t0Off + childSize
+                let ok0 = ffLdlRec treeHi treeLo t0Off wsHi wsLo d00Off wsHi wsLo d01Off wsHi wsLo d00Off wsHi wsLo nextWsOff (lognCur - 1) false invSigH invSigL
+                if not ok0 then
+                    false
+                else
+                    ffLdlRec treeHi treeLo t1Off wsHi wsLo d10Off wsHi wsLo d11SubOff wsHi wsLo d10Off wsHi wsLo nextWsOff (lognCur - 1) false invSigH invSigL
+
+    let expandSecretKeyInternal
+        (param: FnDsaParameterSet)
+        (enforceAdmissibility: bool)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaExpandedKey, NtruKeyCheckOutcome> =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let logn = p.LogN
+        let admitOutcome =
+            if enforceAdmissibility then
+                checkNtruKeyAdmissibility param f g bigF bigG
+            else
+                if View.length f <> n || View.length g <> n || View.length bigF <> n || View.length bigG <> n then
+                    RejectInvalidDimension
+                elif not (checkNtruEquationExact n f g bigF bigG) then
+                    RejectNtruEquation
+                else
+                    NtruKeyAdmitted
+        match admitOutcome with
+        | NtruKeyAdmitted ->
+            let hNtt : int array = Array.zeroCreate n
+            let hCoef : int array = Array.zeroCreate n
+            if not (computePublicKeyPolys param f g hNtt hCoef) then
+                Octets.zeroize (View.ofArray hNtt)
+                Octets.zeroize (View.ofArray hCoef)
+                Error RejectNonInvertibleF
+            else
+                let pkIpd : int array = Array.zeroCreate p.PublicKeyBytes
+                let pkR3 : int array = Array.zeroCreate p.PublicKeyBytes
+                encodePublicKeyFromArray p FnDsaIpdV1 hNtt (View.ofArray pkIpd)
+                encodePublicKeyFromArray p FalconRound3 hCoef (View.ofArray pkR3)
+                Octets.zeroize (View.ofArray hNtt)
+                Octets.zeroize (View.ofArray hCoef)
+                let hvk64 : int array = Array.zeroCreate FN_HVK_LEN
+                let _ = FnDsaVerify.computeHashedPublicKey param (View.asReadOnly (View.ofArray pkIpd)) (View.ofArray hvk64)
+
+                let fSmall : int array = Array.zeroCreate n
+                let gSmall : int array = Array.zeroCreate n
+                let fBig : int array = Array.zeroCreate n
+                let gBig : int array = Array.zeroCreate n
+                let b0aHi : int array = Array.zeroCreate n
+                let b0aLo : int array = Array.zeroCreate n
+                let b0bHi : int array = Array.zeroCreate n
+                let b0bLo : int array = Array.zeroCreate n
+                let b0cHi : int array = Array.zeroCreate n
+                let b0cLo : int array = Array.zeroCreate n
+                let b0dHi : int array = Array.zeroCreate n
+                let b0dLo : int array = Array.zeroCreate n
+                let mutable i = 0
+                while i < n do
+                    fSmall.[i] <- f.[i]
+                    gSmall.[i] <- g.[i]
+                    fBig.[i] <- bigF.[i]
+                    gBig.[i] <- bigG.[i]
+                    // B0 = [[g, -f], [G, -F]]
+                    b0aHi.[i] <- g.[i]
+                    b0bHi.[i] <- 0 - f.[i]
+                    b0cHi.[i] <- bigG.[i]
+                    b0dHi.[i] <- 0 - bigF.[i]
+                    i <- i + 1
+                FnDsaFixedPointMath.fft64 b0aHi b0aLo 0 logn
+                FnDsaFixedPointMath.fft64 b0bHi b0bLo 0 logn
+                FnDsaFixedPointMath.fft64 b0cHi b0cLo 0 logn
+                FnDsaFixedPointMath.fft64 b0dHi b0dLo 0 logn
+
+                // Build root Gram G00 = |a|^2 + |b|^2, G01 = a*adj(c) + b*adj(d), G11 = |c|^2 + |d|^2
+                let g00Hi : int array = Array.zeroCreate n
+                let g00Lo : int array = Array.zeroCreate n
+                let g01Hi : int array = Array.zeroCreate n
+                let g01Lo : int array = Array.zeroCreate n
+                let g11Hi : int array = Array.zeroCreate n
+                let g11Lo : int array = Array.zeroCreate n
+                let tmpHi : int array = Array.zeroCreate n
+                let tmpLo : int array = Array.zeroCreate n
+                FnDsaFixedPointMath.polyMulSelfAdjFft64 g00Hi g00Lo 0 b0aHi b0aLo 0 n
+                FnDsaFixedPointMath.polyMulSelfAdjFft64 tmpHi tmpLo 0 b0bHi b0bLo 0 n
+                FnDsaFixedPointMath.polyAddFft64 g00Hi g00Lo 0 g00Hi g00Lo 0 tmpHi tmpLo 0 n
+
+                FnDsaFixedPointMath.polyMulAdjFft64 g01Hi g01Lo 0 b0aHi b0aLo 0 b0cHi b0cLo 0 n
+                FnDsaFixedPointMath.polyMulAdjFft64 tmpHi tmpLo 0 b0bHi b0bLo 0 b0dHi b0dLo 0 n
+                FnDsaFixedPointMath.polyAddFft64 g01Hi g01Lo 0 g01Hi g01Lo 0 tmpHi tmpLo 0 n
+
+                FnDsaFixedPointMath.polyMulSelfAdjFft64 g11Hi g11Lo 0 b0cHi b0cLo 0 n
+                FnDsaFixedPointMath.polyMulSelfAdjFft64 tmpHi tmpLo 0 b0dHi b0dLo 0 n
+                FnDsaFixedPointMath.polyAddFft64 g11Hi g11Lo 0 g11Hi g11Lo 0 tmpHi tmpLo 0 n
+
+                // Compute 1/sigma in 64.64 via fixed-iteration Newton-Raphson (zero division!)
+                let invSigArrHi : int array = Array.zeroCreate 2
+                let invSigArrLo : int array = Array.zeroCreate 2
+                let _ = FnDsaFixedPointMath.fxInvAt invSigArrHi invSigArrLo 0 (sigmaHiFor param) (sigmaLoFor param)
+                let invSigH = invSigArrHi.[0]
+                let invSigL = invSigArrLo.[0]
+
+                let treeLen = (logn + 1) * n
+                let treeHi : int array = Array.zeroCreate treeLen
+                let treeLo : int array = Array.zeroCreate treeLen
+                let ldlWsHi : int array = Array.zeroCreate (n <<< 3)
+                let ldlWsLo : int array = Array.zeroCreate (n <<< 3)
+                let treeOk = ffLdlRec treeHi treeLo 0 g00Hi g00Lo 0 g01Hi g01Lo 0 g11Hi g11Lo 0 ldlWsHi ldlWsLo 0 logn true invSigH invSigL
+
+                // Scrub Gram & workspace buffers
+                Octets.zeroize (View.ofArray g00Hi); Octets.zeroize (View.ofArray g00Lo)
+                Octets.zeroize (View.ofArray g01Hi); Octets.zeroize (View.ofArray g01Lo)
+                Octets.zeroize (View.ofArray g11Hi); Octets.zeroize (View.ofArray g11Lo)
+                Octets.zeroize (View.ofArray tmpHi); Octets.zeroize (View.ofArray tmpLo)
+                Octets.zeroize (View.ofArray ldlWsHi); Octets.zeroize (View.ofArray ldlWsLo)
+                Octets.zeroize (View.ofArray invSigArrHi); Octets.zeroize (View.ofArray invSigArrLo)
+                FnDsaFixedPointMath.scrubMathScratch ()
+
+                if not treeOk then
+                    Octets.zeroize (View.ofArray fSmall); Octets.zeroize (View.ofArray gSmall)
+                    Octets.zeroize (View.ofArray fBig); Octets.zeroize (View.ofArray gBig)
+                    Octets.zeroize (View.ofArray b0aHi); Octets.zeroize (View.ofArray b0aLo)
+                    Octets.zeroize (View.ofArray b0bHi); Octets.zeroize (View.ofArray b0bLo)
+                    Octets.zeroize (View.ofArray b0cHi); Octets.zeroize (View.ofArray b0cLo)
+                    Octets.zeroize (View.ofArray b0dHi); Octets.zeroize (View.ofArray b0dLo)
+                    Octets.zeroize (View.ofArray treeHi); Octets.zeroize (View.ofArray treeLo)
+                    Error RejectFfLdlFailed
+                else
+                    Ok {
+                        Param = param
+                        FilterSetVersion = if enforceAdmissibility then currentFilterSetVersion () else "kat-oracle-unfiltered"
+                        IsAdmitted = enforceAdmissibility
+                        FSmall = fSmall
+                        GSmall = gSmall
+                        FBig = fBig
+                        GBig = gBig
+                        B0aHi = b0aHi
+                        B0aLo = b0aLo
+                        B0bHi = b0bHi
+                        B0bLo = b0bLo
+                        B0cHi = b0cHi
+                        B0cLo = b0cLo
+                        B0dHi = b0dHi
+                        B0dLo = b0dLo
+                        TreeHi = treeHi
+                        TreeLo = treeLo
+                        PublicKeyIpd = pkIpd
+                        PublicKeyRound3 = pkR3
+                        Hvk64 = hvk64
+                    }
+        | rej -> Error rej
+
+    let expandAdmittedSecretKey
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaExpandedKey, NtruKeyCheckOutcome> =
+        expandSecretKeyInternal param true f g bigF bigG
+
+    let expandKatSecretKeyUnfiltered
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (bigG: ReadOnlyView<int>) : Result<FnDsaExpandedKey, NtruKeyCheckOutcome> =
+        expandSecretKeyInternal param false f g bigF bigG
+
+    let expandedKeyParam (ek: FnDsaExpandedKey) : FnDsaParameterSet = ek.Param
+    let expandedKeyFilterVersion (ek: FnDsaExpandedKey) : string = ek.FilterSetVersion
+
+    let exportPublicKeyInto (ek: FnDsaExpandedKey) (profile: FnDsaWireProfile) (outPk: View<int>) : Result<unit, SignError> =
+        let src =
+            match profile with
+            | FnDsaIpdV1 -> ek.PublicKeyIpd
+            | FalconRound3 -> ek.PublicKeyRound3
+        if View.length outPk <> Array.length src then
+            Error InvalidPublicKeyOutputLength
+        else
+            let mutable i = 0
+            while i < Array.length src do
+                outPk.[i] <- src.[i]
+                i <- i + 1
+            Ok ()
+
+    let zeroizeExpandedKey (ek: FnDsaExpandedKey) : unit =
+        Octets.zeroize (View.ofArray ek.FSmall)
+        Octets.zeroize (View.ofArray ek.GSmall)
+        Octets.zeroize (View.ofArray ek.FBig)
+        Octets.zeroize (View.ofArray ek.GBig)
+        Octets.zeroize (View.ofArray ek.B0aHi); Octets.zeroize (View.ofArray ek.B0aLo)
+        Octets.zeroize (View.ofArray ek.B0bHi); Octets.zeroize (View.ofArray ek.B0bLo)
+        Octets.zeroize (View.ofArray ek.B0cHi); Octets.zeroize (View.ofArray ek.B0cLo)
+        Octets.zeroize (View.ofArray ek.B0dHi); Octets.zeroize (View.ofArray ek.B0dLo)
+        Octets.zeroize (View.ofArray ek.TreeHi); Octets.zeroize (View.ofArray ek.TreeLo)
+        Octets.zeroize (View.ofArray ek.PublicKeyIpd)
+        Octets.zeroize (View.ofArray ek.PublicKeyRound3)
+        Octets.zeroize (View.ofArray ek.Hvk64)
+        FnDsaFixedPointMath.scrubMathScratch ()
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Canonical Sealed Expanded-Key Custody (CRYPTO-ADL-08)
+    // ═══════════════════════════════════════════════════════════════════════════
+    let deriveSealSubkey (wrappingKey32: ReadOnlyView<int>) (logn: int) (filterId: int) (outSubkey32: View<int>) : Result<unit, CryptoError> =
+        let tag : int array = [ logn; filterId ]
+        HmacSha256.compute2Into wrappingKey32 (View.asReadOnly (View.ofArray sealSubkeyDomain)) (View.asReadOnly (View.ofArray tag)) outSubkey32
+
+    let buildSealAad (hdr16: int array) (keyIdAad: ReadOnlyView<int>) : int array =
+        let kLen = View.length keyIdAad
+        let aad : int array = Array.zeroCreate (SEAL_HEADER_LEN + kLen)
+        let mutable i = 0
+        while i < SEAL_HEADER_LEN do
+            aad.[i] <- hdr16.[i]
+            i <- i + 1
+        let mutable j = 0
+        while j < kLen do
+            aad.[SEAL_HEADER_LEN + j] <- keyIdAad.[j]
+            j <- j + 1
+        aad
+
+    let sealExpandedKeyInto
+        (ek: FnDsaExpandedKey)
+        (wrappingKey32: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>)
+        (keyIdAad: ReadOnlyView<int>)
+        (outSealed: View<int>) : Result<unit, CryptoError> =
+        let p = fnDsaParamsOf ek.Param
+        let expectedLen = sealedExpandedKeyLength ek.Param
+        if not ek.IsAdmitted then
+            // Refuse to seal unfiltered KAT-only keys (CRYPTO-ADL-08)
+            Error AuthenticationFailed
+        elif View.length wrappingKey32 <> 32 || View.length iv12 <> SEAL_IV_LEN || View.length outSealed <> expectedLen then
+            Error InvalidLength
+        elif not (Octets.allOctetsValid wrappingKey32 && Octets.allOctetsValid iv12 && Octets.allOctetsValid keyIdAad) then
+            Error (InvalidOctet 0)
+        else
+            let hdr : int array = Array.zeroCreate SEAL_HEADER_LEN
+            let mutable m = 0
+            while m < 8 do
+                hdr.[m] <- sealMagic.[m]
+                m <- m + 1
+            hdr.[8] <- SEAL_VERSION
+            hdr.[9] <- p.LogN
+            hdr.[10] <- FILTER_ID_ADMITTED
+
+            let plainLen = SEAL_PLAIN_HDR_LEN + (p.N <<< 2)
+            let plain : int array = Array.zeroCreate plainLen
+            let mutable e = 0
+            while e < 8 do
+                plain.[e] <- expMagic.[e]
+                e <- e + 1
+            plain.[8] <- SEAL_VERSION
+            plain.[9] <- p.LogN
+            plain.[10] <- FILTER_ID_ADMITTED
+            let mutable k = 0
+            while k < p.N do
+                plain.[SEAL_PLAIN_HDR_LEN + k] <- ek.FSmall.[k] + 128
+                plain.[SEAL_PLAIN_HDR_LEN + p.N + k] <- ek.GSmall.[k] + 128
+                plain.[SEAL_PLAIN_HDR_LEN + (p.N <<< 1) + k] <- ek.FBig.[k] + 128
+                plain.[SEAL_PLAIN_HDR_LEN + (p.N * 3) + k] <- ek.GBig.[k] + 128
+                k <- k + 1
+
+            let subkey : int array = Array.zeroCreate 32
+            let aad = buildSealAad hdr keyIdAad
+            let res : Result<unit, CryptoError> =
+                match deriveSealSubkey wrappingKey32 p.LogN FILTER_ID_ADMITTED (View.ofArray subkey) with
+                | Error err -> Error err
+                | Ok () ->
+                    let mutable h = 0
+                    while h < SEAL_HEADER_LEN do
+                        outSealed.[h] <- hdr.[h]
+                        h <- h + 1
+                    let mutable v = 0
+                    while v < SEAL_IV_LEN do
+                        outSealed.[SEAL_HEADER_LEN + v] <- iv12.[v]
+                        v <- v + 1
+                    let ctOff = SEAL_HEADER_LEN + SEAL_IV_LEN
+                    let tagOff = ctOff + plainLen
+                    let ctView = View.slice ctOff (ctOff + plainLen - 1) outSealed
+                    let tagView = View.slice tagOff (tagOff + SEAL_TAG_LEN - 1) outSealed
+                    Aes256Gcm.sealInto
+                        (View.asReadOnly (View.ofArray subkey))
+                        iv12
+                        (View.asReadOnly (View.ofArray aad))
+                        (View.asReadOnly (View.ofArray plain))
+                        ctView
+                        tagView
+            Octets.zeroize (View.ofArray plain)
+            Octets.zeroize (View.ofArray subkey)
+            Octets.zeroize (View.ofArray aad)
+            match res with
+            | Ok () -> Ok ()
+            | Error err ->
+                Octets.zeroize outSealed
+                Error err
+
+    let openExpandedKey
+        (expectedParam: FnDsaParameterSet)
+        (wrappingKey32: ReadOnlyView<int>)
+        (keyIdAad: ReadOnlyView<int>)
+        (sealedBlob: ReadOnlyView<int>) : Result<FnDsaExpandedKey, CryptoError> =
+        let p = fnDsaParamsOf expectedParam
+        let expectedLen = sealedExpandedKeyLength expectedParam
+        if View.length wrappingKey32 <> 32 || View.length sealedBlob <> expectedLen then
+            Error InvalidLength
+        elif not (Octets.allOctetsValid wrappingKey32 && Octets.allOctetsValid keyIdAad && Octets.allOctetsValid sealedBlob) then
+            Error (InvalidOctet 0)
+        else
+            let mutable hdrOk = true
+            let mutable m = 0
+            while m < 8 && hdrOk do
+                if sealedBlob.[m] <> sealMagic.[m] then hdrOk <- false
+                m <- m + 1
+            if (not hdrOk)
+               || sealedBlob.[8] <> SEAL_VERSION
+               || sealedBlob.[9] <> p.LogN
+               || sealedBlob.[10] <> FILTER_ID_ADMITTED then
+                Error AuthenticationFailed
+            else
+                let hdr : int array = Array.zeroCreate SEAL_HEADER_LEN
+                let mutable h = 0
+                while h < SEAL_HEADER_LEN do
+                    hdr.[h] <- sealedBlob.[h]
+                    h <- h + 1
+                let plainLen = SEAL_PLAIN_HDR_LEN + (p.N <<< 2)
+                let ctOff = SEAL_HEADER_LEN + SEAL_IV_LEN
+                let tagOff = ctOff + plainLen
+                let ivView = View.slice SEAL_HEADER_LEN (SEAL_HEADER_LEN + SEAL_IV_LEN - 1) sealedBlob
+                let ctView = View.slice ctOff (ctOff + plainLen - 1) sealedBlob
+                let tagView = View.slice tagOff (tagOff + SEAL_TAG_LEN - 1) sealedBlob
+                let plain : int array = Array.zeroCreate plainLen
+                let subkey : int array = Array.zeroCreate 32
+                let aad = buildSealAad hdr keyIdAad
+                let res : Result<FnDsaExpandedKey, CryptoError> =
+                    match deriveSealSubkey wrappingKey32 p.LogN FILTER_ID_ADMITTED (View.ofArray subkey) with
+                    | Error err -> Error err
+                    | Ok () ->
+                        match Aes256Gcm.openInto
+                                (View.asReadOnly (View.ofArray subkey))
+                                ivView
+                                (View.asReadOnly (View.ofArray aad))
+                                ctView
+                                tagView
+                                (View.ofArray plain) with
+                        | Error err -> Error err
+                        | Ok () ->
+                            let mutable pHdrOk = true
+                            let mutable e = 0
+                            while e < 8 && pHdrOk do
+                                if plain.[e] <> expMagic.[e] then pHdrOk <- false
+                                e <- e + 1
+                            if (not pHdrOk) || plain.[8] <> SEAL_VERSION || plain.[9] <> p.LogN || plain.[10] <> FILTER_ID_ADMITTED then
+                                Error AuthenticationFailed
+                            else
+                                let fArr : int array = Array.zeroCreate p.N
+                                let gArr : int array = Array.zeroCreate p.N
+                                let fBArr : int array = Array.zeroCreate p.N
+                                let gBArr : int array = Array.zeroCreate p.N
+                                let mutable k = 0
+                                while k < p.N do
+                                    fArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + k] - 128
+                                    gArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + p.N + k] - 128
+                                    fBArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + (p.N <<< 1) + k] - 128
+                                    gBArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + (p.N * 3) + k] - 128
+                                    k <- k + 1
+                                let expRes =
+                                    expandAdmittedSecretKey
+                                        expectedParam
+                                        (View.asReadOnly (View.ofArray fArr))
+                                        (View.asReadOnly (View.ofArray gArr))
+                                        (View.asReadOnly (View.ofArray fBArr))
+                                        (View.asReadOnly (View.ofArray gBArr))
+                                Octets.zeroize (View.ofArray fArr)
+                                Octets.zeroize (View.ofArray gArr)
+                                Octets.zeroize (View.ofArray fBArr)
+                                Octets.zeroize (View.ofArray gBArr)
+                                match expRes with
+                                | Ok ek -> Ok ek
+                                | Error _ -> Error AuthenticationFailed
+                Octets.zeroize (View.ofArray plain)
+                Octets.zeroize (View.ofArray subkey)
+                Octets.zeroize (View.ofArray aad)
+                res
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Recursive Fast Fourier Sampling (ffSampling64) — ZERO Heap Alloc, ZERO Input Mutation
+    // ═══════════════════════════════════════════════════════════════════════════
+    let rec ffSamplingRec
+        (rng: FalconPrngState)
+        (z0Hi: int array) (z0Lo: int array) (oz0: int)
+        (z1Hi: int array) (z1Lo: int array) (oz1: int)
+        (t0Hi: int array) (t0Lo: int array) (ot0: int)
+        (t1Hi: int array) (t1Lo: int array) (ot1: int)
+        (treeHi: int array) (treeLo: int array) (treeOff: int)
+        (wsHi: int array) (wsLo: int array) (wsOff: int)
+        (lognCur: int)
+        (sigminH: int) (sigminL: int) : unit =
+        if lognCur = 0 then
+            let isigH = treeHi.[treeOff]
+            let isigL = treeLo.[treeOff]
+            let s0 = FnDsaFixedPointMath.samplerZ64 rng t0Hi.[ot0] t0Lo.[ot0] isigH isigL sigminH sigminL
+            let s1 = FnDsaFixedPointMath.samplerZ64 rng t1Hi.[ot1] t1Lo.[ot1] isigH isigL sigminH sigminL
+            z0Hi.[oz0] <- s0; z0Lo.[oz0] <- 0
+            z1Hi.[oz1] <- s1; z1Lo.[oz1] <- 0
+        else
+            let m = 1 <<< lognCur
+            let hm = m >>> 1
+            let l10Off = treeOff
+            let childSize = lognCur * hm
+            let t0TreeOff = treeOff + m
+            let t1TreeOff = t0TreeOff + childSize
+
+            // Workspace slices for this frame:
+            //   subT0: [wsOff .. wsOff + hm - 1]
+            //   subT1: [wsOff + hm .. wsOff + 2*hm - 1]
+            //   subZ0: [wsOff + 2*hm .. wsOff + 3*hm - 1]
+            //   subZ1: [wsOff + 3*hm .. wsOff + 4*hm - 1]
+            //   t0b:   [wsOff + 4*hm .. wsOff + 6*hm - 1] (length m)
+            let subT0 = wsOff
+            let subT1 = wsOff + hm
+            let subZ0 = wsOff + (hm <<< 1)
+            let subZ1 = subZ0 + hm
+            let t0bOff = subZ1 + hm
+            let nextWs = t0bOff + m
+
+            // 1. Sample z1 from T1 (right branch FIRST, exact Falcon Algorithm 11 order!)
+            FnDsaFixedPointMath.splitFft64 wsHi wsLo subT0 wsHi wsLo subT1 t1Hi t1Lo ot1 lognCur
+            ffSamplingRec rng wsHi wsLo subZ0 wsHi wsLo subZ1 wsHi wsLo subT0 wsHi wsLo subT1 treeHi treeLo t1TreeOff wsHi wsLo nextWs (lognCur - 1) sigminH sigminL
+            FnDsaFixedPointMath.mergeFft64 z1Hi z1Lo oz1 wsHi wsLo subZ0 wsHi wsLo subZ1 lognCur
+
+            // 2. Compute t0b = t0 + (t1 - z1) * L10 (never mutates t0 or t1!)
+            FnDsaFixedPointMath.polySubFft64 wsHi wsLo t0bOff t1Hi t1Lo ot1 z1Hi z1Lo oz1 m
+            FnDsaFixedPointMath.polyMulFft64 wsHi wsLo t0bOff wsHi wsLo t0bOff treeHi treeLo l10Off m
+            FnDsaFixedPointMath.polyAddFft64 wsHi wsLo t0bOff t0Hi t0Lo ot0 wsHi wsLo t0bOff m
+
+            // 3. Sample z0 from T0
+            FnDsaFixedPointMath.splitFft64 wsHi wsLo subT0 wsHi wsLo subT1 wsHi wsLo t0bOff lognCur
+            ffSamplingRec rng wsHi wsLo subZ0 wsHi wsLo subZ1 wsHi wsLo subT0 wsHi wsLo subT1 treeHi treeLo t0TreeOff wsHi wsLo nextWs (lognCur - 1) sigminH sigminL
+            FnDsaFixedPointMath.mergeFft64 z0Hi z0Lo oz0 wsHi wsLo subZ0 wsHi wsLo subZ1 lognCur
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Golomb-Rice Padded Signature Compression (FnDsaIpdV1 LSB-first & FalconRound3 MSB-first)
+    // ═══════════════════════════════════════════════════════════════════════════
+    let compressSigIpdInto (p: FnDsaParams) (nonce40: ReadOnlyView<int>) (s2: ReadOnlyView<int>) (outSig: View<int>) : bool =
+        let dLen = p.SignatureBytes
+        if View.length nonce40 <> FN_NONCE_LEN || View.length s2 <> p.N || View.length outSig <> dLen then
+            false
+        else
+            Octets.zeroize outSig
+            outSig.[0] <- FN_SIG_HDR_BASE + p.LogN
+            let mutable k = 0
+            while k < FN_NONCE_LEN do
+                outSig.[1 + k] <- nonce40.[k]
+                k <- k + 1
+            let mutable j = 1 + FN_NONCE_LEN
+            let mutable acc = 0
+            let mutable accLen = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < p.N && ok do
+                let c = s2.[i]
+                let signBit = if c < 0 then 1 else 0
+                let mag = if c < 0 then 0 - c else c
+                if mag > FN_B_INF_IPD then
+                    ok <- false
+                else
+                    let low7 = mag &&& 127
+                    let high = mag >>> 7
+                    // LSB-first: bit 0 = sign, bits 1..7 = low7, then `high` zeros + 1 stop bit
+                    acc <- acc ||| ((signBit ||| (low7 <<< 1)) <<< accLen)
+                    accLen <- accLen + 8
+                    acc <- acc ||| (1 <<< (accLen + high))
+                    accLen <- accLen + high + 1
+                    while accLen >= 8 && ok do
+                        if j >= dLen then
+                            ok <- false
+                        else
+                            outSig.[j] <- acc &&& 255
+                            j <- j + 1
+                            acc <- acc >>> 8
+                            accLen <- accLen - 8
+                i <- i + 1
+            if ok && accLen > 0 then
+                if j >= dLen then
+                    ok <- false
+                else
+                    outSig.[j] <- acc &&& 255
+                    j <- j + 1
+            if not ok then
+                Octets.zeroize outSig
+            ok
+
+    let compressSigRound3Into (p: FnDsaParams) (nonce40: ReadOnlyView<int>) (s2: ReadOnlyView<int>) (outSig: View<int>) : bool =
+        let dLen = p.SignatureBytes
+        if View.length nonce40 <> FN_NONCE_LEN || View.length s2 <> p.N || View.length outSig <> dLen then
+            false
+        else
+            Octets.zeroize outSig
+            outSig.[0] <- FN_SIG_HDR_BASE + p.LogN
+            let mutable k = 0
+            while k < FN_NONCE_LEN do
+                outSig.[1 + k] <- nonce40.[k]
+                k <- k + 1
+            let mutable j = 1 + FN_NONCE_LEN
+            let mutable acc = 0
+            let mutable accLen = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < p.N && ok do
+                let c = s2.[i]
+                let signBit = if c < 0 then 1 else 0
+                let mag = if c < 0 then 0 - c else c
+                if mag > FN_B_INF_R3 then
+                    ok <- false
+                else
+                    let low7 = mag &&& 127
+                    let high = mag >>> 7
+                    // MSB-first: 1 sign bit + 7 low bits, then `high` 0-bits + 1 stop bit
+                    acc <- (acc <<< 8) ||| (signBit <<< 7) ||| low7
+                    accLen <- accLen + 8
+                    acc <- (acc <<< (high + 1)) ||| 1
+                    accLen <- accLen + high + 1
+                    while accLen >= 8 && ok do
+                        if j >= dLen then
+                            ok <- false
+                        else
+                            accLen <- accLen - 8
+                            outSig.[j] <- (acc >>> accLen) &&& 255
+                            acc <- acc &&& ((1 <<< accLen) - 1)
+                            j <- j + 1
+                i <- i + 1
+            if ok && accLen > 0 then
+                if j >= dLen then
+                    ok <- false
+                else
+                    outSig.[j] <- (acc <<< (8 - accLen)) &&& 255
+                    j <- j + 1
+            if not ok then
+                Octets.zeroize outSig
+            ok
+
+    let compressSignatureInto
+        (param: FnDsaParameterSet)
+        (profile: FnDsaWireProfile)
+        (nonce40: ReadOnlyView<int>)
+        (s2: ReadOnlyView<int>)
+        (outSig: View<int>) : bool =
+        let p = fnDsaParamsOf param
+        match profile with
+        | FnDsaIpdV1 -> compressSigIpdInto p nonce40 s2 outSig
+        | FalconRound3 -> compressSigRound3Into p nonce40 s2 outSig
+
+    // Compute immutable root target (t0Root, t1Root) from hashed point c[0..n-1] ONCE before rejection loop:
+    //   c_q[i] = c[i] * (1/q) in coefficient domain (keeps FFT intermediates < 2^21 per ePrint 2026/1531)
+    //   t0Root = fft(c_q) * B0_d,  t1Root = -(fft(c_q) * B0_b)
+    let prepareRootTargets (ek: FnDsaExpandedKey) (sc: FnDsaSignScratch) : unit =
+        let n = sc.N
+        let mutable i = 0
+        while i < n do
+            FnDsaFixedPointMath.fxMulAt sc.V0Hi sc.V0Lo i sc.CPoly.[i] 0 INV_Q_HI INV_Q_LO
+            i <- i + 1
+        FnDsaFixedPointMath.fft64 sc.V0Hi sc.V0Lo 0 sc.LogN
+        FnDsaFixedPointMath.polyMulFft64 sc.T0RootHi sc.T0RootLo 0 sc.V0Hi sc.V0Lo 0 ek.B0dHi ek.B0dLo 0 n
+        FnDsaFixedPointMath.polyMulFft64 sc.T1RootHi sc.T1RootLo 0 sc.V0Hi sc.V0Lo 0 ek.B0bHi ek.B0bLo 0 n
+        FnDsaFixedPointMath.polyNegFft64 sc.T1RootHi sc.T1RootLo 0 sc.T1RootHi sc.T1RootLo 0 n
+
+    // Execute one fixed-point sampling attempt using prngSeed56 without mutating (T0Root, T1Root).
+    // Returns true iff ||s0||^2 + ||s1||^2 <= sigBound AND Golomb-Rice compression succeeded.
+    let runSingleSignAttempt
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (nonce40: ReadOnlyView<int>)
+        (prngSeed56: ReadOnlyView<int>)
+        (sc: FnDsaSignScratch)
+        (outSig: View<int>) : Result<bool, SignError> =
+        match FnDsaFixedPointMath.prngInitFromSeed56 prngSeed56 with
+        | Error _ -> Error InvalidSeedLength
+        | Ok rng ->
+            let p = fnDsaParamsOf ek.Param
+            let n = sc.N
+            // Fresh copy of immutable root targets (QuantaKrypto non-mutation guarantee!)
+            let mutable i = 0
+            while i < n do
+                sc.T0WorkHi.[i] <- sc.T0RootHi.[i]; sc.T0WorkLo.[i] <- sc.T0RootLo.[i]
+                sc.T1WorkHi.[i] <- sc.T1RootHi.[i]; sc.T1WorkLo.[i] <- sc.T1RootLo.[i]
+                i <- i + 1
+            ffSamplingRec
+                rng
+                sc.Z0Hi sc.Z0Lo 0
+                sc.Z1Hi sc.Z1Lo 0
+                sc.T0WorkHi sc.T0WorkLo 0
+                sc.T1WorkHi sc.T1WorkLo 0
+                ek.TreeHi ek.TreeLo 0
+                sc.RecWsHi sc.RecWsLo 0
+                sc.LogN
+                (sigminHiFor ek.Param) (sigminLoFor ek.Param)
+            FnDsaFixedPointMath.prngZeroize rng
+
+            // Reconstruct v = z * B0 in FFT domain: v0 = z0*a + z1*c, v1 = z0*b + z1*d
+            FnDsaFixedPointMath.polyMulFft64 sc.V0Hi sc.V0Lo 0 sc.Z0Hi sc.Z0Lo 0 ek.B0aHi ek.B0aLo 0 n
+            FnDsaFixedPointMath.polyMulFft64 sc.T0WorkHi sc.T0WorkLo 0 sc.Z1Hi sc.Z1Lo 0 ek.B0cHi ek.B0cLo 0 n
+            FnDsaFixedPointMath.polyAddFft64 sc.V0Hi sc.V0Lo 0 sc.V0Hi sc.V0Lo 0 sc.T0WorkHi sc.T0WorkLo 0 n
+
+            FnDsaFixedPointMath.polyMulFft64 sc.V1Hi sc.V1Lo 0 sc.Z0Hi sc.Z0Lo 0 ek.B0bHi ek.B0bLo 0 n
+            FnDsaFixedPointMath.polyMulFft64 sc.T1WorkHi sc.T1WorkLo 0 sc.Z1Hi sc.Z1Lo 0 ek.B0dHi ek.B0dLo 0 n
+            FnDsaFixedPointMath.polyAddFft64 sc.V1Hi sc.V1Lo 0 sc.V1Hi sc.V1Lo 0 sc.T1WorkHi sc.T1WorkLo 0 n
+
+            FnDsaFixedPointMath.ifft64 sc.V0Hi sc.V0Lo 0 sc.LogN
+            FnDsaFixedPointMath.ifft64 sc.V1Hi sc.V1Lo 0 sc.LogN
+
+            let mutable normSq = 0
+            let mutable k = 0
+            while k < n do
+                let v0k = FnDsaFixedPointMath.fxRound sc.V0Hi.[k] sc.V0Lo.[k]
+                let v1k = FnDsaFixedPointMath.fxRound sc.V1Hi.[k] sc.V1Lo.[k]
+                let s0k = sc.CPoly.[k] - v0k
+                let s1k = 0 - v1k
+                sc.S0.[k] <- s0k
+                sc.S1.[k] <- s1k
+                normSq <- normSq + (s0k * s0k) + (s1k * s1k)
+                k <- k + 1
+
+            if normSq > p.SqNormBound then
+                Ok false
+            else
+                let compOk = compressSignatureInto ek.Param profile nonce40 (View.asReadOnly (View.ofArray sc.S1)) outSig
+                Ok compOk
+
+    let hashMessageToPoint
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (nonce40: ReadOnlyView<int>)
+        (sc: FnDsaSignScratch) : Result<unit, SignError> =
+        match profile with
+        | FnDsaIpdV1 ->
+            if View.length ctx > 255 then
+                Error InvalidSignContextLength
+            else
+                match FnDsaVerify.computeMuIpd (View.asReadOnly (View.ofArray ek.Hvk64)) ctx PureSignature msg (View.ofArray sc.Mu64) with
+                | SignatureValid ->
+                    match FnDsaVerify.hashToPointIpd ek.Param nonce40 (View.asReadOnly (View.ofArray sc.Mu64)) (View.ofArray sc.CPoly) with
+                    | SignatureValid -> Ok ()
+                    | _ -> Error SignUnavailable
+                | _ -> Error SignUnavailable
+        | FalconRound3 ->
+            if View.length ctx <> 0 then
+                Error InvalidSignContextLength
+            else
+                match FnDsaVerify.hashToPointRound3 ek.Param nonce40 msg (View.ofArray sc.CPoly) with
+                | SignatureValid -> Ok ()
+                | _ -> Error SignUnavailable
+
+    let signDeterministicKatInto
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (nonce40: ReadOnlyView<int>)
+        (prngSeed56: ReadOnlyView<int>)
+        (scratch: FnDsaSignScratch)
+        (outS2: View<int>)
+        (outSig: View<int>) : Result<unit, SignError> =
+        let p = fnDsaParamsOf ek.Param
+        if scratch.N <> p.N then
+            Error SignUnavailable
+        elif View.length nonce40 <> FN_NONCE_LEN || View.length prngSeed56 <> FN_PRNG_SEED_LEN then
+            Error InvalidSeedLength
+        elif View.length outS2 <> p.N || View.length outSig <> p.SignatureBytes then
+            Error InvalidSignatureOutputLength
+        elif not (Octets.allOctetsValid msg && Octets.allOctetsValid ctx && Octets.allOctetsValid nonce40 && Octets.allOctetsValid prngSeed56) then
+            Error (InvalidSignOctet 0)
+        else
+            let res : Result<unit, SignError> =
+                match hashMessageToPoint ek profile msg ctx nonce40 scratch with
+                | Error err -> Error err
+                | Ok () ->
+                    prepareRootTargets ek scratch
+                    match runSingleSignAttempt ek profile nonce40 prngSeed56 scratch outSig with
+                    | Error err -> Error err
+                    | Ok false -> Error RejectionLimitExceeded
+                    | Ok true ->
+                        let mutable i = 0
+                        while i < p.N do
+                            outS2.[i] <- scratch.S1.[i]
+                            i <- i + 1
+                        Ok ()
+            zeroizeSignScratch scratch
+            match res with
+            | Ok () -> Ok ()
+            | Error err ->
+                Octets.zeroize outS2
+                Octets.zeroize outSig
+                Error err
+
+    let signWithDrbgInto
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (drbg: CtrDrbgState)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (scratch: FnDsaSignScratch)
+        (outSig: View<int>) : Result<unit, SignError> =
+        let p = fnDsaParamsOf ek.Param
+        if not ek.IsAdmitted then
+            // Refuse production DRBG signing with unfiltered KAT-only keys (ePrint 2026/1531 precision guarantee)
+            Error MalformedSecretKey
+        elif scratch.N <> p.N then
+            Error SignUnavailable
+        elif View.length outSig <> p.SignatureBytes then
+            Error InvalidSignatureOutputLength
+        elif not (Octets.allOctetsValid msg && Octets.allOctetsValid ctx) then
+            Error (InvalidSignOctet 0)
+        else
+            let emptyAdd : int array = Array.zeroCreate 0
+            let emptyView = View.asReadOnly (View.ofArray emptyAdd)
+            let res : Result<unit, SignError> =
+                match Drbg.ctrDrbgGenerateInto drbg emptyView (View.ofArray scratch.Nonce40) with
+                | Error _ -> Error EntropyFailure
+                | Ok () ->
+                    let nonceView = View.asReadOnly (View.ofArray scratch.Nonce40)
+                    match hashMessageToPoint ek profile msg ctx nonceView scratch with
+                    | Error err -> Error err
+                    | Ok () ->
+                        prepareRootTargets ek scratch
+                        let mutable attempt = 0
+                        let mutable accepted = false
+                        let mutable hasErr = false
+                        let mutable errVal = RejectionLimitExceeded
+                        while attempt < MAX_SIGN_ATTEMPTS && (not accepted) && (not hasErr) do
+                            match Drbg.ctrDrbgGenerateInto drbg emptyView (View.ofArray scratch.PrngSeed56) with
+                            | Error _ ->
+                                hasErr <- true
+                                errVal <- EntropyFailure
+                            | Ok () ->
+                                match runSingleSignAttempt ek profile nonceView (View.asReadOnly (View.ofArray scratch.PrngSeed56)) scratch outSig with
+                                | Error e ->
+                                    hasErr <- true
+                                    errVal <- e
+                                | Ok true -> accepted <- true
+                                | Ok false -> ()
+                            attempt <- attempt + 1
+                        if hasErr then Error errVal
+                        elif accepted then Ok ()
+                        else Error RejectionLimitExceeded
+            zeroizeSignScratch scratch
+            match res with
+            | Ok () -> Ok ()
+            | Error err ->
+                Octets.zeroize outSig
+                Error err
+
+    let verifyTargetNonMutationAcrossAttempts
+        (ek: FnDsaExpandedKey)
+        (profile: FnDsaWireProfile)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (nonce40: ReadOnlyView<int>)
+        (seedA56: ReadOnlyView<int>)
+        (seedB56: ReadOnlyView<int>)
+        (scratch: FnDsaSignScratch) : bool =
+        let p = fnDsaParamsOf ek.Param
+        if scratch.N <> p.N || View.length nonce40 <> FN_NONCE_LEN || View.length seedA56 <> FN_PRNG_SEED_LEN || View.length seedB56 <> FN_PRNG_SEED_LEN then
+            false
+        else
+            match hashMessageToPoint ek profile msg ctx nonce40 scratch with
+            | Error _ ->
+                zeroizeSignScratch scratch
+                false
+            | Ok () ->
+                prepareRootTargets ek scratch
+                // Snapshot immutable root targets BEFORE running two sequential sampling attempts
+                let snap0Hi : int array = Array.zeroCreate p.N
+                let snap0Lo : int array = Array.zeroCreate p.N
+                let snap1Hi : int array = Array.zeroCreate p.N
+                let snap1Lo : int array = Array.zeroCreate p.N
+                let mutable i = 0
+                while i < p.N do
+                    snap0Hi.[i] <- scratch.T0RootHi.[i]; snap0Lo.[i] <- scratch.T0RootLo.[i]
+                    snap1Hi.[i] <- scratch.T1RootHi.[i]; snap1Lo.[i] <- scratch.T1RootLo.[i]
+                    i <- i + 1
+                let tmpSig : int array = Array.zeroCreate p.SignatureBytes
+                let _ = runSingleSignAttempt ek profile nonce40 seedA56 scratch (View.ofArray tmpSig)
+                let _ = runSingleSignAttempt ek profile nonce40 seedB56 scratch (View.ofArray tmpSig)
+                let mutable unchanged = true
+                let mutable k = 0
+                while k < p.N && unchanged do
+                    if scratch.T0RootHi.[k] <> snap0Hi.[k]
+                       || scratch.T0RootLo.[k] <> snap0Lo.[k]
+                       || scratch.T1RootHi.[k] <> snap1Hi.[k]
+                       || scratch.T1RootLo.[k] <> snap1Lo.[k] then
+                        unchanged <- false
+                    k <- k + 1
+                Octets.zeroize (View.ofArray snap0Hi); Octets.zeroize (View.ofArray snap0Lo)
+                Octets.zeroize (View.ofArray snap1Hi); Octets.zeroize (View.ofArray snap1Lo)
+                Octets.zeroize (View.ofArray tmpSig)
+                zeroizeSignScratch scratch
+                unchanged

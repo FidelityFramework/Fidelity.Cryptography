@@ -1,0 +1,27 @@
+[package]
+name = "Fidelity.Cryptography.FnDsaFixedPointTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef Fixed-Point Falcon / FN-DSA arithmetic, NTRUGen 4-check filter, ffLDL/ffSampling, sealed key custody, and KAT signing harness (#20)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "../src/Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
+Fidelity.Cryptography.Random = { path = "../src/Random/Fidelity.Cryptography.Random.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
+Fidelity.Cryptography.Signature = { path = "../src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+
+[build]
+output = "FnDsaFixedPointTests"
+output_kind = "executable"
+sources = [
+    "FnDsaFixedPointTests.clef"
+]

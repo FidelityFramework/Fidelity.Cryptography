@@ -12,6 +12,9 @@ word_size = 64
 [dependencies]
 Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
 Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "../Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
+Fidelity.Cryptography.Random = { path = "../Random/Fidelity.Cryptography.Random.fidproj" }
 Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
 Fidelity.Cryptography.Signature.Verify = { path = "Fidelity.Cryptography.Signature.Verify.fidproj" }
 
@@ -22,5 +25,7 @@ sources = [
     "SignContracts.clef",
     "MlDsaSignRing.clef",
     "MlDsa.clef",
-    "SlhDsa.clef"
+    "SlhDsa.clef",
+    "FnDsaFixedPointMath.clef",
+    "FnDsaFixedPoint.clef"
 ]
