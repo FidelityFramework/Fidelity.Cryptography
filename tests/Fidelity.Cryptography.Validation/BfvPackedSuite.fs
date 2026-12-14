@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Numerics
+open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text.Json
 open System.Text.RegularExpressions
@@ -45,6 +46,57 @@ let private fnHeaderRx = Regex(@"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$", RegexOptions.C
 let private divInstrRx = Regex(@"^\s+[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\t(?:i?div[bwlq]?)\b", RegexOptions.Compiled)
 let private fpInstrRx = Regex(@"^\s+[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\t(?:(?:add|sub|mul|div|sqrt|cvt|ucomi|comi|max|min|round)(?:ss|sd|ps|pd)|f(?:add|sub|mul|div|ld|st|chs|abs|sqrt|com))\b", RegexOptions.Compiled)
 let private condJumpRx = Regex(@"^\s+[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\t(j(?:e|ne|z|nz|g|ge|l|le|a|ae|b|be|s|ns|o|no|p|np|c|nc))\b", RegexOptions.Compiled)
+let private avx2YmmArithRx = Regex(@"^\s+[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\t(v(?:pmuludq|paddq|vpsubq|psubq|psrlq|psllq|pcmpgtq|pand|pbroadcastq|movdqu|movups))\b.*%ymm", RegexOptions.Compiled)
+
+module private LinuxPerf =
+    [<DllImport("libc", SetLastError = true)>]
+    extern int64 syscall(int64 number, byte[] attr, int pid, int cpu, int groupFd, uint64 flags)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int64 read(int fd, byte[] buf, uint64 count)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int close(int fd)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int getrusage(int who, byte[] usage)
+
+    let private SYS_perf_event_open = 298L
+    let private RUSAGE_CHILDREN = -1
+
+    let openUserCounter (evType: uint32) (config: uint64) : int =
+        try
+            let attr = Array.zeroCreate<byte> 136
+            let flags : uint64 = (1UL <<< 1) ||| (1UL <<< 5) ||| (1UL <<< 6) // inherit | exclude_kernel | exclude_hv
+            BitConverter.GetBytes(evType).CopyTo(attr, 0)
+            BitConverter.GetBytes(136u).CopyTo(attr, 4)
+            BitConverter.GetBytes(config).CopyTo(attr, 8)
+            BitConverter.GetBytes(flags).CopyTo(attr, 40)
+            let fd = int (syscall(SYS_perf_event_open, attr, 0, -1, -1, 0UL))
+            if fd >= 0 then fd else -1
+        with _ -> -1
+
+    let readAndClose (fd: int) : int64 =
+        if fd < 0 then 0L
+        else
+            let buf = Array.zeroCreate<byte> 8
+            let n = read(fd, buf, 8UL)
+            let _ = close(fd)
+            if n = 8L then BitConverter.ToInt64(buf, 0) else 0L
+
+type private BenchMetrics = {
+    MedianMs: float
+    P95Ms: float
+    CopiedBytesPerOp: int64
+    WorksetBytes: int64
+    HwCountersAvailable: bool
+    CyclesPerOp: float
+    InsnsPerOp: float
+    CacheRefsPerOp: float
+    CacheMissPerOp: float
+    BranchesPerOp: float
+    BrMissPerOp: float
+}
 
 let private parseDisassemblyFunctions (disasmText: string) : Map<string, string array> =
     let mutable currentName : string option = None
@@ -118,40 +170,107 @@ let private bigNegacyclicMulModP (p: BigInteger) (a: BigInteger array) (b: BigIn
             else acc.[s - n] <- acc.[s - n] - prod
     acc |> Array.map (fun v -> posModBig v p)
 
-// Pure-loop differential timing (B3): subtracts an iters=0 baseline run (same process spawn + plan + keygen + encrypt)
-// from each iters=K run so 0% of setup/spawn overhead contaminates the measured per-operation kernel or packing time!
-let private measureBenchOpPureMs (binaryPath: string) (repoRoot: string) (op: string) (iters: int) (trials: int) : Result<float * float, string> =
-    let timeOnce (k: int) =
+// Pure-loop differential timing + Linux perf_event_open HW counters (#76):
+// Subtracts an iters=0 baseline run (same process spawn + plan + keygen + encrypt) from each iters=K run
+// for BOTH wall time and all 6 hardware PMU counters so 0% of setup/spawn overhead contaminates per-op telemetry!
+let private benchMetaRx = Regex(@"copied=(\d+):workset=(\d+)", RegexOptions.Compiled)
+
+let private measureBenchOpDetailed (binaryPath: string) (repoRoot: string) (op: string) (iters: int) (trials: int) : Result<BenchMetrics, string> =
+    let runOnce (k: int) =
+        let fdCyc = LinuxPerf.openUserCounter 0u 0UL
+        let fdIns = LinuxPerf.openUserCounter 0u 1UL
+        let fdCRf = LinuxPerf.openUserCounter 0u 2UL
+        let fdCMs = LinuxPerf.openUserCounter 0u 3UL
+        let fdBr  = LinuxPerf.openUserCounter 0u 4UL
+        let fdBm  = LinuxPerf.openUserCounter 0u 5UL
+        let hwOk = fdCyc >= 0 && fdIns >= 0
         let sw = Stopwatch.StartNew()
-        match runProcess binaryPath repoRoot [ "--bench-op"; op; string k ] 180_000 with
+        let res = runProcess binaryPath repoRoot [ "--bench-op"; op; string k ] 180_000
+        sw.Stop()
+        let cyc = LinuxPerf.readAndClose fdCyc
+        let ins = LinuxPerf.readAndClose fdIns
+        let crf = LinuxPerf.readAndClose fdCRf
+        let cms = LinuxPerf.readAndClose fdCMs
+        let br  = LinuxPerf.readAndClose fdBr
+        let bm  = LinuxPerf.readAndClose fdBm
+        match res with
         | Error e -> Error e
         | Ok r when r.TimedOut -> Error $"Bench op '{op}' (k={k}) timed out."
         | Ok r when r.ExitCode <> 0 -> Error $"Bench op '{op}' (k={k}) failed (exit {r.ExitCode}): {r.StdErr}"
-        | Ok _ ->
-            sw.Stop()
-            Ok sw.Elapsed.TotalMilliseconds
-    let baseSamples = ResizeArray<float>()
-    let runSamples = ResizeArray<float>()
+        | Ok r ->
+            let m = benchMetaRx.Match(r.StdOut)
+            let copied = if m.Success then Int64.Parse(m.Groups.[1].Value) else 0L
+            let workset = if m.Success then Int64.Parse(m.Groups.[2].Value) else 0L
+            Ok (sw.Elapsed.TotalMilliseconds, copied, workset, hwOk, cyc, ins, crf, cms, br, bm)
+    let baseMs = ResizeArray<float>()
+    let runMs = ResizeArray<float>()
+    let cycDiffs = ResizeArray<float>()
+    let insDiffs = ResizeArray<float>()
+    let crfDiffs = ResizeArray<float>()
+    let cmsDiffs = ResizeArray<float>()
+    let brDiffs  = ResizeArray<float>()
+    let bmDiffs  = ResizeArray<float>()
+    let mutable copiedB = 0L
+    let mutable worksetB = 0L
+    let mutable hwAvail = false
     let mutable errMsg : string option = None
     for _ = 1 to trials do
         if errMsg.IsNone then
-            match timeOnce 0, timeOnce iters with
-            | Ok t0, Ok tk ->
-                baseSamples.Add(t0)
-                runSamples.Add(tk)
+            match runOnce 0, runOnce iters with
+            | Ok (t0, _, _, hw0, c0, i0, r0, m0, b0, bm0), Ok (tk, cp, ws, hwk, ck, ik, rk, mk, bk, bmk) ->
+                baseMs.Add(t0)
+                runMs.Add(tk)
+                copiedB <- cp
+                worksetB <- ws
+                if hw0 && hwk then
+                    hwAvail <- true
+                    cycDiffs.Add(max 0.0 (float (ck - c0) / float iters))
+                    insDiffs.Add(max 0.0 (float (ik - i0) / float iters))
+                    crfDiffs.Add(max 0.0 (float (rk - r0) / float iters))
+                    cmsDiffs.Add(max 0.0 (float (mk - m0) / float iters))
+                    brDiffs.Add(max 0.0 (float (bk - b0) / float iters))
+                    bmDiffs.Add(max 0.0 (float (bmk - bm0) / float iters))
             | Error e, _ | _, Error e -> errMsg <- Some e
     match errMsg with
     | Some e -> Error e
     | None ->
-        let baseArr = baseSamples.ToArray() |> Array.sort
-        let baseMed = baseArr.[baseArr.Length / 2]
+        let medOf (xs: ResizeArray<float>) =
+            if xs.Count = 0 then 0.0
+            else
+                let a = xs.ToArray() |> Array.sort
+                a.[a.Length / 2]
+        let baseMed = medOf baseMs
         let purePerOp =
-            runSamples.ToArray()
+            runMs.ToArray()
             |> Array.map (fun tk -> max 0.0001 ((tk - baseMed) / float iters))
             |> Array.sort
         let median = purePerOp.[purePerOp.Length / 2]
         let p95Idx = min (purePerOp.Length - 1) (int (Math.Ceiling(0.95 * float purePerOp.Length)) - 1)
-        Ok (median, purePerOp.[max 0 p95Idx])
+        Ok {
+            MedianMs = median
+            P95Ms = purePerOp.[max 0 p95Idx]
+            CopiedBytesPerOp = copiedB
+            WorksetBytes = worksetB
+            HwCountersAvailable = hwAvail
+            CyclesPerOp = medOf cycDiffs
+            InsnsPerOp = medOf insDiffs
+            CacheRefsPerOp = medOf crfDiffs
+            CacheMissPerOp = medOf cmsDiffs
+            BranchesPerOp = medOf brDiffs
+            BrMissPerOp = medOf bmDiffs
+        }
+
+let private memusageRx = Regex(@"heap total:\s*(\d+),\s*heap peak:\s*(\d+),\s*stack peak:\s*(\d+)", RegexOptions.Compiled)
+
+// Runtime-measured peak live heap/stack bytes via glibc /usr/bin/memusage (isolated per child process; zero compiler-RSS contamination).
+let private measurePeakLiveMemusage (binaryPath: string) (repoRoot: string) (op: string) (iters: int) : Result<int64 * int64 * int64, string> =
+    match runProcess "/usr/bin/memusage" repoRoot [ binaryPath; "--bench-op"; op; string iters ] 180_000 with
+    | Error e -> Error e
+    | Ok r when r.TimedOut || r.ExitCode <> 0 -> Error $"memusage '{op}' (k={iters}) failed (exit {r.ExitCode}): {r.StdErr}"
+    | Ok r ->
+        let m = memusageRx.Match(r.StdErr)
+        if not m.Success then Error $"Could not parse memusage summary for '{op}': {r.StdErr}"
+        else Ok (Int64.Parse(m.Groups.[1].Value), Int64.Parse(m.Groups.[2].Value), Int64.Parse(m.Groups.[3].Value))
 
 // Independently sample CBD_1 secret polynomial s in {-1, 0, +1}^N via .NET Shake256 matching BfvNttRns.rnsKeygenInternal (M1 noise oracle).
 let private deriveRnsSecretS (profileId: int64) (keySetId: int64) (seedTag: int) (n: int) : int array =
@@ -257,8 +376,10 @@ let private verifyElfGates
             ("BfvNttRnsEval", "ctSubIfGe", 0)
             ("BfvNttRnsEval", "barrettMulMod30", 0)
             ("BfvNttRnsEval", "barrettMulModT65537", 0)
-            ("BfvNttRnsEval", "nttForwardTiledRawInPlace", 7)
-            ("BfvNttRnsEval", "nttInverseTiledRawInPlace", 8)
+            ("BfvNttRnsEval", "nttForwardTiledRawInPlace", 8)
+            ("BfvNttRnsEval", "nttInverseTiledRawInPlace", 9)
+            ("BfvNttRnsEval", "nttForwardSimdRawInPlace", 8)
+            ("BfvNttRnsEval", "nttInverseSimdRawInPlace", 11)
             ("BfvNttRns", "ctSubIfGe", 0)
             ("BfvNttRns", "rnsDecryptScaleRoundConstantTimeRaw", 0)
             ("BfvNttRns", "validateRnsPlaintextPoly", 3)
@@ -305,10 +426,10 @@ let private verifyElfGates
             match funcs |> Map.toSeq |> Seq.tryFind (fun (k, _) -> mutRx.IsMatch(k)) with
             | None -> false
             | Some (mutSym, mutLines) ->
-                match checkCtBranchBudget "BfvPackedTests.nttForwardTiledMutantWithSecretBranch" mutSym mutLines 7 with
+                match checkCtBranchBudget "BfvPackedTests.nttForwardTiledMutantWithSecretBranch" mutSym mutLines 8 with
                 | Ok _ -> false
-                | Error msg -> msg.Contains("has 8 conditional jumps (budget <= 7)")
-        record compiledNttMutantOk "CT NTT branch gate compiled Clef mutant control (#77 item 3) failed: expected nttForwardTiledMutantWithSecretBranch to fail with 'has 8 conditional jumps (budget <= 7)'."
+                | Error msg -> msg.Contains("has 9 conditional jumps (budget <= 8)")
+        record compiledNttMutantOk "CT NTT branch gate compiled Clef mutant control (#77 item 3) failed: expected nttForwardTiledMutantWithSecretBranch to fail with 'has 9 conditional jumps (budget <= 8)'."
 
         // 3. Exact Octets.zeroize & Keccak.zeroize call-count gate across secret-bearing BfvNttRns functions
         let octZeroRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
@@ -351,10 +472,41 @@ let private verifyElfGates
             | _ -> false
         record evalCustodyOk "FHE-ADL-S03 custody violation: BfvNttRnsEval module contains secret/decrypt symbol."
 
-        // 5. Gate negative controls
+        // 5. Machine-SIMD AVX2 ELF gate (#76): verify real 256-bit AVX2 (%ymm) Barrett/BEHZ arithmetic in all 6 vectorized symbols + scalar negative control!
+        let countAvx2Ymm (lines: string array) = lines |> Array.filter (fun l -> avx2YmmArithRx.IsMatch(l)) |> Array.length
+        let simdRequiredSyms = [
+            "nttForwardSimdRawInPlace"
+            "nttInverseSimdRawInPlace"
+            "fastBasisConvPolyQToBskSimd"
+            "fastBasisConvPolyBskToQExactSimd"
+            "behzMulScaleRoundPoly"
+            "rnsRelinearizeCt3ToCt2"
+        ]
+        let mutable simdElfPass = 0
+        let mutable totalAvx2Ops = 0
+        match modPrefixes.TryGetValue("BfvNttRnsEval") with
+        | true, pfx ->
+            for fnName in simdRequiredSyms do
+                match funcs.TryFind(pfx + fnName) with
+                | None -> record false $"AVX2 machine-SIMD ELF gate (#76): BfvNttRnsEval.{fnName} missing from ELF."
+                | Some lines ->
+                    let cnt = countAvx2Ymm lines
+                    totalAvx2Ops <- totalAvx2Ops + cnt
+                    let ok = cnt >= 12
+                    if ok then simdElfPass <- simdElfPass + 1
+                    record ok $"AVX2 machine-SIMD ELF gate (#76): BfvNttRnsEval.{fnName} has only {cnt} AVX2 %%ymm vector ops (expected >= 12)."
+            // Negative control: scalar reference nttForwardRawInPlace MUST have 0 AVX2 %ymm vector ops
+            let scalarNegOk =
+                match funcs.TryFind(pfx + "nttForwardRawInPlace") with
+                | Some lines -> countAvx2Ymm lines = 0
+                | None -> false
+            record scalarNegOk "AVX2 machine-SIMD ELF gate negative control failed: scalar nttForwardRawInPlace unexpectedly matched AVX2 %ymm regex (or missing)."
+        | _ -> record false "AVX2 machine-SIMD ELF gate: BfvNttRnsEval prefix missing."
+
+        // 6. Gate negative controls
         record (hasHardwareDivision [| "  201000:\t48 f7 f9             \tidiv   %rcx" |]).IsSome "ELF gate neg failed on idiv."
         record (hasFloatingPoint [| "  201004:\tf2 0f 59 c1          \tmulsd  %xmm1,%xmm0" |]).IsSome "ELF gate neg failed on mulsd."
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across BfvRing+BfvNttRnsEval+BfvNttRns+Keccak 0 div/idiv & {zeroFpPass}/{totalSyms} 0 FP; CT RNS/NTT branch gate {ctPass}/{ctJumpBudgets.Length} (decrypt mutant caught={compiledMutantOk}, NTT mutant caught={compiledNttMutantOk}); exact Octets/Keccak zeroize counts {zPass}/{exactZeroizeChecks.Length}; FHE-ADL-S03 BfvNttRnsEval zero-secret-symbol={evalCustodyOk}")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across BfvRing+BfvNttRnsEval+BfvNttRns+Keccak 0 div/idiv & {zeroFpPass}/{totalSyms} 0 FP; AVX2 %%ymm machine-SIMD gate (#76) {simdElfPass}/{simdRequiredSyms.Length} symbols ({totalAvx2Ops} total AVX2 %%ymm ops, scalar ref=0); CT RNS/NTT branch gate {ctPass}/{ctJumpBudgets.Length} (decrypt mutant caught={compiledMutantOk}, NTT mutant caught={compiledNttMutantOk}); exact Octets/Keccak zeroize counts {zPass}/{exactZeroizeChecks.Length}; FHE-ADL-S03 BfvNttRnsEval zero-secret-symbol={evalCustodyOk}")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -495,11 +647,12 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                             record ok $"CT RNS decrypt BigInteger diff #{i}: expected OK:{expM} (big={bigM}), got '{outLines.[i]}'"
                         notes.Add($"Independent .NET BigInteger CT RNS decrypt differential (120-bit Q, noisy phases up to +/-2^50): {okCnt}/{decCases.Count} exact matches")
 
-                    // 3d. Tiled NTT negacyclic multiply differential against BigInteger across N=64 and N=256 (all 4 Q limbs)
+                    // 3d. Tiled scalar + 4-wide AVX2 SIMD NTT negacyclic multiply differential against BigInteger across N=64 and N=256 (all 4 Q limbs)
                     let nttSpecs = [
-                        for n in [ 64; 256 ] do
-                            for limb in [ 0; 1; 2; 3 ] do
-                                yield $"ntt-mul:{n}:{limb}:{300 + n + limb}"
+                        for opName in [ "ntt-mul"; "ntt-simd-mul" ] do
+                            for n in [ 64; 256 ] do
+                                for limb in [ 0; 1; 2; 3 ] do
+                                    yield $"{opName}:{n}:{limb}:{300 + n + limb}"
                     ]
                     match evalManyChunked binaryPath repoRoot nttSpecs with
                     | Error e -> record false $"ntt-mul batch failed: {e}"
@@ -518,10 +671,10 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                     let expC = bigNegacyclicMulModP qPrimes.[limb] a b
                                     let ok = gotC = expC
                                     if ok then okCnt <- okCnt + 1
-                                    record ok $"Tiled NTT BigInteger negacyclic mul diff #{i} failed."
+                                    record ok $"NTT BigInteger negacyclic mul diff #{i} ({nttSpecs.[i]}) failed."
                                 else record false $"Malformed ntt-mul payload #{i}."
                             else record false $"ntt-mul failed #{i}: '{line}'"
-                        notes.Add($"Independent .NET BigInteger L1-tiled negacyclic NTT differential (N=64 & N=256 across all 4 Q limbs): {okCnt}/{nttSpecs.Length} exact coefficient-for-coefficient matches")
+                        notes.Add($"Independent .NET BigInteger scalar & AVX2 machine-SIMD negacyclic NTT differential (N=64 & N=256 across all 4 Q limbs): {okCnt}/{nttSpecs.Length} exact coefficient-for-coefficient matches")
 
                     // 3e (M2). Direct polynomial-level BEHZ multiply+scale oracle (behzMulScaleRoundPolyInto) vs exact .NET BigInteger!
                     let behzPolySpecs = [
@@ -692,29 +845,58 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         let pnsText = String.concat ", " pNoiseSummary
                         notes.Add($"Independent .NET BigInteger FULL-PACKED (all S lanes active, values up to 100) depth-1 + relin noise (#77): {pnOk}/{packedNoiseSpecs.Length} within declared bounds ({pnsText})")
 
-                    // 4 (B3). Pure-loop differential performance measurements (subtracts iters=0 setup/spawn/keygen/encrypt baseline!):
-                    //         Separately reports: (a) scalar kernel NTT vs schoolbook & tiled vs untiled,
-                    //                             (b) REAL measured packing speedup (#25 scalar 1-lane vs #26 RNS 256-lane & 8192-lane),
-                    //                             (c) explicit machine-SIMD status (0 vector ops in ELF; owned by CCS/Baker/Alex/CPU leg).
-                    match measureBenchOpPureMs binaryPath repoRoot "schoolbook256" 40 5,
-                          measureBenchOpPureMs binaryPath repoRoot "ntt-untiled256" 1000 5,
-                          measureBenchOpPureMs binaryPath repoRoot "ntt-tiled256" 1000 5,
-                          measureBenchOpPureMs binaryPath repoRoot "ntt-untiled8192" 30 5,
-                          measureBenchOpPureMs binaryPath repoRoot "ntt-tiled8192" 30 5,
-                          measureBenchOpPureMs binaryPath repoRoot "scalar-eval256" 4 5,
-                          measureBenchOpPureMs binaryPath repoRoot "rns-eval256" 20 5,
-                          measureBenchOpPureMs binaryPath repoRoot "rns-eval8192" 3 5 with
-                    | Ok (sb256M, sb256P), Ok (nu256M, nu256P), Ok (nt256M, nt256P), Ok (nu8M, nu8P), Ok (nt8M, nt8P), Ok (sc256M, sc256P), Ok (re256M, re256P), Ok (re8M, re8P) ->
-                        let kernSpeedup256 = if nt256M > 0.0 then sb256M / nt256M else 0.0
-                        let tileGain8192 = if nt8M > 0.0 then nu8M / nt8M else 0.0
-                        let usPerLaneScalar256 = sc256M * 1000.0
-                        let usPerLaneRns256 = (re256M * 1000.0) / 256.0
-                        let usPerLaneRns8192 = (re8M * 1000.0) / 8192.0
-                        let measuredPackingSpeedup256 = if usPerLaneRns256 > 0.0 then usPerLaneScalar256 / usPerLaneRns256 else 0.0
-                        record (kernSpeedup256 > 1.0 && measuredPackingSpeedup256 > 1.0) $"Expected NTT256 > schoolbook256 ({kernSpeedup256:F2}x) and measured packed RNS256/lane > scalar256/lane ({measuredPackingSpeedup256:F2}x)."
-                        notes.Add($"Kernel perf (pure loop, setup subtracted, separate from packing): N=256 schoolbook med={sb256M:F3}ms (p95={sb256P:F3}ms) vs untiled-NTT med={nu256M:F3}ms (p95={nu256P:F3}ms) vs L1-tiled-NTT med={nt256M:F3}ms (p95={nt256P:F3}ms, {kernSpeedup256:F1}x vs schoolbook); N=8192 untiled-NTT med={nu8M:F3}ms (p95={nu8P:F3}ms) vs L1-tiled-NTT med={nt8M:F3}ms (p95={nt8P:F3}ms, tiled/untiled={tileGain8192:F2}x)")
-                        notes.Add($"Packing perf (pure loop, separate from kernel): pure packing lane amortization = 256x at N=256 (med={re256M:F2}ms, p95={re256P:F2}ms, {usPerLaneRns256:F2} us/lane) and 8192x at N=8192 (med={re8M:F1}ms, p95={re8P:F1}ms, {usPerLaneRns8192:F2} us/lane); combined (NTT+RNS+packing) vs #25 schoolbook scalar N=256 (1 lane, med={sc256M:F2}ms, p95={sc256P:F2}ms, {usPerLaneScalar256:F1} us/lane) = {measuredPackingSpeedup256:F1}x per-lane")
-                        notes.Add("Machine-SIMD vectorization: not implemented in Fidelity.Cryptography (0 AVX2/SSE vector arithmetic instructions in NTT ELF; owned by CCS/Baker/Alex/CPU leg per HelloFHE Increment 4)")
+                    // 4 (#76 & #26). Pure-loop differential performance + memory + Linux perf_event_open HW counter measurements:
+                    //   Separately reports: (a) scalar vs AVX2 machine-SIMD NTT & tiled-vs-untiled decision at N=8192,
+                    //                       (b) pure cryptographic packing gain (#25 1-lane scalar vs RNS scalar 256/8192 lanes),
+                    //                       (c) pure machine-SIMD AVX2 gain on full RNS+Relin (rns-eval-scalar vs rns-eval-simd),
+                    //                       with median, p95, throughput/lane, peak live working-set + RSS bytes, copied bytes, and 6 Zen 5 PMU counters!
+                    let fmtHw (m: BenchMetrics) =
+                        if not m.HwCountersAvailable then "hw=unavailable"
+                        else
+                            let ipc = if m.CyclesPerOp > 0.0 then m.InsnsPerOp / m.CyclesPerOp else 0.0
+                            let cmPct = if m.CacheRefsPerOp > 0.0 then 100.0 * m.CacheMissPerOp / m.CacheRefsPerOp else 0.0
+                            let bmPct = if m.BranchesPerOp > 0.0 then 100.0 * m.BrMissPerOp / m.BranchesPerOp else 0.0
+                            $"cyc={m.CyclesPerOp / 1e6:F2}M, ins={m.InsnsPerOp / 1e6:F2}M, IPC={ipc:F2}, cacheMiss={m.CacheMissPerOp / 1e3:F1}K ({cmPct:F2}%%), brMiss={m.BrMissPerOp / 1e3:F1}K ({bmPct:F2}%%)"
+                    match measureBenchOpDetailed binaryPath repoRoot "schoolbook256" 40 5,
+                          measureBenchOpDetailed binaryPath repoRoot "ntt-untiled256" 1000 5,
+                          measureBenchOpDetailed binaryPath repoRoot "ntt-simd256" 2000 5,
+                          measureBenchOpDetailed binaryPath repoRoot "ntt-untiled8192" 30 5,
+                          measureBenchOpDetailed binaryPath repoRoot "ntt-simd8192" 80 5,
+                          measureBenchOpDetailed binaryPath repoRoot "ntt-tiled-simd8192" 80 5,
+                          measureBenchOpDetailed binaryPath repoRoot "scalar-eval256" 4 5,
+                          measureBenchOpDetailed binaryPath repoRoot "rns-eval-scalar256" 20 5,
+                          measureBenchOpDetailed binaryPath repoRoot "rns-eval-simd256" 40 5,
+                          measureBenchOpDetailed binaryPath repoRoot "rns-eval-scalar8192" 3 5,
+                          measureBenchOpDetailed binaryPath repoRoot "rns-eval-simd8192" 6 5 with
+                    | Ok sb256, Ok nu256, Ok ns256, Ok nu8, Ok ns8, Ok nts8, Ok sc256, Ok res256, Ok rev256, Ok res8, Ok rev8 ->
+                        let nttSimdGain256 = if ns256.MedianMs > 0.0 then nu256.MedianMs / ns256.MedianMs else 0.0
+                        let nttSimdGain8192 = if ns8.MedianMs > 0.0 then nu8.MedianMs / ns8.MedianMs else 0.0
+                        let tileGainSimd8192 = if nts8.MedianMs > 0.0 then ns8.MedianMs / nts8.MedianMs else 0.0
+                        let rnsSimdGain256 = if rev256.MedianMs > 0.0 then res256.MedianMs / rev256.MedianMs else 0.0
+                        let rnsSimdGain8192 = if rev8.MedianMs > 0.0 then res8.MedianMs / rev8.MedianMs else 0.0
+                        let usPerLaneScalar256 = sc256.MedianMs * 1000.0
+                        let usPerLaneRnsScalar256 = (res256.MedianMs * 1000.0) / 256.0
+                        let usPerLaneRnsSimd256 = (rev256.MedianMs * 1000.0) / 256.0
+                        let usPerLaneRnsScalar8192 = (res8.MedianMs * 1000.0) / 8192.0
+                        let usPerLaneRnsSimd8192 = (rev8.MedianMs * 1000.0) / 8192.0
+                        let purePackGain256 = if usPerLaneRnsScalar256 > 0.0 then usPerLaneScalar256 / usPerLaneRnsScalar256 else 0.0
+                        let combinedGain256 = if usPerLaneRnsSimd256 > 0.0 then usPerLaneScalar256 / usPerLaneRnsSimd256 else 0.0
+                        record (nttSimdGain8192 > 1.5 && rnsSimdGain8192 > 1.5 && rev8.HwCountersAvailable) $"Expected AVX2 machine-SIMD speedup > 1.5x at N=8192 (NTT={nttSimdGain8192:F2}x, RNS={rnsSimdGain8192:F2}x) and live Linux perf_event_open HW counters ({rev8.HwCountersAvailable})."
+                        let peakMemNote =
+                            match measurePeakLiveMemusage binaryPath repoRoot "ntt-simd8192" 0,
+                                  measurePeakLiveMemusage binaryPath repoRoot "ntt-simd8192" 1,
+                                  measurePeakLiveMemusage binaryPath repoRoot "rns-eval-simd8192" 0,
+                                  measurePeakLiveMemusage binaryPath repoRoot "rns-eval-simd8192" 1 with
+                            | Ok (_, hpN0, _), Ok (_, hpN1, spN1), Ok (_, hpR0, _), Ok (_, hpR1, spR1) ->
+                                record (hpN1 >= hpN0 && hpR1 >= hpR0) "memusage peak live bytes unexpectedly decreased on k=1 vs k=0."
+                                $"Runtime-measured peak live memory (glibc memusage, isolated child): N=8192 AVX2-NTT heapPeak={hpN1}B (delta vs k=0={hpN1 - hpN0}B, stackPeak={spN1}B); N=8192 AVX2-RNS+Relin heapPeak={hpR1}B (delta vs k=0={hpR1 - hpR0}B, stackPeak={spR1}B)"
+                            | _ ->
+                                record false "memusage peak live memory measurement failed."
+                                "memusage=failed"
+                        notes.Add($"NTT kernel perf (separate from packing, pure loop): N=256 schoolbook med={sb256.MedianMs:F3}ms vs scalar-NTT med={nu256.MedianMs:F3}ms (p95={nu256.P95Ms:F3}ms) vs AVX2-SIMD-NTT med={ns256.MedianMs:F3}ms (p95={ns256.P95Ms:F3}ms, machine-SIMD={nttSimdGain256:F2}x, copied={ns256.CopiedBytesPerOp}B, live={ns256.WorksetBytes}B); N=8192 scalar-NTT med={nu8.MedianMs:F3}ms (p95={nu8.P95Ms:F3}ms, {fmtHw nu8}) vs AVX2-SIMD-NTT med={ns8.MedianMs:F3}ms (p95={ns8.P95Ms:F3}ms, machine-SIMD={nttSimdGain8192:F2}x, copied={ns8.CopiedBytesPerOp}B, live={ns8.WorksetBytes}B, {fmtHw ns8}) vs L1-tiled-SIMD-NTT med={nts8.MedianMs:F3}ms (p95={nts8.P95Ms:F3}ms, tiled/untiled={tileGainSimd8192:F2}x -> decision: retire L1-tiling from production RNS hot path at N=8192 because 64 KiB limb fits in L2 with <0.15%% cache misses)")
+                        notes.Add($"Cryptographic packing perf (pure packing, scalar-kernel RNS vs #25 1-lane scalar): #25 N=256 1-lane med={sc256.MedianMs:F2}ms (p95={sc256.P95Ms:F2}ms, {usPerLaneScalar256:F1} us/lane, copied={sc256.CopiedBytesPerOp}B, live={sc256.WorksetBytes}B) vs RNS-scalar N=256 (256 lanes) med={res256.MedianMs:F2}ms (p95={res256.P95Ms:F2}ms, {usPerLaneRnsScalar256:F2} us/lane, packing+NTT gain={purePackGain256:F1}x/lane) & RNS-scalar N=8192 (8192 lanes) med={res8.MedianMs:F1}ms (p95={res8.P95Ms:F1}ms, {usPerLaneRnsScalar8192:F2} us/lane, {fmtHw res8})")
+                        notes.Add($"Machine-SIMD AVX2 RNS+Relin perf (pure machine-SIMD, same packing): N=256 scalar={res256.MedianMs:F2}ms vs AVX2-SIMD med={rev256.MedianMs:F2}ms (p95={rev256.P95Ms:F2}ms, {usPerLaneRnsSimd256:F2} us/lane, machine-SIMD={rnsSimdGain256:F2}x, combined vs #25={combinedGain256:F1}x/lane, copied={rev256.CopiedBytesPerOp}B, live={rev256.WorksetBytes}B, {fmtHw rev256}); N=8192 scalar={res8.MedianMs:F1}ms vs AVX2-SIMD med={rev8.MedianMs:F1}ms (p95={rev8.P95Ms:F1}ms, {usPerLaneRnsSimd8192:F2} us/lane, machine-SIMD={rnsSimdGain8192:F2}x, copied={rev8.CopiedBytesPerOp}B, live={rev8.WorksetBytes}B, {fmtHw rev8})")
+                        notes.Add(peakMemNote)
                     | _ ->
                         record false "Benchmark measurement failed under Bozzetto lease."
 

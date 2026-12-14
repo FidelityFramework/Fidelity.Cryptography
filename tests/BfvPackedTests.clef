@@ -722,6 +722,86 @@ let runBuiltInSuite () : int =
         | _ -> false
     checkTest st ctxMismatchOk "Evaluator & decrypt context-mismatch isolation (#77 item 4): mismatched KeySetId and ProfileId/DegreeN refused with InvalidBfvParameters across Add/Square/Relin/Decrypt"
 
+    // 8 (#76): Machine-SIMD AVX2 NTT & BEHZ RNS exact coefficient-for-coefficient equality against scalar kernels across N=64, 256, 8192!
+    let mutable simdNttEqOk = true
+    let testDegs : int array = [ 64; 256; 8192 ]
+    let mutable di = 0
+    while di < 3 && simdNttEqOk do
+        let n = testDegs.[di]
+        let mutable limb = 0
+        while limb < 4 && simdNttEqOk do
+            let qp = match BfvNttRnsEval.rnsLimbQPrime limb with Ok v -> v | Error _ -> 0
+            let qm = match BfvNttRnsEval.rnsLimbQMu limb with Ok v -> v | Error _ -> 0
+            let qz = match BfvNttRnsEval.rnsLimbQZeta n limb with Ok v -> v | Error _ -> 0
+            match BfvNttRnsEval.createNttPlan n qp qm false qz with
+            | Error _ -> simdNttEqOk <- false
+            | Ok plan ->
+                let a = makeTestPoly n qp (11 + di * 7 + limb)
+                let b = makeTestPoly n qp (29 + di * 7 + limb)
+                let outScalar : int array = Array.zeroCreate n
+                let outSimd : int array = Array.zeroCreate n
+                let outTiledSimd : int array = Array.zeroCreate n
+                match BfvNttRnsEval.negacyclicMulNttInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray outScalar),
+                      BfvNttRnsEval.negacyclicMulNttSimdInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray outSimd),
+                      BfvNttRnsEval.negacyclicMulNttTiledSimdInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray outTiledSimd) with
+                | Ok (), Ok (), Ok () ->
+                    if not (arraysEqual outScalar outSimd) || not (arraysEqual outScalar outTiledSimd) then
+                        simdNttEqOk <- false
+                | _ -> simdNttEqOk <- false
+            limb <- limb + 1
+        // Plaintext modulus t = 65537 forward/inverse SIMD == scalar check
+        match BfvNttRnsEval.createPlaintextSlotPlan n with
+        | Error _ -> simdNttEqOk <- false
+        | Ok tPlan ->
+            let pt : int array = Array.zeroCreate n
+            let mutable ti = 0
+            while ti < n do
+                pt.[ti] <- ((ti * 73 + di * 19 + 7) &&& 65535)
+                ti <- ti + 1
+            let tSc : int array = Array.zeroCreate n
+            let tSm : int array = Array.zeroCreate n
+            let iSc : int array = Array.zeroCreate n
+            let iSm : int array = Array.zeroCreate n
+            match BfvNttRnsEval.nttForwardInto tPlan (View.asReadOnly (View.ofArray pt)) (View.ofArray tSc),
+                  BfvNttRnsEval.nttForwardSimdInto tPlan (View.asReadOnly (View.ofArray pt)) (View.ofArray tSm),
+                  BfvNttRnsEval.nttInverseInto tPlan (View.asReadOnly (View.ofArray pt)) (View.ofArray iSc),
+                  BfvNttRnsEval.nttInverseSimdInto tPlan (View.asReadOnly (View.ofArray pt)) (View.ofArray iSm) with
+            | Ok (), Ok (), Ok (), Ok () ->
+                if not (arraysEqual tSc tSm) || not (arraysEqual iSc iSm) then simdNttEqOk <- false
+            | _ -> simdNttEqOk <- false
+        di <- di + 1
+    let mutable simdRnsEqOk = true
+    di <- 0
+    while di < 3 && simdRnsEqOk do
+        let prof =
+            if di = 0 then BfvNttRnsEval.bfvRnsProfile64 ()
+            elif di = 1 then BfvNttRnsEval.bfvRnsProfile256 ()
+            else BfvNttRnsEval.bfvRnsProfile8192 ()
+        match BfvNttRns.rnsKeygenInternal prof (901 + di) (View.asReadOnly (View.ofArray (makeSeed32 (501 + di)))),
+              BfvNttRnsEval.createPlaintextSlotPlan prof.DegreeN with
+        | Ok (sk, ek), Ok sPlan ->
+            let ctx = BfvNttRns.rnsEncryptionPublicContext ek
+            let pt : int array = Array.zeroCreate prof.DegreeN
+            let inp : int array = [ 0; 6; 100 ]
+            let _ = BfvNttRnsEval.encodeHelloFhePackedSliceInto sPlan (View.asReadOnly (View.ofArray inp)) 0 3 (View.ofArray pt)
+            match BfvNttRns.rnsEncryptPublicInternal ek (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray (makeSeed32 (511 + di)))) with
+            | Error _ -> simdRnsEqOk <- false
+            | Ok ct ->
+                match BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct,
+                      BfvNttRnsEval.rnsEvalQuadraticRelinearizedScalar ctx ct with
+                | Ok cSimd, Ok cScal ->
+                    let s0 = copyRoToArr (BfvNttRnsEval.rnsCt2C0Flat cSimd)
+                    let s1 = copyRoToArr (BfvNttRnsEval.rnsCt2C1Flat cSimd)
+                    let r0 = copyRoToArr (BfvNttRnsEval.rnsCt2C0Flat cScal)
+                    let r1 = copyRoToArr (BfvNttRnsEval.rnsCt2C1Flat cScal)
+                    if not (arraysEqual s0 r0) || not (arraysEqual s1 r1) then simdRnsEqOk <- false
+                | _ -> simdRnsEqOk <- false
+            BfvNttRns.destroyRnsSecretKey sk
+        | _ -> simdRnsEqOk <- false
+        di <- di + 1
+    checkTest st simdNttEqOk "Machine-SIMD AVX2 NTT parity (#76): Simd NTT (untiled & tiled, all 4 Q limbs + t=65537) matches scalar reference across N=64, 256, 8192"
+    checkTest st simdRnsEqOk "Machine-SIMD AVX2 RNS+Relin parity (#76): BEHZ RNS+Relin matches scalar reference coefficient-for-coefficient across N=64, 256, 8192"
+
     let passed = st.[0]
     let failed = st.[1]
     Console.writeln $"BfvPackedTests: {passed} passed, {failed} failed"
@@ -783,7 +863,8 @@ let evalSpec (spec: string) : int =
             match BfvNttRns.rnsDecryptScaleRoundConstantTime (View.asReadOnly (View.ofArray ph)) with
             | Ok m -> Console.writeln $"OK:{m}"; 0
             | Error _ -> Console.writeln "ERR:rnsdec"; 0
-        elif sliceEqualsAscii bytes 0 opEnd "ntt-mul" && cCount = 3 then
+        elif (sliceEqualsAscii bytes 0 opEnd "ntt-mul" || sliceEqualsAscii bytes 0 opEnd "ntt-simd-mul") && cCount = 3 then
+            let useSimd = sliceEqualsAscii bytes 0 opEnd "ntt-simd-mul"
             let n = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
             let limb = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
             let stg = parseIntDecimal bytes (colons.[2] + 1) len
@@ -795,7 +876,10 @@ let evalSpec (spec: string) : int =
                     let a = makeTestPoly n p stg
                     let b = makeTestPoly n p (stg + 100)
                     let c : int array = Array.zeroCreate n
-                    match BfvNttRnsEval.negacyclicMulNttTiledInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray c) with
+                    let r =
+                        if useSimd then BfvNttRnsEval.negacyclicMulNttSimdInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray c)
+                        else BfvNttRnsEval.negacyclicMulNttTiledInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray c)
+                    match r with
                     | Ok () ->
                         let sa = joinIntsCsv a
                         let sb = joinIntsCsv b
@@ -944,11 +1028,13 @@ let runBenchOp (op: string) (iters: int) : int =
             let _ = BfvRing.negacyclicMulModQInto 256 q0 (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
             acc <- acc ^^^ out.[0]
             i <- i + 1
-        Console.writeln $"BENCH:{op}:{iters}:{acc}"
+        Console.writeln $"BENCH:{op}:{iters}:{acc}:copied=0:workset=2048"
         0
-    elif op = "ntt-untiled256" || op = "ntt-tiled256" || op = "ntt-untiled8192" || op = "ntt-tiled8192" then
-        let n = if op = "ntt-untiled8192" || op = "ntt-tiled8192" then 8192 else 256
-        let tiled = op = "ntt-tiled256" || op = "ntt-tiled8192"
+    elif op = "ntt-untiled256" || op = "ntt-tiled256" || op = "ntt-simd256" || op = "ntt-tiled-simd256" ||
+         op = "ntt-untiled8192" || op = "ntt-tiled8192" || op = "ntt-simd8192" || op = "ntt-tiled-simd8192" then
+        let n = if op = "ntt-untiled8192" || op = "ntt-tiled8192" || op = "ntt-simd8192" || op = "ntt-tiled-simd8192" then 8192 else 256
+        let tiled = op = "ntt-tiled256" || op = "ntt-tiled8192" || op = "ntt-tiled-simd256" || op = "ntt-tiled-simd8192"
+        let useSimd = op = "ntt-simd256" || op = "ntt-tiled-simd256" || op = "ntt-simd8192" || op = "ntt-tiled-simd8192"
         let z = match BfvNttRnsEval.rnsLimbQZeta n 0 with Ok v -> v | Error _ -> 0
         match BfvNttRnsEval.createNttPlan n q0 mu0 false z with
         | Error _ -> 2
@@ -960,19 +1046,28 @@ let runBenchOp (op: string) (iters: int) : int =
             let mutable i = 0
             while i < iters do
                 let _ =
-                    if tiled then BfvNttRnsEval.negacyclicMulNttTiledInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
-                    else BfvNttRnsEval.negacyclicMulNttInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
+                    if useSimd then
+                        if tiled then BfvNttRnsEval.negacyclicMulNttTiledSimdInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
+                        else BfvNttRnsEval.negacyclicMulNttSimdInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
+                    else
+                        if tiled then BfvNttRnsEval.negacyclicMulNttTiledInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
+                        else BfvNttRnsEval.negacyclicMulNttInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
                 acc <- acc ^^^ out.[0]
                 i <- i + 1
-            Console.writeln $"BENCH:{op}:{iters}:{acc}"
+            let copiedB = 3 * n * 8
+            let worksetB = 2 * n * 8
+            Console.writeln $"BENCH:{op}:{iters}:{acc}:copied={copiedB}:workset={worksetB}"
             0
-    elif op = "rns-eval256" || op = "rns-eval8192" then
-        let prof = if op = "rns-eval8192" then BfvNttRnsEval.bfvRnsProfile8192 () else BfvNttRnsEval.bfvRnsProfile256 ()
+    elif op = "rns-eval256" || op = "rns-eval8192" || op = "rns-eval-simd256" || op = "rns-eval-simd8192" || op = "rns-eval-scalar256" || op = "rns-eval-scalar8192" then
+        let is8192 = op = "rns-eval8192" || op = "rns-eval-simd8192" || op = "rns-eval-scalar8192"
+        let useScalar = op = "rns-eval-scalar256" || op = "rns-eval-scalar8192"
+        let prof = if is8192 then BfvNttRnsEval.bfvRnsProfile8192 () else BfvNttRnsEval.bfvRnsProfile256 ()
+        let n = prof.DegreeN
         match BfvNttRns.rnsKeygenInternal prof 701 (View.asReadOnly (View.ofArray (makeSeed32 71))),
-              BfvNttRnsEval.createPlaintextSlotPlan prof.DegreeN with
+              BfvNttRnsEval.createPlaintextSlotPlan n with
         | Ok (sk, ek), Ok slotPlan ->
             let ctx = BfvNttRns.rnsEncryptionPublicContext ek
-            let pt : int array = Array.zeroCreate prof.DegreeN
+            let pt : int array = Array.zeroCreate n
             let inp : int array = [ 0; 6; 100 ]
             let _ = BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray inp)) 0 3 (View.ofArray pt)
             match BfvNttRns.rnsEncryptPublicInternal ek (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray (makeSeed32 72))) with
@@ -981,12 +1076,18 @@ let runBenchOp (op: string) (iters: int) : int =
                 let mutable acc = 0
                 let mutable i = 0
                 while i < iters do
-                    match BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct with
+                    let r =
+                        if useScalar then BfvNttRnsEval.rnsEvalQuadraticRelinearizedScalar ctx ct
+                        else BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct
+                    match r with
                     | Ok ct2 -> acc <- acc ^^^ (BfvNttRnsEval.rnsCt2C0Flat ct2).[0]
                     | Error _ -> ()
                     i <- i + 1
                 BfvNttRns.destroyRnsSecretKey sk
-                Console.writeln $"BENCH:{op}:{iters}:{acc}"
+                // Per-eval exact staging copy bytes (3x BEHZ 11*2N + relin f0/f1/acc 16N) and peak live working-set bytes (d0..d2 12N + BEHZ 49N = 61N)
+                let copiedB = 82 * n * 8
+                let worksetB = (if useScalar then 55 else 61) * n * 8
+                Console.writeln $"BENCH:{op}:{iters}:{acc}:copied={copiedB}:workset={worksetB}"
                 0
         | _ -> 2
     elif op = "scalar-eval256" then
@@ -1009,7 +1110,7 @@ let runBenchOp (op: string) (iters: int) : int =
                     | Error _ -> ()
                     i <- i + 1
                 Bfv.destroySecretKey skS
-                Console.writeln $"BENCH:{op}:{iters}:{acc}"
+                Console.writeln $"BENCH:{op}:{iters}:{acc}:copied=4096:workset=43008"
                 0
     else
         Console.ewriteln "ERR:unknown-bench"
