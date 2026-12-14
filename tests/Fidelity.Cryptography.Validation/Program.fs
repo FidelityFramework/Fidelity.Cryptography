@@ -15,6 +15,7 @@ type private CliOptions = {
     RunFnDsa: bool
     RunSymmetric: bool
     RunHybrid: bool
+    RunMerkle: bool
     ExplicitSelection: bool
     RepoRoot: string option
 }
@@ -44,17 +45,18 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunFnDsa = false
         RunSymmetric = false
         RunHybrid = false
+        RunMerkle = false
         ExplicitSelection = false
         RepoRoot = None
     }
     let rec loop idx opts =
         if idx >= argv.Length then
             if opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true }
+            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; ExplicitSelection = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; ExplicitSelection = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true }
             | "--sha256" ->
@@ -77,13 +79,15 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 loop (idx + 1) { opts with RunSymmetric = true; ExplicitSelection = true }
             | "--hybrid" ->
                 loop (idx + 1) { opts with RunHybrid = true; ExplicitSelection = true }
+            | "--merkle" ->
+                loop (idx + 1) { opts with RunMerkle = true; ExplicitSelection = true }
             | "--root" ->
                 if idx + 1 >= argv.Length then
                     Error "Missing path argument for --root."
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --root <path>."
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --root <path>."
     loop 0 initial
 
 let private reportSuite (name: string) (passed: int) (failed: int) (notes: string list) : bool =
@@ -173,6 +177,11 @@ let main (argv: string array) : int =
 
             if opts.RunHybrid then
                 match HybridTransportSuite.run repoRoot with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunMerkle then
+                match MerkleSuite.run repoRoot with
                 | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
                 | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 

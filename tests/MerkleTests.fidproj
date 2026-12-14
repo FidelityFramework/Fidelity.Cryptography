@@ -1,0 +1,25 @@
+[package]
+name = "Fidelity.Cryptography.MerkleTests"
+version = "0.2.0"
+description = "Native Pure-NTU Clef validation harness for Fidelity.Cryptography.Merkle (IETF PLANTS MTC draft-05, KeyStation offline delegation proofs, EK-RA6M5 wallet trust-update bundles, Cloudflare BYOK checkpoints, #29)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
+Fidelity.Cryptography.Signature = { path = "../src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+Fidelity.Cryptography.Merkle = { path = "../src/Merkle/Fidelity.Cryptography.Merkle.fidproj" }
+
+[build]
+output = "MerkleTests"
+output_kind = "executable"
+sources = [
+    "MerkleTests.clef"
+]

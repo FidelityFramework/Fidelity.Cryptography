@@ -1,0 +1,22 @@
+[package]
+name = "Fidelity.Cryptography.Merkle"
+version = "0.2.0"
+description = "Pure-NTU Clef Merkle Tree Certificates (IETF PLANTS MTC draft-05), domain-separated inclusion/consistency proof verification, KeyStation disconnected delegation log, EK-RA6M5 offline trust-update bundles, and Cloudflare BYOK edge checkpoint transcripts (CRYPTO-ADL-01, CRYPTO-ADL-08, CRYPTO-ADL-11, CRYPTO-ADL-12, CRYPTO-ADL-17, #29)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Signature.Verify = { path = "../Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
+
+[build]
+output = "fidelity_cryptography_merkle"
+output_kind = "library"
+sources = [
+    "MerkleTree.clef"
+]

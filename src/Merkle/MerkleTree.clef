@@ -1,0 +1,1355 @@
+///{ First-party Pure-NTU Clef Merkle Tree Certificates & KeyStation Offline Delegation Proofs (#29).
+     Implements:
+       1. Strict protocol and hash-suite domain separation preventing cross-protocol proof confusion
+          across WebPKI PLANTS MTC draft-05 (standalone vs. landmark-relative), KeyStation private
+          delegation log, and RFC 9162 Certificate Transparency, plus raw RFC 9162 / PLANTS draft-05
+          0x00/0x01 subtree primitives matching Appendix C accumulated test vectors (C.1-C.4).
+       2. Checked subtree alignment (PLANTS draft-05 §4.1), efficient two-subtree interval covering
+          (§4.5.1), bounded non-power-of-two inclusion proof evaluation/verification (§4.3.2-§4.3.3),
+          and bounded subtree consistency proof verification (§4.4.3) over Sha256 or Shake256 with
+          explicit proof-node and leaf-payload scratch budgets (zero hardware division, zero FP).
+       3. Disconnected KeyStation -> EK-RA6M5 wallet offline trust-update bundles and Cloudflare BYOK
+          public checkpoint transcripts (Key-Custody-Entropy-and-Sealing, CRYPTO-ADL-08, CRYPTO-ADL-17):
+          - Abstract WalletTrustState (zero caller-forged epoch/tree-size/landmark mutation).
+          - Post-quantum-only anchor authentication (ML-DSA-65 or FN-DSA-512 primary + optional
+            SLH-DSA standing root cosigner; zero classical ECC).
+          - Strict epoch/tree-size/landmark monotonicity, append-only prefix + landmark subtree
+            consistency verification, atomic install, and fail-closed stale-landmark policy refusal.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12).
+}///
+module Fidelity.Cryptography.Merkle.MerkleTree
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsaVerify
+open Fidelity.Cryptography.Signature.SlhDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaVerify
+
+type MerkleHashSuite =
+    | MerkleSha256
+    | MerkleShake256
+
+type MerkleProtocolDomain =
+    | PlantsMtcStandalone
+    | PlantsMtcLandmarkRelative
+    | KeyStationDelegationLog
+    | CertificateTransparency
+
+type MerkleProofBudget = {
+    MaxProofNodes: int
+    MaxLeafPayloadBytes: int
+}
+
+type CoveringSubtrees = {
+    IsSingle: bool
+    LeftStart: int
+    LeftEnd: int
+    RightStart: int
+    RightEnd: int
+}
+
+type WalletAnchorAlgorithm =
+    | AnchorMlDsa65
+    | AnchorFnDsa512Ipd
+
+type WalletTrustSnapshot = {
+    Domain: MerkleProtocolDomain
+    HashSuite: MerkleHashSuite
+    Epoch: int
+    TreeSize: int
+    ActiveLandmarkId: int
+    MinAcceptedLandmarkId: int
+    LandmarkStart: int
+    LandmarkEnd: int
+}
+
+signature
+    type WalletTrustState
+
+    val domainFormatId (domain: MerkleProtocolDomain) : int
+    val hashSuiteId (suite: MerkleHashSuite) : int
+    val defaultProofBudget () : MerkleProofBudget
+
+    val isValidSubtree (startIdx: int) (endIdx: int) : bool
+    val selectCoveringSubtrees (startIdx: int) (endIdx: int) : Result<CoveringSubtrees, CryptoError>
+
+    val hashRawLeafInto (suite: MerkleHashSuite) (leafPayload: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError>
+    val hashRawNodeInto (suite: MerkleHashSuite) (left32: ReadOnlyView<int>) (right32: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError>
+
+    val hashDomainLeafInto (domain: MerkleProtocolDomain) (suite: MerkleHashSuite) (logId32: ReadOnlyView<int>) (budget: MerkleProofBudget) (leafPayload: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError>
+    val hashDomainNodeInto (domain: MerkleProtocolDomain) (suite: MerkleHashSuite) (logId32: ReadOnlyView<int>) (left32: ReadOnlyView<int>) (right32: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError>
+
+    val evaluateRawSubtreeInclusionInto
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (entryHash32: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (outRoot32: View<int>) : Result<unit, CryptoError>
+
+    val verifyRawSubtreeInclusion
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (entryHash32: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (expectedSubtreeRoot32: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val verifyRawSubtreeConsistency
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (treeSize: int)
+        (startIdx: int)
+        (endIdx: int)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (subtreeHash32: ReadOnlyView<int>)
+        (fullRootHash32: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val evaluateDomainSubtreeInclusionInto
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (outRoot32: View<int>) : Result<unit, CryptoError>
+
+    val verifyDomainSubtreeInclusion
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (expectedSubtreeRoot32: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val verifyDomainSubtreeConsistency
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
+        (treeSize: int)
+        (startIdx: int)
+        (endIdx: int)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (subtreeHash32: ReadOnlyView<int>)
+        (fullRootHash32: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val computeSubtreeHashFromLeavesInto
+        (suite: MerkleHashSuite)
+        (leafHashesFlat: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (outRoot32: View<int>) : Result<unit, CryptoError>
+
+    val computeDomainSubtreeHashFromLeavesInto
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (leafHashesFlat: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (outRoot32: View<int>) : Result<unit, CryptoError>
+
+    val encodeCheckpointTranscriptInto
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (epoch: int)
+        (treeSize: int)
+        (landmarkId: int)
+        (minAcceptedLandmarkId: int)
+        (landmarkStart: int)
+        (landmarkEnd: int)
+        (root32: ReadOnlyView<int>)
+        (landmarkRoot32: ReadOnlyView<int>)
+        (outTranscript154: View<int>) : Result<unit, CryptoError>
+
+    val createWalletTrustState
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (anchorAlg: WalletAnchorAlgorithm)
+        (primaryAnchorPk: ReadOnlyView<int>)
+        (cosignerOpt: Option<SlhDsaParameterSet * ReadOnlyView<int>>)
+        (initialEpoch: int)
+        (initialTreeSize: int)
+        (initialRoot32: ReadOnlyView<int>)
+        (initialLandmarkId: int)
+        (minAcceptedLandmarkId: int)
+        (landmarkStart: int)
+        (landmarkEnd: int)
+        (landmarkRoot32: ReadOnlyView<int>) : Result<WalletTrustState, CryptoError>
+
+    val snapshotWalletTrustState (state: WalletTrustState) : WalletTrustSnapshot
+    val readWalletCurrentRootInto (state: WalletTrustState) (outRoot32: View<int>) : Result<unit, CryptoError>
+    val readWalletLandmarkRootInto (state: WalletTrustState) (outRoot32: View<int>) : Result<unit, CryptoError>
+
+    val verifyAndApplyTrustUpdate
+        (state: WalletTrustState)
+        (budget: MerkleProofBudget)
+        (newEpoch: int)
+        (newTreeSize: int)
+        (newRoot32: ReadOnlyView<int>)
+        (newLandmarkId: int)
+        (newMinAcceptedLandmarkId: int)
+        (newLandmarkStart: int)
+        (newLandmarkEnd: int)
+        (newLandmarkRoot32: ReadOnlyView<int>)
+        (prefixConsistencyProofFlat: ReadOnlyView<int>)
+        (landmarkConsistencyProofFlat: ReadOnlyView<int>)
+        (primarySig: ReadOnlyView<int>)
+        (cosignerSigOpt: Option<ReadOnlyView<int>>) : Result<unit, CryptoError>
+
+    val verifyLandmarkRelativePresentation
+        (state: WalletTrustState)
+        (budget: MerkleProofBudget)
+        (presentedDomain: MerkleProtocolDomain)
+        (presentedSuite: MerkleHashSuite)
+        (presentedLogId32: ReadOnlyView<int>)
+        (presentedLandmarkId: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (inclusionProofFlat: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val verifyStandalonePresentation
+        (state: WalletTrustState)
+        (budget: MerkleProofBudget)
+        (presentedDomain: MerkleProtocolDomain)
+        (presentedSuite: MerkleHashSuite)
+        (presentedLogId32: ReadOnlyView<int>)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (inclusionProofFlat: ReadOnlyView<int>)
+        (checkpointSig: ReadOnlyView<int>) : Result<unit, CryptoError>
+end
+
+module MerkleTree : gradeZero =
+    let literal HASH_LEN = 32
+    let literal W32 = 4294967295
+    let literal HARD_MAX_PROOF_NODES = 64
+    let literal HARD_MAX_LEAF_BYTES = 65536
+    let literal MAX_TREE_SIZE = 1073741824
+    let literal TRANSCRIPT_LEN = 154
+
+    // ASCII "fidelity.merkle.trust-update.v1" (31 bytes) for PQ anchor signature domain separation.
+    let trustUpdateCtx : int array =
+        [ 102; 105; 100; 101; 108; 105; 116; 121; 46; 109; 101; 114; 107; 108; 101; 46
+          116; 114; 117; 115; 116; 45; 117; 112; 100; 97; 116; 101; 46; 118; 49 ]
+
+    type WalletTrustState = {
+        Domain: MerkleProtocolDomain
+        HashSuite: MerkleHashSuite
+        LogId32: int array
+        AnchorAlg: WalletAnchorAlgorithm
+        PrimaryAnchorPk: int array
+        HasCosigner: bool
+        CosignerParam: SlhDsaParameterSet
+        CosignerPk: int array
+        CurrentRoot32: int array
+        ActiveLandmarkRoot32: int array
+        mutable CurrentEpoch: int
+        mutable CurrentTreeSize: int
+        mutable ActiveLandmarkId: int
+        mutable MinAcceptedLandmarkId: int
+        mutable LandmarkStart: int
+        mutable LandmarkEnd: int
+    }
+
+    let domainFormatId (domain: MerkleProtocolDomain) : int =
+        match domain with
+        | PlantsMtcStandalone -> 16
+        | PlantsMtcLandmarkRelative -> 17
+        | KeyStationDelegationLog -> 32
+        | CertificateTransparency -> 48
+
+    let hashSuiteId (suite: MerkleHashSuite) : int =
+        match suite with
+        | MerkleSha256 -> 1
+        | MerkleShake256 -> 2
+
+    let defaultProofBudget () : MerkleProofBudget =
+        { MaxProofNodes = 64; MaxLeafPayloadBytes = 16384 }
+
+    let isBudgetValid (budget: MerkleProofBudget) : bool =
+        budget.MaxProofNodes > 0 && budget.MaxProofNodes <= HARD_MAX_PROOF_NODES
+        && budget.MaxLeafPayloadBytes > 0 && budget.MaxLeafPayloadBytes <= HARD_MAX_LEAF_BYTES
+
+    let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyArrToArr (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let storeU64Be (dst: int array) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 56) &&& 255
+        dst.[off + 1] <- (v >>> 48) &&& 255
+        dst.[off + 2] <- (v >>> 40) &&& 255
+        dst.[off + 3] <- (v >>> 32) &&& 255
+        dst.[off + 4] <- (v >>> 24) &&& 255
+        dst.[off + 5] <- (v >>> 16) &&& 255
+        dst.[off + 6] <- (v >>> 8) &&& 255
+        dst.[off + 7] <- v &&& 255
+
+    // Zero-div exact power-of-2 bit ceiling for 1 <= x <= MAX_TREE_SIZE: smallest 2^k >= x.
+    // Bounded by MAX_TREE_SIZE (2^30) so left-shift can never overflow signed 32-bit or 64-bit int.
+    let bitCeil (x: int) : int =
+        let mutable p = 1
+        while p < x && p < MAX_TREE_SIZE do
+            p <- p <<< 1
+        p
+
+    // PLANTS MTC draft-05 §4.1:
+    //   0 <= start < end <= MAX_TREE_SIZE, and start is a multiple of BIT_CEIL(end - start).
+    let isValidSubtree (startIdx: int) (endIdx: int) : bool =
+        if startIdx < 0 || endIdx <= startIdx || endIdx > MAX_TREE_SIZE then
+            false
+        else
+            let span = endIdx - startIdx
+            let align = bitCeil span
+            (startIdx &&& (align - 1)) = 0
+
+    // PLANTS MTC draft-05 §4.5.1:
+    //   Returns single subtree if [start, end) is already a valid subtree,
+    //   otherwise returns exact adjacent covering pair [leftStart, mid) and [mid, end).
+    let selectCoveringSubtrees (startIdx: int) (endIdx: int) : Result<CoveringSubtrees, CryptoError> =
+        if startIdx < 0 || endIdx <= startIdx || endIdx > MAX_TREE_SIZE then
+            Error InvalidPublicInput
+        elif isValidSubtree startIdx endIdx then
+            Ok { IsSingle = true; LeftStart = startIdx; LeftEnd = endIdx; RightStart = endIdx; RightEnd = endIdx }
+        else
+            let last = endIdx - 1
+            let diff = startIdx ^^^ last
+            let mutable split = 0
+            let mutable tmp = diff
+            while tmp > 1 do
+                tmp <- tmp >>> 1
+                split <- split + 1
+            let midMask = 0 - (1 <<< split)
+            let mid = last &&& midMask
+            let mutable b = split - 1
+            let mutable leftSplit = 0
+            let mutable foundZero = false
+            while b >= 0 && not foundZero do
+                if ((startIdx >>> b) &&& 1) = 0 then
+                    leftSplit <- b + 1
+                    foundZero <- true
+                b <- b - 1
+            let leftMask = 0 - (1 <<< leftSplit)
+            let leftStart = startIdx &&& leftMask
+            Ok { IsSingle = false; LeftStart = leftStart; LeftEnd = mid; RightStart = mid; RightEnd = endIdx }
+
+    // Unified 32-byte hash over pre-validated contiguous int array buffer using Sha256.clef or Shake.clef (zero div/idiv).
+    let hashBuffer32 (suite: MerkleHashSuite) (buf: int array) (outArr32: int array) : Result<unit, CryptoError> =
+        match suite with
+        | MerkleSha256 ->
+            match hashInto buf outArr32 with
+            | Ok () -> Ok ()
+            | Error _ -> Error DeviceFault
+        | MerkleShake256 ->
+            match Shake.shake256Into (View.asReadOnly (View.ofArray buf)) (View.ofArray outArr32) with
+            | Ok () -> Ok ()
+            | Error _ -> Error DeviceFault
+
+    // RFC 9162 / PLANTS MTC draft-05 raw leaf hash: H(0x00 || leafPayload).
+    let hashRawLeafInto (suite: MerkleHashSuite) (leafPayload: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError> =
+        let pLen = View.length leafPayload
+        if View.length outHash32 <> HASH_LEN then
+            Octets.zeroize outHash32
+            Error InvalidLength
+        elif pLen > HARD_MAX_LEAF_BYTES then
+            Octets.zeroize outHash32
+            Error ResourceExhausted
+        else
+            let bad = Octets.findInvalidOctet leafPayload
+            if bad <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet bad)
+            else
+                let buf : int array = Array.zeroCreate (1 + pLen)
+                buf.[0] <- 0
+                copyRoToArr buf 1 leafPayload 0 pLen
+                let outArr : int array = Array.zeroCreate HASH_LEN
+                let r = hashBuffer32 suite buf outArr
+                Octets.zeroize (View.ofArray buf)
+                match r with
+                | Ok () ->
+                    copyArrToView outHash32 0 outArr 0 HASH_LEN
+                    Octets.zeroize (View.ofArray outArr)
+                    Ok ()
+                | Error e ->
+                    Octets.zeroize (View.ofArray outArr)
+                    Octets.zeroize outHash32
+                    Error e
+
+    // RFC 9162 / PLANTS MTC draft-05 raw interior node hash: H(0x01 || left32 || right32).
+    let hashRawNodeArrInto (suite: MerkleHashSuite) (left32: int array) (right32: int array) (outArr32: int array) : Result<unit, CryptoError> =
+        let buf : int array = Array.zeroCreate 65
+        buf.[0] <- 1
+        copyArrToArr buf 1 left32 0 HASH_LEN
+        copyArrToArr buf 33 right32 0 HASH_LEN
+        let r = hashBuffer32 suite buf outArr32
+        Octets.zeroize (View.ofArray buf)
+        r
+
+    let hashRawNodeInto (suite: MerkleHashSuite) (left32: ReadOnlyView<int>) (right32: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError> =
+        if View.length left32 <> HASH_LEN || View.length right32 <> HASH_LEN || View.length outHash32 <> HASH_LEN then
+            Octets.zeroize outHash32
+            Error InvalidLength
+        else
+            let badL = Octets.findInvalidOctet left32
+            let badR = Octets.findInvalidOctet right32
+            if badL <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badL)
+            elif badR <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badR)
+            else
+                let lArr : int array = Array.zeroCreate HASH_LEN
+                let rArr : int array = Array.zeroCreate HASH_LEN
+                let outArr : int array = Array.zeroCreate HASH_LEN
+                copyRoToArr lArr 0 left32 0 HASH_LEN
+                copyRoToArr rArr 0 right32 0 HASH_LEN
+                let r = hashRawNodeArrInto suite lArr rArr outArr
+                Octets.zeroize (View.ofArray lArr)
+                Octets.zeroize (View.ofArray rArr)
+                match r with
+                | Ok () ->
+                    copyArrToView outHash32 0 outArr 0 HASH_LEN
+                    Octets.zeroize (View.ofArray outArr)
+                    Ok ()
+                | Error e ->
+                    Octets.zeroize (View.ofArray outArr)
+                    Octets.zeroize outHash32
+                    Error e
+
+    // Domain-separated leaf hash: H(0x00 || domainId(1) || suiteId(1) || logId32(32) || leafPayload).
+    let hashDomainLeafInto (domain: MerkleProtocolDomain) (suite: MerkleHashSuite) (logId32: ReadOnlyView<int>) (budget: MerkleProofBudget) (leafPayload: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError> =
+        let pLen = View.length leafPayload
+        if View.length logId32 <> HASH_LEN || View.length outHash32 <> HASH_LEN then
+            Octets.zeroize outHash32
+            Error InvalidLength
+        elif not (isBudgetValid budget) then
+            Octets.zeroize outHash32
+            Error InvalidPublicInput
+        elif pLen > budget.MaxLeafPayloadBytes then
+            Octets.zeroize outHash32
+            Error ResourceExhausted
+        else
+            let badLog = Octets.findInvalidOctet logId32
+            let badPay = Octets.findInvalidOctet leafPayload
+            if badLog <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badLog)
+            elif badPay <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badPay)
+            else
+                let buf : int array = Array.zeroCreate (35 + pLen)
+                buf.[0] <- 0
+                buf.[1] <- domainFormatId domain
+                buf.[2] <- hashSuiteId suite
+                copyRoToArr buf 3 logId32 0 HASH_LEN
+                copyRoToArr buf 35 leafPayload 0 pLen
+                let outArr : int array = Array.zeroCreate HASH_LEN
+                let r = hashBuffer32 suite buf outArr
+                Octets.zeroize (View.ofArray buf)
+                match r with
+                | Ok () ->
+                    copyArrToView outHash32 0 outArr 0 HASH_LEN
+                    Octets.zeroize (View.ofArray outArr)
+                    Ok ()
+                | Error e ->
+                    Octets.zeroize (View.ofArray outArr)
+                    Octets.zeroize outHash32
+                    Error e
+
+    // Domain-separated interior node hash: H(0x01 || domainId(1) || suiteId(1) || logId32(32) || left32 || right32).
+    let hashDomainNodeArrInto (domain: MerkleProtocolDomain) (suite: MerkleHashSuite) (logId32Arr: int array) (left32: int array) (right32: int array) (outArr32: int array) : Result<unit, CryptoError> =
+        let buf : int array = Array.zeroCreate 99
+        buf.[0] <- 1
+        buf.[1] <- domainFormatId domain
+        buf.[2] <- hashSuiteId suite
+        copyArrToArr buf 3 logId32Arr 0 HASH_LEN
+        copyArrToArr buf 35 left32 0 HASH_LEN
+        copyArrToArr buf 67 right32 0 HASH_LEN
+        let r = hashBuffer32 suite buf outArr32
+        Octets.zeroize (View.ofArray buf)
+        r
+
+    let hashDomainNodeInto (domain: MerkleProtocolDomain) (suite: MerkleHashSuite) (logId32: ReadOnlyView<int>) (left32: ReadOnlyView<int>) (right32: ReadOnlyView<int>) (outHash32: View<int>) : Result<unit, CryptoError> =
+        if View.length logId32 <> HASH_LEN || View.length left32 <> HASH_LEN || View.length right32 <> HASH_LEN || View.length outHash32 <> HASH_LEN then
+            Octets.zeroize outHash32
+            Error InvalidLength
+        else
+            let badLog = Octets.findInvalidOctet logId32
+            let badL = Octets.findInvalidOctet left32
+            let badR = Octets.findInvalidOctet right32
+            if badLog <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badLog)
+            elif badL <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badL)
+            elif badR <> -1 then
+                Octets.zeroize outHash32
+                Error (InvalidOctet badR)
+            else
+                let logArr : int array = Array.zeroCreate HASH_LEN
+                let lArr : int array = Array.zeroCreate HASH_LEN
+                let rArr : int array = Array.zeroCreate HASH_LEN
+                let outArr : int array = Array.zeroCreate HASH_LEN
+                copyRoToArr logArr 0 logId32 0 HASH_LEN
+                copyRoToArr lArr 0 left32 0 HASH_LEN
+                copyRoToArr rArr 0 right32 0 HASH_LEN
+                let r = hashDomainNodeArrInto domain suite logArr lArr rArr outArr
+                Octets.zeroize (View.ofArray logArr)
+                Octets.zeroize (View.ofArray lArr)
+                Octets.zeroize (View.ofArray rArr)
+                match r with
+                | Ok () ->
+                    copyArrToView outHash32 0 outArr 0 HASH_LEN
+                    Octets.zeroize (View.ofArray outArr)
+                    Ok ()
+                | Error e ->
+                    Octets.zeroize (View.ofArray outArr)
+                    Octets.zeroize outHash32
+                    Error e
+
+    // Internal node combiner supporting raw PLANTS/RFC-9162 mode (useDomain=false) or strict typed domain mode (useDomain=true).
+    let combineNodesArr
+        (useDomain: bool)
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logIdArr: int array)
+        (left32: int array)
+        (right32: int array)
+        (out32: int array) : Result<unit, CryptoError> =
+        if useDomain then
+            hashDomainNodeArrInto domain suite logIdArr left32 right32 out32
+        else
+            hashRawNodeArrInto suite left32 right32 out32
+
+    // Shared PLANTS MTC draft-05 §4.3.2 Subtree Inclusion Proof Evaluator (zero div/idiv).
+    let evaluateInclusionCore
+        (useDomain: bool)
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logIdArr: int array)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (entryHashArr: int array)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (outRoot32: View<int>) : Result<unit, CryptoError> =
+        let proofBytes = View.length proofNodesFlat
+        if View.length outRoot32 <> HASH_LEN then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        elif not (isBudgetValid budget) then
+            Octets.zeroize outRoot32
+            Error InvalidPublicInput
+        elif (proofBytes &&& 31) <> 0 then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            let nodeCount = proofBytes >>> 5
+            if nodeCount > budget.MaxProofNodes then
+                Octets.zeroize outRoot32
+                Error ResourceExhausted
+            elif not (isValidSubtree startIdx endIdx) || entryIndex < startIdx || entryIndex >= endIdx then
+                Octets.zeroize outRoot32
+                Error InvalidPublicInput
+            else
+                let badProof = Octets.findInvalidOctet proofNodesFlat
+                if badProof <> -1 then
+                    Octets.zeroize outRoot32
+                    Error (InvalidOctet badProof)
+                else
+                    let mutable fn = entryIndex - startIdx
+                    let mutable sn = endIdx - startIdx - 1
+                    let r : int array = Array.zeroCreate HASH_LEN
+                    let p : int array = Array.zeroCreate HASH_LEN
+                    let tmp : int array = Array.zeroCreate HASH_LEN
+                    copyArrToArr r 0 entryHashArr 0 HASH_LEN
+                    let mutable i = 0
+                    let mutable hasErr = false
+                    let mutable firstErr = DeviceFault
+                    while i < nodeCount && not hasErr do
+                        if sn = 0 then
+                            hasErr <- true
+                            firstErr <- InvalidLength
+                        else
+                            copyRoToArr p 0 proofNodesFlat (i <<< 5) HASH_LEN
+                            let stepRes =
+                                if ((fn &&& 1) <> 0) || (fn = sn) then
+                                    let cr = combineNodesArr useDomain domain suite logIdArr p r tmp
+                                    if (fn &&& 1) = 0 then
+                                        while fn <> 0 && (fn &&& 1) = 0 do
+                                            fn <- fn >>> 1
+                                            sn <- sn >>> 1
+                                    cr
+                                else
+                                    combineNodesArr useDomain domain suite logIdArr r p tmp
+                            match stepRes with
+                            | Error e ->
+                                hasErr <- true
+                                firstErr <- e
+                            | Ok () ->
+                                copyArrToArr r 0 tmp 0 HASH_LEN
+                                fn <- fn >>> 1
+                                sn <- sn >>> 1
+                        i <- i + 1
+                    let finalRes : Result<unit, CryptoError> =
+                        if hasErr then
+                            Error firstErr
+                        elif sn <> 0 then
+                            Error InvalidLength
+                        else
+                            copyArrToView outRoot32 0 r 0 HASH_LEN
+                            Ok ()
+                    Octets.zeroize (View.ofArray r)
+                    Octets.zeroize (View.ofArray p)
+                    Octets.zeroize (View.ofArray tmp)
+                    match finalRes with
+                    | Ok () -> Ok ()
+                    | Error e ->
+                        Octets.zeroize outRoot32
+                        Error e
+
+    // Shared PLANTS MTC draft-05 §4.4.3 Subtree Consistency Proof Verifier (zero div/idiv).
+    let verifyConsistencyCore
+        (useDomain: bool)
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logIdArr: int array)
+        (budget: MerkleProofBudget)
+        (treeSize: int)
+        (startIdx: int)
+        (endIdx: int)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (subtreeHash32: ReadOnlyView<int>)
+        (fullRootHash32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        let proofBytes = View.length proofNodesFlat
+        if View.length subtreeHash32 <> HASH_LEN || View.length fullRootHash32 <> HASH_LEN || (proofBytes &&& 31) <> 0 then
+            Error InvalidLength
+        elif not (isBudgetValid budget) then
+            Error InvalidPublicInput
+        else
+            let nodeCount = proofBytes >>> 5
+            if nodeCount > budget.MaxProofNodes then
+                Error ResourceExhausted
+            elif treeSize <= 0 || treeSize > MAX_TREE_SIZE || not (isValidSubtree startIdx endIdx) || endIdx > treeSize then
+                Error InvalidPublicInput
+            else
+                let badSub = Octets.findInvalidOctet subtreeHash32
+                let badFull = Octets.findInvalidOctet fullRootHash32
+                let badPrf = Octets.findInvalidOctet proofNodesFlat
+                if badSub <> -1 then Error (InvalidOctet badSub)
+                elif badFull <> -1 then Error (InvalidOctet badFull)
+                elif badPrf <> -1 then Error (InvalidOctet badPrf)
+                else
+                    let mutable fn = startIdx
+                    let mutable sn = endIdx - 1
+                    let mutable tn = treeSize - 1
+                    if sn = tn then
+                        while fn <> sn do
+                            fn <- fn >>> 1
+                            sn <- sn >>> 1
+                            tn <- tn >>> 1
+                    else
+                        while fn <> sn && (sn &&& 1) <> 0 do
+                            fn <- fn >>> 1
+                            sn <- sn >>> 1
+                            tn <- tn >>> 1
+
+                    let fr : int array = Array.zeroCreate HASH_LEN
+                    let sr : int array = Array.zeroCreate HASH_LEN
+                    let c : int array = Array.zeroCreate HASH_LEN
+                    let tmp : int array = Array.zeroCreate HASH_LEN
+                    let mutable proofIdx = 0
+                    let mutable hasErr = false
+                    let mutable firstErr = DeviceFault
+
+                    if fn = sn then
+                        copyRoToArr fr 0 subtreeHash32 0 HASH_LEN
+                        copyRoToArr sr 0 subtreeHash32 0 HASH_LEN
+                    else
+                        if nodeCount = 0 then
+                            hasErr <- true
+                            firstErr <- InvalidLength
+                        else
+                            copyRoToArr fr 0 proofNodesFlat 0 HASH_LEN
+                            copyRoToArr sr 0 proofNodesFlat 0 HASH_LEN
+                            proofIdx <- 1
+
+                    while proofIdx < nodeCount && not hasErr do
+                        if tn = 0 then
+                            hasErr <- true
+                            firstErr <- InvalidLength
+                        else
+                            copyRoToArr c 0 proofNodesFlat (proofIdx <<< 5) HASH_LEN
+                            if ((sn &&& 1) <> 0) || (sn = tn) then
+                                let mutable stepOk = true
+                                if fn < sn then
+                                    match combineNodesArr useDomain domain suite logIdArr c fr tmp with
+                                    | Error e ->
+                                        hasErr <- true
+                                        firstErr <- e
+                                        stepOk <- false
+                                    | Ok () -> copyArrToArr fr 0 tmp 0 HASH_LEN
+                                if stepOk then
+                                    match combineNodesArr useDomain domain suite logIdArr c sr tmp with
+                                    | Error e ->
+                                        hasErr <- true
+                                        firstErr <- e
+                                    | Ok () ->
+                                        copyArrToArr sr 0 tmp 0 HASH_LEN
+                                        while sn <> 0 && (sn &&& 1) = 0 do
+                                            fn <- fn >>> 1
+                                            sn <- sn >>> 1
+                                            tn <- tn >>> 1
+                            else
+                                match combineNodesArr useDomain domain suite logIdArr sr c tmp with
+                                | Error e ->
+                                    hasErr <- true
+                                    firstErr <- e
+                                | Ok () -> copyArrToArr sr 0 tmp 0 HASH_LEN
+                            if not hasErr then
+                                fn <- fn >>> 1
+                                sn <- sn >>> 1
+                                tn <- tn >>> 1
+                        proofIdx <- proofIdx + 1
+
+                    let finalRes : Result<unit, CryptoError> =
+                        if hasErr then
+                            Error firstErr
+                        elif tn <> 0 then
+                            Error InvalidLength
+                        else
+                            let frEq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray fr)) subtreeHash32
+                            let srEq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray sr)) fullRootHash32
+                            if frEq && srEq then Ok () else Error AuthenticationFailed
+                    Octets.zeroize (View.ofArray fr)
+                    Octets.zeroize (View.ofArray sr)
+                    Octets.zeroize (View.ofArray c)
+                    Octets.zeroize (View.ofArray tmp)
+                    finalRes
+
+    let evaluateRawSubtreeInclusionInto
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (entryHash32: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (outRoot32: View<int>) : Result<unit, CryptoError> =
+        if View.length entryHash32 <> HASH_LEN then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            let badEntry = Octets.findInvalidOctet entryHash32
+            if badEntry <> -1 then
+                Octets.zeroize outRoot32
+                Error (InvalidOctet badEntry)
+            else
+                let eArr : int array = Array.zeroCreate HASH_LEN
+                let emptyLog : int array = Array.zeroCreate 0
+                copyRoToArr eArr 0 entryHash32 0 HASH_LEN
+                let r = evaluateInclusionCore false PlantsMtcStandalone suite emptyLog budget startIdx endIdx entryIndex eArr proofNodesFlat outRoot32
+                Octets.zeroize (View.ofArray eArr)
+                r
+
+    let verifyRawSubtreeInclusion
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (entryHash32: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (expectedSubtreeRoot32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if View.length expectedSubtreeRoot32 <> HASH_LEN then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedSubtreeRoot32
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate HASH_LEN
+                let evalRes = evaluateRawSubtreeInclusionInto suite budget startIdx endIdx entryIndex entryHash32 proofNodesFlat (View.ofArray computed)
+                let res : Result<unit, CryptoError> =
+                    match evalRes with
+                    | Error e -> Error e
+                    | Ok () ->
+                        if Octets.constantTimeEqual (View.asReadOnly (View.ofArray computed)) expectedSubtreeRoot32 then
+                            Ok ()
+                        else
+                            Error AuthenticationFailed
+                Octets.zeroize (View.ofArray computed)
+                res
+
+    let verifyRawSubtreeConsistency
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (treeSize: int)
+        (startIdx: int)
+        (endIdx: int)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (subtreeHash32: ReadOnlyView<int>)
+        (fullRootHash32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        let emptyLog : int array = Array.zeroCreate 0
+        verifyConsistencyCore false PlantsMtcStandalone suite emptyLog budget treeSize startIdx endIdx proofNodesFlat subtreeHash32 fullRootHash32
+
+    let evaluateDomainSubtreeInclusionInto
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (outRoot32: View<int>) : Result<unit, CryptoError> =
+        if View.length logId32 <> HASH_LEN then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            let leafHash : int array = Array.zeroCreate HASH_LEN
+            match hashDomainLeafInto domain suite logId32 budget leafPayload (View.ofArray leafHash) with
+            | Error e ->
+                Octets.zeroize (View.ofArray leafHash)
+                Octets.zeroize outRoot32
+                Error e
+            | Ok () ->
+                let logArr : int array = Array.zeroCreate HASH_LEN
+                copyRoToArr logArr 0 logId32 0 HASH_LEN
+                let r = evaluateInclusionCore true domain suite logArr budget startIdx endIdx entryIndex leafHash proofNodesFlat outRoot32
+                Octets.zeroize (View.ofArray leafHash)
+                Octets.zeroize (View.ofArray logArr)
+                r
+
+    let verifyDomainSubtreeInclusion
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (expectedSubtreeRoot32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if View.length expectedSubtreeRoot32 <> HASH_LEN then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedSubtreeRoot32
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate HASH_LEN
+                let evalRes = evaluateDomainSubtreeInclusionInto domain suite logId32 budget startIdx endIdx entryIndex leafPayload proofNodesFlat (View.ofArray computed)
+                let res : Result<unit, CryptoError> =
+                    match evalRes with
+                    | Error e -> Error e
+                    | Ok () ->
+                        if Octets.constantTimeEqual (View.asReadOnly (View.ofArray computed)) expectedSubtreeRoot32 then
+                            Ok ()
+                        else
+                            Error AuthenticationFailed
+                Octets.zeroize (View.ofArray computed)
+                res
+
+    let verifyDomainSubtreeConsistency
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (budget: MerkleProofBudget)
+        (treeSize: int)
+        (startIdx: int)
+        (endIdx: int)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (subtreeHash32: ReadOnlyView<int>)
+        (fullRootHash32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if View.length logId32 <> HASH_LEN then
+            Error InvalidLength
+        else
+            let badLog = Octets.findInvalidOctet logId32
+            if badLog <> -1 then
+                Error (InvalidOctet badLog)
+            else
+                let logArr : int array = Array.zeroCreate HASH_LEN
+                copyRoToArr logArr 0 logId32 0 HASH_LEN
+                let r = verifyConsistencyCore true domain suite logArr budget treeSize startIdx endIdx proofNodesFlat subtreeHash32 fullRootHash32
+                Octets.zeroize (View.ofArray logArr)
+                r
+
+    // Iterative stack-based MTH(D[start:end]) over pre-hashed leaves (bounded stack depth <= 64, zero recursion, zero div/idiv).
+    let computeSubtreeHashCore
+        (useDomain: bool)
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logIdArr: int array)
+        (leafHashesFlat: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (outRoot32: View<int>) : Result<unit, CryptoError> =
+        let flatLen = View.length leafHashesFlat
+        if View.length outRoot32 <> HASH_LEN || (flatLen &&& 31) <> 0 then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            let totalLeaves = flatLen >>> 5
+            if not (isValidSubtree startIdx endIdx) || endIdx > totalLeaves then
+                Octets.zeroize outRoot32
+                Error InvalidPublicInput
+            else
+                let bad = Octets.findInvalidOctet leafHashesFlat
+                if bad <> -1 then
+                    Octets.zeroize outRoot32
+                    Error (InvalidOctet bad)
+                else
+                    // Standard RFC 9162 left-leaning power-of-2 subtree stack (max depth 64).
+                    let stackHashes : int array = Array.zeroCreate (64 * HASH_LEN)
+                    let stackHeights : int array = Array.zeroCreate 64
+                    let mutable top = 0
+                    let leftBuf : int array = Array.zeroCreate HASH_LEN
+                    let rightBuf : int array = Array.zeroCreate HASH_LEN
+                    let merged : int array = Array.zeroCreate HASH_LEN
+                    let mutable hasErr = false
+                    let mutable firstErr = DeviceFault
+                    let mutable idx = startIdx
+                    while idx < endIdx && not hasErr do
+                        copyRoToArr stackHashes (top <<< 5) leafHashesFlat (idx <<< 5) HASH_LEN
+                        stackHeights.[top] <- 0
+                        top <- top + 1
+                        while top >= 2 && stackHeights.[top - 1] = stackHeights.[top - 2] && not hasErr do
+                            copyArrToArr leftBuf 0 stackHashes ((top - 2) <<< 5) HASH_LEN
+                            copyArrToArr rightBuf 0 stackHashes ((top - 1) <<< 5) HASH_LEN
+                            match combineNodesArr useDomain domain suite logIdArr leftBuf rightBuf merged with
+                            | Error e ->
+                                hasErr <- true
+                                firstErr <- e
+                            | Ok () ->
+                                copyArrToArr stackHashes ((top - 2) <<< 5) merged 0 HASH_LEN
+                                stackHeights.[top - 2] <- stackHeights.[top - 2] + 1
+                                top <- top - 1
+                        idx <- idx + 1
+                    while top >= 2 && not hasErr do
+                        copyArrToArr leftBuf 0 stackHashes ((top - 2) <<< 5) HASH_LEN
+                        copyArrToArr rightBuf 0 stackHashes ((top - 1) <<< 5) HASH_LEN
+                        match combineNodesArr useDomain domain suite logIdArr leftBuf rightBuf merged with
+                        | Error e ->
+                            hasErr <- true
+                            firstErr <- e
+                        | Ok () ->
+                            copyArrToArr stackHashes ((top - 2) <<< 5) merged 0 HASH_LEN
+                            top <- top - 1
+                    let finalRes : Result<unit, CryptoError> =
+                        if hasErr then
+                            Error firstErr
+                        else
+                            copyArrToView outRoot32 0 stackHashes 0 HASH_LEN
+                            Ok ()
+                    Octets.zeroize (View.ofArray stackHashes)
+                    Octets.zeroize (View.ofArray leftBuf)
+                    Octets.zeroize (View.ofArray rightBuf)
+                    Octets.zeroize (View.ofArray merged)
+                    match finalRes with
+                    | Ok () -> Ok ()
+                    | Error e ->
+                        Octets.zeroize outRoot32
+                        Error e
+
+    let computeSubtreeHashFromLeavesInto
+        (suite: MerkleHashSuite)
+        (leafHashesFlat: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (outRoot32: View<int>) : Result<unit, CryptoError> =
+        let emptyLog : int array = Array.zeroCreate 0
+        computeSubtreeHashCore false PlantsMtcStandalone suite emptyLog leafHashesFlat startIdx endIdx outRoot32
+
+    let computeDomainSubtreeHashFromLeavesInto
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (leafHashesFlat: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (outRoot32: View<int>) : Result<unit, CryptoError> =
+        if View.length logId32 <> HASH_LEN then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            let badLog = Octets.findInvalidOctet logId32
+            if badLog <> -1 then
+                Octets.zeroize outRoot32
+                Error (InvalidOctet badLog)
+            else
+                let logArr : int array = Array.zeroCreate HASH_LEN
+                copyRoToArr logArr 0 logId32 0 HASH_LEN
+                let r = computeSubtreeHashCore true domain suite logArr leafHashesFlat startIdx endIdx outRoot32
+                Octets.zeroize (View.ofArray logArr)
+                r
+
+    // Canonical 154-byte big-endian public checkpoint transcript for KeyStation air-gapped signing
+    // and Cloudflare BYOK edge distribution (strictly public anchors/roots, never root secrets):
+    //   "FCP1"(4) || domainId(1) || suiteId(1) || logId32(32) || epoch(8) || treeSize(8)
+    //   || landmarkId(8) || minAcceptedLandmarkId(8) || landmarkStart(8) || landmarkEnd(8)
+    //   || root32(32) || landmarkRoot32(32) = 154 bytes.
+    let encodeCheckpointTranscriptInto
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (epoch: int)
+        (treeSize: int)
+        (landmarkId: int)
+        (minAcceptedLandmarkId: int)
+        (landmarkStart: int)
+        (landmarkEnd: int)
+        (root32: ReadOnlyView<int>)
+        (landmarkRoot32: ReadOnlyView<int>)
+        (outTranscript154: View<int>) : Result<unit, CryptoError> =
+        if View.length logId32 <> HASH_LEN || View.length root32 <> HASH_LEN || View.length landmarkRoot32 <> HASH_LEN || View.length outTranscript154 <> TRANSCRIPT_LEN then
+            Octets.zeroize outTranscript154
+            Error InvalidLength
+        elif epoch < 0 || treeSize <= 0 || treeSize > MAX_TREE_SIZE || landmarkId < 0 || minAcceptedLandmarkId < 0 || landmarkId < minAcceptedLandmarkId || not (isValidSubtree landmarkStart landmarkEnd) || landmarkEnd > treeSize then
+            Octets.zeroize outTranscript154
+            Error InvalidPublicInput
+        else
+            let badL = Octets.findInvalidOctet logId32
+            let badR = Octets.findInvalidOctet root32
+            let badLR = Octets.findInvalidOctet landmarkRoot32
+            if badL <> -1 then
+                Octets.zeroize outTranscript154
+                Error (InvalidOctet badL)
+            elif badR <> -1 then
+                Octets.zeroize outTranscript154
+                Error (InvalidOctet badR)
+            elif badLR <> -1 then
+                Octets.zeroize outTranscript154
+                Error (InvalidOctet badLR)
+            else
+                let buf : int array = Array.zeroCreate TRANSCRIPT_LEN
+                // Magic "FCP1" (Fidelity Checkpoint v1)
+                buf.[0] <- 70
+                buf.[1] <- 67
+                buf.[2] <- 80
+                buf.[3] <- 49
+                buf.[4] <- domainFormatId domain
+                buf.[5] <- hashSuiteId suite
+                copyRoToArr buf 6 logId32 0 HASH_LEN
+                storeU64Be buf 38 epoch
+                storeU64Be buf 46 treeSize
+                storeU64Be buf 54 landmarkId
+                storeU64Be buf 62 minAcceptedLandmarkId
+                storeU64Be buf 70 landmarkStart
+                storeU64Be buf 78 landmarkEnd
+                copyRoToArr buf 86 root32 0 HASH_LEN
+                copyRoToArr buf 118 landmarkRoot32 0 HASH_LEN
+                copyArrToView outTranscript154 0 buf 0 TRANSCRIPT_LEN
+                Ok ()
+
+    let expectedAnchorPkLen (alg: WalletAnchorAlgorithm) : int =
+        match alg with
+        | AnchorMlDsa65 -> (mlDsaParamsOf MlDsa65Param).PublicKeyBytes
+        | AnchorFnDsa512Ipd -> (fnDsaParamsOf FnDsa512Param).PublicKeyBytes
+
+    let verifyPrimaryAnchorSig (alg: WalletAnchorAlgorithm) (pk: ReadOnlyView<int>) (transcript: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : bool =
+        let ctxView = View.asReadOnly (View.ofArray trustUpdateCtx)
+        let outcome =
+            match alg with
+            | AnchorMlDsa65 -> MlDsaVerify.verifyPure MlDsa65Param pk transcript ctxView sigBytes
+            | AnchorFnDsa512Ipd -> FnDsaVerify.verifyIpd FnDsa512Param pk transcript ctxView sigBytes
+        match outcome with
+        | SignatureValid -> true
+        | _ -> false
+
+    let createWalletTrustState
+        (domain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (anchorAlg: WalletAnchorAlgorithm)
+        (primaryAnchorPk: ReadOnlyView<int>)
+        (cosignerOpt: Option<SlhDsaParameterSet * ReadOnlyView<int>>)
+        (initialEpoch: int)
+        (initialTreeSize: int)
+        (initialRoot32: ReadOnlyView<int>)
+        (initialLandmarkId: int)
+        (minAcceptedLandmarkId: int)
+        (landmarkStart: int)
+        (landmarkEnd: int)
+        (landmarkRoot32: ReadOnlyView<int>) : Result<WalletTrustState, CryptoError> =
+        let expPkLen = expectedAnchorPkLen anchorAlg
+        if View.length logId32 <> HASH_LEN || View.length initialRoot32 <> HASH_LEN || View.length landmarkRoot32 <> HASH_LEN || View.length primaryAnchorPk <> expPkLen then
+            Error InvalidLength
+        elif initialEpoch < 0 || initialTreeSize <= 0 || initialTreeSize > MAX_TREE_SIZE || initialLandmarkId < 0 || minAcceptedLandmarkId < 0 || initialLandmarkId < minAcceptedLandmarkId || not (isValidSubtree landmarkStart landmarkEnd) || landmarkEnd > initialTreeSize then
+            Error InvalidPublicInput
+        else
+            let badLog = Octets.findInvalidOctet logId32
+            let badPk = Octets.findInvalidOctet primaryAnchorPk
+            let badRoot = Octets.findInvalidOctet initialRoot32
+            let badLRoot = Octets.findInvalidOctet landmarkRoot32
+            if badLog <> -1 then Error (InvalidOctet badLog)
+            elif badPk <> -1 then Error (InvalidOctet badPk)
+            elif badRoot <> -1 then Error (InvalidOctet badRoot)
+            elif badLRoot <> -1 then Error (InvalidOctet badLRoot)
+            else
+                let cosignerCheck : Result<bool * SlhDsaParameterSet * int array, CryptoError> =
+                    match cosignerOpt with
+                    | None -> Ok (false, SlhDsaSha2_192f, Array.zeroCreate 0)
+                    | Some (slhParam, slhPk) ->
+                        let sp = slhDsaParamsOf slhParam
+                        if View.length slhPk <> sp.PublicKeyBytes then
+                            Error InvalidLength
+                        else
+                            let badSlh = Octets.findInvalidOctet slhPk
+                            if badSlh <> -1 then Error (InvalidOctet badSlh)
+                            else
+                                let cp : int array = Array.zeroCreate sp.PublicKeyBytes
+                                copyRoToArr cp 0 slhPk 0 sp.PublicKeyBytes
+                                Ok (true, slhParam, cp)
+                match cosignerCheck with
+                | Error e -> Error e
+                | Ok (hasCos, cosParam, cosPkArr) ->
+                    let logArr : int array = Array.zeroCreate HASH_LEN
+                    let pkArr : int array = Array.zeroCreate expPkLen
+                    let rootArr : int array = Array.zeroCreate HASH_LEN
+                    let lRootArr : int array = Array.zeroCreate HASH_LEN
+                    copyRoToArr logArr 0 logId32 0 HASH_LEN
+                    copyRoToArr pkArr 0 primaryAnchorPk 0 expPkLen
+                    copyRoToArr rootArr 0 initialRoot32 0 HASH_LEN
+                    copyRoToArr lRootArr 0 landmarkRoot32 0 HASH_LEN
+                    Ok {
+                        Domain = domain
+                        HashSuite = suite
+                        LogId32 = logArr
+                        AnchorAlg = anchorAlg
+                        PrimaryAnchorPk = pkArr
+                        HasCosigner = hasCos
+                        CosignerParam = cosParam
+                        CosignerPk = cosPkArr
+                        CurrentRoot32 = rootArr
+                        ActiveLandmarkRoot32 = lRootArr
+                        CurrentEpoch = initialEpoch
+                        CurrentTreeSize = initialTreeSize
+                        ActiveLandmarkId = initialLandmarkId
+                        MinAcceptedLandmarkId = minAcceptedLandmarkId
+                        LandmarkStart = landmarkStart
+                        LandmarkEnd = landmarkEnd
+                    }
+
+    let snapshotWalletTrustState (state: WalletTrustState) : WalletTrustSnapshot =
+        {
+            Domain = state.Domain
+            HashSuite = state.HashSuite
+            Epoch = state.CurrentEpoch
+            TreeSize = state.CurrentTreeSize
+            ActiveLandmarkId = state.ActiveLandmarkId
+            MinAcceptedLandmarkId = state.MinAcceptedLandmarkId
+            LandmarkStart = state.LandmarkStart
+            LandmarkEnd = state.LandmarkEnd
+        }
+
+    let readWalletCurrentRootInto (state: WalletTrustState) (outRoot32: View<int>) : Result<unit, CryptoError> =
+        if View.length outRoot32 <> HASH_LEN then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            copyArrToView outRoot32 0 state.CurrentRoot32 0 HASH_LEN
+            Ok ()
+
+    let readWalletLandmarkRootInto (state: WalletTrustState) (outRoot32: View<int>) : Result<unit, CryptoError> =
+        if View.length outRoot32 <> HASH_LEN then
+            Octets.zeroize outRoot32
+            Error InvalidLength
+        else
+            copyArrToView outRoot32 0 state.ActiveLandmarkRoot32 0 HASH_LEN
+            Ok ()
+
+    // Disconnected EK-RA6M5 wallet offline trust-update bundle verification & atomic install (#29):
+    //   1. Strict monotonicity: newEpoch > CurrentEpoch, newTreeSize >= CurrentTreeSize,
+    //      newLandmarkId >= ActiveLandmarkId, newMinAcceptedLandmarkId >= MinAcceptedLandmarkId.
+    //      Any rollback or stale policy downgrade fails closed with StaleKeyReference.
+    //   2. Authenticates canonical 154-byte checkpoint transcript under installed PQ primary anchor
+    //      AND mandatory SLH-DSA standing-root cosigner (if configured).
+    //   3. Verifies domain-separated Merkle consistency proof linking [0, CurrentTreeSize) -> newTreeSize
+    //      (rejecting split-view / contradictory checkpoints with AuthenticationFailed).
+    //   4. Verifies domain-separated subtree consistency proof linking [newLandmarkStart, newLandmarkEnd) -> newRoot32.
+    //   5. Commits all fields atomically ONLY after every check passes; on any error state is 100% untouched.
+    let verifyAndApplyTrustUpdate
+        (state: WalletTrustState)
+        (budget: MerkleProofBudget)
+        (newEpoch: int)
+        (newTreeSize: int)
+        (newRoot32: ReadOnlyView<int>)
+        (newLandmarkId: int)
+        (newMinAcceptedLandmarkId: int)
+        (newLandmarkStart: int)
+        (newLandmarkEnd: int)
+        (newLandmarkRoot32: ReadOnlyView<int>)
+        (prefixConsistencyProofFlat: ReadOnlyView<int>)
+        (landmarkConsistencyProofFlat: ReadOnlyView<int>)
+        (primarySig: ReadOnlyView<int>)
+        (cosignerSigOpt: Option<ReadOnlyView<int>>) : Result<unit, CryptoError> =
+        if newEpoch <= state.CurrentEpoch
+           || newTreeSize < state.CurrentTreeSize
+           || newLandmarkId < state.ActiveLandmarkId
+           || newMinAcceptedLandmarkId < state.MinAcceptedLandmarkId then
+            Error StaleKeyReference
+        elif newLandmarkId < newMinAcceptedLandmarkId then
+            Error StaleKeyReference
+        elif newLandmarkId = state.ActiveLandmarkId
+             && View.length newLandmarkRoot32 = HASH_LEN
+             && (newLandmarkStart <> state.LandmarkStart
+                 || newLandmarkEnd <> state.LandmarkEnd
+                 || not (Octets.constantTimeEqual newLandmarkRoot32 (View.asReadOnly (View.ofArray state.ActiveLandmarkRoot32)))) then
+            Error InvalidPublicInput
+        else
+            let transcript : int array = Array.zeroCreate TRANSCRIPT_LEN
+            let logView = View.asReadOnly (View.ofArray state.LogId32)
+            match encodeCheckpointTranscriptInto state.Domain state.HashSuite logView newEpoch newTreeSize newLandmarkId newMinAcceptedLandmarkId newLandmarkStart newLandmarkEnd newRoot32 newLandmarkRoot32 (View.ofArray transcript) with
+            | Error e -> Error e
+            | Ok () ->
+                let trView = View.asReadOnly (View.ofArray transcript)
+                let pkView = View.asReadOnly (View.ofArray state.PrimaryAnchorPk)
+                let primaryOk = verifyPrimaryAnchorSig state.AnchorAlg pkView trView primarySig
+                if not primaryOk then
+                    Error AuthenticationFailed
+                else
+                    let cosignerOk =
+                        if not state.HasCosigner then
+                            true
+                        else
+                            match cosignerSigOpt with
+                            | None -> false
+                            | Some cosSig ->
+                                let ctxView = View.asReadOnly (View.ofArray trustUpdateCtx)
+                                match SlhDsaVerify.verifyPure state.CosignerParam (View.asReadOnly (View.ofArray state.CosignerPk)) trView ctxView cosSig with
+                                | SignatureValid -> true
+                                | _ -> false
+                    if not cosignerOk then
+                        Error AuthenticationFailed
+                    else
+                        // Verify append-only prefix consistency [0, CurrentTreeSize) -> newTreeSize
+                        match verifyDomainSubtreeConsistency state.Domain state.HashSuite logView budget newTreeSize 0 state.CurrentTreeSize prefixConsistencyProofFlat (View.asReadOnly (View.ofArray state.CurrentRoot32)) newRoot32 with
+                        | Error e -> Error e
+                        | Ok () ->
+                            // Verify new landmark subtree [newLandmarkStart, newLandmarkEnd) is embedded in newTreeSize/newRoot32
+                            match verifyDomainSubtreeConsistency state.Domain state.HashSuite logView budget newTreeSize newLandmarkStart newLandmarkEnd landmarkConsistencyProofFlat newLandmarkRoot32 newRoot32 with
+                            | Error e -> Error e
+                            | Ok () ->
+                                // Atomic state transition: all authentication, monotonicity, and consistency proofs succeeded.
+                                copyRoToArr state.CurrentRoot32 0 newRoot32 0 HASH_LEN
+                                copyRoToArr state.ActiveLandmarkRoot32 0 newLandmarkRoot32 0 HASH_LEN
+                                state.CurrentEpoch <- newEpoch
+                                state.CurrentTreeSize <- newTreeSize
+                                state.ActiveLandmarkId <- newLandmarkId
+                                state.MinAcceptedLandmarkId <- newMinAcceptedLandmarkId
+                                state.LandmarkStart <- newLandmarkStart
+                                state.LandmarkEnd <- newLandmarkEnd
+                                Ok ()
+
+    // Landmark-relative (signatureless) presentation verification (PLANTS MTC draft-05 §6.4 / §8.2):
+    // Enforces strict domain, hash suite, log ID, and non-stale landmark policy (never silently downgrading!).
+    let verifyLandmarkRelativePresentation
+        (state: WalletTrustState)
+        (budget: MerkleProofBudget)
+        (presentedDomain: MerkleProtocolDomain)
+        (presentedSuite: MerkleHashSuite)
+        (presentedLogId32: ReadOnlyView<int>)
+        (presentedLandmarkId: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (inclusionProofFlat: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if View.length presentedLogId32 <> HASH_LEN then
+            Error InvalidLength
+        elif domainFormatId presentedDomain <> domainFormatId state.Domain
+             || hashSuiteId presentedSuite <> hashSuiteId state.HashSuite
+             || not (Octets.constantTimeEqual presentedLogId32 (View.asReadOnly (View.ofArray state.LogId32))) then
+            Error InvalidPublicInput
+        elif presentedLandmarkId < state.MinAcceptedLandmarkId || presentedLandmarkId <> state.ActiveLandmarkId then
+            // Stale or mismatched landmark MUST fail closed with StaleKeyReference (zero silent downgrade).
+            Error StaleKeyReference
+        else
+            verifyDomainSubtreeInclusion
+                state.Domain
+                state.HashSuite
+                (View.asReadOnly (View.ofArray state.LogId32))
+                budget
+                state.LandmarkStart
+                state.LandmarkEnd
+                entryIndex
+                leafPayload
+                inclusionProofFlat
+                (View.asReadOnly (View.ofArray state.ActiveLandmarkRoot32))
+
+    // Standalone presentation verification: verifies PQ checkpoint signature + full-tree inclusion proof against CurrentRoot32.
+    let verifyStandalonePresentation
+        (state: WalletTrustState)
+        (budget: MerkleProofBudget)
+        (presentedDomain: MerkleProtocolDomain)
+        (presentedSuite: MerkleHashSuite)
+        (presentedLogId32: ReadOnlyView<int>)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (inclusionProofFlat: ReadOnlyView<int>)
+        (checkpointSig: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if View.length presentedLogId32 <> HASH_LEN then
+            Error InvalidLength
+        elif domainFormatId presentedDomain <> domainFormatId state.Domain
+             || hashSuiteId presentedSuite <> hashSuiteId state.HashSuite
+             || not (Octets.constantTimeEqual presentedLogId32 (View.asReadOnly (View.ofArray state.LogId32))) then
+            Error InvalidPublicInput
+        else
+            let logView = View.asReadOnly (View.ofArray state.LogId32)
+            let rootView = View.asReadOnly (View.ofArray state.CurrentRoot32)
+            let lRootView = View.asReadOnly (View.ofArray state.ActiveLandmarkRoot32)
+            let transcript : int array = Array.zeroCreate TRANSCRIPT_LEN
+            match encodeCheckpointTranscriptInto state.Domain state.HashSuite logView state.CurrentEpoch state.CurrentTreeSize state.ActiveLandmarkId state.MinAcceptedLandmarkId state.LandmarkStart state.LandmarkEnd rootView lRootView (View.ofArray transcript) with
+            | Error e -> Error e
+            | Ok () ->
+                if not (verifyPrimaryAnchorSig state.AnchorAlg (View.asReadOnly (View.ofArray state.PrimaryAnchorPk)) (View.asReadOnly (View.ofArray transcript)) checkpointSig) then
+                    Error AuthenticationFailed
+                else
+                    verifyDomainSubtreeInclusion
+                        state.Domain
+                        state.HashSuite
+                        logView
+                        budget
+                        0
+                        state.CurrentTreeSize
+                        entryIndex
+                        leafPayload
+                        inclusionProofFlat
+                        rootView

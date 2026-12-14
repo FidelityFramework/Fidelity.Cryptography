@@ -1,0 +1,46 @@
+{
+  "schemaVersion": "1.0",
+  "component": "Fidelity.Cryptography.Merkle",
+  "issue": 29,
+  "milestone": "M6",
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "standards": [
+    "IETF draft-ietf-plants-merkle-tree-certs-05",
+    "RFC 9162",
+    "Key-Custody-Entropy-and-Sealing",
+    "CRYPTO-ADL-08",
+    "CRYPTO-ADL-11",
+    "CRYPTO-ADL-17"
+  ],
+  "obligations": [
+    {
+      "id": "MERKLE-OBL-01",
+      "title": "Domain-separation injectivity across leaf, node, protocol format ID, hash suite, and log ID",
+      "tier": "Tier-1/Tier-2",
+      "state": "Open",
+      "claim": "Leaf prefix 0x00 and node prefix 0x01 coupled with distinct 1-byte format IDs (PlantsMtcStandalone=0x10, PlantsMtcLandmarkRelative=0x11, KeyStationDelegationLog=0x20, CertificateTransparency=0x30), hash suite ID, and 32-byte logId prevent cross-protocol and leaf-vs-node second-preimage confusion."
+    },
+    {
+      "id": "MERKLE-OBL-02",
+      "title": "PLANTS draft-05 subtree alignment, covering-subtree completeness, and inclusion/consistency soundness",
+      "tier": "Tier-2",
+      "state": "Open",
+      "claim": "isValidSubtree, selectCoveringSubtrees, evaluateInclusionCore, and verifyConsistencyCore satisfy IETF draft-ietf-plants-merkle-tree-certs-05 §4.1/§4.3/§4.4/§4.5 over arbitrary non-power-of-two trees with exact proof-length consumption and bounded proof budgets (<= 64 nodes)."
+    },
+    {
+      "id": "MERKLE-OBL-03",
+      "title": "Disconnected EK-RA6M5 wallet trust-update monotonicity, consistency, and atomic state transition",
+      "tier": "Tier-2/Tier-3",
+      "state": "Open",
+      "claim": "WalletTrustState is abstract; verifyAndApplyTrustUpdate mutates state if and only if newEpoch > CurrentEpoch, newTreeSize >= CurrentTreeSize, landmark policy is non-decreasing, PQ primary anchor (and optional SLH-DSA standing cosigner) verify the 154-byte checkpoint transcript, and both prefix and landmark subtree consistency proofs succeed."
+    },
+    {
+      "id": "MERKLE-OBL-04",
+      "title": "Fail-closed stale-landmark policy non-downgrade",
+      "tier": "Tier-2",
+      "state": "Open",
+      "claim": "verifyLandmarkRelativePresentation rejects any landmark older than MinAcceptedLandmarkId or not matching ActiveLandmarkId with StaleKeyReference and never silently downgrades to an unauthenticated or stale anchor."
+    }
+  ]
+}
