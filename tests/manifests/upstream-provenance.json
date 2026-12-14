@@ -821,10 +821,11 @@
       "standard": "FIPS-206-FalconR3-KAT",
       "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
       "repositoryUrl": "https://falcon-sign.info/falcon-round3.zip",
-      "commitSha": "d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47",
+      "commitSha": null,
+      "archiveSha256": "d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47",
       "releaseTag": "falcon-r3-nist-kat-2020-10",
       "license": "MIT",
-      "auditReference": "Official Falcon NIST submission KAT archive (falcon-sign.info) pinning falcon512-KAT.rsp and falcon1024-KAT.rsp byte-for-byte per CRYPTO-ADL-14 (#45)",
+      "auditReference": "Official Falcon NIST submission KAT archive (falcon-sign.info) pinning falcon512-KAT.rsp and falcon1024-KAT.rsp byte-for-byte per CRYPTO-ADL-14 (#45, #52)",
       "errataDisposition": "fips206-pre-final-falcon-r3-nist-kat-archive",
       "usagePolicy": "AuthoritativeKat",
       "forbidsCOrJsirBinding": true,
@@ -839,6 +840,56 @@
           "path": "KAT/falcon1024-KAT.rsp",
           "bytes": 1757286,
           "sha256": "036a0bf5260573cec44977284dfef756cd1143db9961b981bd1fb55828acb20d",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "blake2-reference-kat",
+      "category": "AuthoritativeKat",
+      "standard": "RFC-7693",
+      "algorithms": ["BLAKE2s-256"],
+      "repositoryUrl": "https://github.com/BLAKE2/BLAKE2",
+      "commitSha": "ed1974ea83433eba7b2d95c5dcd9ac33cb847913",
+      "releaseTag": "blake2-ref-2020-02",
+      "license": "CC0-1.0 OR Apache-2.0",
+      "auditReference": "Official BLAKE2 reference testvectors/blake2s-kat.txt (RFC 7693, #38)",
+      "errataDisposition": "rfc7693-blake2s-official-reference-kat",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "testvectors/blake2s-kat.txt",
+          "bytes": 102913,
+          "sha256": "a915b96fc07f6ece3b3355a5cbb813dbf9cd0ad37c22a9b89bf11f9c47922418",
+          "localPath": null
+        }
+      ]
+    },
+    {
+      "id": "wireguard-go-kdf",
+      "category": "DifferentialOracle",
+      "standard": "WireGuard-Noise-IKpsk2",
+      "algorithms": ["WireGuard-KDF3-BLAKE2s"],
+      "repositoryUrl": "https://github.com/WireGuard/wireguard-go",
+      "commitSha": "b3bc704ef0ee21a36298601a9e1e5ff90377ac52",
+      "releaseTag": "wireguard-go-master-2026-12",
+      "license": "MIT",
+      "auditReference": "Official WireGuard/wireguard-go device/kdf_test.go & noise-helpers.go KDF3 reference vectors (#56)",
+      "errataDisposition": "wireguard-go-noise-ikpsk2-kdf3-oracle",
+      "usagePolicy": "DifferentialOracleOnly",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "device/kdf_test.go",
+          "bytes": 2197,
+          "sha256": "36a744a143018783a97debeff7db648a246a90c732c842d43c29d8ebe37c50bb",
+          "localPath": null
+        },
+        {
+          "path": "device/noise-helpers.go",
+          "bytes": 2363,
+          "sha256": "3c0bdff0aadcaa4a4fefe74a740835632ffcad06fa8945265e8f9ba6a73854f0",
           "localPath": null
         }
       ]

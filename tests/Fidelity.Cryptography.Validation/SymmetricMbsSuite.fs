@@ -299,11 +299,35 @@ for (const [k, iv, a, p] of inp.gcm) {{
             Ok ()
 
 let private divInstrRx = Regex(@"\t(i?div[lqwb]?)(?:\s|$)", RegexOptions.Compiled)
-// Matches ANY x86-64 base+index memory operand (%reg,%reg[,scale]) including Clef 64-bit int-array loads (#46 item 2).
-let private indexedMemLoadRx = Regex(@"\(%[a-z0-9]+,%[a-z0-9]+", RegexOptions.Compiled)
+// Matches x86-64 NOP / alignment-padding instructions (never false-positive on nopl 0x0(%rax,%rax,1), #54 item 1).
+let private nopInstrRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(?:(?:data16|cs|repz?)\s+)*nop[lwq]?(?:\s|$)", RegexOptions.Compiled)
+// Matches ANY memory operand `(...)` in the instruction operand field.
+let private memOperandRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t([a-z0-9]+)\s+(.*\([^)]+\).*)$", RegexOptions.Compiled)
+// Allowed constant-time memory operands inside bitsliceSboxInPlace (#54 item 2):
+//   - Stack spills: optional signed hex displacement + (%rsp) or (%rbp)
+//   - Constant-displacement q.[0..7] accesses: optional 0x8..0x38 + (%rsi)
+let private allowedSboxMemOpRx = Regex(@"^(?:-?0x[0-9a-f]+)?\(%r[sb]p\)$|^(?:0x(?:8|10|18|20|28|30|38))?\(%rsi\)$", RegexOptions.Compiled)
+// Detects any write to %rsi (which would turn (%rsi) into a secret-dependent table base, #54 item 2).
+let private writesRsiRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(?!cmp|test)[a-z0-9]+\s+.*,%rsi(?:\s|$)", RegexOptions.Compiled)
 // Matches ALL x86-64 conditional jump instructions (excludes unconditional jmp/jmpq) (#46 item 2).
 let private condJumpRx = Regex(@"\t(j(?:n?[abeglopsz]|n?[abgl]e|p[eo]|cxz|ecxz|rcxz))\s", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
+
+/// Audit bitsliceSboxInPlace disassembly for ANY forbidden memory access (indexed table loads OR base-only table
+/// lookups on non-stack/non-q registers OR mutations of %rsi), while ignoring NOP alignment padding (#54).
+let private findForbiddenSboxMemoryAccess (lines: string array) : string option =
+    lines
+    |> Array.tryFind (fun line ->
+        if nopInstrRx.IsMatch(line) then false
+        elif writesRsiRx.IsMatch(line) then true
+        else
+            let m = memOperandRx.Match(line)
+            if not m.Success then false
+            else
+                let operands = m.Groups.[2].Value
+                let memMatch = Regex.Match(operands, @"-?(?:0x[0-9a-f]+)?\([^)]+\)")
+                if not memMatch.Success then true
+                else not (allowedSboxMemOpRx.IsMatch(memMatch.Value)))
 
 let private parseDisassemblyFunctions (disasmText: string) : Map<string, string array> =
     let mutable currentName : string option = None
@@ -328,17 +352,11 @@ let private parseDisassemblyFunctions (disasmText: string) : Map<string, string 
 let private hasHardwareDivision (lines: string array) : string option =
     lines |> Array.tryFind (fun l -> divInstrRx.IsMatch(l))
 
-let private verifyElfGates
-    (binaryPath: string)
-    (repoRoot: string)
+let private verifyElfGatesFromDisasm
+    (disasmText: string)
     (record: bool -> string -> unit)
-    (notes: ResizeArray<string>) : Result<unit, string> =
-    match runProcess "objdump" repoRoot [ "-d"; binaryPath ] None 60_000 with
-    | Error err -> Error $"Failed to run objdump on '{binaryPath}': {err}"
-    | Ok r when r.TimedOut -> Error "objdump timed out."
-    | Ok r when r.ExitCode <> 0 -> Error $"objdump failed (exit {r.ExitCode}): {r.StdErr}"
-    | Ok r ->
-        let funcs = parseDisassemblyFunctions r.StdOut
+    (notes: ResizeArray<string>) : unit =
+        let funcs = parseDisassemblyFunctions disasmText
         let findSymbol (suffix: string) =
             let rx = Regex($@"^clef_m\d+_{Regex.Escape(suffix)}$")
             funcs |> Map.toSeq |> Seq.tryFind (fun (k, _) -> rx.IsMatch(k))
@@ -405,15 +423,15 @@ let private verifyElfGates
                 | Some hit ->
                     record false $"Hardware division violation in unified Sha256 symbol {sym}: {hit.Trim()}"
 
-        // 2. Verify bitsliceSboxInPlace has ZERO indexed memory operands (%reg,%reg) AND ZERO conditional jumps (j*) (#46 item 2).
+        // 2. Verify bitsliceSboxInPlace has ZERO forbidden memory accesses (indexed OR base-only table lookups, ignoring NOP padding) AND ZERO conditional jumps (#46 item 2, #54).
         let mutable sboxCtOk = false
         match modPrefixes.TryGetValue("Aes256Gcm") with
         | true, pfx when funcs.ContainsKey(pfx + "bitsliceSboxInPlace") ->
             let sym = pfx + "bitsliceSboxInPlace"
-            let tblHit = funcs.[sym] |> Array.tryFind (fun l -> indexedMemLoadRx.IsMatch(l))
+            let tblHit = findForbiddenSboxMemoryAccess funcs.[sym]
             let brHit = funcs.[sym] |> Array.tryFind (fun l -> condJumpRx.IsMatch(l))
             sboxCtOk <- tblHit.IsNone && brHit.IsNone
-            record tblHit.IsNone $"AES S-box CT violation: indexed memory load in {sym}: {tblHit}"
+            record tblHit.IsNone $"AES S-box CT violation: forbidden memory access in {sym}: {tblHit}"
             record brHit.IsNone $"AES S-box CT violation: conditional branch in {sym}: {brHit}"
         | _ -> record false "ELF gate: Aes256Gcm.bitsliceSboxInPlace symbol missing."
 
@@ -446,15 +464,43 @@ let private verifyElfGates
                 record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has {cnt} calls to {octetsZeroizeSym} (expected exact {expectedCnt})."
             | _ -> record false $"Zeroization gate: symbol '{modName}.{fnName}' missing."
 
-        // 4. Self-verifying negative controls for div/idiv, 64-bit Clef int-array indexed table load, and conditional jump detectors (#46 item 2).
+        // 4. Self-verifying negative controls for div/idiv, NOP exclusion + indexed & base-only table lookups, %rsi mutation, and conditional jump detectors (#46 item 2, #54).
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
+        let fakeNopPad = [| "  214a00:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)" |]
         let fakeIntArrayTableLoad = [| "  212f4a:\t48 8b 14 c2          \tmov    (%rdx,%rax,8),%rdx" |]
+        let fakeBaseOnlyTableLoad = [| "  212f48:\t48 01 c2             \tadd    %rax,%rdx"; "  212f4b:\t48 8b 12             \tmov    (%rdx),%rdx" |]
+        let fakeRsiMutate = [| "  212f4c:\t48 01 c6             \tadd    %rax,%rsi" |]
         let fakeCondJump = [| "  212f50:\t75 12                \tjne    212f64 <branch>" |]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
-        record (indexedMemLoadRx.IsMatch(fakeIntArrayTableLoad.[0])) "ELF gate negative control failed to catch synthetic Clef 64-bit int-array lookup mov (%rdx,%rax,8),%rdx."
+        record (findForbiddenSboxMemoryAccess fakeNopPad).IsNone "ELF gate self-check false-positived on nopl 0x0(%rax,%rax,1) alignment padding (#54)."
+        record (findForbiddenSboxMemoryAccess fakeIntArrayTableLoad).IsSome "ELF gate negative control failed to catch synthetic Clef 64-bit int-array lookup mov (%rdx,%rax,8),%rdx."
+        record (findForbiddenSboxMemoryAccess fakeBaseOnlyTableLoad).IsSome "ELF gate negative control failed to catch synthetic base-only table lookup mov (%rdx),%rdx (#54)."
+        record (findForbiddenSboxMemoryAccess fakeRsiMutate).IsSome "ELF gate negative control failed to catch synthetic %rsi base-pointer mutation add %rax,%rsi (#54)."
         record (condJumpRx.IsMatch(fakeCondJump.[0])) "ELF gate negative control failed to catch synthetic conditional branch jne."
 
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 indexed-loads & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 3 gate self-checks")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 6 gate self-checks")
+
+let private verifyElfGates
+    (binaryPath: string)
+    (repoRoot: string)
+    (record: bool -> string -> unit)
+    (notes: ResizeArray<string>) : Result<unit, string> =
+    match runProcess "objdump" repoRoot [ "-d"; binaryPath ] None 60_000 with
+    | Error err -> Error $"Failed to run objdump on '{binaryPath}': {err}"
+    | Ok r when r.TimedOut -> Error "objdump timed out."
+    | Ok r when r.ExitCode <> 0 -> Error $"objdump failed (exit {r.ExitCode}): {r.StdErr}"
+    | Ok r ->
+        verifyElfGatesFromDisasm r.StdOut record notes
+        // #61 self-check: simulate combined native failure + removed Octets.zeroize call and verify BOTH failures are reported!
+        let simNotes = ResizeArray<string>()
+        let mutable simFails = 0
+        let simRec ok msg = if not ok then simFails <- simFails + 1; simNotes.Add(msg)
+        simRec false "Simulated native test failure (#61)"
+        let mutatedDisasm = Regex.Replace(r.StdOut, @"(\tcallq?\s+[^\r\n]*<clef_m\d+_zeroize>)", "\tnop", RegexOptions.None)
+        verifyElfGatesFromDisasm mutatedDisasm simRec simNotes
+        let hasNativeFail = simNotes |> Seq.exists (fun s -> s.Contains("Simulated native test failure"))
+        let hasZeroizeFail = simNotes |> Seq.exists (fun s -> s.Contains("Zeroization gate:"))
+        record (hasNativeFail && hasZeroizeFail && simFails >= 2) "ELF gate #61 self-check failed to report BOTH native failure and removed Octets.zeroize together."
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -500,333 +546,335 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
             if not (File.Exists(binaryPath)) then
                 Error $"Compiled native binary missing at '{binaryPath}'."
             else
-                // 3. Run native built-in suite (RFC 4231, RFC 5869, RFC 8439, FIPS 197, SP 800-38D, MBS, SP 800-90A/B)
+                // 3. Run native built-in suite (NEVER return early on native failure: ELF gate MUST always run and report alongside native failures, #61!).
                 match runProcess binaryPath repoRoot [] None 120_000 with
-                | Error err -> Error err
-                | Ok r when r.TimedOut -> Error "Native SymmetricMbsTests built-in suite timed out."
-                | Ok r when r.ExitCode <> 0 -> Error $"Native SymmetricMbsTests built-in suite failed (exit {r.ExitCode}): {r.StdErr}{r.StdOut}"
+                | Error err -> record false $"Native SymmetricMbsTests error: {err}"
+                | Ok r when r.TimedOut -> record false "Native SymmetricMbsTests built-in suite timed out."
                 | Ok r ->
                     let m = Regex.Match(r.StdOut, @"SymmetricMbsTests:\s+(\d+)\s+passed,\s+(\d+)\s+failed")
                     if not m.Success then
-                        Error $"Could not parse SymmetricMbsTests summary line from: {r.StdOut}"
+                        record false $"Could not parse SymmetricMbsTests summary line (exit={r.ExitCode}): {r.StdErr}{r.StdOut}"
                     else
                         let builtInPass = Int32.Parse(m.Groups.[1].Value)
                         let builtInFail = Int32.Parse(m.Groups.[2].Value)
                         passed <- passed + builtInPass
-                        failed <- failed + builtInFail
-                        notes.Add($"Native SymmetricMbsTests built-in suite (RFC 4231/5869/8439, FIPS 197, SP 800-38D, MBS envelope/nonce-budget/slot-swap, SP 800-90A/B DRBG): {builtInPass} passed, {builtInFail} failed")
+                        if builtInFail > 0 || r.ExitCode <> 0 then
+                            failed <- failed + max 1 builtInFail
+                            notes.Add($"Native SymmetricMbsTests built-in suite FAILED (exit={r.ExitCode}, passed={builtInPass}, failed={builtInFail}): {r.StdErr.Trim()}")
+                        else
+                            notes.Add($"Native SymmetricMbsTests built-in suite (RFC 4231/5869/8439, FIPS 197, SP 800-38D, MBS envelope/nonce-budget/slot-swap, SP 800-90A/B DRBG): {builtInPass} passed, {builtInFail} failed")
 
-                        // 4. Wycheproof v1 HMAC-SHA256 (ALL 174 vectors: 87x 256-bit + 87x 128-bit prefix)
-                        let hmacDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "hmac_sha256_test.json")))
-                        let hmacSpecs = ResizeArray<string>()
-                        let hmacMeta = ResizeArray<int * int * string * string>()
-                        for grp in hmacDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
-                            let tagBytes = grp.GetProperty("tagSize").GetInt32() / 8
-                            for tc in grp.GetProperty("tests").EnumerateArray() do
-                                let tcId = tc.GetProperty("tcId").GetInt32()
-                                let keyHex = (jsonStr tc "key").ToLowerInvariant()
-                                let msgHex = (jsonStr tc "msg").ToLowerInvariant()
-                                let tagHex = (jsonStr tc "tag").ToLowerInvariant()
-                                let res = jsonStr tc "result"
-                                hmacSpecs.Add($"hmac:{keyHex}:{msgHex}")
-                                hmacMeta.Add((tcId, tagBytes, tagHex, res))
-                        match evalManyChunked binaryPath repoRoot (Seq.toList hmacSpecs) with
-                        | Error err -> record false err
-                        | Ok actuals ->
-                            let mutable pCnt = 0
-                            for i = 0 to hmacMeta.Count - 1 do
-                                let (tcId, tagBytes, expTagHex, res) = hmacMeta.[i]
-                                let act = actuals.[i]
-                                let ok =
-                                    if not (act.StartsWith("OK:")) then false
-                                    else
-                                        let macHex = act.Substring(3)
-                                        let truncHex = macHex.Substring(0, tagBytes * 2)
-                                        if res = "valid" then truncHex = expTagHex
-                                        elif res = "invalid" then truncHex <> expTagHex
-                                        else false
-                                if ok then pCnt <- pCnt + 1
-                                record ok $"Wycheproof HMAC-SHA256 tc{tcId} ({res}) failed: got '{act}'"
-                            notes.Add($"Wycheproof v1 HMAC-SHA256 (full 256b + 128b tags): {pCnt}/{hmacMeta.Count} passed")
-
-                        // 5. Wycheproof v1 HKDF-SHA256 (ALL 86 vectors)
-                        let hkdfDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "hkdf_sha256_test.json")))
-                        let hkdfSpecs = ResizeArray<string>()
-                        let hkdfMeta = ResizeArray<int * string * string>()
-                        for grp in hkdfDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
-                            for tc in grp.GetProperty("tests").EnumerateArray() do
-                                let tcId = tc.GetProperty("tcId").GetInt32()
-                                let ikmHex = (jsonStr tc "ikm").ToLowerInvariant()
-                                let saltHex = (jsonStr tc "salt").ToLowerInvariant()
-                                let infoHex = (jsonStr tc "info").ToLowerInvariant()
-                                let size = tc.GetProperty("size").GetInt32()
-                                let okmHex = (jsonStr tc "okm").ToLowerInvariant()
-                                let res = jsonStr tc "result"
-                                hkdfSpecs.Add($"hkdf:{saltHex}:{ikmHex}:{infoHex}:{size}")
-                                hkdfMeta.Add((tcId, okmHex, res))
-                        match evalManyChunked binaryPath repoRoot (Seq.toList hkdfSpecs) with
-                        | Error err -> record false err
-                        | Ok actuals ->
-                            let mutable pCnt = 0
-                            for i = 0 to hkdfMeta.Count - 1 do
-                                let (tcId, okmHex, res) = hkdfMeta.[i]
-                                let act = actuals.[i]
-                                let ok =
-                                    if res = "valid" then act = $"OK:{okmHex}"
-                                    elif res = "invalid" then act.StartsWith("ERR:")
-                                    else false
-                                if ok then pCnt <- pCnt + 1
-                                record ok $"Wycheproof HKDF-SHA256 tc{tcId} ({res}) failed: got '{act}'"
-                            notes.Add($"Wycheproof v1 HKDF-SHA256: {pCnt}/{hkdfMeta.Count} passed")
-
-                        // 6. Wycheproof v1 ChaCha20-Poly1305 (ALL 325 vectors + auth-before-release untouched buffer check!)
-                        let ccDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "chacha20_poly1305_test.json")))
-                        let ccSpecs = ResizeArray<string>()
-                        let ccMeta = ResizeArray<int * string * string>()
-                        for grp in ccDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
-                            for tc in grp.GetProperty("tests").EnumerateArray() do
-                                let tcId = tc.GetProperty("tcId").GetInt32()
-                                let keyHex = (jsonStr tc "key").ToLowerInvariant()
-                                let ivHex = (jsonStr tc "iv").ToLowerInvariant()
-                                let aadHex = (jsonStr tc "aad").ToLowerInvariant()
-                                let msgHex = (jsonStr tc "msg").ToLowerInvariant()
-                                let ctHex = (jsonStr tc "ct").ToLowerInvariant()
-                                let tagHex = (jsonStr tc "tag").ToLowerInvariant()
-                                let res = jsonStr tc "result"
-                                ccSpecs.Add($"cc-open:{keyHex}:{ivHex}:{aadHex}:{ctHex}:{tagHex}")
-                                ccMeta.Add((tcId, msgHex, res))
-                        match evalManyChunked binaryPath repoRoot (Seq.toList ccSpecs) with
-                        | Error err -> record false err
-                        | Ok actuals ->
-                            let mutable pCnt = 0
-                            for i = 0 to ccMeta.Count - 1 do
-                                let (tcId, msgHex, res) = ccMeta.[i]
-                                let act = actuals.[i]
-                                let ok =
-                                    if res = "valid" then act = $"OK:{msgHex}"
-                                    elif res = "invalid" then act.StartsWith("ERR:") && act.EndsWith(":1")
-                                    else false
-                                if ok then pCnt <- pCnt + 1
-                                record ok $"Wycheproof ChaCha20-Poly1305 tc{tcId} ({res}) failed: got '{act}'"
-                            notes.Add($"Wycheproof v1 ChaCha20-Poly1305 (valid + invalid + untouched-buffer auth-before-release): {pCnt}/{ccMeta.Count} passed")
-
-                        // 7. Wycheproof v1 AES-256-GCM (ALL 105 AES-256 128-bit-tag vectors across IV sizes 0..2056 bits + untouched buffer check!)
-                        let gcmDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "aes_gcm_test.json")))
-                        let gcmSpecs = ResizeArray<string>()
-                        let gcmMeta = ResizeArray<int * string * string>()
-                        for grp in gcmDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
-                            let keySize = grp.GetProperty("keySize").GetInt32()
-                            let tagSize = grp.GetProperty("tagSize").GetInt32()
-                            if keySize = 256 && tagSize = 128 then
-                                for tc in grp.GetProperty("tests").EnumerateArray() do
-                                    let tcId = tc.GetProperty("tcId").GetInt32()
-                                    let keyHex = (jsonStr tc "key").ToLowerInvariant()
-                                    let ivHex = (jsonStr tc "iv").ToLowerInvariant()
-                                    let aadHex = (jsonStr tc "aad").ToLowerInvariant()
-                                    let msgHex = (jsonStr tc "msg").ToLowerInvariant()
-                                    let ctHex = (jsonStr tc "ct").ToLowerInvariant()
-                                    let tagHex = (jsonStr tc "tag").ToLowerInvariant()
-                                    let res = jsonStr tc "result"
-                                    gcmSpecs.Add($"gcm-open:{keyHex}:{ivHex}:{aadHex}:{ctHex}:{tagHex}")
-                                    gcmMeta.Add((tcId, msgHex, res))
-                        match evalManyChunked binaryPath repoRoot (Seq.toList gcmSpecs) with
-                        | Error err -> record false err
-                        | Ok actuals ->
-                            let mutable pCnt = 0
-                            for i = 0 to gcmMeta.Count - 1 do
-                                let (tcId, msgHex, res) = gcmMeta.[i]
-                                let act = actuals.[i]
-                                let ok =
-                                    if res = "valid" then act = $"OK:{msgHex}"
-                                    elif res = "invalid" then act.StartsWith("ERR:") && act.EndsWith(":1")
-                                    else false
-                                if ok then pCnt <- pCnt + 1
-                                record ok $"Wycheproof AES-256-GCM tc{tcId} ({res}) failed: got '{act}'"
-                            notes.Add($"Wycheproof v1 AES-256-GCM (all 256-bit key/128-bit tag groups across IV sizes 0..2056b + untouched-buffer auth-before-release): {pCnt}/{gcmMeta.Count} passed")
-
-                        // 8. Independent .NET AES-256 SP 800-90A CTR_DRBG differential (both no-df and with-df)
-                        let rng = Random(20260901)
-                        let mkBytes (n: int) =
-                            let b = Array.zeroCreate<byte> n
-                            rng.NextBytes(b)
-                            b
-                        let drbgCases = [
-                            (false, mkBytes 48, [||], [||], [||], [||], [||], [||], 64, "ctr-nodf-basic")
-                            (false, mkBytes 48, [||], mkBytes 32, mkBytes 48, mkBytes 16, mkBytes 48, mkBytes 12, 48, "ctr-nodf-reseed-addin")
-                            (true, mkBytes 32, mkBytes 16, [||], [||], [||], [||], [||], 64, "ctr-df-basic")
-                            (true, mkBytes 40, mkBytes 20, mkBytes 25, mkBytes 36, mkBytes 19, mkBytes 33, mkBytes 7, 80, "ctr-df-reseed-addin")
-                        ]
-                        let drbgSpecs =
-                            drbgCases
-                            |> List.map (fun (df, e, n, p, re, ra, a1, a2, ol, _) ->
-                                let dfTag = if df then 1 else 0
-                                $"ctr-drbg:{dfTag}:{bytesToHex e}:{bytesToHex n}:{bytesToHex p}:{bytesToHex re}:{bytesToHex ra}:{bytesToHex a1}:{bytesToHex a2}:{ol}")
-                        match evalManyChunked binaryPath repoRoot drbgSpecs with
-                        | Error err -> record false err
-                        | Ok actuals ->
-                            let mutable dPass = 0
-                            for i = 0 to drbgCases.Length - 1 do
-                                let (df, e, n, p, re, ra, a1, a2, ol, lbl) = drbgCases.[i]
-                                let expHex = bytesToHex (DotNetCtrDrbgRef.runTwoGenerates df e n p re ra a1 a2 ol)
-                                let ok = actuals.[i] = $"OK:{expHex}"
-                                if ok then dPass <- dPass + 1
-                                record ok $"CTR_DRBG '{lbl}' mismatch: got '{actuals.[i]}', expected 'OK:{expHex}'"
-                            notes.Add($"SP 800-90A CTR_DRBG (AES-256, no-df + Block_Cipher_df, instantiate/reseed/additionalInput) vs independent .NET AES reference: {dPass}/{drbgCases.Length} passed")
-
-                        // 8b. Official NIST ACVP SP 800-90A Rev. 1 DRBG vectors:
-                        //     - hmacDRBG-SP800-90Ar1 (ALL 30 SHA2-256, PR=false vectors)
-                        //     - ctrDRBG-SP800-90Ar1 (ALL 45 AES-256, derFunc=true/false, PR=false vectors) (#46 item 3)
-                        let acvpDrbgBase =
-                            Path.Combine(repoRoot, "artifacts/upstream-cache/nist-acvp-sp800-90a-drbg/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files")
-                        let runAcvpDrbg (dirName: string) (targetMode: string) (isCtr: bool) : Result<int * int, string> =
-                            let pDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(acvpDrbgBase, dirName, "prompt.json")))
-                            let eDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(acvpDrbgBase, dirName, "expectedResults.json")))
-                            let expectedMap = Collections.Generic.Dictionary<int, string>()
-                            for eg in eDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
-                                for et in eg.GetProperty("tests").EnumerateArray() do
-                                    expectedMap.[et.GetProperty("tcId").GetInt32()] <- (jsonStr et "returnedBits").ToLowerInvariant()
-                            let specs = ResizeArray<string>()
-                            let meta = ResizeArray<int * string>()
-                            for grp in pDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
-                                let mode = jsonStr grp "mode"
-                                let pr = grp.GetProperty("predResistance").GetBoolean()
-                                if mode = targetMode && not pr then
-                                    let derFunc = if isCtr then grp.GetProperty("derFunc").GetBoolean() else false
-                                    let retBytes = grp.GetProperty("returnedBitsLen").GetInt32() / 8
-                                    for tc in grp.GetProperty("tests").EnumerateArray() do
-                                        let tcId = tc.GetProperty("tcId").GetInt32()
-                                        let ent = (jsonStr tc "entropyInput").ToLowerInvariant()
-                                        let nonce = (jsonStr tc "nonce").ToLowerInvariant()
-                                        let pers = (jsonStr tc "persoString").ToLowerInvariant()
-                                        let mutable rEnt = ""
-                                        let mutable rAdd = ""
-                                        let genAdds = ResizeArray<string>()
-                                        for oi in tc.GetProperty("otherInput").EnumerateArray() do
-                                            let useKind = jsonStr oi "intendedUse"
-                                            if useKind = "reSeed" then
-                                                rEnt <- (jsonStr oi "entropyInput").ToLowerInvariant()
-                                                rAdd <- (jsonStr oi "additionalInput").ToLowerInvariant()
-                                            elif useKind = "generate" then
-                                                genAdds.Add((jsonStr oi "additionalInput").ToLowerInvariant())
-                                        let add1 = if genAdds.Count >= 1 then genAdds.[0] else ""
-                                        let add2 = if genAdds.Count >= 2 then genAdds.[1] else ""
-                                        if isCtr then
-                                            let dfTag = if derFunc then 1 else 0
-                                            specs.Add($"ctr-drbg:{dfTag}:{ent}:{nonce}:{pers}:{rEnt}:{rAdd}:{add1}:{add2}:{retBytes}")
-                                        else
-                                            specs.Add($"hmac-drbg:{ent}:{nonce}:{pers}:{rEnt}:{rAdd}:{add1}:{add2}:{retBytes}")
-                                        meta.Add((tcId, expectedMap.[tcId]))
-                            match evalManyChunked binaryPath repoRoot (Seq.toList specs) with
-                            | Error err -> Error err
-                            | Ok actuals ->
-                                let mutable okCnt = 0
-                                for i = 0 to meta.Count - 1 do
-                                    let (tcId, expHex) = meta.[i]
-                                    let ok = actuals.[i] = $"OK:{expHex}"
-                                    if ok then okCnt <- okCnt + 1
-                                    record ok $"NIST ACVP {dirName} tc{tcId} mismatch: got '{actuals.[i]}', expected 'OK:{expHex}'"
-                                Ok (okCnt, meta.Count)
-
-                        match runAcvpDrbg "hmacDRBG-SP800-90Ar1" "SHA2-256" false,
-                              runAcvpDrbg "ctrDRBG-SP800-90Ar1" "AES-256" true with
-                        | Error err, _ -> record false err
-                        | _, Error err -> record false err
-                        | Ok (hOk, hTot), Ok (cOk, cTot) ->
-                            record (hTot = 30 && cTot = 45) $"Unexpected NIST ACVP DRBG vector counts: HMAC={hTot} (exp 30), CTR={cTot} (exp 45)"
-                            notes.Add($"Official NIST ACVP SP 800-90A Rev. 1 DRBG corpus (HMAC_DRBG SHA2-256={hOk}/{hTot} + CTR_DRBG AES-256 df/no-df={cOk}/{cTot}): {hOk + cOk}/{hTot + cTot} passed")
-
-                        // 9. Offline differential vs SHA-256-verified @noble/hashes 2.5.0 + @noble/ciphers 2.5.0
-                        match runNobleDifferential repoRoot binaryPath record notes with
-                        | Error err -> record false err
-                        | Ok () -> ()
-
-                        // 9b. Byte-interoperable MBS canonical envelope check vs .NET System.Security.Cryptography.AesGcm (#30)
-                        let mbsInteropCases = [
-                            (100, 1, "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f", "")
-                            (200, 7, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "00112233445566778899aabbccddeeff")
-                            (500, 42, "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf", "4d42532d63616e6f6e6963616c2d656e76656c6f70652d627974652d696e7465726f702d76312d746573742d343762")
-                            (999, 65537, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", String.replicate 128 "ab")
-                        ]
-                        let mbsSpecs =
-                            mbsInteropCases |> List.map (fun (sid, ep, kHex, ptHex) -> $"mbs-seal:{sid}:{ep}:{kHex}:{ptHex}")
-                        match evalManyChunked binaryPath repoRoot mbsSpecs with
-                        | Error err -> record false $"MBS interop eval failed: {err}"
-                        | Ok mbsOuts ->
-                            let putU64Be (dst: byte[]) (off: int) (v: uint64) =
-                                for k = 0 to 7 do dst.[off + k] <- byte ((v >>> (56 - 8 * k)) &&& 0xffUL)
-                            let mutable mbsInteropPass = 0
-                            for idx = 0 to mbsInteropCases.Length - 1 do
-                                let (sid, ep, kHex, ptHex) = mbsInteropCases.[idx]
-                                let line = mbsOuts.[idx]
-                                let parts = line.Split(':')
-                                if parts.Length = 4 && parts.[0] = "OK" then
-                                    let recId = uint64 (Int64.Parse(parts.[1]))
-                                    let gen = uint64 (Int64.Parse(parts.[2]))
-                                    let envBytes = Convert.FromHexString(parts.[3])
-                                    let keyBytes = Convert.FromHexString(kHex)
-                                    let ptBytes = Convert.FromHexString(ptHex)
-                                    if envBytes.Length = ptBytes.Length + 34 && envBytes.[0] = 1uy && envBytes.[1] = 1uy then
-                                        let hdrEpoch =
-                                            (uint32 envBytes.[2] <<< 24) ||| (uint32 envBytes.[3] <<< 16)
-                                            ||| (uint32 envBytes.[4] <<< 8) ||| uint32 envBytes.[5]
-                                        let nonce12 = envBytes.[6..17]
-                                        let ctBytes = if ptBytes.Length = 0 then Array.empty else envBytes.[18 .. 18 + ptBytes.Length - 1]
-                                        let tagBytes = envBytes.[18 + ptBytes.Length .. 33 + ptBytes.Length]
-                                        let aad34 = Array.zeroCreate<byte> 34
-                                        aad34.[0] <- 1uy
-                                        aad34.[1] <- 1uy
-                                        putU64Be aad34 2 (uint64 sid)
-                                        putU64Be aad34 10 recId
-                                        putU64Be aad34 18 gen
-                                        putU64Be aad34 26 (uint64 ep)
-                                        use gcm = new AesGcm(keyBytes, 16)
-                                        let refCt = Array.zeroCreate<byte> ptBytes.Length
-                                        let refTag = Array.zeroCreate<byte> 16
-                                        gcm.Encrypt(nonce12, ptBytes, refCt, refTag, aad34)
-                                        let decPt = Array.zeroCreate<byte> ptBytes.Length
-                                        gcm.Decrypt(nonce12, ctBytes, tagBytes, decPt, aad34)
-                                        let exactMatch =
-                                            hdrEpoch = uint32 ep
-                                            && ctBytes = refCt
-                                            && tagBytes = refTag
-                                            && decPt = ptBytes
-                                        if exactMatch then mbsInteropPass <- mbsInteropPass + 1
-                                        record exactMatch $"MBS canonical envelope byte-interop mismatch on case #{idx} (store={sid}, epoch={ep})."
-                                    else
-                                        record false $"MBS canonical envelope header/length invalid on case #{idx}: len={envBytes.Length}."
-                                else
-                                    record false $"MBS interop unexpected output on case #{idx}: '{line}'"
-                            notes.Add($"MBS canonical AES-256-GCM envelope byte-interoperability vs .NET AesGcm (0B, 16B, 47B, 128B payloads): {mbsInteropPass}/{mbsInteropCases.Length} exact matches")
-
-                        // 10. Honest FSharp.Data.Rocq Substantiation Dossier obligation scaffolds check
-                        let dossiers = [
-                            "proofs/hmac-hkdf-obligations.json"
-                            "proofs/drbg-obligations.json"
-                            "proofs/chacha20-poly1305-obligations.json"
-                            "proofs/aes256-gcm-obligations.json"
-                        ]
-                        let mutable dosPass = 0
-                        for dPath in dossiers do
-                            let full = Path.Combine(repoRoot, dPath)
-                            if File.Exists(full) then
-                                let doc = JsonDocument.Parse(File.ReadAllText(full))
-                                let ok =
-                                    jsonStr doc.RootElement "status" = "proposed-law-inventory-not-an-admitted-proof-package"
-                                    && jsonStr doc.RootElement "dossierState" = "Open"
-                                if ok then dosPass <- dosPass + 1
-                                record ok $"Dossier scaffold '{dPath}' invalid status/dossierState."
+                // 4. Wycheproof v1 HMAC-SHA256 (ALL 174 vectors: 87x 256-bit + 87x 128-bit prefix)
+                let hmacDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "hmac_sha256_test.json")))
+                let hmacSpecs = ResizeArray<string>()
+                let hmacMeta = ResizeArray<int * int * string * string>()
+                for grp in hmacDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                    let tagBytes = grp.GetProperty("tagSize").GetInt32() / 8
+                    for tc in grp.GetProperty("tests").EnumerateArray() do
+                        let tcId = tc.GetProperty("tcId").GetInt32()
+                        let keyHex = (jsonStr tc "key").ToLowerInvariant()
+                        let msgHex = (jsonStr tc "msg").ToLowerInvariant()
+                        let tagHex = (jsonStr tc "tag").ToLowerInvariant()
+                        let res = jsonStr tc "result"
+                        hmacSpecs.Add($"hmac:{keyHex}:{msgHex}")
+                        hmacMeta.Add((tcId, tagBytes, tagHex, res))
+                match evalManyChunked binaryPath repoRoot (Seq.toList hmacSpecs) with
+                | Error err -> record false err
+                | Ok actuals ->
+                    let mutable pCnt = 0
+                    for i = 0 to hmacMeta.Count - 1 do
+                        let (tcId, tagBytes, expTagHex, res) = hmacMeta.[i]
+                        let act = actuals.[i]
+                        let ok =
+                            if not (act.StartsWith("OK:")) then false
                             else
-                                record false $"Dossier scaffold '{dPath}' missing."
-                        notes.Add($"FSharp.Data.Rocq obligation scaffolds (Open status, honest non-fabricated inventory): {dosPass}/{dossiers.Length} present and valid")
+                                let macHex = act.Substring(3)
+                                let truncHex = macHex.Substring(0, tagBytes * 2)
+                                if res = "valid" then truncHex = expTagHex
+                                elif res = "invalid" then truncHex <> expTagHex
+                                else false
+                        if ok then pCnt <- pCnt + 1
+                        record ok $"Wycheproof HMAC-SHA256 tc{tcId} ({res}) failed: got '{act}'"
+                    notes.Add($"Wycheproof v1 HMAC-SHA256 (full 256b + 128b tags): {pCnt}/{hmacMeta.Count} passed")
 
-                        // 11. Machine-code ELF gate via objdump
-                        match verifyElfGates binaryPath repoRoot record notes with
-                        | Error err -> record false err
-                        | Ok () -> ()
+                // 5. Wycheproof v1 HKDF-SHA256 (ALL 86 vectors)
+                let hkdfDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "hkdf_sha256_test.json")))
+                let hkdfSpecs = ResizeArray<string>()
+                let hkdfMeta = ResizeArray<int * string * string>()
+                for grp in hkdfDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                    for tc in grp.GetProperty("tests").EnumerateArray() do
+                        let tcId = tc.GetProperty("tcId").GetInt32()
+                        let ikmHex = (jsonStr tc "ikm").ToLowerInvariant()
+                        let saltHex = (jsonStr tc "salt").ToLowerInvariant()
+                        let infoHex = (jsonStr tc "info").ToLowerInvariant()
+                        let size = tc.GetProperty("size").GetInt32()
+                        let okmHex = (jsonStr tc "okm").ToLowerInvariant()
+                        let res = jsonStr tc "result"
+                        hkdfSpecs.Add($"hkdf:{saltHex}:{ikmHex}:{infoHex}:{size}")
+                        hkdfMeta.Add((tcId, okmHex, res))
+                match evalManyChunked binaryPath repoRoot (Seq.toList hkdfSpecs) with
+                | Error err -> record false err
+                | Ok actuals ->
+                    let mutable pCnt = 0
+                    for i = 0 to hkdfMeta.Count - 1 do
+                        let (tcId, okmHex, res) = hkdfMeta.[i]
+                        let act = actuals.[i]
+                        let ok =
+                            if res = "valid" then act = $"OK:{okmHex}"
+                            elif res = "invalid" then act.StartsWith("ERR:")
+                            else false
+                        if ok then pCnt <- pCnt + 1
+                        record ok $"Wycheproof HKDF-SHA256 tc{tcId} ({res}) failed: got '{act}'"
+                    notes.Add($"Wycheproof v1 HKDF-SHA256: {pCnt}/{hkdfMeta.Count} passed")
 
-                        Ok {
-                            Name = "Symmetric / MAC / KDF / DRBG / MBS (Wycheproof + SP 800-90A + Noble Diff & ELF Gate)"
-                            Passed = passed
-                            Failed = failed
-                            Notes = Seq.toList notes
-                        }
+                // 6. Wycheproof v1 ChaCha20-Poly1305 (ALL 325 vectors + auth-before-release untouched buffer check!)
+                let ccDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "chacha20_poly1305_test.json")))
+                let ccSpecs = ResizeArray<string>()
+                let ccMeta = ResizeArray<int * string * string>()
+                for grp in ccDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                    for tc in grp.GetProperty("tests").EnumerateArray() do
+                        let tcId = tc.GetProperty("tcId").GetInt32()
+                        let keyHex = (jsonStr tc "key").ToLowerInvariant()
+                        let ivHex = (jsonStr tc "iv").ToLowerInvariant()
+                        let aadHex = (jsonStr tc "aad").ToLowerInvariant()
+                        let msgHex = (jsonStr tc "msg").ToLowerInvariant()
+                        let ctHex = (jsonStr tc "ct").ToLowerInvariant()
+                        let tagHex = (jsonStr tc "tag").ToLowerInvariant()
+                        let res = jsonStr tc "result"
+                        ccSpecs.Add($"cc-open:{keyHex}:{ivHex}:{aadHex}:{ctHex}:{tagHex}")
+                        ccMeta.Add((tcId, msgHex, res))
+                match evalManyChunked binaryPath repoRoot (Seq.toList ccSpecs) with
+                | Error err -> record false err
+                | Ok actuals ->
+                    let mutable pCnt = 0
+                    for i = 0 to ccMeta.Count - 1 do
+                        let (tcId, msgHex, res) = ccMeta.[i]
+                        let act = actuals.[i]
+                        let ok =
+                            if res = "valid" then act = $"OK:{msgHex}"
+                            elif res = "invalid" then act.StartsWith("ERR:") && act.EndsWith(":1")
+                            else false
+                        if ok then pCnt <- pCnt + 1
+                        record ok $"Wycheproof ChaCha20-Poly1305 tc{tcId} ({res}) failed: got '{act}'"
+                    notes.Add($"Wycheproof v1 ChaCha20-Poly1305 (valid + invalid + untouched-buffer auth-before-release): {pCnt}/{ccMeta.Count} passed")
+
+                // 7. Wycheproof v1 AES-256-GCM (ALL 105 AES-256 128-bit-tag vectors across IV sizes 0..2056 bits + untouched buffer check!)
+                let gcmDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(wpBase, "aes_gcm_test.json")))
+                let gcmSpecs = ResizeArray<string>()
+                let gcmMeta = ResizeArray<int * string * string>()
+                for grp in gcmDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                    let keySize = grp.GetProperty("keySize").GetInt32()
+                    let tagSize = grp.GetProperty("tagSize").GetInt32()
+                    if keySize = 256 && tagSize = 128 then
+                        for tc in grp.GetProperty("tests").EnumerateArray() do
+                            let tcId = tc.GetProperty("tcId").GetInt32()
+                            let keyHex = (jsonStr tc "key").ToLowerInvariant()
+                            let ivHex = (jsonStr tc "iv").ToLowerInvariant()
+                            let aadHex = (jsonStr tc "aad").ToLowerInvariant()
+                            let msgHex = (jsonStr tc "msg").ToLowerInvariant()
+                            let ctHex = (jsonStr tc "ct").ToLowerInvariant()
+                            let tagHex = (jsonStr tc "tag").ToLowerInvariant()
+                            let res = jsonStr tc "result"
+                            gcmSpecs.Add($"gcm-open:{keyHex}:{ivHex}:{aadHex}:{ctHex}:{tagHex}")
+                            gcmMeta.Add((tcId, msgHex, res))
+                match evalManyChunked binaryPath repoRoot (Seq.toList gcmSpecs) with
+                | Error err -> record false err
+                | Ok actuals ->
+                    let mutable pCnt = 0
+                    for i = 0 to gcmMeta.Count - 1 do
+                        let (tcId, msgHex, res) = gcmMeta.[i]
+                        let act = actuals.[i]
+                        let ok =
+                            if res = "valid" then act = $"OK:{msgHex}"
+                            elif res = "invalid" then act.StartsWith("ERR:") && act.EndsWith(":1")
+                            else false
+                        if ok then pCnt <- pCnt + 1
+                        record ok $"Wycheproof AES-256-GCM tc{tcId} ({res}) failed: got '{act}'"
+                    notes.Add($"Wycheproof v1 AES-256-GCM (all 256-bit key/128-bit tag groups across IV sizes 0..2056b + untouched-buffer auth-before-release): {pCnt}/{gcmMeta.Count} passed")
+
+                // 8. Independent .NET AES-256 SP 800-90A CTR_DRBG differential (both no-df and with-df)
+                let rng = Random(20260901)
+                let mkBytes (n: int) =
+                    let b = Array.zeroCreate<byte> n
+                    rng.NextBytes(b)
+                    b
+                let drbgCases = [
+                    (false, mkBytes 48, [||], [||], [||], [||], [||], [||], 64, "ctr-nodf-basic")
+                    (false, mkBytes 48, [||], mkBytes 32, mkBytes 48, mkBytes 16, mkBytes 48, mkBytes 12, 48, "ctr-nodf-reseed-addin")
+                    (true, mkBytes 32, mkBytes 16, [||], [||], [||], [||], [||], 64, "ctr-df-basic")
+                    (true, mkBytes 40, mkBytes 20, mkBytes 25, mkBytes 36, mkBytes 19, mkBytes 33, mkBytes 7, 80, "ctr-df-reseed-addin")
+                ]
+                let drbgSpecs =
+                    drbgCases
+                    |> List.map (fun (df, e, n, p, re, ra, a1, a2, ol, _) ->
+                        let dfTag = if df then 1 else 0
+                        $"ctr-drbg:{dfTag}:{bytesToHex e}:{bytesToHex n}:{bytesToHex p}:{bytesToHex re}:{bytesToHex ra}:{bytesToHex a1}:{bytesToHex a2}:{ol}")
+                match evalManyChunked binaryPath repoRoot drbgSpecs with
+                | Error err -> record false err
+                | Ok actuals ->
+                    let mutable dPass = 0
+                    for i = 0 to drbgCases.Length - 1 do
+                        let (df, e, n, p, re, ra, a1, a2, ol, lbl) = drbgCases.[i]
+                        let expHex = bytesToHex (DotNetCtrDrbgRef.runTwoGenerates df e n p re ra a1 a2 ol)
+                        let ok = actuals.[i] = $"OK:{expHex}"
+                        if ok then dPass <- dPass + 1
+                        record ok $"CTR_DRBG '{lbl}' mismatch: got '{actuals.[i]}', expected 'OK:{expHex}'"
+                    notes.Add($"SP 800-90A CTR_DRBG (AES-256, no-df + Block_Cipher_df, instantiate/reseed/additionalInput) vs independent .NET AES reference: {dPass}/{drbgCases.Length} passed")
+
+                // 8b. Official NIST ACVP SP 800-90A Rev. 1 DRBG vectors:
+                //     - hmacDRBG-SP800-90Ar1 (ALL 30 SHA2-256, PR=false vectors)
+                //     - ctrDRBG-SP800-90Ar1 (ALL 45 AES-256, derFunc=true/false, PR=false vectors) (#46 item 3)
+                let acvpDrbgBase =
+                    Path.Combine(repoRoot, "artifacts/upstream-cache/nist-acvp-sp800-90a-drbg/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files")
+                let runAcvpDrbg (dirName: string) (targetMode: string) (isCtr: bool) : Result<int * int, string> =
+                    let pDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(acvpDrbgBase, dirName, "prompt.json")))
+                    let eDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(acvpDrbgBase, dirName, "expectedResults.json")))
+                    let expectedMap = Collections.Generic.Dictionary<int, string>()
+                    for eg in eDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                        for et in eg.GetProperty("tests").EnumerateArray() do
+                            expectedMap.[et.GetProperty("tcId").GetInt32()] <- (jsonStr et "returnedBits").ToLowerInvariant()
+                    let specs = ResizeArray<string>()
+                    let meta = ResizeArray<int * string>()
+                    for grp in pDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                        let mode = jsonStr grp "mode"
+                        let pr = grp.GetProperty("predResistance").GetBoolean()
+                        if mode = targetMode && not pr then
+                            let derFunc = if isCtr then grp.GetProperty("derFunc").GetBoolean() else false
+                            let retBytes = grp.GetProperty("returnedBitsLen").GetInt32() / 8
+                            for tc in grp.GetProperty("tests").EnumerateArray() do
+                                let tcId = tc.GetProperty("tcId").GetInt32()
+                                let ent = (jsonStr tc "entropyInput").ToLowerInvariant()
+                                let nonce = (jsonStr tc "nonce").ToLowerInvariant()
+                                let pers = (jsonStr tc "persoString").ToLowerInvariant()
+                                let mutable rEnt = ""
+                                let mutable rAdd = ""
+                                let genAdds = ResizeArray<string>()
+                                for oi in tc.GetProperty("otherInput").EnumerateArray() do
+                                    let useKind = jsonStr oi "intendedUse"
+                                    if useKind = "reSeed" then
+                                        rEnt <- (jsonStr oi "entropyInput").ToLowerInvariant()
+                                        rAdd <- (jsonStr oi "additionalInput").ToLowerInvariant()
+                                    elif useKind = "generate" then
+                                        genAdds.Add((jsonStr oi "additionalInput").ToLowerInvariant())
+                                let add1 = if genAdds.Count >= 1 then genAdds.[0] else ""
+                                let add2 = if genAdds.Count >= 2 then genAdds.[1] else ""
+                                if isCtr then
+                                    let dfTag = if derFunc then 1 else 0
+                                    specs.Add($"ctr-drbg:{dfTag}:{ent}:{nonce}:{pers}:{rEnt}:{rAdd}:{add1}:{add2}:{retBytes}")
+                                else
+                                    specs.Add($"hmac-drbg:{ent}:{nonce}:{pers}:{rEnt}:{rAdd}:{add1}:{add2}:{retBytes}")
+                                meta.Add((tcId, expectedMap.[tcId]))
+                    match evalManyChunked binaryPath repoRoot (Seq.toList specs) with
+                    | Error err -> Error err
+                    | Ok actuals ->
+                        let mutable okCnt = 0
+                        for i = 0 to meta.Count - 1 do
+                            let (tcId, expHex) = meta.[i]
+                            let ok = actuals.[i] = $"OK:{expHex}"
+                            if ok then okCnt <- okCnt + 1
+                            record ok $"NIST ACVP {dirName} tc{tcId} mismatch: got '{actuals.[i]}', expected 'OK:{expHex}'"
+                        Ok (okCnt, meta.Count)
+
+                match runAcvpDrbg "hmacDRBG-SP800-90Ar1" "SHA2-256" false,
+                      runAcvpDrbg "ctrDRBG-SP800-90Ar1" "AES-256" true with
+                | Error err, _ -> record false err
+                | _, Error err -> record false err
+                | Ok (hOk, hTot), Ok (cOk, cTot) ->
+                    record (hTot = 30 && cTot = 45) $"Unexpected NIST ACVP DRBG vector counts: HMAC={hTot} (exp 30), CTR={cTot} (exp 45)"
+                    notes.Add($"Official NIST ACVP SP 800-90A Rev. 1 DRBG corpus (HMAC_DRBG SHA2-256={hOk}/{hTot} + CTR_DRBG AES-256 df/no-df={cOk}/{cTot}): {hOk + cOk}/{hTot + cTot} passed")
+
+                // 9. Offline differential vs SHA-256-verified @noble/hashes 2.5.0 + @noble/ciphers 2.5.0
+                match runNobleDifferential repoRoot binaryPath record notes with
+                | Error err -> record false err
+                | Ok () -> ()
+
+                // 9b. Byte-interoperable MBS canonical envelope check vs .NET System.Security.Cryptography.AesGcm (#30)
+                let mbsInteropCases = [
+                    (100, 1, "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f", "")
+                    (200, 7, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "00112233445566778899aabbccddeeff")
+                    (500, 42, "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf", "4d42532d63616e6f6e6963616c2d656e76656c6f70652d627974652d696e7465726f702d76312d746573742d343762")
+                    (999, 65537, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", String.replicate 128 "ab")
+                ]
+                let mbsSpecs =
+                    mbsInteropCases |> List.map (fun (sid, ep, kHex, ptHex) -> $"mbs-seal:{sid}:{ep}:{kHex}:{ptHex}")
+                match evalManyChunked binaryPath repoRoot mbsSpecs with
+                | Error err -> record false $"MBS interop eval failed: {err}"
+                | Ok mbsOuts ->
+                    let putU64Be (dst: byte[]) (off: int) (v: uint64) =
+                        for k = 0 to 7 do dst.[off + k] <- byte ((v >>> (56 - 8 * k)) &&& 0xffUL)
+                    let mutable mbsInteropPass = 0
+                    for idx = 0 to mbsInteropCases.Length - 1 do
+                        let (sid, ep, kHex, ptHex) = mbsInteropCases.[idx]
+                        let line = mbsOuts.[idx]
+                        let parts = line.Split(':')
+                        if parts.Length = 4 && parts.[0] = "OK" then
+                            let recId = uint64 (Int64.Parse(parts.[1]))
+                            let gen = uint64 (Int64.Parse(parts.[2]))
+                            let envBytes = Convert.FromHexString(parts.[3])
+                            let keyBytes = Convert.FromHexString(kHex)
+                            let ptBytes = Convert.FromHexString(ptHex)
+                            if envBytes.Length = ptBytes.Length + 34 && envBytes.[0] = 1uy && envBytes.[1] = 1uy then
+                                let hdrEpoch =
+                                    (uint32 envBytes.[2] <<< 24) ||| (uint32 envBytes.[3] <<< 16)
+                                    ||| (uint32 envBytes.[4] <<< 8) ||| uint32 envBytes.[5]
+                                let nonce12 = envBytes.[6..17]
+                                let ctBytes = if ptBytes.Length = 0 then Array.empty else envBytes.[18 .. 18 + ptBytes.Length - 1]
+                                let tagBytes = envBytes.[18 + ptBytes.Length .. 33 + ptBytes.Length]
+                                let aad34 = Array.zeroCreate<byte> 34
+                                aad34.[0] <- 1uy
+                                aad34.[1] <- 1uy
+                                putU64Be aad34 2 (uint64 sid)
+                                putU64Be aad34 10 recId
+                                putU64Be aad34 18 gen
+                                putU64Be aad34 26 (uint64 ep)
+                                use gcm = new AesGcm(keyBytes, 16)
+                                let refCt = Array.zeroCreate<byte> ptBytes.Length
+                                let refTag = Array.zeroCreate<byte> 16
+                                gcm.Encrypt(nonce12, ptBytes, refCt, refTag, aad34)
+                                let decPt = Array.zeroCreate<byte> ptBytes.Length
+                                gcm.Decrypt(nonce12, ctBytes, tagBytes, decPt, aad34)
+                                let exactMatch =
+                                    hdrEpoch = uint32 ep
+                                    && ctBytes = refCt
+                                    && tagBytes = refTag
+                                    && decPt = ptBytes
+                                if exactMatch then mbsInteropPass <- mbsInteropPass + 1
+                                record exactMatch $"MBS canonical envelope byte-interop mismatch on case #{idx} (store={sid}, epoch={ep})."
+                            else
+                                record false $"MBS canonical envelope header/length invalid on case #{idx}: len={envBytes.Length}."
+                        else
+                            record false $"MBS interop unexpected output on case #{idx}: '{line}'"
+                    notes.Add($"MBS canonical AES-256-GCM envelope byte-interoperability vs .NET AesGcm (0B, 16B, 47B, 128B payloads): {mbsInteropPass}/{mbsInteropCases.Length} exact matches")
+
+                // 10. Honest FSharp.Data.Rocq Substantiation Dossier obligation scaffolds check
+                let dossiers = [
+                    "proofs/hmac-hkdf-obligations.json"
+                    "proofs/drbg-obligations.json"
+                    "proofs/chacha20-poly1305-obligations.json"
+                    "proofs/aes256-gcm-obligations.json"
+                ]
+                let mutable dosPass = 0
+                for dPath in dossiers do
+                    let full = Path.Combine(repoRoot, dPath)
+                    if File.Exists(full) then
+                        let doc = JsonDocument.Parse(File.ReadAllText(full))
+                        let ok =
+                            jsonStr doc.RootElement "status" = "proposed-law-inventory-not-an-admitted-proof-package"
+                            && jsonStr doc.RootElement "dossierState" = "Open"
+                        if ok then dosPass <- dosPass + 1
+                        record ok $"Dossier scaffold '{dPath}' invalid status/dossierState."
+                    else
+                        record false $"Dossier scaffold '{dPath}' missing."
+                notes.Add($"FSharp.Data.Rocq obligation scaffolds (Open status, honest non-fabricated inventory): {dosPass}/{dossiers.Length} present and valid")
+
+                // 11. Machine-code ELF gate via objdump
+                match verifyElfGates binaryPath repoRoot record notes with
+                | Error err -> record false err
+                | Ok () -> ()
+
+                Ok {
+                    Name = "Symmetric / MAC / KDF / DRBG / MBS (Wycheproof + SP 800-90A + Noble Diff & ELF Gate)"
+                    Passed = passed
+                    Failed = failed
+                    Notes = Seq.toList notes
+                }

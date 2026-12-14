@@ -5,6 +5,7 @@ open System.IO
 open System.IO.Compression
 open System.Net.Http
 open System.Security.Cryptography
+open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
 open Fidelity.Cryptography.Validation.FsiRunner
@@ -18,6 +19,7 @@ type ManifestError =
     | InvalidSha256 of corpusId: string * filePath: string * value: string
     | InvalidRepositoryUrl of corpusId: string * url: string
     | UnrecognizedErrataDisposition of corpusId: string * actual: string * expected: string
+    | UnrecognizedCategory of corpusId: string * actual: string * expected: string
     | MissingLicenseOrAudit of corpusId: string
     | ForbiddenBindingPolicy of corpusId: string
     | UnverifiedAuditVersion of corpusId: string * version: string * minimum: string
@@ -53,7 +55,8 @@ type CorpusEntry = {
     Standard: string
     Algorithms: string list
     RepositoryUrl: string
-    CommitSha: string
+    CommitSha: string option
+    ArchiveSha256: string option
     ReleaseTag: string
     License: string
     AuditReference: string
@@ -91,6 +94,32 @@ let private admittedErrataTags : Map<string, string> =
         ("fixed-point-fndsa-fixed-point-c", "fips206-pre-final-fixed-point-read-only-oracle")
         ("pornin-c-fn-dsa", "fips206-pre-final-wire-format-crosscheck-only")
         ("falcon-sign-nist-kat-r3", "fips206-pre-final-falcon-r3-nist-kat-archive")
+        ("blake2-reference-kat", "rfc7693-blake2s-official-reference-kat")
+        ("wireguard-go-kdf", "wireguard-go-noise-ikpsk2-kdf3-oracle")
+    ]
+
+/// Authoritative per-corpus categories (#37 item 4): prevents bypassing ACVP header scans or Noble package.json checks
+/// by editing the self-declared category field in upstream-provenance.json.
+let private admittedCategories : Map<string, string> =
+    Map.ofList [
+        ("nist-acvp-fips180-4-sha2-256", "NistAcvp")
+        ("nist-acvp-fips202-sha3-shake", "NistAcvp")
+        ("nist-acvp-fips203-ml-kem", "NistAcvp")
+        ("nist-acvp-fips204-ml-dsa", "NistAcvp")
+        ("nist-acvp-fips205-slh-dsa", "NistAcvp")
+        ("nist-acvp-sp800-90a-drbg", "NistAcvp")
+        ("ietf-cfrg-xwing-draft09", "AuthoritativeKat")
+        ("wycheproof-classical-and-aead", "Wycheproof")
+        ("noble-post-quantum", "NobleOracle")
+        ("noble-hashes", "NobleOracle")
+        ("noble-curves", "NobleOracle")
+        ("noble-ciphers", "NobleOracle")
+        ("fixed-point-fndsa-fxp-falcon-py", "FixedPointReference")
+        ("fixed-point-fndsa-fixed-point-c", "FixedPointReference")
+        ("pornin-c-fn-dsa", "FixedPointReference")
+        ("falcon-sign-nist-kat-r3", "AuthoritativeKatArchive")
+        ("blake2-reference-kat", "AuthoritativeKat")
+        ("wireguard-go-kdf", "DifferentialOracle")
     ]
 
 let private requiredCorpusIds =
@@ -144,8 +173,8 @@ let private findLegacyToken (tokens: string list) (text: string) : string option
     let lower = text.ToLowerInvariant()
     tokens |> List.tryFind (fun tok -> lower.Contains(tok))
 
-/// Inspect an ACVP JSON payload header and refuse any legacy pre-standard
-/// Kyber, Dilithium, SPHINCS+, Round-3, or IPD draft vector inputs.
+/// Inspect an ACVP JSON payload header (prompt.json, expectedResults.json, registration.json)
+/// and refuse any legacy pre-standard Kyber, Dilithium, SPHINCS+, Round-3, or IPD draft inputs.
 let validateAcvpVectorHeader (legacyTokens: string list) (sourceLabel: string) (jsonText: string) : Result<string * string, ManifestError> =
     try
         use doc = JsonDocument.Parse(jsonText)
@@ -186,23 +215,71 @@ let private versionAtLeast (actual: int * int * int) (minVer: int * int * int) :
     elif aMin <> mMin then aMin > mMin
     else aPat >= mPat
 
+let private pinRevisionKey (entry: CorpusEntry) : string =
+    match entry.ArchiveSha256, entry.CommitSha with
+    | Some a, None -> a
+    | None, Some c -> c
+    | Some a, Some _ -> a
+    | None, None -> ""
+
 let private deriveRawGitHubUrl (entry: CorpusEntry) (filePath: string) : Result<string, ManifestError> =
     let prefix = "https://github.com/"
-    if not (entry.RepositoryUrl.StartsWith(prefix, StringComparison.Ordinal)) then
-        Error (InvalidRepositoryUrl(entry.Id, entry.RepositoryUrl))
-    else
-        let slug = entry.RepositoryUrl.Substring(prefix.Length).TrimEnd('/')
-        if String.IsNullOrWhiteSpace(slug) || not (slug.Contains('/')) then
+    match entry.CommitSha with
+    | None -> Error (InvalidCommitSha(entry.Id, "<missing-commitSha>"))
+    | Some commitSha ->
+        if not (entry.RepositoryUrl.StartsWith(prefix, StringComparison.Ordinal)) then
             Error (InvalidRepositoryUrl(entry.Id, entry.RepositoryUrl))
         else
-            Ok $"https://raw.githubusercontent.com/{slug}/{entry.CommitSha}/{filePath}"
+            let slug = entry.RepositoryUrl.Substring(prefix.Length).TrimEnd('/')
+            if String.IsNullOrWhiteSpace(slug) || not (slug.Contains('/')) then
+                Error (InvalidRepositoryUrl(entry.Id, entry.RepositoryUrl))
+            else
+                Ok $"https://raw.githubusercontent.com/{slug}/{commitSha}/{filePath}"
 
 let private cachePathFor (repoRoot: string) (entry: CorpusEntry) (pf: PinnedFile) : string =
     match pf.LocalPath with
     | Some relLocal -> Path.Combine(repoRoot, relLocal)
-    | None -> Path.Combine(repoRoot, "artifacts", "upstream-cache", entry.Id, entry.CommitSha, pf.Path)
+    | None -> Path.Combine(repoRoot, "artifacts", "upstream-cache", entry.Id, pinRevisionKey entry, pf.Path)
 
-/// Ensure every pinned upstream file exists on disk (fetching immutable commit URL into
+/// Pure archive verification & member extraction (#52): verifies archive SHA-256, member presence,
+/// member byte length, and member SHA-256 before returning bytes.
+let extractAndVerifyArchiveMember
+    (zipBytes: byte array)
+    (expectedArchiveSha256: string)
+    (entryId: string)
+    (sourceUrl: string)
+    (pf: PinnedFile) : Result<byte array, ManifestError> =
+    try
+        let zipSha = computeBytesSha256 zipBytes
+        if not (String.Equals(zipSha, expectedArchiveSha256, StringComparison.Ordinal)) then
+            Error (DigestMismatch(sourceUrl, expectedArchiveSha256, zipSha))
+        else
+            use ms = new MemoryStream(zipBytes)
+            use archive = new ZipArchive(ms, ZipArchiveMode.Read)
+            let memberOpt =
+                archive.Entries
+                |> Seq.tryFind (fun e ->
+                    String.Equals(e.FullName, pf.Path, StringComparison.Ordinal)
+                    || e.FullName.EndsWith("/" + pf.Path, StringComparison.Ordinal))
+            match memberOpt with
+            | None -> Error (UpstreamFetchFailed(entryId, sourceUrl, $"Archive member '{pf.Path}' not found."))
+            | Some zEntry ->
+                use es = zEntry.Open()
+                use outMs = new MemoryStream()
+                es.CopyTo(outMs)
+                let bytes = outMs.ToArray()
+                if int64 bytes.Length <> pf.Bytes then
+                    Error (ByteLengthMismatch(pf.Path, pf.Bytes, int64 bytes.Length))
+                else
+                    let actualSha = computeBytesSha256 bytes
+                    if not (String.Equals(actualSha, pf.Sha256, StringComparison.Ordinal)) then
+                        Error (DigestMismatch(pf.Path, pf.Sha256, actualSha))
+                    else
+                        Ok bytes
+    with ex ->
+        Error (UpstreamFetchFailed(entryId, sourceUrl, ex.Message))
+
+/// Ensure every pinned upstream file exists on disk (fetching immutable commit/archive URL into
 /// gitignored artifacts/upstream-cache/ on cache miss) and verify exact byte length and SHA-256.
 let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (pf: PinnedFile) : Result<string, ManifestError> =
     let diskPath = cachePathFor repoRoot entry pf
@@ -213,47 +290,28 @@ let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (p
         if File.Exists(diskPath) then
             verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
         elif entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) then
-            try
-                let resp = httpClient.GetAsync(entry.RepositoryUrl).GetAwaiter().GetResult()
-                if not resp.IsSuccessStatusCode then
-                    Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, $"HTTP {int resp.StatusCode} {resp.ReasonPhrase}"))
-                else
-                    let zipBytes = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-                    let zipSha = computeBytesSha256 zipBytes
-                    if not (String.Equals(zipSha, entry.CommitSha, StringComparison.Ordinal)) then
-                        Error (DigestMismatch(entry.RepositoryUrl, entry.CommitSha, zipSha))
+            match entry.ArchiveSha256 with
+            | None -> Error (InvalidCommitSha(entry.Id, "<missing-archiveSha256>"))
+            | Some expectedZipSha ->
+                try
+                    let resp = httpClient.GetAsync(entry.RepositoryUrl).GetAwaiter().GetResult()
+                    if not resp.IsSuccessStatusCode then
+                        Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, $"HTTP {int resp.StatusCode} {resp.ReasonPhrase}"))
                     else
-                        use ms = new MemoryStream(zipBytes)
-                        use archive = new ZipArchive(ms, ZipArchiveMode.Read)
-                        let memberOpt =
-                            archive.Entries
-                            |> Seq.tryFind (fun e ->
-                                String.Equals(e.FullName, pf.Path, StringComparison.Ordinal)
-                                || e.FullName.EndsWith("/" + pf.Path, StringComparison.Ordinal))
-                        match memberOpt with
-                        | None -> Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, $"Archive member '{pf.Path}' not found."))
-                        | Some zEntry ->
-                            use es = zEntry.Open()
-                            use outMs = new MemoryStream()
-                            es.CopyTo(outMs)
-                            let bytes = outMs.ToArray()
-                            if int64 bytes.Length <> pf.Bytes then
-                                Error (ByteLengthMismatch(pf.Path, pf.Bytes, int64 bytes.Length))
-                            else
-                                let actualSha = computeBytesSha256 bytes
-                                if not (String.Equals(actualSha, pf.Sha256, StringComparison.Ordinal)) then
-                                    Error (DigestMismatch(pf.Path, pf.Sha256, actualSha))
-                                else
-                                    match Option.ofObj (Path.GetDirectoryName(diskPath)) with
-                                    | Some parentDir when not (String.IsNullOrEmpty(parentDir)) ->
-                                        Directory.CreateDirectory(parentDir) |> ignore
-                                    | _ -> ()
-                                    let tmpFile = diskPath + $".tmp-{Guid.NewGuid():N}"
-                                    File.WriteAllBytes(tmpFile, bytes)
-                                    File.Move(tmpFile, diskPath, true)
-                                    verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
-            with ex ->
-                Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, ex.Message))
+                        let zipBytes = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                        match extractAndVerifyArchiveMember zipBytes expectedZipSha entry.Id entry.RepositoryUrl pf with
+                        | Error e -> Error e
+                        | Ok bytes ->
+                            match Option.ofObj (Path.GetDirectoryName(diskPath)) with
+                            | Some parentDir when not (String.IsNullOrEmpty(parentDir)) ->
+                                Directory.CreateDirectory(parentDir) |> ignore
+                            | _ -> ()
+                            let tmpFile = diskPath + $".tmp-{Guid.NewGuid():N}"
+                            File.WriteAllBytes(tmpFile, bytes)
+                            File.Move(tmpFile, diskPath, true)
+                            verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
+                with ex ->
+                    Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, ex.Message))
         else
             match deriveRawGitHubUrl entry pf.Path with
             | Error e -> Error e
@@ -284,50 +342,92 @@ let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (p
 
 let private validateCorpusMetadata (policy: ManifestPolicy) (legacyTokens: string list) (entry: CorpusEntry) : Result<unit, ManifestError> =
     let isArchiveZip = entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
-    let shaOk = if isArchiveZip then hex64Regex.IsMatch(entry.CommitSha) else hex40Regex.IsMatch(entry.CommitSha)
-    if not shaOk then
-        Error (InvalidCommitSha(entry.Id, entry.CommitSha))
+    let pinOk =
+        if isArchiveZip then
+            match entry.ArchiveSha256, entry.CommitSha with
+            | Some a, None -> hex64Regex.IsMatch(a)
+            | _ -> false
+        else
+            match entry.CommitSha, entry.ArchiveSha256 with
+            | Some c, None -> hex40Regex.IsMatch(c)
+            | _ -> false
+    if not pinOk then
+        let badVal =
+            if isArchiveZip then $"archiveSha256={entry.ArchiveSha256}, commitSha={entry.CommitSha}"
+            else $"commitSha={entry.CommitSha}, archiveSha256={entry.ArchiveSha256}"
+        Error (InvalidCommitSha(entry.Id, badVal))
     elif String.IsNullOrWhiteSpace(entry.License) || String.IsNullOrWhiteSpace(entry.AuditReference) then
         Error (MissingLicenseOrAudit entry.Id)
     elif not entry.ForbidsCOrJsirBinding then
         Error (ForbiddenBindingPolicy entry.Id)
     else
-        match Map.tryFind entry.Id admittedErrataTags with
-        | None ->
-            Error (UnrecognizedErrataDisposition(entry.Id, entry.ErrataDisposition, "<unregistered-corpus-id>"))
-        | Some expectedTag when not (String.Equals(entry.ErrataDisposition, expectedTag, StringComparison.Ordinal)) ->
-            Error (UnrecognizedErrataDisposition(entry.Id, entry.ErrataDisposition, expectedTag))
+        match Map.tryFind entry.Id admittedCategories with
+        | None -> Error (UnrecognizedCategory(entry.Id, entry.Category, "<unregistered-corpus-id>"))
+        | Some expectedCat when not (String.Equals(entry.Category, expectedCat, StringComparison.Ordinal)) ->
+            Error (UnrecognizedCategory(entry.Id, entry.Category, expectedCat))
         | Some _ ->
-            // Enforce policy.rejectLegacyPreStandardAlgorithms across algorithms, standard, releaseTag, and pinned paths.
-            let metadataFields =
-                [ ("standard", entry.Standard); ("releaseTag", entry.ReleaseTag) ]
-                @ (entry.Algorithms |> List.map (fun a -> ("algorithm", a)))
-                @ (entry.PinnedFiles |> List.map (fun f -> ("pinnedFile.path", f.Path)))
-            let legacyHit =
-                metadataFields
-                |> List.tryPick (fun (field, value) ->
-                    findLegacyToken legacyTokens value |> Option.map (fun tok -> (field, value, tok)))
-            match legacyHit with
-            | Some (field, value, tok) ->
-                Error (LegacyPreStandardVectorRejected($"{entry.Id}.{field}", $"matched forbidden token '{tok}' in '{value}'"))
+            match Map.tryFind entry.Id admittedErrataTags with
             | None ->
-                if entry.Id = "noble-post-quantum" then
-                    match parseSemver entry.ReleaseTag, parseSemver policy.MinimumNoblePostQuantumVersion with
-                    | Some actual, Some minimum when versionAtLeast actual minimum -> Ok ()
-                    | _ -> Error (UnverifiedAuditVersion(entry.Id, entry.ReleaseTag, policy.MinimumNoblePostQuantumVersion))
-                else
-                    Ok ()
+                Error (UnrecognizedErrataDisposition(entry.Id, entry.ErrataDisposition, "<unregistered-corpus-id>"))
+            | Some expectedTag when not (String.Equals(entry.ErrataDisposition, expectedTag, StringComparison.Ordinal)) ->
+                Error (UnrecognizedErrataDisposition(entry.Id, entry.ErrataDisposition, expectedTag))
+            | Some _ ->
+                // Enforce policy.rejectLegacyPreStandardAlgorithms across algorithms, standard, releaseTag, and pinned paths.
+                let metadataFields =
+                    [ ("standard", entry.Standard); ("releaseTag", entry.ReleaseTag) ]
+                    @ (entry.Algorithms |> List.map (fun a -> ("algorithm", a)))
+                    @ (entry.PinnedFiles |> List.map (fun f -> ("pinnedFile.path", f.Path)))
+                let legacyHit =
+                    metadataFields
+                    |> List.tryPick (fun (field, value) ->
+                        findLegacyToken legacyTokens value |> Option.map (fun tok -> (field, value, tok)))
+                match legacyHit with
+                | Some (field, value, tok) ->
+                    Error (LegacyPreStandardVectorRejected($"{entry.Id}.{field}", $"matched forbidden token '{tok}' in '{value}'"))
+                | None ->
+                    if entry.Id = "noble-post-quantum" then
+                        match parseSemver entry.ReleaseTag, parseSemver policy.MinimumNoblePostQuantumVersion with
+                        | Some actual, Some minimum when versionAtLeast actual minimum -> Ok ()
+                        | _ -> Error (UnverifiedAuditVersion(entry.Id, entry.ReleaseTag, policy.MinimumNoblePostQuantumVersion))
+                    else
+                        Ok ()
+
+/// Verify Noble corpus releaseTag matches the actual `version` field of its SHA-256-verified `package.json` (#37 item 3).
+let private verifyNoblePackageJsonVersion (policy: ManifestPolicy) (entry: CorpusEntry) (packageJsonPath: string) : Result<unit, ManifestError> =
+    try
+        use doc = JsonDocument.Parse(File.ReadAllText(packageJsonPath))
+        let pkgVersion =
+            match doc.RootElement.TryGetProperty("version") with
+            | true, v when v.ValueKind = JsonValueKind.String -> v.GetString() |> Option.ofObj |> Option.defaultValue ""
+            | _ -> ""
+        if String.IsNullOrWhiteSpace(pkgVersion) then
+            Error (InvalidJson $"{entry.Id}: package.json missing string 'version' field.")
+        elif not (String.Equals(entry.ReleaseTag.Trim().TrimStart('v'), pkgVersion.Trim(), StringComparison.Ordinal)) then
+            Error (UnverifiedAuditVersion(entry.Id, entry.ReleaseTag, $"package.json:{pkgVersion}"))
+        elif entry.Id = "noble-post-quantum" then
+            match parseSemver pkgVersion, parseSemver policy.MinimumNoblePostQuantumVersion with
+            | Some actual, Some minimum when versionAtLeast actual minimum -> Ok ()
+            | _ -> Error (UnverifiedAuditVersion(entry.Id, pkgVersion, policy.MinimumNoblePostQuantumVersion))
+        else
+            Ok ()
+    with ex ->
+        Error (InvalidJson $"{entry.Id} package.json: {ex.Message}")
 
 let private validateCorpusEntry
     (repoRoot: string)
     (policy: ManifestPolicy)
     (legacyTokens: string list)
-    (entry: CorpusEntry) : Result<int * int, ManifestError> =
+    (entry: CorpusEntry) : Result<int * int * int, ManifestError> =
     validateCorpusMetadata policy legacyTokens entry
     |> Result.bind (fun () ->
-        let rec checkFiles files verifiedFiles verifiedAcvpHeaders =
+        let expectedCat = Map.find entry.Id admittedCategories
+        let rec checkFiles files verifiedFiles verifiedAcvpHeaders verifiedNoblePkgVersions =
             match files with
-            | [] -> Ok (verifiedFiles, verifiedAcvpHeaders)
+            | [] ->
+                if expectedCat = "NobleOracle" && verifiedNoblePkgVersions = 0 then
+                    Error (MissingLocalFixture(entry.Id, "package.json"))
+                else
+                    Ok (verifiedFiles, verifiedAcvpHeaders, verifiedNoblePkgVersions)
             | pf :: rest ->
                 if not (hex64Regex.IsMatch(pf.Sha256)) || pf.Bytes <= 0L then
                     Error (InvalidSha256(entry.Id, pf.Path, pf.Sha256))
@@ -336,17 +436,30 @@ let private validateCorpusEntry
                     | Error e -> Error e
                     | Ok diskPath ->
                         let isAcvpVectorFile =
-                            entry.Category = "NistAcvp"
+                            expectedCat = "NistAcvp"
                             && pf.LocalPath.IsNone
                             && (pf.Path.EndsWith("/prompt.json", StringComparison.Ordinal)
-                                || pf.Path.EndsWith("/expectedResults.json", StringComparison.Ordinal))
+                                || pf.Path.EndsWith("/expectedResults.json", StringComparison.Ordinal)
+                                || pf.Path.EndsWith("/registration.json", StringComparison.Ordinal))
                         if isAcvpVectorFile then
                             match validateAcvpVectorHeader legacyTokens $"{entry.Id}:{pf.Path}" (File.ReadAllText(diskPath)) with
                             | Error e -> Error e
-                            | Ok _ -> checkFiles rest (verifiedFiles + 1) (verifiedAcvpHeaders + 1)
+                            | Ok _ -> checkFiles rest (verifiedFiles + 1) (verifiedAcvpHeaders + 1) verifiedNoblePkgVersions
+                        elif expectedCat = "NobleOracle" && pf.Path = "package.json" then
+                            match verifyNoblePackageJsonVersion policy entry diskPath with
+                            | Error e -> Error e
+                            | Ok () -> checkFiles rest (verifiedFiles + 1) verifiedAcvpHeaders (verifiedNoblePkgVersions + 1)
                         else
-                            checkFiles rest (verifiedFiles + 1) verifiedAcvpHeaders
-        checkFiles entry.PinnedFiles 0 0)
+                            checkFiles rest (verifiedFiles + 1) verifiedAcvpHeaders verifiedNoblePkgVersions
+        checkFiles entry.PinnedFiles 0 0 0)
+
+let private readOptString (el: JsonElement) (prop: string) : string option =
+    match el.TryGetProperty(prop) with
+    | true, v when v.ValueKind = JsonValueKind.String ->
+        match Option.ofObj (v.GetString()) with
+        | Some s when not (String.IsNullOrWhiteSpace(s)) -> Some s
+        | _ -> None
+    | _ -> None
 
 let private parseManifest (jsonText: string) : Result<ParsedManifest, ManifestError> =
     try
@@ -371,18 +484,11 @@ let private parseManifest (jsonText: string) : Result<ParsedManifest, ManifestEr
                             yield a.GetString() |> Option.ofObj |> Option.defaultValue "" ]
                     let files =
                         [ for f in item.GetProperty("pinnedFiles").EnumerateArray() do
-                            let localPath =
-                                match f.TryGetProperty("localPath") with
-                                | true, v when v.ValueKind = JsonValueKind.String ->
-                                    match Option.ofObj (v.GetString()) with
-                                    | Some s when not (String.IsNullOrWhiteSpace(s)) -> Some s
-                                    | _ -> None
-                                | _ -> None
                             yield {
                                 Path = f.GetProperty("path").GetString() |> Option.ofObj |> Option.defaultValue ""
                                 Bytes = f.GetProperty("bytes").GetInt64()
                                 Sha256 = f.GetProperty("sha256").GetString() |> Option.ofObj |> Option.defaultValue ""
-                                LocalPath = localPath
+                                LocalPath = readOptString f "localPath"
                             } ]
                     yield {
                         Id = item.GetProperty("id").GetString() |> Option.ofObj |> Option.defaultValue ""
@@ -390,7 +496,8 @@ let private parseManifest (jsonText: string) : Result<ParsedManifest, ManifestEr
                         Standard = item.GetProperty("standard").GetString() |> Option.ofObj |> Option.defaultValue ""
                         Algorithms = algs
                         RepositoryUrl = item.GetProperty("repositoryUrl").GetString() |> Option.ofObj |> Option.defaultValue ""
-                        CommitSha = item.GetProperty("commitSha").GetString() |> Option.ofObj |> Option.defaultValue ""
+                        CommitSha = readOptString item "commitSha"
+                        ArchiveSha256 = readOptString item "archiveSha256"
                         ReleaseTag = item.GetProperty("releaseTag").GetString() |> Option.ofObj |> Option.defaultValue ""
                         License = item.GetProperty("license").GetString() |> Option.ofObj |> Option.defaultValue ""
                         AuditReference = item.GetProperty("auditReference").GetString() |> Option.ofObj |> Option.defaultValue ""
@@ -409,6 +516,33 @@ let private parseManifest (jsonText: string) : Result<ParsedManifest, ManifestEr
     with ex ->
         Error (InvalidJson ex.Message)
 
+type private UpstreamPromptVector = {
+    MsgHex: string
+    LenBits: int
+    OutLenBits: int option
+}
+
+let private loadUpstreamPromptVectors (promptJsonPath: string) : Map<int, UpstreamPromptVector> =
+    use doc = JsonDocument.Parse(File.ReadAllText(promptJsonPath))
+    let pairs = ResizeArray<int * UpstreamPromptVector>()
+    for group in doc.RootElement.GetProperty("testGroups").EnumerateArray() do
+        for t in group.GetProperty("tests").EnumerateArray() do
+            let tcId = t.GetProperty("tcId").GetInt32()
+            let msgHex =
+                match t.TryGetProperty("msg") with
+                | true, m when m.ValueKind = JsonValueKind.String -> (m.GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
+                | _ -> ""
+            let lenBits =
+                match t.TryGetProperty("len") with
+                | true, l when l.ValueKind = JsonValueKind.Number -> l.GetInt32()
+                | _ -> (msgHex.Length / 2) * 8
+            let outLenBits =
+                match t.TryGetProperty("outLen") with
+                | true, o when o.ValueKind = JsonValueKind.Number -> Some (o.GetInt32())
+                | _ -> None
+            pairs.Add((tcId, { MsgHex = msgHex; LenBits = lenBits; OutLenBits = outLenBits }))
+    Map.ofSeq pairs
+
 let private loadUpstreamExpectedDigests (expectedJsonPath: string) : Map<int, string> =
     use doc = JsonDocument.Parse(File.ReadAllText(expectedJsonPath))
     let pairs = ResizeArray<int * string>()
@@ -422,8 +556,18 @@ let private loadUpstreamExpectedDigests (expectedJsonPath: string) : Map<int, st
             | _ -> ()
     Map.ofSeq pairs
 
-/// Verify every suite header AND cross-check all 48 vendored FIPS 202 vectors against the
-/// verified upstream NIST ACVP expectedResults.json files (defeats vendored-fixture tampering).
+let private expectedFips202FixtureErrata = "FIPS-202-final-2015-08-byte-oriented-AFT"
+let private requiredFips202SuiteMinCounts =
+    Map.ofList [
+        ("SHA3-256", 13)
+        ("SHA3-512", 12)
+        ("SHAKE-128", 12)
+        ("SHAKE-256", 12)
+    ]
+
+/// Verify fixture errataDisposition, required 4-algorithm suite coverage and minimum counts (#37 item 2),
+/// every suite header, AND cross-check ALL vendored msgHex, lenBits, outLenBits, and mdHex against
+/// the SHA-256-verified upstream NIST ACVP prompt.json and expectedResults.json files (#37 item 1).
 let private verifyFips202FixtureAgainstUpstream
     (repoRoot: string)
     (legacyTokens: string list)
@@ -431,47 +575,98 @@ let private verifyFips202FixtureAgainstUpstream
     (fixturePath: string) : Result<int, ManifestError> =
     try
         let upstreamByAlg =
-            [ ("SHA3-256", "gen-val/json-files/SHA3-256-2.0/expectedResults.json")
-              ("SHA3-512", "gen-val/json-files/SHA3-512-2.0/expectedResults.json")
-              ("SHAKE-128", "gen-val/json-files/SHAKE-128-FIPS202/expectedResults.json")
-              ("SHAKE-256", "gen-val/json-files/SHAKE-256-FIPS202/expectedResults.json") ]
-            |> List.map (fun (alg, rel) ->
-                let pf = fips202Corpus.PinnedFiles |> List.find (fun f -> f.Path = rel)
-                let cached = cachePathFor repoRoot fips202Corpus pf
-                (alg, loadUpstreamExpectedDigests cached))
+            [ ("SHA3-256", "gen-val/json-files/SHA3-256-2.0/prompt.json", "gen-val/json-files/SHA3-256-2.0/expectedResults.json")
+              ("SHA3-512", "gen-val/json-files/SHA3-512-2.0/prompt.json", "gen-val/json-files/SHA3-512-2.0/expectedResults.json")
+              ("SHAKE-128", "gen-val/json-files/SHAKE-128-FIPS202/prompt.json", "gen-val/json-files/SHAKE-128-FIPS202/expectedResults.json")
+              ("SHAKE-256", "gen-val/json-files/SHAKE-256-FIPS202/prompt.json", "gen-val/json-files/SHAKE-256-FIPS202/expectedResults.json") ]
+            |> List.map (fun (alg, promptRel, expRel) ->
+                let pfP = fips202Corpus.PinnedFiles |> List.find (fun f -> f.Path = promptRel)
+                let pfE = fips202Corpus.PinnedFiles |> List.find (fun f -> f.Path = expRel)
+                let cachedP = cachePathFor repoRoot fips202Corpus pfP
+                let cachedE = cachePathFor repoRoot fips202Corpus pfE
+                (alg, (loadUpstreamPromptVectors cachedP, loadUpstreamExpectedDigests cachedE)))
             |> Map.ofList
 
         use doc = JsonDocument.Parse(File.ReadAllText(fixturePath))
-        let suites = doc.RootElement.GetProperty("suites")
-        let mutable count = 0
-        let mutable failure : ManifestError option = None
-        for suite in suites.EnumerateArray() do
-            if failure.IsNone then
-                match validateAcvpVectorHeader legacyTokens "fips202-acvp-byte-kats.json" (suite.GetRawText()) with
-                | Error e -> failure <- Some e
-                | Ok (alg, _) ->
-                    let vectors = suite.GetProperty("vectors")
-                    if vectors.GetArrayLength() = 0 then
-                        failure <- Some (InvalidJson $"FIPS 202 fixture suite '{alg}' contains 0 vectors.")
-                    else
-                        match Map.tryFind alg upstreamByAlg with
-                        | None -> failure <- Some (InvalidJson $"Unexpected algorithm '{alg}' in FIPS 202 fixture.")
-                        | Some expectedMap ->
-                            for v in vectors.EnumerateArray() do
-                                if failure.IsNone then
-                                    let tcId = v.GetProperty("tcId").GetInt32()
-                                    let mdHex = (v.GetProperty("mdHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
-                                    match Map.tryFind tcId expectedMap with
-                                    | None -> failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-upstream>", mdHex))
-                                    | Some upMd when not (String.Equals(upMd, mdHex, StringComparison.Ordinal)) ->
-                                        failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, upMd, mdHex))
-                                    | Some _ ->
-                                        count <- count + 1
-        match failure with
-        | Some e -> Error e
-        | None -> Ok count
+        let rootErrata =
+            match doc.RootElement.TryGetProperty("errataDisposition") with
+            | true, v when v.ValueKind = JsonValueKind.String -> v.GetString() |> Option.ofObj |> Option.defaultValue ""
+            | _ -> ""
+        if not (String.Equals(rootErrata, expectedFips202FixtureErrata, StringComparison.Ordinal)) then
+            Error (UnrecognizedErrataDisposition("fips202-acvp-byte-kats.json", rootErrata, expectedFips202FixtureErrata))
+        else
+            let suites = doc.RootElement.GetProperty("suites")
+            let seenSuiteCounts = Collections.Generic.Dictionary<string, int>()
+            let mutable count = 0
+            let mutable failure : ManifestError option = None
+            for suite in suites.EnumerateArray() do
+                if failure.IsNone then
+                    match validateAcvpVectorHeader legacyTokens "fips202-acvp-byte-kats.json" (suite.GetRawText()) with
+                    | Error e -> failure <- Some e
+                    | Ok (alg, _) ->
+                        let vectors = suite.GetProperty("vectors")
+                        let vecLen = vectors.GetArrayLength()
+                        if vecLen = 0 then
+                            failure <- Some (InvalidJson $"FIPS 202 fixture suite '{alg}' contains 0 vectors.")
+                        else
+                            seenSuiteCounts.[alg] <- vecLen
+                            match Map.tryFind alg upstreamByAlg with
+                            | None -> failure <- Some (InvalidJson $"Unexpected algorithm '{alg}' in FIPS 202 fixture.")
+                            | Some (promptMap, expectedMap) ->
+                                for v in vectors.EnumerateArray() do
+                                    if failure.IsNone then
+                                        let tcId = v.GetProperty("tcId").GetInt32()
+                                        let msgHex = (v.GetProperty("msgHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
+                                        let lenBits = v.GetProperty("lenBits").GetInt32()
+                                        let outLenOpt =
+                                            match v.TryGetProperty("outLenBits") with
+                                            | true, o when o.ValueKind = JsonValueKind.Number -> Some (o.GetInt32())
+                                            | _ -> None
+                                        let mdHex = (v.GetProperty("mdHex").GetString() |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
+                                        match Map.tryFind tcId promptMap, Map.tryFind tcId expectedMap with
+                                        | None, _ ->
+                                            failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-prompt>", msgHex))
+                                        | _, None ->
+                                            failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, "<missing-in-expected>", mdHex))
+                                        | Some upPrompt, Some upMd ->
+                                            if not (String.Equals(upPrompt.MsgHex, msgHex, StringComparison.Ordinal)) then
+                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"msgHex={upPrompt.MsgHex}", $"msgHex={msgHex}"))
+                                            elif upPrompt.LenBits <> lenBits then
+                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"lenBits={upPrompt.LenBits}", $"lenBits={lenBits}"))
+                                            elif upPrompt.OutLenBits <> outLenOpt then
+                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"outLenBits={upPrompt.OutLenBits}", $"outLenBits={outLenOpt}"))
+                                            elif not (String.Equals(upMd, mdHex, StringComparison.Ordinal)) then
+                                                failure <- Some (VendoredFixtureUpstreamMismatch(alg, tcId, $"mdHex={upMd}", $"mdHex={mdHex}"))
+                                            else
+                                                count <- count + 1
+            match failure with
+            | Some e -> Error e
+            | None ->
+                let missingOrShort =
+                    requiredFips202SuiteMinCounts
+                    |> Map.toList
+                    |> List.tryFind (fun (alg, minCnt) ->
+                        match seenSuiteCounts.TryGetValue(alg) with
+                        | true, actual -> actual < minCnt
+                        | false, _ -> true)
+                match missingOrShort with
+                | Some (alg, minCnt) ->
+                    let actual = if seenSuiteCounts.ContainsKey(alg) then seenSuiteCounts.[alg] else 0
+                    Error (InvalidJson $"FIPS 202 fixture coverage violation: suite '{alg}' has {actual} vectors (minimum required {minCnt}).")
+                | None -> Ok count
     with ex ->
         Error (InvalidJson ex.Message)
+
+let private makeInMemoryZip (entries: (string * byte array) list) : byte array =
+    use ms = new MemoryStream()
+    (
+        use archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen = true)
+        for (name, payload) in entries do
+            let e = archive.CreateEntry(name)
+            use s = e.Open()
+            s.Write(payload, 0, payload.Length)
+    )
+    ms.ToArray()
 
 let private runNegativeControls
     (repoRoot: string)
@@ -499,7 +694,41 @@ let private runNegativeControls
         File.WriteAllBytes(tampered, bytes)
         match verifyLocalFile tampered fips202Local.Bytes fips202Local.Sha256 with
         | Error (DigestMismatch _) -> expect "tampered-fixture-digest-rejected" true
-        | other -> expect $"tampered-fixture-digest-rejected (got {other})" false)
+        | other -> expect $"tampered-fixture-digest-rejected (got {other})" false
+
+        // 12 (#37 item 1): Flip one nibble of suites[0].vectors[3].msgHex in vendored FIPS 202 fixture -> must fail with VendoredFixtureUpstreamMismatch!
+        let origText = File.ReadAllText(fips202Path)
+        let msgMutated =
+            let marker = "\"msgHex\": \"b1e1e4cae38f4e5149d4152d93e073746a93589ee7eccba5d73d612567c7bd3da2b92a9f64d423f8\""
+            let replacement = "\"msgHex\": \"b1e1e4cae38f4e5149d4152d93e073746a93589ee7eccba5d73d612567c7bd3da2b92a9f64d423f9\""
+            origText.Replace(marker, replacement)
+        let msgTamperedPath = Path.Combine(dir, "fips202-msg-tampered.json")
+        File.WriteAllText(msgTamperedPath, msgMutated)
+        match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus msgTamperedPath with
+        | Error (VendoredFixtureUpstreamMismatch("SHA3-256", 34, _, _)) -> expect "fips202-msgHex-nibble-flip-rejected" true
+        | other -> expect $"fips202-msgHex-nibble-flip-rejected (got {other})" false
+
+        // 13 (#37 item 2a): Delete SHAKE-256 suite from vendored FIPS 202 fixture -> must fail suite-coverage check!
+        use doc = JsonDocument.Parse(origText)
+        let keptSuites =
+            [ for s in doc.RootElement.GetProperty("suites").EnumerateArray() do
+                if s.GetProperty("algorithm").GetString() <> "SHAKE-256" then
+                    yield s.GetRawText() ]
+        let droppedJson =
+            $"{{\"schemaVersion\":1,\"standard\":\"FIPS-202\",\"errataDisposition\":\"{expectedFips202FixtureErrata}\",\"suites\":["
+            + String.Join(",", keptSuites) + "]}"
+        let droppedPath = Path.Combine(dir, "fips202-dropped-suite.json")
+        File.WriteAllText(droppedPath, droppedJson)
+        match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus droppedPath with
+        | Error (InvalidJson msg) when msg.Contains("SHAKE-256") -> expect "fips202-deleted-suite-rejected" true
+        | other -> expect $"fips202-deleted-suite-rejected (got {other})" false
+
+        // 14 (#37 item 2b): Bad fixture errataDisposition -> must fail with UnrecognizedErrataDisposition!
+        let badErrataPath = Path.Combine(dir, "fips202-bad-errata.json")
+        File.WriteAllText(badErrataPath, origText.Replace(expectedFips202FixtureErrata, "bogus-errata"))
+        match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus badErrataPath with
+        | Error (UnrecognizedErrataDisposition("fips202-acvp-byte-kats.json", "bogus-errata", _)) -> expect "fips202-bad-errata-rejected" true
+        | other -> expect $"fips202-bad-errata-rejected (got {other})" false)
 
     // 2. Tampered upstream pin (Case A: bogus sha256/bytes on ML-KEM prompt.json) rejected against real cached file.
     let mlKemCorpus = entries |> List.find (fun e -> e.Id = "nist-acvp-fips203-ml-kem")
@@ -530,7 +759,7 @@ let private runNegativeControls
     | other -> expect $"manifest-legacy-dilithium-rejected (got {other})" false
 
     // 6. Non-40-hex commit SHA rejected.
-    match validateCorpusMetadata policy legacyTokens { mlKemCorpus with CommitSha = "not-a-sha" } with
+    match validateCorpusMetadata policy legacyTokens { mlKemCorpus with CommitSha = Some "not-a-sha" } with
     | Error (InvalidCommitSha _) -> expect "invalid-commit-sha-rejected" true
     | other -> expect $"invalid-commit-sha-rejected (got {other})" false
 
@@ -539,6 +768,16 @@ let private runNegativeControls
     match validateCorpusMetadata policy legacyTokens { noblePq with ReleaseTag = "0.6.9" } with
     | Error (UnverifiedAuditVersion _) -> expect "pre-audit-noble-pq-rejected" true
     | other -> expect $"pre-audit-noble-pq-rejected (got {other})" false
+
+    // 15 (#37 item 3): Spoofed noble-post-quantum releaseTag = "9.9.9" disagrees with hashed package.json ("0.8.0")!
+    match validateCorpusEntry repoRoot policy legacyTokens { noblePq with ReleaseTag = "9.9.9" } with
+    | Error (UnverifiedAuditVersion("noble-post-quantum", "9.9.9", "package.json:0.8.0")) -> expect "spoofed-noble-releaseTag-vs-packageJson-rejected" true
+    | other -> expect $"spoofed-noble-releaseTag-vs-packageJson-rejected (got {other})" false
+
+    // 16 (#37 item 4): Tampered category on nist-acvp-fips203-ml-kem rejected with UnrecognizedCategory!
+    match validateCorpusMetadata policy legacyTokens { mlKemCorpus with Category = "OtherCategory" } with
+    | Error (UnrecognizedCategory("nist-acvp-fips203-ml-kem", "OtherCategory", "NistAcvp")) -> expect "tampered-acvp-category-rejected" true
+    | other -> expect $"tampered-acvp-category-rejected (got {other})" false
 
     // 8. Forbidden C/JSIR binding policy rejected (CRYPTO-ADL-16).
     match validateCorpusMetadata policy legacyTokens { mlKemCorpus with ForbidsCOrJsirBinding = false } with
@@ -560,6 +799,49 @@ let private runNegativeControls
     | Error (LegacyPreStandardVectorRejected _) -> expect "acvp-header-legacy-dilithium-rejected" true
     | other -> expect $"acvp-header-legacy-dilithium-rejected (got {other})" false
 
+    // 17 (#38): Tampered BLAKE2s reference KAT corpus pin rejected!
+    let blake2Corpus = entries |> List.find (fun e -> e.Id = "blake2-reference-kat")
+    let badBlake2Files = blake2Corpus.PinnedFiles |> List.map (fun pf -> { pf with Sha256 = String.replicate 64 "f" })
+    match validateCorpusEntry repoRoot policy legacyTokens { blake2Corpus with PinnedFiles = badBlake2Files } with
+    | Error (DigestMismatch _) -> expect "tampered-blake2s-kat-pin-rejected" true
+    | other -> expect $"tampered-blake2s-kat-pin-rejected (got {other})" false
+
+    // 18-24 (#52): .zip archive extraction positive & exact-reason negative controls + width/field mismatch controls!
+    let payloadBytes = Encoding.ASCII.GetBytes("falcon-kat-member-sample")
+    let payloadSha = computeBytesSha256 payloadBytes
+    let goodZip = makeInMemoryZip [ ("falcon-round3/KAT/sample.rsp", payloadBytes) ]
+    let goodZipSha = computeBytesSha256 goodZip
+    let goodPf = { Path = "KAT/sample.rsp"; Bytes = int64 payloadBytes.Length; Sha256 = payloadSha; LocalPath = None }
+
+    match extractAndVerifyArchiveMember goodZip goodZipSha "test-zip" "https://example.invalid/a.zip" goodPf with
+    | Ok got when got = payloadBytes -> expect "zip-archive-valid-member-accepted" true
+    | other -> expect $"zip-archive-valid-member-accepted (got {other})" false
+
+    match extractAndVerifyArchiveMember goodZip (String.replicate 64 "0") "test-zip" "https://example.invalid/a.zip" goodPf with
+    | Error (DigestMismatch("https://example.invalid/a.zip", _, _)) -> expect "zip-archive-tampered-archive-digest-rejected" true
+    | other -> expect $"zip-archive-tampered-archive-digest-rejected (got {other})" false
+
+    match extractAndVerifyArchiveMember goodZip goodZipSha "test-zip" "https://example.invalid/a.zip" { goodPf with Path = "KAT/missing.rsp" } with
+    | Error (UpstreamFetchFailed("test-zip", _, detail)) when detail.Contains("not found") -> expect "zip-archive-missing-member-rejected" true
+    | other -> expect $"zip-archive-missing-member-rejected (got {other})" false
+
+    match extractAndVerifyArchiveMember goodZip goodZipSha "test-zip" "https://example.invalid/a.zip" { goodPf with Bytes = int64 payloadBytes.Length + 1L } with
+    | Error (ByteLengthMismatch("KAT/sample.rsp", _, _)) -> expect "zip-archive-member-length-mismatch-rejected" true
+    | other -> expect $"zip-archive-member-length-mismatch-rejected (got {other})" false
+
+    match extractAndVerifyArchiveMember goodZip goodZipSha "test-zip" "https://example.invalid/a.zip" { goodPf with Sha256 = String.replicate 64 "a" } with
+    | Error (DigestMismatch("KAT/sample.rsp", _, _)) -> expect "zip-archive-member-digest-mismatch-rejected" true
+    | other -> expect $"zip-archive-member-digest-mismatch-rejected (got {other})" false
+
+    let falconZipCorpus = entries |> List.find (fun e -> e.Id = "falcon-sign-nist-kat-r3")
+    match validateCorpusMetadata policy legacyTokens { falconZipCorpus with ArchiveSha256 = Some (String.replicate 40 "a") } with
+    | Error (InvalidCommitSha("falcon-sign-nist-kat-r3", _)) -> expect "zip-entry-40hex-rejected" true
+    | other -> expect $"zip-entry-40hex-rejected (got {other})" false
+
+    match validateCorpusMetadata policy legacyTokens { mlKemCorpus with CommitSha = Some (String.replicate 64 "a") } with
+    | Error (InvalidCommitSha("nist-acvp-fips203-ml-kem", _)) -> expect "git-entry-64hex-rejected" true
+    | other -> expect $"git-entry-64hex-rejected (got {other})" false
+
     if failed = 0 then Ok passed
     else Error (String.Join("; ", errors))
 
@@ -579,18 +861,18 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 let joined = String.Join(", ", missing)
                 Error $"ManifestVerifierSuite: missing required corpora: {joined}"
             else
-                let rec validateAll remaining verifiedFiles verifiedAcvpHeaders =
+                let rec validateAll remaining verifiedFiles verifiedAcvpHeaders verifiedNoblePkgs =
                     match remaining with
-                    | [] -> Ok (verifiedFiles, verifiedAcvpHeaders)
+                    | [] -> Ok (verifiedFiles, verifiedAcvpHeaders, verifiedNoblePkgs)
                     | entry :: rest ->
                         match validateCorpusEntry repoRoot parsed.Policy legacyTokens entry with
                         | Error err -> Error $"ManifestVerifierSuite failed on '{entry.Id}': {err}"
-                        | Ok (fileCount, headerCount) ->
-                            validateAll rest (verifiedFiles + fileCount) (verifiedAcvpHeaders + headerCount)
+                        | Ok (fileCount, headerCount, noblePkgCount) ->
+                            validateAll rest (verifiedFiles + fileCount) (verifiedAcvpHeaders + headerCount) (verifiedNoblePkgs + noblePkgCount)
 
-                match validateAll entries 0 0 with
+                match validateAll entries 0 0 0 with
                 | Error err -> Error err
-                | Ok (verifiedFiles, verifiedAcvpHeaders) ->
+                | Ok (verifiedFiles, verifiedAcvpHeaders, verifiedNoblePkgs) ->
                     let fips202Corpus = entries |> List.find (fun e -> e.Id = "nist-acvp-fips202-sha3-shake")
                     let fips202Fixture = Path.Combine(repoRoot, "tests/manifests/fips202-acvp-byte-kats.json")
                     match verifyFips202FixtureAgainstUpstream repoRoot legacyTokens fips202Corpus fips202Fixture,
@@ -598,16 +880,17 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                     | Error err, _ -> Error $"ManifestVerifierSuite FIPS 202 upstream cross-check failed: {err}"
                     | _, Error err -> Error $"ManifestVerifierSuite negative controls failed: {err}"
                     | Ok vectorCount, Ok negPassed ->
-                        let totalPassed = entries.Length + verifiedFiles + verifiedAcvpHeaders + 1 + negPassed
+                        let totalPassed = entries.Length + verifiedFiles + verifiedAcvpHeaders + verifiedNoblePkgs + 1 + negPassed
                         Ok {
                             Name = "ManifestVerifier"
                             Passed = totalPassed
                             Failed = 0
                             Notes = [
-                                $"Validated all {entries.Length} pinned upstream corpora with exact admitted errata tags."
+                                $"Validated all {entries.Length} pinned upstream corpora with exact admitted errata tags and pinned categories (#37, #38, #52, #56)."
                                 $"Hashed and verified actual bytes for ALL {verifiedFiles}/{verifiedFiles} pinned files (on-disk + artifacts/upstream-cache/)."
-                                $"Validated {verifiedAcvpHeaders} real NIST ACVP JSON headers (FIPS 180-4, 202, 203, 204, 205) against legacy Kyber/Dilithium/IPD refusal policy."
-                                $"Cross-checked all {vectorCount} vendored FIPS 202 vectors against hashed upstream ACVP expectedResults.json."
-                                $"{negPassed} discriminating negative controls passed (tampered local fixture, tampered upstream ML-KEM pin, unrecognized errata tag, manifest-level Kyber/Dilithium, bad SHA, pre-audit noble-pq, forbidden C-binding, legacy ACVP headers)."
+                                $"Validated {verifiedAcvpHeaders} real NIST ACVP JSON headers (prompt, expectedResults, registration across FIPS 180-4, 202, 203, 204, 205) against legacy refusal policy."
+                                $"Cross-checked {verifiedNoblePkgs}/4 Noble corpus releaseTags against hashed package.json version fields."
+                                $"Cross-checked all {vectorCount} vendored FIPS 202 vectors (msgHex, lenBits, outLenBits, mdHex, errataDisposition, 4-suite coverage) against hashed upstream ACVP prompt.json + expectedResults.json."
+                                $"{negPassed} discriminating negative/archive controls passed (fixture tamper, msgHex flip, deleted suite, bad errata, spoofed Noble tag, tampered category, BLAKE2s KAT tamper, .zip archive digest/member/length/width controls, legacy headers)."
                             ]
                         }

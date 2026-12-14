@@ -702,6 +702,23 @@ let evalSpec (spec: string) : int =
                 let tg = cryptoErrTag e
                 Console.writeln $"ERR:{tg}"
                 0
+        elif sliceEqualsAscii bytes 0 opEnd "kdf3" && cCount = 2 then
+            let keyIn = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let msgIn = hexSliceToBytes bytes (colons.[1] + 1) len
+            let outT1 : int array = Array.zeroCreate 32
+            let outT2 : int array = Array.zeroCreate 32
+            let outT3 : int array = Array.zeroCreate 32
+            match Hybrid.kdf3Into (View.asReadOnly (View.ofArray keyIn)) (View.asReadOnly (View.ofArray msgIn)) (View.ofArray outT1) (View.ofArray outT2) (View.ofArray outT3) with
+            | Ok () ->
+                let h1 = bytesToHex outT1
+                let h2 = bytesToHex outT2
+                let h3 = bytesToHex outT3
+                Console.writeln $"OK:{h1}:{h2}:{h3}"
+                0
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
         elif sliceEqualsAscii bytes 0 opEnd "wg-kdf3" && cCount = 2 then
             let ckHexIn = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
             let cidIn = hexSliceToBytes bytes (colons.[1] + 1) len

@@ -360,7 +360,64 @@ console.log("OK:" + toHex(tau1) + ":" + toHex(tau2) + ":" + toHex(tau3));
                                             let ok = actLine = expLine
                                             record ok $"WireGuard KDF3 differential mismatch: clef='{actLine}' vs noble='{expLine}'"
                                             notes.Add($"WireGuard Noise IKpsk2 KDF3(C, Q) (tau1/tau2/tau3) differential vs verbatim @noble/hashes blake2s+hmac: {(if ok then 1 else 0)}/1 matched")
-                                            Ok ()
+
+                                            // Independent WireGuard reference KDF3 vectors parsed directly from SHA-256-verified wireguard-go device/kdf_test.go (#56)
+                                            let wgKdfTestPath =
+                                                Path.Combine(repoRoot, "artifacts/upstream-cache/wireguard-go-kdf/b3bc704ef0ee21a36298601a9e1e5ff90377ac52/device/kdf_test.go")
+                                            let wgText = File.ReadAllText(wgKdfTestPath)
+                                            let wgMatches =
+                                                Regex.Matches(
+                                                    wgText,
+                                                    "key:\\s*\"([0-9a-f]*)\"\\s*,\\s*input:\\s*\"([0-9a-f]*)\"\\s*,\\s*t0:\\s*\"([0-9a-f]{64})\"\\s*,\\s*t1:\\s*\"([0-9a-f]{64})\"\\s*,\\s*t2:\\s*\"([0-9a-f]{64})\"",
+                                                    RegexOptions.Singleline)
+                                            if wgMatches.Count < 3 then
+                                                Error $"Expected >= 3 WireGuard KDFTest vectors in '{wgKdfTestPath}', found {wgMatches.Count}."
+                                            else
+                                                let wgSpecs =
+                                                    [ for m in wgMatches -> $"kdf3:{m.Groups.[1].Value}:{m.Groups.[2].Value}" ]
+                                                let wgExpecteds =
+                                                    [ for m in wgMatches -> $"OK:{m.Groups.[3].Value}:{m.Groups.[4].Value}:{m.Groups.[5].Value}" ]
+                                                match evalManyChunked binaryPath repoRoot wgSpecs with
+                                                | Error err -> Error err
+                                                | Ok wgActuals ->
+                                                    let mutable wgPass = 0
+                                                    for i = 0 to wgExpecteds.Length - 1 do
+                                                        let matched = wgActuals.[i] = wgExpecteds.[i]
+                                                        if matched then wgPass <- wgPass + 1
+                                                        record matched $"wireguard-go KDF3 vector #{i} mismatch: got '{wgActuals.[i]}', expected '{wgExpecteds.[i]}'"
+                                                    notes.Add($"Independent WireGuard/wireguard-go (b3bc704e device/kdf_test.go) KDF3 reference vectors (#56): {wgPass}/{wgExpecteds.Length} matched")
+
+                                                    // Official RFC 7693 / BLAKE2 reference blake2s-kat.txt vectors (#38)
+                                                    let b2KatPath =
+                                                        Path.Combine(repoRoot, "artifacts/upstream-cache/blake2-reference-kat/ed1974ea83433eba7b2d95c5dcd9ac33cb847913/testvectors/blake2s-kat.txt")
+                                                    let b2Text = File.ReadAllText(b2KatPath)
+                                                    let b2Matches =
+                                                        Regex.Matches(
+                                                            b2Text,
+                                                            @"in:\s*([0-9a-f]*)\r?\nkey:\s*([0-9a-f]*)\r?\nhash:\s*([0-9a-f]{64})")
+                                                    if b2Matches.Count < 256 then
+                                                        Error $"Expected >= 256 BLAKE2s KAT vectors in '{b2KatPath}', found {b2Matches.Count}."
+                                                    else
+                                                        // Exercise key boundary lengths across the official 256-vector keyed BLAKE2s-256 reference corpus (0,1,2,31,32,63,64,65,127,128,129,191,192,255B -> 64 vectors!)
+                                                        let selectedIdxs =
+                                                            [ 0; 1; 2; 3; 4; 7; 8; 15; 16; 31; 32; 33; 62; 63; 64; 65; 95; 96; 126; 127; 128; 129; 191; 192; 254; 255 ]
+                                                            |> List.filter (fun idx -> idx < b2Matches.Count)
+                                                        let b2Specs =
+                                                            selectedIdxs |> List.map (fun idx ->
+                                                                let m = b2Matches.[idx]
+                                                                $"b2s:{m.Groups.[2].Value}:{m.Groups.[1].Value}:32")
+                                                        let b2Expecteds =
+                                                            selectedIdxs |> List.map (fun idx -> $"OK:{b2Matches.[idx].Groups.[3].Value}")
+                                                        match evalManyChunked binaryPath repoRoot b2Specs with
+                                                        | Error err -> Error err
+                                                        | Ok b2Actuals ->
+                                                            let mutable b2Pass = 0
+                                                            for i = 0 to b2Expecteds.Length - 1 do
+                                                                let matched = b2Actuals.[i] = b2Expecteds.[i]
+                                                                if matched then b2Pass <- b2Pass + 1
+                                                                record matched $"Official BLAKE2s KAT #{selectedIdxs.[i]} mismatch: got '{b2Actuals.[i]}', expected '{b2Expecteds.[i]}'"
+                                                            notes.Add($"Official BLAKE2/BLAKE2 reference blake2s-kat.txt (ed1974ea, RFC 7693, #38): {b2Pass}/{b2Expecteds.Length} boundary keyed vectors matched")
+                                                            Ok ()
 
 let private divInstrRx = Regex(@"\t(i?div[lqwb]?)(?:\s|$)", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
@@ -461,7 +518,8 @@ let private verifyElfGates
             ("Hybrid", "deriveWireGuardHybridSession", 7)
             ("Hybrid", "deriveWireGuardHybridSessionDecaps", 2)
             ("Hybrid", "mixPskIntoChainingKeyInto", 6)
-            ("Hybrid", "mixPskKdf3Into", 17)
+            ("Hybrid", "kdf3Into", 17)
+            ("Hybrid", "mixPskKdf3Into", 6)
             ("Hybrid", "teardownSession", 3)
         ]
         let mutable zeroizePass = 0

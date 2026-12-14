@@ -69,6 +69,7 @@ signature
     val readSessionPskInto (session: WireGuardCeremonySession) (outPsk32: View<int>) : Result<unit, CryptoError>
     val readSessionPskMixSeedInto (session: WireGuardCeremonySession) (outSeed32: View<int>) : Result<unit, CryptoError>
     val mixPskIntoChainingKeyInto (handshakeCk32: ReadOnlyView<int>) (session: WireGuardCeremonySession) (outNewCk32: View<int>) : Result<unit, CryptoError>
+    val kdf3Into (key: ReadOnlyView<int>) (input: ReadOnlyView<int>) (outT1_32: View<int>) (outT2_32: View<int>) (outT3_32: View<int>) : Result<unit, CryptoError>
     val mixPskKdf3Into (handshakeCk32: ReadOnlyView<int>) (session: WireGuardCeremonySession) (outNewCk32: View<int>) (outTau2_32: View<int>) (outKey32: View<int>) : Result<unit, CryptoError>
     val readSessionTranscriptHashInto (session: WireGuardCeremonySession) (outHash32: View<int>) : Result<unit, CryptoError>
     val teardownSession (session: WireGuardCeremonySession) : unit
@@ -698,11 +699,79 @@ module Hybrid : gradeZero =
                 Octets.zeroize (View.ofArray tempKey)
                 res
 
-    // Full WireGuard Noise IKpsk2 3-output KDF3(C, Q) PSK mixing step (#47 item 2):
-    //   temp       = HMAC-BLAKE2s(handshakeCk32, HybridPsk32)
-    //   outNewCk32 = HMAC-BLAKE2s(temp, 0x01)
-    //   outTau2_32 = HMAC-BLAKE2s(temp, outNewCk32 || 0x02)  (mixed into handshake hash H)
-    //   outKey32   = HMAC-BLAKE2s(temp, outTau2_32 || 0x03)  (AEAD key kappa)
+    // General WireGuard Noise KDF3(key, input) -> (tau1, tau2, tau3) over HMAC-BLAKE2s (#47 item 2, #56):
+    //   temp      = HMAC-BLAKE2s(key, input)
+    //   outT1_32  = HMAC-BLAKE2s(temp, 0x01)
+    //   outT2_32  = HMAC-BLAKE2s(temp, outT1_32 || 0x02)
+    //   outT3_32  = HMAC-BLAKE2s(temp, outT2_32 || 0x03)
+    let kdf3Into
+        (key: ReadOnlyView<int>)
+        (input: ReadOnlyView<int>)
+        (outT1_32: View<int>)
+        (outT2_32: View<int>)
+        (outT3_32: View<int>) : Result<unit, CryptoError> =
+        if View.length outT1_32 <> 32 || View.length outT2_32 <> 32 || View.length outT3_32 <> 32 then
+            Octets.zeroize outT1_32
+            Octets.zeroize outT2_32
+            Octets.zeroize outT3_32
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            let badIn = Octets.findInvalidOctet input
+            if badK <> -1 then
+                Octets.zeroize outT1_32
+                Octets.zeroize outT2_32
+                Octets.zeroize outT3_32
+                Error (InvalidOctet badK)
+            elif badIn <> -1 then
+                Octets.zeroize outT1_32
+                Octets.zeroize outT2_32
+                Octets.zeroize outT3_32
+                Error (InvalidOctet badIn)
+            else
+                let tempKey : int array = Array.zeroCreate 32
+                let t1 : int array = Array.zeroCreate 32
+                let t2 : int array = Array.zeroCreate 32
+                let t3 : int array = Array.zeroCreate 32
+                let in33 : int array = Array.zeroCreate 33
+                let oneByte : int array = [ 1 ]
+                let res : Result<unit, CryptoError> =
+                    match Blake2s.hmacInto key input (View.ofArray tempKey) with
+                    | Error e -> Error e
+                    | Ok () ->
+                        let tempView = View.asReadOnly (View.ofArray tempKey)
+                        match Blake2s.hmacInto tempView (View.asReadOnly (View.ofArray oneByte)) (View.ofArray t1) with
+                        | Error e -> Error e
+                        | Ok () ->
+                            copyArrayRange in33 0 t1 0 32
+                            in33.[32] <- 2
+                            match Blake2s.hmacInto tempView (View.asReadOnly (View.ofArray in33)) (View.ofArray t2) with
+                            | Error e -> Error e
+                            | Ok () ->
+                                copyArrayRange in33 0 t2 0 32
+                                in33.[32] <- 3
+                                match Blake2s.hmacInto tempView (View.asReadOnly (View.ofArray in33)) (View.ofArray t3) with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    copyArrayToView outT1_32 0 t1 0 32
+                                    copyArrayToView outT2_32 0 t2 0 32
+                                    copyArrayToView outT3_32 0 t3 0 32
+                                    Ok ()
+                Octets.zeroize (View.ofArray tempKey)
+                Octets.zeroize (View.ofArray t1)
+                Octets.zeroize (View.ofArray t2)
+                Octets.zeroize (View.ofArray t3)
+                Octets.zeroize (View.ofArray in33)
+                match res with
+                | Ok () -> Ok ()
+                | Error e ->
+                    Octets.zeroize outT1_32
+                    Octets.zeroize outT2_32
+                    Octets.zeroize outT3_32
+                    Error e
+
+    // Full WireGuard Noise IKpsk2 3-output KDF3(C, Q) PSK mixing step (#47 item 2, #56):
+    // Delegates directly to kdf3Into after validating 32-byte chaining key and active ceremony session.
     let mixPskKdf3Into
         (handshakeCk32: ReadOnlyView<int>)
         (session: WireGuardCeremonySession)
@@ -720,53 +789,7 @@ module Hybrid : gradeZero =
             Octets.zeroize outKey32
             Error StaleKeyReference
         else
-            let badCk = Octets.findInvalidOctet handshakeCk32
-            if badCk <> -1 then
-                Octets.zeroize outNewCk32
-                Octets.zeroize outTau2_32
-                Octets.zeroize outKey32
-                Error (InvalidOctet badCk)
-            else
-                let tempKey : int array = Array.zeroCreate 32
-                let t1 : int array = Array.zeroCreate 32
-                let t2 : int array = Array.zeroCreate 32
-                let t3 : int array = Array.zeroCreate 32
-                let in33 : int array = Array.zeroCreate 33
-                let oneByte : int array = [ 1 ]
-                let res : Result<unit, CryptoError> =
-                    match Blake2s.hmacInto handshakeCk32 (View.asReadOnly (View.ofArray session.HybridPsk32)) (View.ofArray tempKey) with
-                    | Error e -> Error e
-                    | Ok () ->
-                        let tempView = View.asReadOnly (View.ofArray tempKey)
-                        match Blake2s.hmacInto tempView (View.asReadOnly (View.ofArray oneByte)) (View.ofArray t1) with
-                        | Error e -> Error e
-                        | Ok () ->
-                            copyArrayRange in33 0 t1 0 32
-                            in33.[32] <- 2
-                            match Blake2s.hmacInto tempView (View.asReadOnly (View.ofArray in33)) (View.ofArray t2) with
-                            | Error e -> Error e
-                            | Ok () ->
-                                copyArrayRange in33 0 t2 0 32
-                                in33.[32] <- 3
-                                match Blake2s.hmacInto tempView (View.asReadOnly (View.ofArray in33)) (View.ofArray t3) with
-                                | Error e -> Error e
-                                | Ok () ->
-                                    copyArrayToView outNewCk32 0 t1 0 32
-                                    copyArrayToView outTau2_32 0 t2 0 32
-                                    copyArrayToView outKey32 0 t3 0 32
-                                    Ok ()
-                Octets.zeroize (View.ofArray tempKey)
-                Octets.zeroize (View.ofArray t1)
-                Octets.zeroize (View.ofArray t2)
-                Octets.zeroize (View.ofArray t3)
-                Octets.zeroize (View.ofArray in33)
-                match res with
-                | Ok () -> Ok ()
-                | Error e ->
-                    Octets.zeroize outNewCk32
-                    Octets.zeroize outTau2_32
-                    Octets.zeroize outKey32
-                    Error e
+            kdf3Into handshakeCk32 (View.asReadOnly (View.ofArray session.HybridPsk32)) outNewCk32 outTau2_32 outKey32
 
     let readSessionTranscriptHashInto (session: WireGuardCeremonySession) (outHash32: View<int>) : Result<unit, CryptoError> =
         if View.length outHash32 <> 32 then
