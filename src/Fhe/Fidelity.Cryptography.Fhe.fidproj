@@ -11,6 +11,7 @@ word_size = 64
 
 [dependencies]
 Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidproj" }
 Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
 
 [build]
@@ -19,5 +20,7 @@ output_kind = "library"
 sources = [
     "Contracts.clef",
     "BfvRing.clef",
-    "BfvScale.clef"
+    "BfvScale.clef",
+    "BfvEval.clef",
+    "Bfv.clef"
 ]

@@ -1,0 +1,493 @@
+module Fidelity.Cryptography.BfvTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvScale
+open Fidelity.Cryptography.Fhe.BfvEval
+open Fidelity.Cryptography.Fhe.Bfv
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"FAIL: {label}"
+
+let makeSeed32 (tag: int) : int array =
+    let s : int array = Array.zeroCreate 32
+    let mutable i = 0
+    while i < 32 do
+        s.[i] <- ((tag * 37 + i * 19 + 11) &&& 255)
+        i <- i + 1
+    s
+
+let allZero (a: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < a.Length && ok do
+        if a.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let viewsEqual (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) : bool =
+    if View.length a <> View.length b then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < View.length a && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let copyRoToArr (src: ReadOnlyView<int>) : int array =
+    let n = View.length src
+    let dst : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        dst.[i] <- src.[i]
+        i <- i + 1
+    dst
+
+let parseIntDecimal (bytes: int array) (startIdx: int) (endIdx: int) : int =
+    let mutable neg = false
+    let mutable i = startIdx
+    if i < endIdx && bytes.[i] = 45 then
+        neg <- true
+        i <- i + 1
+    let mutable acc = 0
+    while i < endIdx do
+        let d = bytes.[i] - 48
+        acc <- acc * 10 + d
+        i <- i + 1
+    if neg then 0 - acc else acc
+
+let sliceEqualsAscii (bytes: int array) (startIdx: int) (endIdx: int) (lit: string) : bool =
+    let lb = String.toBytes lit
+    if endIdx - startIdx <> lb.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < lb.Length && ok do
+            if bytes.[startIdx + i] <> lb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let joinIntsCsv (v: ReadOnlyView<int>) : string =
+    let n = View.length v
+    let mutable s = ""
+    let mutable i = 0
+    while i < n do
+        let piece = $"{v.[i]}"
+        if i = 0 then s <- piece
+        else s <- s + "," + piece
+        i <- i + 1
+    s
+
+let runProfileQuadraticSuite (st: int array) (p: BfvScalarProfile) (tag: string) (seedBase: int) : unit =
+    let kgSeed = makeSeed32 seedBase
+    match Bfv.keygenInternal p 101 (View.asReadOnly (View.ofArray kgSeed)) with
+    | Error _ -> checkTest st false $"{tag}: keygenInternal failed"
+    | Ok (sk, pubCtx) ->
+        let xs : int array = [ 0; 1; 6; 42; 100 ]
+        let exps : int array = [ 0; 2; 42; 1806; 10100 ]
+        let ptBuf : int array = Array.zeroCreate p.DegreeN
+
+        // 1. Public-Key Encryption -> Eval(x*x + x) -> 3-component CT Decrypt across 0, 1, 6, 42, 100
+        let mutable pkAllOk = true
+        let mutable skAllOk = true
+        let mutable immutOk = true
+        let mutable i = 0
+        while i < xs.Length do
+            let x = xs.[i]
+            let expY = exps.[i]
+            match Bfv.encodeHelloFheScalarInto p x (View.ofArray ptBuf) with
+            | Error _ ->
+                pkAllOk <- false
+                skAllOk <- false
+            | Ok () ->
+                let sPk = makeSeed32 (seedBase + 10 + i)
+                match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sPk)) with
+                | Error _ -> pkAllOk <- false
+                | Ok ctPk ->
+                    // Snapshot ctPk BEFORE evaluation to prove FHE-ADL-S02 immutability!
+                    let c0Snap = copyRoToArr (BfvEval.ct2C0 ctPk)
+                    let c1Snap = copyRoToArr (BfvEval.ct2C1 ctPk)
+                    let rDec2 = Bfv.decryptCt2Scalar sk ctPk
+                    let rEval = BfvEval.evalQuadraticX2PlusX pubCtx ctPk
+                    let unchanged =
+                        viewsEqual (BfvEval.ct2C0 ctPk) (View.asReadOnly (View.ofArray c0Snap))
+                        && viewsEqual (BfvEval.ct2C1 ctPk) (View.asReadOnly (View.ofArray c1Snap))
+                    if not unchanged then immutOk <- false
+                    match rDec2, rEval with
+                    | Ok mFresh, Ok ct3 ->
+                        match Bfv.decryptCt3Scalar sk ct3 with
+                        | Ok y -> if mFresh <> x || y <> expY then pkAllOk <- false
+                        | Error _ -> pkAllOk <- false
+                    | _ -> pkAllOk <- false
+
+                let sSk = makeSeed32 (seedBase + 30 + i)
+                match Bfv.encryptSecretInternal sk (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sSk)) with
+                | Error _ -> skAllOk <- false
+                | Ok ctSk ->
+                    match Bfv.decryptCt2Scalar sk ctSk, BfvEval.evalQuadraticX2PlusX pubCtx ctSk with
+                    | Ok mFresh, Ok ct3 ->
+                        match Bfv.decryptCt3Scalar sk ct3 with
+                        | Ok y -> if mFresh <> x || y <> expY then skAllOk <- false
+                        | Error _ -> skAllOk <- false
+                    | _ -> skAllOk <- false
+            i <- i + 1
+
+        checkTest st pkAllOk $"{tag}: Public-Key Enc(x) -> Eval(x*x+x) -> Decrypt3 exact on 0->0, 1->2, 6->42, 42->1806, 100->10100"
+        checkTest st skAllOk $"{tag}: Secret-Key Enc(x) -> Eval(x*x+x) -> Decrypt3 exact on 0->0, 1->2, 6->42, 42->1806, 100->10100"
+        checkTest st immutOk $"{tag}: FHE-ADL-S02 input ciphertext (c0, c1) 100% unmodified after squareCt2 + addCt3Ct2"
+
+        // 2. Non-placeholder check: two distinct encryptions of x=6 produce distinct ciphertexts (neither equals plaintext or Delta*6)
+        let _ = Bfv.encodeHelloFheScalarInto p 6 (View.ofArray ptBuf)
+        let sA = makeSeed32 (seedBase + 71)
+        let sB = makeSeed32 (seedBase + 72)
+        let nonPlaceholderOk =
+            match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)),
+                  Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sB)) with
+            | Ok ctA, Ok ctB ->
+                let diffC0 = not (viewsEqual (BfvEval.ct2C0 ctA) (BfvEval.ct2C0 ctB))
+                let diffC1 = not (viewsEqual (BfvEval.ct2C1 ctA) (BfvEval.ct2C1 ctB))
+                let c0_0 = (BfvEval.ct2C0 ctA).[0]
+                let notClear = c0_0 <> 6 && c0_0 <> (p.Delta * 6)
+                diffC0 && diffC1 && notClear
+            | _ -> false
+        checkTest st nonPlaceholderOk $"{tag}: non-placeholder IND-CPA randomization (distinct seeds -> distinct ciphertexts, not clear plaintext)"
+
+        // 3. Cross-KeySetId rejection & wrong-key decryption isolation
+        let kgSeedOther = makeSeed32 (seedBase + 99)
+        match Bfv.keygenInternal p 202 (View.asReadOnly (View.ofArray kgSeedOther)) with
+        | Error _ -> checkTest st false $"{tag}: second keygenInternal failed"
+        | Ok (skOther, pubCtxOther) ->
+            match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)) with
+            | Error _ -> checkTest st false $"{tag}: encrypt for cross-key test failed"
+            | Ok ct101 ->
+                let evalWrongCtx =
+                    match BfvEval.evalQuadraticX2PlusX pubCtxOther ct101 with
+                    | Error InvalidBfvParameters -> true
+                    | _ -> false
+                let decWrongKey =
+                    match Bfv.decryptCt2Scalar skOther ct101 with
+                    | Error InvalidBfvParameters -> true
+                    | _ -> false
+                checkTest st (evalWrongCtx && decWrongKey) $"{tag}: cross-KeySetId evaluator and decrypt reject mismatched ciphertext with InvalidBfvParameters"
+            Bfv.destroySecretKey skOther
+
+        // 4. Secret key destruction (ownership retirement): zeroizes S/S2 and refuses subsequent decrypt/encrypt
+        let _ = Bfv.encodeHelloFheScalarInto p 6 (View.ofArray ptBuf)
+        match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)) with
+        | Error _ -> checkTest st false $"{tag}: encrypt before destroy failed"
+        | Ok ctLive ->
+            Bfv.destroySecretKey sk
+            let postDestroyDec2 = match Bfv.decryptCt2Scalar sk ctLive with Error InvalidBfvParameters -> true | _ -> false
+            let postDestroySkEnc = match Bfv.encryptSecretInternal sk (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sB)) with Error InvalidBfvParameters -> true | _ -> false
+            checkTest st (Bfv.isSecretKeyDestroyed sk && postDestroyDec2 && postDestroySkEnc) $"{tag}: destroySecretKey retires secret custody and blocks subsequent decrypt/SK-encrypt"
+
+// Compiled Clef fault-injection mutant for #25 comment #14475 (B2):
+// Identical to Bfv.scaleRoundDecodeConstantTimeRaw EXCEPT for a real secret-dependent branch
+// calling a non-inlineable function (cannot lower to cmov -> emits a real 3rd conditional jump in ELF!).
+let mutantSecretBranchSink (x: int) : int =
+    BfvRing.bitLengthPositive (x + 1)
+
+let scaleRoundDecodeMutantWithSecretBranch (t: int) (q: int) (phase: int) : int =
+    let limbBits = 28
+    let limbMask = 268435455
+    let tLo = t &&& limbMask
+    let tHi = t >>> limbBits
+    let pLo = phase &&& limbMask
+    let pHi = phase >>> limbBits
+    let c0 = ((tLo * pLo) <<< 1) + (q &&& limbMask)
+    let mutable r0 = c0 &&& limbMask
+    let carry0 = c0 >>> limbBits
+    let c1 = carry0 + (((tLo * pHi) + (tHi * pLo)) <<< 1) + (q >>> limbBits)
+    let mutable r1 = c1 &&& limbMask
+    let carry1 = c1 >>> limbBits
+    let c2 = carry1 + ((tHi * pHi) <<< 1)
+    let mutable r2 = c2 &&& limbMask
+    let mutable r3 = c2 >>> limbBits
+
+    let den = q <<< 1
+    let mutable sd0 = den &&& limbMask
+    let mutable sd1 = (den >>> limbBits) &&& limbMask
+    let mutable sd2 = (den >>> 56) &&& limbMask
+    let mutable sd3 = 0
+
+    let bits = BfvRing.bitLengthPositive t
+    let mutable sh = 0
+    while sh < bits do
+        sd3 <- ((sd3 <<< 1) &&& limbMask) ||| (sd2 >>> 27)
+        sd2 <- ((sd2 <<< 1) &&& limbMask) ||| (sd1 >>> 27)
+        sd1 <- ((sd1 <<< 1) &&& limbMask) ||| (sd0 >>> 27)
+        sd0 <- (sd0 <<< 1) &&& limbMask
+        sh <- sh + 1
+
+    let mutable quot = 0
+    let mutable step = 0
+    while step <= bits do
+        let d0 = r0 - sd0
+        let b0 = (d0 >>> 63) &&& 1
+        let t0 = d0 + (b0 <<< limbBits)
+
+        let d1 = r1 - sd1 - b0
+        let b1 = (d1 >>> 63) &&& 1
+        let t1 = d1 + (b1 <<< limbBits)
+
+        let d2 = r2 - sd2 - b1
+        let b2 = (d2 >>> 63) &&& 1
+        let t2 = d2 + (b2 <<< limbBits)
+
+        let d3 = r3 - sd3 - b2
+        let borrow = (d3 >>> 63) &&& 1
+        let keepMask = borrow - 1
+        let invMask = ~~~keepMask
+
+        r0 <- (t0 &&& keepMask) ||| (r0 &&& invMask)
+        r1 <- (t1 &&& keepMask) ||| (r1 &&& invMask)
+        r2 <- (t2 &&& keepMask) ||| (r2 &&& invMask)
+        r3 <- (d3 &&& keepMask) ||| (r3 &&& invMask)
+        quot <- (quot <<< 1) ||| (keepMask &&& 1)
+
+        sd0 <- (sd0 >>> 1) ||| ((sd1 &&& 1) <<< 27)
+        sd1 <- (sd1 >>> 1) ||| ((sd2 &&& 1) <<< 27)
+        sd2 <- (sd2 >>> 1) ||| ((sd3 &&& 1) <<< 27)
+        sd3 <- sd3 >>> 1
+        step <- step + 1
+
+    // Deliberate secret-dependent branch calling a helper (cannot lower to cmov -> real jcc in ELF!).
+    let adj =
+        if phase = q then mutantSecretBranchSink phase
+        else 0
+    let qAdj = quot + adj
+    let d = qAdj - t
+    let negMask = d >>> 63
+    (qAdj &&& negMask) ||| (d &&& (~~~negMask))
+
+let runBuiltInSuite () : int =
+    let st : int array = Array.zeroCreate 2
+
+    // 1. Constant-time decrypt scale/round boundary checks (#25 comment #14475)
+    let p64 = BfvEval.bfvScalarProfile64 ()
+    let p256 = BfvEval.bfvScalarProfile256 ()
+    let q = p64.CiphertextModulusQ
+    let t = p64.PlaintextModulusT
+    let rFix = Bfv.scaleRoundDecodeConstantTime 17 173 62
+    let rZero = Bfv.scaleRoundDecodeConstantTime t q 0
+    let rWrap = Bfv.scaleRoundDecodeConstantTime t q (q - 1)
+    let rSix = Bfv.scaleRoundDecodeConstantTime t q (p64.Delta * 6 + 12345)
+    let rBadPhase = Bfv.scaleRoundDecodeConstantTime t q q
+    let ctDecodeOk =
+        (match rFix with Ok 6 -> true | _ -> false)
+        && (match rZero with Ok 0 -> true | _ -> false)
+        && (match rWrap with Ok 0 -> true | _ -> false)
+        && (match rSix with Ok 6 -> true | _ -> false)
+        && (match rBadPhase with Error (NonCanonicalCoefficient 0) -> true | _ -> false)
+        && (scaleRoundDecodeMutantWithSecretBranch 17 173 62 = 6)
+    checkTest st ctDecodeOk "Constant-time decrypt scale/round (#25 #14475): decode fixture (62->6), 0->0, q-1->0, Delta*6+noise->6, non-canonical q rejected, compiled mutant retained"
+
+    // 2. HelloFHE range guard (0..100 admitted; -1 and 101 rejected with CoefficientBoundExceeded 0)
+    let pt64 : int array = Array.zeroCreate p64.DegreeN
+    let neg1Refused = match Bfv.encodeHelloFheScalarInto p64 (-1) (View.ofArray pt64) with Error (CoefficientBoundExceeded 0) -> true | _ -> false
+    let over100Refused = match Bfv.encodeHelloFheScalarInto p64 101 (View.ofArray pt64) with Error (CoefficientBoundExceeded 0) -> true | _ -> false
+    let ok0 = match Bfv.encodeHelloFheScalarInto p64 0 (View.ofArray pt64) with Ok () -> pt64.[0] = 0 | _ -> false
+    let ok100 = match Bfv.encodeHelloFheScalarInto p64 100 (View.ofArray pt64) with Ok () -> pt64.[0] = 100 && pt64.[1] = 0 | _ -> false
+    checkTest st (neg1Refused && over100Refused && ok0 && ok100) "HelloFHE scalar range guard: 0 and 100 admitted, -1 and 101 rejected with CoefficientBoundExceeded 0"
+
+    // 3. Full quadratic x*x + x suites on BOTH N=64 and N=256 profiles (PK + SK modes, immutability, non-placeholder, key retirement)
+    runProfileQuadraticSuite st p64 "BFV-Scalar-N64" 10
+    runProfileQuadraticSuite st p256 "BFV-Scalar-N256" 110
+
+    // 4. Production admission & IACR 2024/463 security-estimate guard (#25 B1) + RandomSource (CRYPTO-ADL-04):
+    //    - Built-in N=64 and N=256 profiles MUST declare VerificationOnlyNonAdmitted, MaxSecureLog2Q = 0, DeterministicInternalOnly.
+    //    - *WithRandom public entrypoints MUST refuse non-admitted profiles with Error InvalidPublicInput AND zeroize caller entropy.
+    //    - createScalarProfile MUST reject Security128BitIacr2024_463 at N=256, MaxSecureLog2Q > 200, non-zero MaxSecureLog2Q on VerificationOnlyNonAdmitted, ErrorBoundB <> 4 for Cbd4Error, and reserved ProfileId 1/2.
+    let rngDesc : RandomSourceDescriptor = {
+        Kind = Sp800_90aDrbg
+        MaxBytesPerRequest = 256
+        MaxRequestsBeforeReseed = 5
+        SupportsPredictionResistance = false
+    }
+    let metaHonestOk =
+        p64.SecurityEstimate = VerificationOnlyNonAdmitted
+        && p64.MaxSecureLog2Q = 0
+        && p64.EntropyContract = DeterministicInternalOnly
+        && not (BfvEval.isProductionAdmittedProfile p64)
+        && p256.SecurityEstimate = VerificationOnlyNonAdmitted
+        && p256.MaxSecureLog2Q = 0
+        && p256.EntropyContract = DeterministicInternalOnly
+        && not (BfvEval.isProductionAdmittedProfile p256)
+    let badProfChecksOk =
+        (match BfvEval.createScalarProfile 10 256 65537 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 34 54 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 11 8192 257 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 34 201 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 12 256 65537 18014398508400641 CenteredBinomialEta1 Cbd4Error DeterministicInternalOnly VerificationOnlyNonAdmitted 4 34 54 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 1 8192 257 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 34 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        // Depth-1 noise margin controls (#25 Cycle 2 B1):
+        //   - Declared bound >= log2(Delta/2) rejected (N=8192, t=257, Delta=2^46 -> bound=44 rejected; N=8192, t=65537, Delta=2^38 -> bound=38 rejected)
+        //   - Understated bound below analytical floor on single-word (N=8192, t=65537, q=54b) ALSO rejected (leaves multi-limb RNS to #26/CRYPTO-ADL-13)
+        && (match BfvEval.createScalarProfile 13 8192 257 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 44 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 14 8192 65537 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 38 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 15 8192 65537 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 34 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        // ErrorDistribution <-> ErrorBoundB consistency controls (#25 Cycle 3 B1):
+        //   Cbd4Error samples |e| <= 4; declaring B=1, B=2, or B=5 contradicts Cbd4Error and MUST be rejected even for t=65521.
+        && (match BfvEval.createScalarProfile 16 8192 65521 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 1 36 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 17 8192 65521 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 2 36 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvEval.createScalarProfile 18 8192 257 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 5 34 200 RoundHalfAwayFromZero with Error InvalidBfvParameters -> true | _ -> false)
+    let entRef64 = makeSeed32 201
+    let entRef256 = makeSeed32 202
+    let entRefPk = makeSeed32 203
+    let entRefSk = makeSeed32 204
+    let refKg64 = match Bfv.keygenWithRandom p64 303 rngDesc 0 (View.ofArray entRef64) with Error InvalidPublicInput -> true | _ -> false
+    let refKg256 = match Bfv.keygenWithRandom p256 304 rngDesc 0 (View.ofArray entRef256) with Error InvalidPublicInput -> true | _ -> false
+    let refEncOk =
+        let tmpSeed = makeSeed32 205
+        match Bfv.keygenInternal p64 305 (View.asReadOnly (View.ofArray tmpSeed)) with
+        | Error _ -> false
+        | Ok (skTmp, ctxTmp) ->
+            let _ = Bfv.encodeHelloFheScalarInto p64 6 (View.ofArray pt64)
+            let rP = match Bfv.encryptPublicWithRandom ctxTmp (View.asReadOnly (View.ofArray pt64)) rngDesc 0 (View.ofArray entRefPk) with Error InvalidPublicInput -> true | _ -> false
+            let rS = match Bfv.encryptSecretWithRandom skTmp (View.asReadOnly (View.ofArray pt64)) rngDesc 0 (View.ofArray entRefSk) with Error InvalidPublicInput -> true | _ -> false
+            Bfv.destroySecretKey skTmp
+            rP && rS
+    checkTest st (metaHonestOk && badProfChecksOk && refKg64 && refKg256 && refEncOk && allZero entRef64 && allZero entRef256 && allZero entRefPk && allZero entRefSk) "Profile admission (#25 B1): VerificationOnlyNonAdmitted N=64/256 report MaxSecureLog2Q=0, refused by *WithRandom with InvalidPublicInput & entropy zeroized, invalid IACR 2024/463 & depth-1 noise-margin claims rejected"
+
+    // 4b. RandomSource entropy-gated public API (CRYPTO-ADL-04) on an admitted N=8192, t=257 IACR 2024/463 profile
+    //     (MaxSecureLog2Q=200, q=54b <= 200, Delta/2 = 2^45.0 >> Depth1NoiseBoundLog2 = 34 >> actual depth-1 noise ~2^29.2):
+    //     Verifies ExhaustedRandomness & InvalidLength refusal + positive keygen/PK/SK encrypt + decryptCt2Scalar (6->6) + zeroize of all caller entropy!
+    let rngTooSmall : RandomSourceDescriptor = {
+        Kind = Sp800_90aDrbg
+        MaxBytesPerRequest = 16
+        MaxRequestsBeforeReseed = 5
+        SupportsPredictionResistance = false
+    }
+    let rngAdmittedOk =
+        match BfvEval.createScalarProfile 100 8192 257 18014398508400641 CenteredBinomialEta1 Cbd4Error RequireValidatedRandomSource Security128BitIacr2024_463 4 34 200 RoundHalfAwayFromZero with
+        | Error _ -> false
+        | Ok p8192 ->
+            let entExh = makeSeed32 210
+            let entSmall = makeSeed32 211
+            let entKg = makeSeed32 212
+            let exhRef = match Bfv.keygenWithRandom p8192 401 rngDesc 5 (View.ofArray entExh) with Error ExhaustedRandomness -> true | _ -> false
+            let smallRef = match Bfv.keygenWithRandom p8192 401 rngTooSmall 0 (View.ofArray entSmall) with Error InvalidLength -> true | _ -> false
+            let posOk =
+                match Bfv.keygenWithRandom p8192 401 rngDesc 0 (View.ofArray entKg) with
+                | Error _ -> false
+                | Ok (sk8, ctx8) ->
+                    let pt8 : int array = Array.zeroCreate 8192
+                    let _ = Bfv.encodeHelloFheScalarInto p8192 6 (View.ofArray pt8)
+                    let entPk = makeSeed32 213
+                    let entSk = makeSeed32 214
+                    let entPkExh = makeSeed32 215
+                    let rPk = Bfv.encryptPublicWithRandom ctx8 (View.asReadOnly (View.ofArray pt8)) rngDesc 1 (View.ofArray entPk)
+                    let rSk = Bfv.encryptSecretWithRandom sk8 (View.asReadOnly (View.ofArray pt8)) rngDesc 2 (View.ofArray entSk)
+                    let rPkExh = match Bfv.encryptPublicWithRandom ctx8 (View.asReadOnly (View.ofArray pt8)) rngDesc 5 (View.ofArray entPkExh) with Error ExhaustedRandomness -> true | _ -> false
+                    let pkOk = match rPk with Ok ct -> (match Bfv.decryptCt2Scalar sk8 ct with Ok 6 -> true | _ -> false) | Error _ -> false
+                    let skOk = match rSk with Ok ct -> (match Bfv.decryptCt2Scalar sk8 ct with Ok 6 -> true | _ -> false) | Error _ -> false
+                    Bfv.destroySecretKey sk8
+                    pkOk && skOk && rPkExh && allZero entPk && allZero entSk && allZero entPkExh
+            exhRef && smallRef && posOk && allZero entExh && allZero entSmall && allZero entKg
+    checkTest st rngAdmittedOk "RandomSource (CRYPTO-ADL-04): admitted N=8192 profile runs keygen/PK/SK *WithRandom (6->6), enforces ExhaustedRandomness/InvalidLength, and zeroizes caller entropy"
+
+    // 5. Cross-profile rejection (N=64 ciphertext presented to N=256 context -> InvalidBfvParameters)
+    let sP1 = makeSeed32 301
+    let sP2 = makeSeed32 302
+    let crossProfOk =
+        match Bfv.keygenInternal p64 1 (View.asReadOnly (View.ofArray sP1)),
+              Bfv.keygenInternal p256 1 (View.asReadOnly (View.ofArray sP2)) with
+        | Ok (sk1, ctx1), Ok (sk2, ctx2) ->
+            let _ = Bfv.encodeHelloFheScalarInto p64 6 (View.ofArray pt64)
+            let ok =
+                match Bfv.encryptPublicInternal ctx1 (View.asReadOnly (View.ofArray pt64)) (View.asReadOnly (View.ofArray sP2)) with
+                | Ok ct64 ->
+                    let evalBad = match BfvEval.squareCt2 ctx2 ct64 with Error InvalidBfvParameters -> true | _ -> false
+                    let decBad = match Bfv.decryptCt2Scalar sk2 ct64 with Error InvalidBfvParameters -> true | _ -> false
+                    evalBad && decBad
+                | Error _ -> false
+            Bfv.destroySecretKey sk1
+            Bfv.destroySecretKey sk2
+            ok
+        | _ -> false
+    checkTest st crossProfOk "Cross-profile isolation: N=64 ciphertext rejected by N=256 evaluator and secret key with InvalidBfvParameters"
+
+    let passed = st.[0]
+    let failed = st.[1]
+    Console.writeln $"BfvTests: {passed} passed, {failed} failed"
+    if failed = 0 then 0 else 1
+
+// Batch CLI evaluator for .NET BigInteger independent reference differential checks:
+//   ct-decode:<t>:<q>:<phase>           -> OK:<m>
+//   quad-trace:<profId>:<mode>:<seedTag>:<x> -> OK:<y>:<c0Csv>|<c1Csv>|<d0Csv>|<d1Csv>|<d2Csv>
+let evalSpec (spec: string) : int =
+    let bytes = String.toBytes spec
+    let len = bytes.Length
+    let colons : int array = Array.zeroCreate 8
+    let mutable cCount = 0
+    let mutable idx = 0
+    while idx < len && cCount < 8 do
+        if bytes.[idx] = 58 then
+            colons.[cCount] <- idx
+            cCount <- cCount + 1
+        idx <- idx + 1
+    if cCount < 2 then
+        Console.ewriteln "ERR:malformed"
+        2
+    else
+        let opEnd = colons.[0]
+        if sliceEqualsAscii bytes 0 opEnd "ct-decode" && cCount = 3 then
+            let t = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
+            let q = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let ph = parseIntDecimal bytes (colons.[2] + 1) len
+            match Bfv.scaleRoundDecodeConstantTime t q ph with
+            | Ok m -> Console.writeln $"OK:{m}"; 0
+            | Error _ -> Console.writeln "ERR:decode"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "quad-trace" && cCount = 4 then
+            let profId = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
+            let mode = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let seedTag = parseIntDecimal bytes (colons.[2] + 1) colons.[3]
+            let x = parseIntDecimal bytes (colons.[3] + 1) len
+            let p = if profId = 2 then BfvEval.bfvScalarProfile256 () else BfvEval.bfvScalarProfile64 ()
+            let kgSeed = makeSeed32 seedTag
+            let encSeed = makeSeed32 (seedTag + 50)
+            match Bfv.keygenInternal p 77 (View.asReadOnly (View.ofArray kgSeed)) with
+            | Error _ -> Console.writeln "ERR:kg"; 0
+            | Ok (sk, pubCtx) ->
+                let pt : int array = Array.zeroCreate p.DegreeN
+                let _ = Bfv.encodeHelloFheScalarInto p x (View.ofArray pt)
+                let ctRes =
+                    if mode = 0 then Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray encSeed))
+                    else Bfv.encryptSecretInternal sk (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray encSeed))
+                match ctRes with
+                | Error _ -> Bfv.destroySecretKey sk; Console.writeln "ERR:enc"; 0
+                | Ok ct2 ->
+                    match BfvEval.evalQuadraticX2PlusX pubCtx ct2 with
+                    | Error _ -> Bfv.destroySecretKey sk; Console.writeln "ERR:eval"; 0
+                    | Ok ct3 ->
+                        match Bfv.decryptCt3Scalar sk ct3 with
+                        | Error _ -> Bfv.destroySecretKey sk; Console.writeln "ERR:dec"; 0
+                        | Ok y ->
+                            let sC0 = joinIntsCsv (BfvEval.ct2C0 ct2)
+                            let sC1 = joinIntsCsv (BfvEval.ct2C1 ct2)
+                            let sD0 = joinIntsCsv (BfvEval.ct3C0 ct3)
+                            let sD1 = joinIntsCsv (BfvEval.ct3C1 ct3)
+                            let sD2 = joinIntsCsv (BfvEval.ct3C2 ct3)
+                            Bfv.destroySecretKey sk
+                            Console.writeln $"OK:{y}:{sC0}|{sC1}|{sD0}|{sD1}|{sD2}"
+                            0
+        else
+            Console.ewriteln "ERR:unknown-op"
+            2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--eval-many" then
+        let mutable rc = 0
+        let mutable i = 1
+        while i < argv.Length && rc = 0 do
+            rc <- evalSpec argv.[i]
+            i <- i + 1
+        rc
+    else
+        runBuiltInSuite ()

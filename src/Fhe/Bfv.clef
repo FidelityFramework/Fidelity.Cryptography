@@ -1,0 +1,740 @@
+///{ First-party Pure-NTU Clef BFV Client-Side Secret Custody, KeyGen, Encode/Encrypt, and Constant-Time Decrypt (#25).
+     Serves HelloFHE Increment 3 (CRYPTO-ADL-01, CRYPTO-ADL-04, CRYPTO-ADL-06, CRYPTO-ADL-12, CRYPTO-ADL-13, FHE-ADL-S01..S03):
+       - Client-only secret key custody (opaque BfvSecretKey holding s and precomputed s^2 mod q; deterministic
+         zeroization via destroySecretKey; never imported by BfvEval or standalone evaluator binaries).
+       - Explicit separation of deterministic *Internal test/KAT entrypoints from RandomSource-validated
+         *WithRandom public entrypoints that zeroize caller entropy on every exit path (CRYPTO-ADL-04).
+       - Constant-polynomial scalar encoding (admitting 0..t-1 and strict HelloFHE 0..100 range guard).
+       - Supports BOTH public-key (encryptPublic*) and secret-key (encryptSecret*) encryption cleanly while
+         FHE-ADL-02 remains Open.
+       - Constant-time 2-component and 3-component degree-2 decryption (#25 comment #14475):
+           * Secret-operand polynomial products use BfvRing.negacyclicMulModQConstantTimeInto.
+           * Final decode scale/round round(t * phase / q) mod t uses fixed-iteration branch-free 4-limb
+             restoring division (scaleRoundDecodeConstantTime) with ZERO secret-dependent branches and
+             ZERO hardware division / floating point.
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Fhe.Bfv
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvScale
+open Fidelity.Cryptography.Fhe.BfvEval
+
+signature
+    type BfvSecretKey
+
+    val scaleRoundDecodeConstantTime (t: int) (q: int) (phase: int) : Result<int, BfvError>
+
+    val encodeScalarConstantInto (profile: BfvScalarProfile) (m: int) (outPoly: View<int>) : Result<unit, BfvError>
+    val encodeHelloFheScalarInto (profile: BfvScalarProfile) (x: int) (outPoly: View<int>) : Result<unit, BfvError>
+
+    val keygenInternal (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvSecretKey * BfvPublicContext, BfvError>
+    val keygenWithRandom
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvSecretKey * BfvPublicContext, CryptoError>
+
+    val secretKeyProfileId (sk: BfvSecretKey) : int
+    val secretKeySetId (sk: BfvSecretKey) : int
+    val isSecretKeyDestroyed (sk: BfvSecretKey) : bool
+    val destroySecretKey (sk: BfvSecretKey) : unit
+
+    val encryptSecretInternal (sk: BfvSecretKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError>
+    val encryptPublicInternal (ctx: BfvPublicContext) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError>
+
+    val encryptSecretWithRandom
+        (sk: BfvSecretKey)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvCiphertext2, CryptoError>
+
+    val encryptPublicWithRandom
+        (ctx: BfvPublicContext)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvCiphertext2, CryptoError>
+
+    val decryptCt2Into (sk: BfvSecretKey) (ct: BfvCiphertext2) (outPlaintext: View<int>) : Result<unit, BfvError>
+    val decryptCt3Into (sk: BfvSecretKey) (ct: BfvCiphertext3) (outPlaintext: View<int>) : Result<unit, BfvError>
+    val decryptCt2Scalar (sk: BfvSecretKey) (ct: BfvCiphertext2) : Result<int, BfvError>
+    val decryptCt3Scalar (sk: BfvSecretKey) (ct: BfvCiphertext3) : Result<int, BfvError>
+end
+
+module Bfv : gradeZero =
+    let literal SEED_LEN = 32
+    let literal HELLO_FHE_MAX_X = 100
+    let literal MAX_SINGLE_WORD_Q = 18014398509481984
+    let literal LIMB_BITS = 28
+    let literal LIMB_MASK = 268435455
+
+    type BfvSecretKey = {
+        Profile: BfvScalarProfile
+        KeySetId: int
+        S: int array
+        S2: int array
+        mutable Destroyed: bool
+    }
+
+    // Domain separation tags (ASCII bytes) for SHAKE256 samplers.
+    // "FIDELITY-BFV-KG" (15B), "FIDELITY-BFV-SK" (15B), "FIDELITY-BFV-PK" (15B).
+    let tagKg : int array = [ 70; 73; 68; 69; 76; 73; 84; 89; 45; 66; 70; 86; 45; 75; 71 ]
+    let tagSk : int array = [ 70; 73; 68; 69; 76; 73; 84; 89; 45; 66; 70; 86; 45; 83; 75 ]
+    let tagPk : int array = [ 70; 73; 68; 69; 76; 73; 84; 89; 45; 66; 70; 86; 45; 80; 75 ]
+
+    // Branchless conditional subtraction for canonical reduction mod q/t: returns (if x >= m then x - m else x).
+    let ctSubIfGe (x: int) (m: int) : int =
+        let d = x - m
+        let negMask = d >>> 63
+        (x &&& negMask) ||| (d &&& (~~~negMask))
+
+    // Constant-time fixed-iteration 4-limb (112-bit) BFV decrypt scale/round:
+    //   Computes round(t * phase / q) mod t = floor((2 * t * phase + q) / (2 * q)) mod t
+    //   for public 2 <= t < q <= 2^54 and secret canonical phase in [0, q-1].
+    //   ZERO secret-dependent branches, ZERO hardware div/idiv, ZERO floating point (#25 comment #14475).
+    let scaleRoundDecodeConstantTimeRaw (t: int) (q: int) (phase: int) : int =
+        // 1. Exact 4-limb (radix 2^28) numerator num = 2 * t * phase + q (< 2^109 < 2^112).
+        let tLo = t &&& LIMB_MASK
+        let tHi = t >>> LIMB_BITS
+        let pLo = phase &&& LIMB_MASK
+        let pHi = phase >>> LIMB_BITS
+        let c0 = ((tLo * pLo) <<< 1) + (q &&& LIMB_MASK)
+        let mutable r0 = c0 &&& LIMB_MASK
+        let carry0 = c0 >>> LIMB_BITS
+        let c1 = carry0 + (((tLo * pHi) + (tHi * pLo)) <<< 1) + (q >>> LIMB_BITS)
+        let mutable r1 = c1 &&& LIMB_MASK
+        let carry1 = c1 >>> LIMB_BITS
+        let c2 = carry1 + ((tHi * pHi) <<< 1)
+        let mutable r2 = c2 &&& LIMB_MASK
+        let mutable r3 = c2 >>> LIMB_BITS
+
+        // 2. Exact 4-limb denominator den = 2 * q shifted left by public bits = bitLengthPositive(t).
+        let den = q <<< 1
+        let mutable sd0 = den &&& LIMB_MASK
+        let mutable sd1 = (den >>> LIMB_BITS) &&& LIMB_MASK
+        let mutable sd2 = (den >>> 56) &&& LIMB_MASK
+        let mutable sd3 = 0
+
+        let bits = BfvRing.bitLengthPositive t
+        let mutable sh = 0
+        while sh < bits do
+            sd3 <- ((sd3 <<< 1) &&& LIMB_MASK) ||| (sd2 >>> 27)
+            sd2 <- ((sd2 <<< 1) &&& LIMB_MASK) ||| (sd1 >>> 27)
+            sd1 <- ((sd1 <<< 1) &&& LIMB_MASK) ||| (sd0 >>> 27)
+            sd0 <- (sd0 <<< 1) &&& LIMB_MASK
+            sh <- sh + 1
+
+        // 3. Fixed-iteration (bits + 1) branchless restoring binary division (strictly public loop count!).
+        let mutable quot = 0
+        let mutable step = 0
+        while step <= bits do
+            let d0 = r0 - sd0
+            let b0 = (d0 >>> 63) &&& 1
+            let t0 = d0 + (b0 <<< LIMB_BITS)
+
+            let d1 = r1 - sd1 - b0
+            let b1 = (d1 >>> 63) &&& 1
+            let t1 = d1 + (b1 <<< LIMB_BITS)
+
+            let d2 = r2 - sd2 - b1
+            let b2 = (d2 >>> 63) &&& 1
+            let t2 = d2 + (b2 <<< LIMB_BITS)
+
+            let d3 = r3 - sd3 - b2
+            let borrow = (d3 >>> 63) &&& 1
+            // keepMask = -1 (all 1s) when borrow = 0 (rem >= sd), else 0 when borrow = 1 (rem < sd).
+            let keepMask = borrow - 1
+            let invMask = ~~~keepMask
+
+            r0 <- (t0 &&& keepMask) ||| (r0 &&& invMask)
+            r1 <- (t1 &&& keepMask) ||| (r1 &&& invMask)
+            r2 <- (t2 &&& keepMask) ||| (r2 &&& invMask)
+            r3 <- (d3 &&& keepMask) ||| (r3 &&& invMask)
+            quot <- (quot <<< 1) ||| (keepMask &&& 1)
+
+            sd0 <- (sd0 >>> 1) ||| ((sd1 &&& 1) <<< 27)
+            sd1 <- (sd1 >>> 1) ||| ((sd2 &&& 1) <<< 27)
+            sd2 <- (sd2 >>> 1) ||| ((sd3 &&& 1) <<< 27)
+            sd3 <- sd3 >>> 1
+            step <- step + 1
+
+        ctSubIfGe quot t
+
+    let scaleRoundDecodeConstantTime (t: int) (q: int) (phase: int) : Result<int, BfvError> =
+        if t < 2 || q <= t || q > MAX_SINGLE_WORD_Q then
+            Error InvalidBfvParameters
+        elif phase < 0 || phase >= q then
+            Error (NonCanonicalCoefficient 0)
+        else
+            Ok (scaleRoundDecodeConstantTimeRaw t q phase)
+
+    let validateProfile (p: BfvScalarProfile) : bool =
+        BfvEval.isValidScalarProfile p
+
+    let encodeScalarConstantInto (profile: BfvScalarProfile) (m: int) (outPoly: View<int>) : Result<unit, BfvError> =
+        if not (validateProfile profile) then
+            Error InvalidBfvParameters
+        elif View.length outPoly <> profile.DegreeN then
+            Error InvalidBfvLength
+        elif m < 0 || m >= profile.PlaintextModulusT then
+            Error (CoefficientBoundExceeded 0)
+        else
+            outPoly.[0] <- m
+            let mutable i = 1
+            while i < profile.DegreeN do
+                outPoly.[i] <- 0
+                i <- i + 1
+            Ok ()
+
+    // Strict HelloFHE Increment 1/3 admitted scalar input range: 0 <= x <= 100 (rejects -1 and 101).
+    let encodeHelloFheScalarInto (profile: BfvScalarProfile) (x: int) (outPoly: View<int>) : Result<unit, BfvError> =
+        if x < 0 || x > HELLO_FHE_MAX_X then
+            Error (CoefficientBoundExceeded 0)
+        else
+            encodeScalarConstantInto profile x outPoly
+
+    let validateSeed32 (seed32: ReadOnlyView<int>) : Result<unit, BfvError> =
+        if View.length seed32 <> SEED_LEN then
+            Error InvalidBfvLength
+        else
+            let bad = Octets.findInvalidOctet seed32
+            if bad <> -1 then Error (NonCanonicalCoefficient bad)
+            else Ok ()
+
+    let initSamplerShake (tag: int array) (subTag: int) (profileId: int) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<KeccakState, BfvError> =
+        let hdr : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < 15 do
+            hdr.[i] <- tag.[i]
+            i <- i + 1
+        hdr.[15] <- subTag &&& 255
+        hdr.[16] <- (profileId >>> 56) &&& 255
+        hdr.[17] <- (profileId >>> 48) &&& 255
+        hdr.[18] <- (profileId >>> 40) &&& 255
+        hdr.[19] <- (profileId >>> 32) &&& 255
+        hdr.[20] <- (profileId >>> 24) &&& 255
+        hdr.[21] <- (profileId >>> 16) &&& 255
+        hdr.[22] <- (profileId >>> 8) &&& 255
+        hdr.[23] <- profileId &&& 255
+        hdr.[24] <- (keySetId >>> 56) &&& 255
+        hdr.[25] <- (keySetId >>> 48) &&& 255
+        hdr.[26] <- (keySetId >>> 40) &&& 255
+        hdr.[27] <- (keySetId >>> 32) &&& 255
+        hdr.[28] <- (keySetId >>> 24) &&& 255
+        hdr.[29] <- (keySetId >>> 16) &&& 255
+        hdr.[30] <- (keySetId >>> 8) &&& 255
+        hdr.[31] <- keySetId &&& 255
+        let st = Keccak.createShake256 ()
+        match Keccak.absorb st (View.asReadOnly (View.ofArray hdr)),
+              Keccak.absorb st seed32 with
+        | Ok (), Ok () ->
+            Octets.zeroize (View.ofArray hdr)
+            Ok st
+        | _ ->
+            Octets.zeroize (View.ofArray hdr)
+            Keccak.zeroize st
+            Error InvalidBfvParameters
+
+    // Sample centered binomial CBD_1 (eta=1, P(0)=1/2, P(+1)=1/4, P(-1)=1/4) in {-1, 0, +1} canonicalized mod q ({q-1, 0, 1}) using 2 bits per coeff (00->0, 01->+1, 10->-1, 11->0).
+    let sampleTernaryPoly (st: KeccakState) (n: int) (q: int) (outPoly: int array) : Result<unit, BfvError> =
+        let bufLen = (n + 3) >>> 2
+        let buf : int array = Array.zeroCreate bufLen
+        match Keccak.squeezeInto st (View.ofArray buf) with
+        | Error _ ->
+            Octets.zeroize (View.ofArray buf)
+            Error InvalidBfvParameters
+        | Ok () ->
+            let qm1 = q - 1
+            let mutable i = 0
+            while i < n do
+                let b = buf.[i >>> 2]
+                let shift = (i &&& 3) <<< 1
+                let pair = (b >>> shift) &&& 3
+                // Pure bitwise branchless mapping: pair=1 -> 1; pair=2 -> q-1; pair=0 or 3 -> 0 (ZERO if/cmov).
+                let bit0 = pair &&& 1
+                let bit1 = pair >>> 1
+                let isPos = 0 - (bit0 &&& (1 - bit1))
+                let isNeg = 0 - (bit1 &&& (1 - bit0))
+                outPoly.[i] <- (1 &&& isPos) ||| (qm1 &&& isNeg)
+                i <- i + 1
+            Octets.zeroize (View.ofArray buf)
+            Ok ()
+
+    // Sample centered binomial error CBD_4 in [-4, +4] (variance sigma^2 = 2.0, |e| <= 4) canonicalized mod q.
+    let popcount4 (x: int) : int =
+        (x &&& 1) + ((x >>> 1) &&& 1) + ((x >>> 2) &&& 1) + ((x >>> 3) &&& 1)
+
+    let sampleCbd4ErrorPoly (st: KeccakState) (n: int) (q: int) (outPoly: int array) : Result<unit, BfvError> =
+        let buf : int array = Array.zeroCreate n
+        match Keccak.squeezeInto st (View.ofArray buf) with
+        | Error _ ->
+            Octets.zeroize (View.ofArray buf)
+            Error InvalidBfvParameters
+        | Ok () ->
+            let mutable i = 0
+            while i < n do
+                let octet = buf.[i]
+                let diff = popcount4 (octet &&& 15) - popcount4 ((octet >>> 4) &&& 15)
+                let negMask = diff >>> 63
+                outPoly.[i] <- diff + (q &&& negMask)
+                i <- i + 1
+            Octets.zeroize (View.ofArray buf)
+            Ok ()
+
+    // Rejection-sample uniform polynomial over [0, q-1] using 7-byte (56-bit) chunks from SHAKE256.
+    let sampleUniformModQPoly (st: KeccakState) (n: int) (q: int) (outPoly: int array) : Result<unit, BfvError> =
+        let qBits = BfvRing.bitLengthPositive (q - 1)
+        let mask = (1 <<< qBits) - 1
+        let chunk : int array = Array.zeroCreate 7
+        let mutable i = 0
+        let mutable failed = false
+        while i < n && not failed do
+            match Keccak.squeezeInto st (View.ofArray chunk) with
+            | Error _ -> failed <- true
+            | Ok () ->
+                let raw =
+                    chunk.[0]
+                    ||| (chunk.[1] <<< 8)
+                    ||| (chunk.[2] <<< 16)
+                    ||| (chunk.[3] <<< 24)
+                    ||| (chunk.[4] <<< 32)
+                    ||| (chunk.[5] <<< 40)
+                    ||| (chunk.[6] <<< 48)
+                let cand = raw &&& mask
+                if cand < q then
+                    outPoly.[i] <- cand
+                    i <- i + 1
+        Octets.zeroize (View.ofArray chunk)
+        if failed then Error InvalidBfvParameters else Ok ()
+
+    let polyNegateModQInto (n: int) (q: int) (src: int array) (dst: int array) : unit =
+        let mutable i = 0
+        while i < n do
+            let v = src.[i]
+            // Branchless: if v = 0 then 0 else q - v
+            let nzMask = (0 - v) >>> 63
+            dst.[i] <- (q - v) &&& nzMask
+            i <- i + 1
+
+    // Add Delta * m[i] mod q into dst[i] (m[i] already validated in [0, t-1]).
+    // Since t * Delta <= q, Delta * m[i] < q fits directly in signed 64-bit int without overflow!
+    let addScaledPlaintextInPlace (n: int) (q: int) (delta: int) (m: ReadOnlyView<int>) (dst: int array) : unit =
+        let mutable i = 0
+        while i < n do
+            let dm = delta * m.[i]
+            dst.[i] <- ctSubIfGe (dst.[i] + dm) q
+            i <- i + 1
+
+    let validatePlaintextPoly (p: BfvScalarProfile) (pt: ReadOnlyView<int>) : Result<unit, BfvError> =
+        if View.length pt <> p.DegreeN then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < p.DegreeN && badIdx = -1 do
+                let v = pt.[i]
+                if v < 0 || v >= p.PlaintextModulusT then
+                    badIdx <- i
+                i <- i + 1
+            if badIdx <> -1 then Error (CoefficientBoundExceeded badIdx)
+            else Ok ()
+
+    let secretKeyProfileId (sk: BfvSecretKey) : int = sk.Profile.ProfileId
+    let secretKeySetId (sk: BfvSecretKey) : int = sk.KeySetId
+    let isSecretKeyDestroyed (sk: BfvSecretKey) : bool = sk.Destroyed
+
+    let destroySecretKey (sk: BfvSecretKey) : unit =
+        Octets.zeroize (View.ofArray sk.S)
+        Octets.zeroize (View.ofArray sk.S2)
+        sk.Destroyed <- true
+
+    // Deterministic KeyGen (*Internal, CRYPTO-ADL-04):
+    //   s <- CBD_1(seed32), s^2 <- s*s mod (X^N+1, q) [constant-time],
+    //   a <- Uniform_q(seed32), e <- CBD_4(seed32),
+    //   pk = (pk0 = -(a*s + e) mod q, pk1 = a).
+    let keygenInternal (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvSecretKey * BfvPublicContext, BfvError> =
+        if not (validateProfile profile) || keySetId <= 0 then
+            Error InvalidBfvParameters
+        else
+            match validateSeed32 seed32 with
+            | Error e -> Error e
+            | Ok () ->
+                let n = profile.DegreeN
+                let q = profile.CiphertextModulusQ
+                let sArr : int array = Array.zeroCreate n
+                let s2Arr : int array = Array.zeroCreate n
+                let aArr : int array = Array.zeroCreate n
+                let eArr : int array = Array.zeroCreate n
+                let asArr : int array = Array.zeroCreate n
+                let sumArr : int array = Array.zeroCreate n
+                let pk0Arr : int array = Array.zeroCreate n
+                match initSamplerShake tagKg 1 profile.ProfileId keySetId seed32 with
+                | Error err -> Error err
+                | Ok st ->
+                    let r1 = sampleTernaryPoly st n q sArr
+                    let r2 = match r1 with Ok () -> sampleUniformModQPoly st n q aArr | Error e -> Error e
+                    let r3 = match r2 with Ok () -> sampleCbd4ErrorPoly st n q eArr | Error e -> Error e
+                    Keccak.zeroize st
+                    match r3 with
+                    | Error err ->
+                        Octets.zeroize (View.ofArray sArr)
+                        Octets.zeroize (View.ofArray eArr)
+                        Error err
+                    | Ok () ->
+                        let sRo = View.asReadOnly (View.ofArray sArr)
+                        match BfvRing.negacyclicMulModQConstantTimeInto n q sRo sRo (View.ofArray s2Arr),
+                              BfvRing.negacyclicMulModQConstantTimeInto n q (View.asReadOnly (View.ofArray aArr)) sRo (View.ofArray asArr) with
+                        | Ok (), Ok () ->
+                            let rAdd = BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray asArr)) (View.asReadOnly (View.ofArray eArr)) (View.ofArray sumArr)
+                            Octets.zeroize (View.ofArray asArr)
+                            Octets.zeroize (View.ofArray eArr)
+                            match rAdd with
+                            | Error err ->
+                                Octets.zeroize (View.ofArray sArr)
+                                Octets.zeroize (View.ofArray s2Arr)
+                                Octets.zeroize (View.ofArray sumArr)
+                                Error err
+                            | Ok () ->
+                                polyNegateModQInto n q sumArr pk0Arr
+                                Octets.zeroize (View.ofArray sumArr)
+                                match BfvEval.createPublicContext profile keySetId (View.asReadOnly (View.ofArray pk0Arr)) (View.asReadOnly (View.ofArray aArr)) with
+                                | Error err ->
+                                    Octets.zeroize (View.ofArray sArr)
+                                    Octets.zeroize (View.ofArray s2Arr)
+                                    Error err
+                                | Ok pubCtx ->
+                                    let sk : BfvSecretKey = {
+                                        Profile = profile
+                                        KeySetId = keySetId
+                                        S = sArr
+                                        S2 = s2Arr
+                                        Destroyed = false
+                                    }
+                                    Ok (sk, pubCtx)
+                        | Error err, _ | _, Error err ->
+                            Octets.zeroize (View.ofArray sArr)
+                            Octets.zeroize (View.ofArray s2Arr)
+                            Octets.zeroize (View.ofArray asArr)
+                            Octets.zeroize (View.ofArray eArr)
+                            Error err
+
+    // Deterministic Secret-Key Encryption (*Internal, supports FHE-ADL-02 SK mode):
+    //   a <- Uniform_q, e <- CBD_4, c0 = (-(a*s) + e + Delta*m) mod q, c1 = a.
+    let encryptSecretInternal (sk: BfvSecretKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError> =
+        if sk.Destroyed || not (validateProfile sk.Profile) then
+            Error InvalidBfvParameters
+        else
+            match validatePlaintextPoly sk.Profile plaintextPoly, validateSeed32 seed32 with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                let p = sk.Profile
+                let n = p.DegreeN
+                let q = p.CiphertextModulusQ
+                let aArr : int array = Array.zeroCreate n
+                let eArr : int array = Array.zeroCreate n
+                let asArr : int array = Array.zeroCreate n
+                let negAs : int array = Array.zeroCreate n
+                let c0Arr : int array = Array.zeroCreate n
+                match initSamplerShake tagSk 2 p.ProfileId sk.KeySetId seed32 with
+                | Error err -> Error err
+                | Ok st ->
+                    let r1 = sampleUniformModQPoly st n q aArr
+                    let r2 = match r1 with Ok () -> sampleCbd4ErrorPoly st n q eArr | Error e -> Error e
+                    Keccak.zeroize st
+                    match r2 with
+                    | Error err ->
+                        Octets.zeroize (View.ofArray eArr)
+                        Error err
+                    | Ok () ->
+                        match BfvRing.negacyclicMulModQConstantTimeInto n q (View.asReadOnly (View.ofArray aArr)) (View.asReadOnly (View.ofArray sk.S)) (View.ofArray asArr) with
+                        | Error err ->
+                            Octets.zeroize (View.ofArray eArr)
+                            Octets.zeroize (View.ofArray asArr)
+                            Error err
+                        | Ok () ->
+                            polyNegateModQInto n q asArr negAs
+                            let rAdd = BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray negAs)) (View.asReadOnly (View.ofArray eArr)) (View.ofArray c0Arr)
+                            Octets.zeroize (View.ofArray asArr)
+                            Octets.zeroize (View.ofArray negAs)
+                            Octets.zeroize (View.ofArray eArr)
+                            match rAdd with
+                            | Error err ->
+                                Octets.zeroize (View.ofArray c0Arr)
+                                Error err
+                            | Ok () ->
+                                addScaledPlaintextInPlace n q p.Delta plaintextPoly c0Arr
+                                BfvEval.createCiphertext2 p sk.KeySetId (View.asReadOnly (View.ofArray c0Arr)) (View.asReadOnly (View.ofArray aArr))
+
+    // Deterministic Public-Key Encryption (*Internal, supports FHE-ADL-02 PK mode):
+    //   u <- CBD_1, e0, e1 <- CBD_4, c0 = (pk0*u + e0 + Delta*m) mod q, c1 = (pk1*u + e1) mod q.
+    let encryptPublicInternal (ctx: BfvPublicContext) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError> =
+        let p = BfvEval.contextProfile ctx
+        let keySetId = BfvEval.contextKeySetId ctx
+        if not (validateProfile p) then
+            Error InvalidBfvParameters
+        else
+            match validatePlaintextPoly p plaintextPoly, validateSeed32 seed32 with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                let n = p.DegreeN
+                let q = p.CiphertextModulusQ
+                let uArr : int array = Array.zeroCreate n
+                let e0Arr : int array = Array.zeroCreate n
+                let e1Arr : int array = Array.zeroCreate n
+                let p0u : int array = Array.zeroCreate n
+                let p1u : int array = Array.zeroCreate n
+                let c0Arr : int array = Array.zeroCreate n
+                let c1Arr : int array = Array.zeroCreate n
+                match initSamplerShake tagPk 3 p.ProfileId keySetId seed32 with
+                | Error err -> Error err
+                | Ok st ->
+                    let r1 = sampleTernaryPoly st n q uArr
+                    let r2 = match r1 with Ok () -> sampleCbd4ErrorPoly st n q e0Arr | Error e -> Error e
+                    let r3 = match r2 with Ok () -> sampleCbd4ErrorPoly st n q e1Arr | Error e -> Error e
+                    Keccak.zeroize st
+                    match r3 with
+                    | Error err ->
+                        Octets.zeroize (View.ofArray uArr)
+                        Octets.zeroize (View.ofArray e0Arr)
+                        Octets.zeroize (View.ofArray e1Arr)
+                        Error err
+                    | Ok () ->
+                        let uRo = View.asReadOnly (View.ofArray uArr)
+                        match BfvRing.negacyclicMulModQConstantTimeInto n q (BfvEval.contextPk0 ctx) uRo (View.ofArray p0u),
+                              BfvRing.negacyclicMulModQConstantTimeInto n q (BfvEval.contextPk1 ctx) uRo (View.ofArray p1u) with
+                        | Ok (), Ok () ->
+                            let rA0 = BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray p0u)) (View.asReadOnly (View.ofArray e0Arr)) (View.ofArray c0Arr)
+                            let rA1 = BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray p1u)) (View.asReadOnly (View.ofArray e1Arr)) (View.ofArray c1Arr)
+                            Octets.zeroize (View.ofArray uArr)
+                            Octets.zeroize (View.ofArray e0Arr)
+                            Octets.zeroize (View.ofArray e1Arr)
+                            Octets.zeroize (View.ofArray p0u)
+                            Octets.zeroize (View.ofArray p1u)
+                            match rA0, rA1 with
+                            | Ok (), Ok () ->
+                                addScaledPlaintextInPlace n q p.Delta plaintextPoly c0Arr
+                                BfvEval.createCiphertext2 p keySetId (View.asReadOnly (View.ofArray c0Arr)) (View.asReadOnly (View.ofArray c1Arr))
+                            | Error err, _ | _, Error err ->
+                                Octets.zeroize (View.ofArray c0Arr)
+                                Octets.zeroize (View.ofArray c1Arr)
+                                Error err
+                        | Error err, _ | _, Error err ->
+                            Octets.zeroize (View.ofArray uArr)
+                            Octets.zeroize (View.ofArray e0Arr)
+                            Octets.zeroize (View.ofArray e1Arr)
+                            Octets.zeroize (View.ofArray p0u)
+                            Octets.zeroize (View.ofArray p1u)
+                            Error err
+
+    let mapRandomErr (e: RandomError) : CryptoError =
+        match e with
+        | SourceExhausted -> ExhaustedRandomness
+        | SourceUnavailable -> UnavailableCapability
+        | InvalidRequestLength -> InvalidLength
+        | InvalidInput -> InvalidPublicInput
+        | HealthTestFailed -> DeviceFault
+
+    let mapBfvErr (e: BfvError) : CryptoError =
+        match e with
+        | InvalidBfvLength -> InvalidLength
+        | _ -> InvalidPublicInput
+
+    // RandomSource-gated public KeyGen (CRYPTO-ADL-04, #25 B1):
+    // Refuses non-admitted VerificationOnlyNonAdmitted profiles, validates entropy policy, and ALWAYS zeroizes caller entropy32.
+    let keygenWithRandom
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvSecretKey * BfvPublicContext, CryptoError> =
+        if View.length entropy32 <> SEED_LEN then
+            Octets.zeroize entropy32
+            Error InvalidLength
+        elif not (BfvEval.isProductionAdmittedProfile profile) then
+            Octets.zeroize entropy32
+            Error InvalidPublicInput
+        else
+            let req : RandomRequest = { ByteCount = SEED_LEN; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize entropy32
+                Error (mapRandomErr re)
+            | Ok () ->
+                let res = keygenInternal profile keySetId (View.asReadOnly entropy32)
+                Octets.zeroize entropy32
+                match res with
+                | Ok pair -> Ok pair
+                | Error be -> Error (mapBfvErr be)
+
+    let encryptSecretWithRandom
+        (sk: BfvSecretKey)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvCiphertext2, CryptoError> =
+        if View.length entropy32 <> SEED_LEN then
+            Octets.zeroize entropy32
+            Error InvalidLength
+        elif sk.Destroyed || not (BfvEval.isProductionAdmittedProfile sk.Profile) then
+            Octets.zeroize entropy32
+            Error InvalidPublicInput
+        else
+            let req : RandomRequest = { ByteCount = SEED_LEN; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize entropy32
+                Error (mapRandomErr re)
+            | Ok () ->
+                let res = encryptSecretInternal sk plaintextPoly (View.asReadOnly entropy32)
+                Octets.zeroize entropy32
+                match res with
+                | Ok ct -> Ok ct
+                | Error be -> Error (mapBfvErr be)
+
+    let encryptPublicWithRandom
+        (ctx: BfvPublicContext)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvCiphertext2, CryptoError> =
+        if View.length entropy32 <> SEED_LEN then
+            Octets.zeroize entropy32
+            Error InvalidLength
+        elif not (BfvEval.isProductionAdmittedProfile (BfvEval.contextProfile ctx)) then
+            Octets.zeroize entropy32
+            Error InvalidPublicInput
+        else
+            let req : RandomRequest = { ByteCount = SEED_LEN; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize entropy32
+                Error (mapRandomErr re)
+            | Ok () ->
+                let res = encryptPublicInternal ctx plaintextPoly (View.asReadOnly entropy32)
+                Octets.zeroize entropy32
+                match res with
+                | Ok ct -> Ok ct
+                | Error be -> Error (mapBfvErr be)
+
+    // Constant-time 2-component decrypt: phase = c0 + c1*s mod q, then branch-free 4-limb scale/round decode (#25).
+    let decryptCt2Into (sk: BfvSecretKey) (ct: BfvCiphertext2) (outPlaintext: View<int>) : Result<unit, BfvError> =
+        let p = sk.Profile
+        if sk.Destroyed || not (validateProfile p) then
+            Error InvalidBfvParameters
+        elif BfvEval.ct2ProfileId ct <> p.ProfileId
+             || BfvEval.ct2KeySetId ct <> sk.KeySetId
+             || BfvEval.ct2DegreeN ct <> p.DegreeN
+             || BfvEval.ct2PlaintextModulusT ct <> p.PlaintextModulusT
+             || BfvEval.ct2ModulusQ ct <> p.CiphertextModulusQ then
+            Error InvalidBfvParameters
+        elif View.length outPlaintext <> p.DegreeN then
+            Error InvalidBfvLength
+        else
+            let n = p.DegreeN
+            let q = p.CiphertextModulusQ
+            let t = p.PlaintextModulusT
+            let c1s : int array = Array.zeroCreate n
+            let phase : int array = Array.zeroCreate n
+            match BfvRing.negacyclicMulModQConstantTimeInto n q (BfvEval.ct2C1 ct) (View.asReadOnly (View.ofArray sk.S)) (View.ofArray c1s) with
+            | Error err ->
+                Octets.zeroize (View.ofArray c1s)
+                Error err
+            | Ok () ->
+                match BfvRing.polyAddModQInto n q (BfvEval.ct2C0 ct) (View.asReadOnly (View.ofArray c1s)) (View.ofArray phase) with
+                | Error err ->
+                    Octets.zeroize (View.ofArray c1s)
+                    Octets.zeroize (View.ofArray phase)
+                    Error err
+                | Ok () ->
+                    let mutable i = 0
+                    while i < n do
+                        outPlaintext.[i] <- scaleRoundDecodeConstantTimeRaw t q phase.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray c1s)
+                    Octets.zeroize (View.ofArray phase)
+                    Ok ()
+
+    // Constant-time 3-component degree-2 decrypt: phase = c0 + c1*s + c2*s^2 mod q,
+    // then branch-free 4-limb scale/round decode (#25, comment #14475).
+    let decryptCt3Into (sk: BfvSecretKey) (ct: BfvCiphertext3) (outPlaintext: View<int>) : Result<unit, BfvError> =
+        let p = sk.Profile
+        if sk.Destroyed || not (validateProfile p) then
+            Error InvalidBfvParameters
+        elif BfvEval.ct3ProfileId ct <> p.ProfileId
+             || BfvEval.ct3KeySetId ct <> sk.KeySetId
+             || BfvEval.ct3DegreeN ct <> p.DegreeN
+             || BfvEval.ct3PlaintextModulusT ct <> p.PlaintextModulusT
+             || BfvEval.ct3ModulusQ ct <> p.CiphertextModulusQ then
+            Error InvalidBfvParameters
+        elif View.length outPlaintext <> p.DegreeN then
+            Error InvalidBfvLength
+        else
+            let n = p.DegreeN
+            let q = p.CiphertextModulusQ
+            let t = p.PlaintextModulusT
+            let c1s : int array = Array.zeroCreate n
+            let c2s2 : int array = Array.zeroCreate n
+            let tmp : int array = Array.zeroCreate n
+            let phase : int array = Array.zeroCreate n
+            match BfvRing.negacyclicMulModQConstantTimeInto n q (BfvEval.ct3C1 ct) (View.asReadOnly (View.ofArray sk.S)) (View.ofArray c1s),
+                  BfvRing.negacyclicMulModQConstantTimeInto n q (BfvEval.ct3C2 ct) (View.asReadOnly (View.ofArray sk.S2)) (View.ofArray c2s2) with
+            | Ok (), Ok () ->
+                match BfvRing.polyAddModQInto n q (BfvEval.ct3C0 ct) (View.asReadOnly (View.ofArray c1s)) (View.ofArray tmp),
+                      BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray tmp)) (View.asReadOnly (View.ofArray c2s2)) (View.ofArray phase) with
+                | Ok (), Ok () ->
+                    let mutable i = 0
+                    while i < n do
+                        outPlaintext.[i] <- scaleRoundDecodeConstantTimeRaw t q phase.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray c1s)
+                    Octets.zeroize (View.ofArray c2s2)
+                    Octets.zeroize (View.ofArray tmp)
+                    Octets.zeroize (View.ofArray phase)
+                    Ok ()
+                | Error err, _ | _, Error err ->
+                    Octets.zeroize (View.ofArray c1s)
+                    Octets.zeroize (View.ofArray c2s2)
+                    Octets.zeroize (View.ofArray tmp)
+                    Octets.zeroize (View.ofArray phase)
+                    Error err
+            | Error err, _ | _, Error err ->
+                Octets.zeroize (View.ofArray c1s)
+                Octets.zeroize (View.ofArray c2s2)
+                Error err
+
+    let decryptCt2Scalar (sk: BfvSecretKey) (ct: BfvCiphertext2) : Result<int, BfvError> =
+        if sk.Destroyed || not (validateProfile sk.Profile) then
+            Error InvalidBfvParameters
+        else
+            let pt : int array = Array.zeroCreate sk.Profile.DegreeN
+            match decryptCt2Into sk ct (View.ofArray pt) with
+            | Error e ->
+                Octets.zeroize (View.ofArray pt)
+                Error e
+            | Ok () ->
+                let m0 = pt.[0]
+                Octets.zeroize (View.ofArray pt)
+                Ok m0
+
+    let decryptCt3Scalar (sk: BfvSecretKey) (ct: BfvCiphertext3) : Result<int, BfvError> =
+        if sk.Destroyed || not (validateProfile sk.Profile) then
+            Error InvalidBfvParameters
+        else
+            let pt : int array = Array.zeroCreate sk.Profile.DegreeN
+            match decryptCt3Into sk ct (View.ofArray pt) with
+            | Error e ->
+                Octets.zeroize (View.ofArray pt)
+                Error e
+            | Ok () ->
+                let m0 = pt.[0]
+                Octets.zeroize (View.ofArray pt)
+                Ok m0

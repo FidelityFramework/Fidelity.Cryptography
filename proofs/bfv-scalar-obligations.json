@@ -1,0 +1,51 @@
+{
+  "schemaVersion": "1.0",
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "issue": "FidelityFramework/Fidelity.Cryptography#25",
+  "package": "Fidelity.Cryptography.Fhe",
+  "modules": [
+    "Fidelity.Cryptography.Fhe.BfvEval",
+    "Fidelity.Cryptography.Fhe.Bfv"
+  ],
+  "governingReferences": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-04",
+    "CRYPTO-ADL-06",
+    "CRYPTO-ADL-11",
+    "CRYPTO-ADL-12",
+    "CRYPTO-ADL-13",
+    "FHE-ADL-S01",
+    "FHE-ADL-S02",
+    "FHE-ADL-S03",
+    "HelloFHE/wiki/First-Party-Cryptography",
+    "IACR 2024/463",
+    "ePrint 2012/144"
+  ],
+  "obligations": [
+    {
+      "id": "BFV-SCALAR-OBL-01",
+      "tier": "Tier2-cvc5",
+      "state": "Open",
+      "statement": "Bfv.scaleRoundDecodeConstantTime computes exact round(t * phase / q) mod t for all 2 <= t < q <= 2^54 and 0 <= phase < q using fixed public-bound 4-limb restoring division with zero secret-dependent branches, zero hardware division, and zero floating point."
+    },
+    {
+      "id": "BFV-SCALAR-OBL-02",
+      "tier": "Tier2-cvc5",
+      "state": "Open",
+      "statement": "BfvEval.squareCt2 and BfvEval.addCt3Ct2 preserve input ciphertext immutability, enforce strict ProfileId and KeySetId compatibility, and link into Fidelity.Cryptography.Fhe.Eval with zero BfvSecretKey or decrypt symbol references (FHE-ADL-S03)."
+    },
+    {
+      "id": "BFV-SCALAR-OBL-03",
+      "tier": "Tier2-cvc5",
+      "state": "Open",
+      "statement": "Bfv.destroySecretKey and Bfv.*WithRandom deterministically zeroize secret polynomial buffers (S, S2) and caller entropy slices on every exit path, and refuse post-destroy operations fail-closed (CRYPTO-ADL-04)."
+    },
+    {
+      "id": "BFV-SCALAR-OBL-04",
+      "tier": "Tier4-Rocq-cRHL",
+      "state": "Open",
+      "statement": "For admitted depth-1 BFV profiles where 2 * |t * v_eval - rho * (x^2 + x)| < q, decryptCt3Scalar(sk, evalQuadraticX2PlusX(ctx, encrypt*(x))) = (x^2 + x) mod t for all x in 0..100 under both public-key and secret-key encryption modes."
+    }
+  ]
+}

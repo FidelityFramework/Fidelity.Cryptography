@@ -1,0 +1,23 @@
+[package]
+name = "Fidelity.Cryptography.BfvTests"
+version = "0.1.0"
+description = "Native Clef verification runner for first-party BFV scalar baseline (#25: keygen, encode, PK/SK encrypt, 2->3 square, padded add, constant-time 3-comp decrypt)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Fhe = { path = "../src/Fhe/Fidelity.Cryptography.Fhe.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.BfvTests"
+output_kind = "executable"
+sources = [
+    "BfvTests.clef"
+]

@@ -1,0 +1,519 @@
+///{ First-party Pure-NTU Clef BFV Evaluator-Only Public Context & Depth-1 Homomorphic Operations (#25).
+     Strictly enforces FHE-ADL-S03 client/evaluator custody separation:
+       - Carries ONLY public parameter profiles, read-only public evaluation context (pk0, pk1),
+         and opaque 2-component / 3-component ciphertexts.
+       - Imports ZERO secret-key types and exposes ZERO decryption routines; links cleanly into the
+         standalone Fidelity.Cryptography.Fhe.Eval evaluator library without Bfv.clef.
+       - Unrelinearized 2 -> 3 Square computes separate owned output (never clobbering input ct),
+         using exact 7-limb lifted scale/round (BfvScale.liftedBfvMulScaleRoundInto) with exact 2*t
+         middle-term scaling d1 = round(2*t*(lift(c0)*lift(c1))/q) mod q.
+       - Padded Add (3-comp + 2-comp -> 3-comp) preserves input immutability and enforces strict
+         ProfileId / KeySetId matching (zero silent cross-context mixing).
+     Signature-sealed, gradeZero, zero hardware division, zero floating point, zero exceptions.
+}///
+module Fidelity.Cryptography.Fhe.BfvEval
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvScale
+
+type BfvSecretDistribution =
+    | CenteredBinomialEta1
+
+type BfvErrorDistribution =
+    | Cbd4Error
+
+type BfvEntropyContract =
+    | DeterministicInternalOnly
+    | RequireValidatedRandomSource
+
+type BfvSecurityEstimate =
+    | VerificationOnlyNonAdmitted
+    | Security128BitIacr2024_463
+
+type BfvScalarProfile = {
+    ProfileId: int
+    DegreeN: int
+    PlaintextModulusT: int
+    CiphertextModulusQ: int
+    Delta: int
+    Rho: int
+    SecretDistribution: BfvSecretDistribution
+    ErrorDistribution: BfvErrorDistribution
+    EntropyContract: BfvEntropyContract
+    SecurityEstimate: BfvSecurityEstimate
+    ErrorBoundB: int
+    Depth1NoiseBoundLog2: int
+    MaxSecureLog2Q: int
+    RoundingTieRule: BfvRoundingTieRule
+}
+
+signature
+    type BfvPublicContext
+    type BfvCiphertext2
+    type BfvCiphertext3
+
+    val bfvScalarProfile64 () : BfvScalarProfile
+    val bfvScalarProfile256 () : BfvScalarProfile
+    val isValidScalarProfile (p: BfvScalarProfile) : bool
+    val isProductionAdmittedProfile (p: BfvScalarProfile) : bool
+    val createScalarProfile
+        (profileId: int)
+        (degreeN: int)
+        (plaintextT: int)
+        (ciphertextQ: int)
+        (secretDist: BfvSecretDistribution)
+        (errorDist: BfvErrorDistribution)
+        (entropyContract: BfvEntropyContract)
+        (securityEstimate: BfvSecurityEstimate)
+        (errBoundB: int)
+        (depth1NoiseBoundLog2: int)
+        (maxSecureLog2Q: int)
+        (tieRule: BfvRoundingTieRule) : Result<BfvScalarProfile, BfvError>
+
+    val createPublicContext
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (pk0: ReadOnlyView<int>)
+        (pk1: ReadOnlyView<int>) : Result<BfvPublicContext, BfvError>
+
+    val contextProfile (ctx: BfvPublicContext) : BfvScalarProfile
+    val contextKeySetId (ctx: BfvPublicContext) : int
+    val contextPk0 (ctx: BfvPublicContext) : ReadOnlyView<int>
+    val contextPk1 (ctx: BfvPublicContext) : ReadOnlyView<int>
+
+    val createCiphertext2
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (c0: ReadOnlyView<int>)
+        (c1: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError>
+
+    val createCiphertext3
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (c0: ReadOnlyView<int>)
+        (c1: ReadOnlyView<int>)
+        (c2: ReadOnlyView<int>) : Result<BfvCiphertext3, BfvError>
+
+    val ct2ProfileId (ct: BfvCiphertext2) : int
+    val ct2KeySetId (ct: BfvCiphertext2) : int
+    val ct2DegreeN (ct: BfvCiphertext2) : int
+    val ct2PlaintextModulusT (ct: BfvCiphertext2) : int
+    val ct2ModulusQ (ct: BfvCiphertext2) : int
+    val ct2C0 (ct: BfvCiphertext2) : ReadOnlyView<int>
+    val ct2C1 (ct: BfvCiphertext2) : ReadOnlyView<int>
+
+    val ct3ProfileId (ct: BfvCiphertext3) : int
+    val ct3KeySetId (ct: BfvCiphertext3) : int
+    val ct3DegreeN (ct: BfvCiphertext3) : int
+    val ct3PlaintextModulusT (ct: BfvCiphertext3) : int
+    val ct3ModulusQ (ct: BfvCiphertext3) : int
+    val ct3C0 (ct: BfvCiphertext3) : ReadOnlyView<int>
+    val ct3C1 (ct: BfvCiphertext3) : ReadOnlyView<int>
+    val ct3C2 (ct: BfvCiphertext3) : ReadOnlyView<int>
+
+    val addCt2Ct2 (ctx: BfvPublicContext) (a: BfvCiphertext2) (b: BfvCiphertext2) : Result<BfvCiphertext2, BfvError>
+    val squareCt2 (ctx: BfvPublicContext) (ct: BfvCiphertext2) : Result<BfvCiphertext3, BfvError>
+    val addCt3Ct2 (ctx: BfvPublicContext) (ct3: BfvCiphertext3) (ct2: BfvCiphertext2) : Result<BfvCiphertext3, BfvError>
+    val evalQuadraticX2PlusX (ctx: BfvPublicContext) (ct: BfvCiphertext2) : Result<BfvCiphertext3, BfvError>
+end
+
+module BfvEval : gradeZero =
+    // Single-word 54-bit NTT-friendly prime q = 18014398508400641 (< 2^54, 16384 | (q - 1)).
+    // For t = 65537: Delta = floor(q / t) = 274873712687, rho = q - t * Delta = 32722.
+    let literal DEFAULT_SCALAR_Q = 18014398508400641
+    let literal DEFAULT_SCALAR_T = 65537
+    let literal DEFAULT_SCALAR_DELTA = 274873712687
+    let literal DEFAULT_SCALAR_RHO = 32722
+    let literal MAX_SINGLE_WORD_Q = 18014398509481984
+
+    type BfvPublicContext = {
+        Profile: BfvScalarProfile
+        KeySetId: int
+        Pk0: int array
+        Pk1: int array
+    }
+
+    type BfvCiphertext2 = {
+        ProfileId: int
+        KeySetId: int
+        DegreeN: int
+        PlaintextModulusT: int
+        ModulusQ: int
+        C0: int array
+        C1: int array
+    }
+
+    type BfvCiphertext3 = {
+        ProfileId: int
+        KeySetId: int
+        DegreeN: int
+        PlaintextModulusT: int
+        ModulusQ: int
+        C0: int array
+        C1: int array
+        C2: int array
+    }
+
+    let validatePolyCanonical (degreeN: int) (q: int) (v: ReadOnlyView<int>) : Result<unit, BfvError> =
+        if View.length v <> degreeN then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < degreeN && badIdx = -1 do
+                let c = v.[i]
+                if c < 0 || c >= q then
+                    badIdx <- i
+                i <- i + 1
+            if badIdx <> -1 then Error (NonCanonicalCoefficient badIdx)
+            else Ok ()
+
+    let copyViewToNewArray (v: ReadOnlyView<int>) : int array =
+        let n = View.length v
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- v.[i]
+            i <- i + 1
+        dst
+
+    let copyArray (src: int array) : int array =
+        let n = src.Length
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- src.[i]
+            i <- i + 1
+        dst
+
+    // Single source of truth for profile structural, depth-1 noise margin, and IACR 2024/463 security validation (#25 B1):
+    //   - Depth-1 noise margin:
+    //       * Conservative analytical depth-1 floor: minNoiseLog2 = bitlen(t) + bitlen(N) + (bitlen(N) >>> 1) + bitlen(B) - 3.
+    //       * Decryption ceiling: Depth1NoiseBoundLog2 + 2 < bitlen(Delta) (strictly < log2(Delta/2), >= 1 full bit safety margin).
+    //       * Together these automatically reject inconsistent bounds AND single-word (N=8192, t=65537, q<=2^54) profiles
+    //         whose depth-1 noise (~2^37.2) exceeds Delta/2 (2^37.0), leaving multi-limb RNS (N=8192, t=65537) to #26/CRYPTO-ADL-13.
+    //   - VerificationOnlyNonAdmitted profiles MUST declare MaxSecureLog2Q = 0 and DeterministicInternalOnly.
+    //   - Security128BitIacr2024_463 profiles MUST satisfy N >= 8192, 2 <= MaxSecureLog2Q <= 200
+    //     (conservative IACR 2024/463 ceiling for CBD_1 secret at N = 8192), log2(q) <= MaxSecureLog2Q,
+    //     and RequireValidatedRandomSource.
+    let expectedErrorBound (d: BfvErrorDistribution) : int =
+        match d with
+        | Cbd4Error -> 4
+
+    let isValidScalarProfile (p: BfvScalarProfile) : bool =
+        let baseOk =
+            p.ProfileId > 0
+            && BfvRing.isPowerOfTwo p.DegreeN
+            && p.PlaintextModulusT >= 2
+            && p.CiphertextModulusQ > (p.PlaintextModulusT + p.PlaintextModulusT)
+            && p.CiphertextModulusQ <= MAX_SINGLE_WORD_Q
+            && p.Delta > 0
+            && p.Rho >= 0
+            && p.Rho < p.PlaintextModulusT
+            && (p.PlaintextModulusT * p.Delta + p.Rho = p.CiphertextModulusQ)
+            && p.ErrorBoundB = expectedErrorBound p.ErrorDistribution
+            && p.Depth1NoiseBoundLog2 > 0
+        if not baseOk then
+            false
+        else
+            let nBits = BfvRing.bitLengthPositive p.DegreeN
+            let tBits = BfvRing.bitLengthPositive p.PlaintextModulusT
+            let bBits = BfvRing.bitLengthPositive p.ErrorBoundB
+            let deltaBits = BfvRing.bitLengthPositive p.Delta
+            let minAnalyticalNoiseLog2 = tBits + nBits + (nBits >>> 1) + bBits - 3
+            let noiseMarginOk =
+                p.Depth1NoiseBoundLog2 >= minAnalyticalNoiseLog2
+                && (p.Depth1NoiseBoundLog2 + 2) < deltaBits
+            if not noiseMarginOk then
+                false
+            else
+                match p.SecurityEstimate with
+                | VerificationOnlyNonAdmitted ->
+                    p.MaxSecureLog2Q = 0
+                    && p.EntropyContract = DeterministicInternalOnly
+                | Security128BitIacr2024_463 ->
+                    let qBits = BfvRing.bitLengthPositive (p.CiphertextModulusQ - 1)
+                    p.DegreeN >= 8192
+                    && p.MaxSecureLog2Q >= 2
+                    && p.MaxSecureLog2Q <= 200
+                    && qBits <= p.MaxSecureLog2Q
+                    && p.EntropyContract = RequireValidatedRandomSource
+
+    // Production admission check for *WithRandom public entrypoints: refuses all VerificationOnlyNonAdmitted profiles.
+    let isProductionAdmittedProfile (p: BfvScalarProfile) : bool =
+        isValidScalarProfile p
+        && p.SecurityEstimate = Security128BitIacr2024_463
+        && p.EntropyContract = RequireValidatedRandomSource
+
+    let createScalarProfile
+        (profileId: int)
+        (degreeN: int)
+        (plaintextT: int)
+        (ciphertextQ: int)
+        (secretDist: BfvSecretDistribution)
+        (errorDist: BfvErrorDistribution)
+        (entropyContract: BfvEntropyContract)
+        (securityEstimate: BfvSecurityEstimate)
+        (errBoundB: int)
+        (depth1NoiseBoundLog2: int)
+        (maxSecureLog2Q: int)
+        (tieRule: BfvRoundingTieRule) : Result<BfvScalarProfile, BfvError> =
+        // Reserve ProfileId 1 and 2 for built-in verification profiles so callers cannot alias built-in IDs.
+        if profileId <= 2 || not (BfvRing.isPowerOfTwo degreeN) || plaintextT < 2 || ciphertextQ <= (plaintextT + plaintextT) || ciphertextQ > MAX_SINGLE_WORD_Q || errBoundB <> expectedErrorBound errorDist || depth1NoiseBoundLog2 <= 0 then
+            Error InvalidBfvParameters
+        else
+            match BfvScale.computeDeltaAndRho ciphertextQ plaintextT with
+            | Error e -> Error e
+            | Ok (delta, rho) ->
+                let p : BfvScalarProfile = {
+                    ProfileId = profileId
+                    DegreeN = degreeN
+                    PlaintextModulusT = plaintextT
+                    CiphertextModulusQ = ciphertextQ
+                    Delta = delta
+                    Rho = rho
+                    SecretDistribution = secretDist
+                    ErrorDistribution = errorDist
+                    EntropyContract = entropyContract
+                    SecurityEstimate = securityEstimate
+                    ErrorBoundB = errBoundB
+                    Depth1NoiseBoundLog2 = depth1NoiseBoundLog2
+                    MaxSecureLog2Q = maxSecureLog2Q
+                    RoundingTieRule = tieRule
+                }
+                if isValidScalarProfile p then Ok p else Error InvalidBfvParameters
+
+    // NON-ADMITTED fast deterministic verification profile (N = 64, t = 65537, q = 18014398508400641).
+    // SecurityEstimate = VerificationOnlyNonAdmitted, MaxSecureLog2Q = 0, DeterministicInternalOnly.
+    // Explicitly refused by *WithRandom production entrypoints (admitted N=8192 default owned by CRYPTO-ADL-13/#65).
+    let bfvScalarProfile64 () : BfvScalarProfile =
+        {
+            ProfileId = 1
+            DegreeN = 64
+            PlaintextModulusT = DEFAULT_SCALAR_T
+            CiphertextModulusQ = DEFAULT_SCALAR_Q
+            Delta = DEFAULT_SCALAR_DELTA
+            Rho = DEFAULT_SCALAR_RHO
+            SecretDistribution = CenteredBinomialEta1
+            ErrorDistribution = Cbd4Error
+            EntropyContract = DeterministicInternalOnly
+            SecurityEstimate = VerificationOnlyNonAdmitted
+            ErrorBoundB = 4
+            Depth1NoiseBoundLog2 = 34
+            MaxSecureLog2Q = 0
+            RoundingTieRule = RoundHalfAwayFromZero
+        }
+
+    // NON-ADMITTED scalar depth-1 verification profile (N = 256, t = 65537, q = 18014398508400641).
+    // SecurityEstimate = VerificationOnlyNonAdmitted, MaxSecureLog2Q = 0, DeterministicInternalOnly.
+    // Explicitly refused by *WithRandom production entrypoints (admitted N=8192 default owned by CRYPTO-ADL-13/#65).
+    let bfvScalarProfile256 () : BfvScalarProfile =
+        {
+            ProfileId = 2
+            DegreeN = 256
+            PlaintextModulusT = DEFAULT_SCALAR_T
+            CiphertextModulusQ = DEFAULT_SCALAR_Q
+            Delta = DEFAULT_SCALAR_DELTA
+            Rho = DEFAULT_SCALAR_RHO
+            SecretDistribution = CenteredBinomialEta1
+            ErrorDistribution = Cbd4Error
+            EntropyContract = DeterministicInternalOnly
+            SecurityEstimate = VerificationOnlyNonAdmitted
+            ErrorBoundB = 4
+            Depth1NoiseBoundLog2 = 34
+            MaxSecureLog2Q = 0
+            RoundingTieRule = RoundHalfAwayFromZero
+        }
+
+    let createPublicContext
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (pk0: ReadOnlyView<int>)
+        (pk1: ReadOnlyView<int>) : Result<BfvPublicContext, BfvError> =
+        if keySetId <= 0 || not (isValidScalarProfile profile) then
+            Error InvalidBfvParameters
+        else
+            match validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ pk0,
+                  validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ pk1 with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                Ok {
+                    Profile = profile
+                    KeySetId = keySetId
+                    Pk0 = copyViewToNewArray pk0
+                    Pk1 = copyViewToNewArray pk1
+                }
+
+    let contextProfile (ctx: BfvPublicContext) : BfvScalarProfile = ctx.Profile
+    let contextKeySetId (ctx: BfvPublicContext) : int = ctx.KeySetId
+    let contextPk0 (ctx: BfvPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Pk0)
+    let contextPk1 (ctx: BfvPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Pk1)
+
+    let createCiphertext2
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (c0: ReadOnlyView<int>)
+        (c1: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError> =
+        if keySetId <= 0 || not (isValidScalarProfile profile) then
+            Error InvalidBfvParameters
+        else
+            match validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ c0,
+                  validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ c1 with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                Ok {
+                    ProfileId = profile.ProfileId
+                    KeySetId = keySetId
+                    DegreeN = profile.DegreeN
+                    PlaintextModulusT = profile.PlaintextModulusT
+                    ModulusQ = profile.CiphertextModulusQ
+                    C0 = copyViewToNewArray c0
+                    C1 = copyViewToNewArray c1
+                }
+
+    let createCiphertext3
+        (profile: BfvScalarProfile)
+        (keySetId: int)
+        (c0: ReadOnlyView<int>)
+        (c1: ReadOnlyView<int>)
+        (c2: ReadOnlyView<int>) : Result<BfvCiphertext3, BfvError> =
+        if keySetId <= 0 || not (isValidScalarProfile profile) then
+            Error InvalidBfvParameters
+        else
+            match validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ c0,
+                  validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ c1,
+                  validatePolyCanonical profile.DegreeN profile.CiphertextModulusQ c2 with
+            | Error e, _, _ -> Error e
+            | _, Error e, _ -> Error e
+            | _, _, Error e -> Error e
+            | Ok (), Ok (), Ok () ->
+                Ok {
+                    ProfileId = profile.ProfileId
+                    KeySetId = keySetId
+                    DegreeN = profile.DegreeN
+                    PlaintextModulusT = profile.PlaintextModulusT
+                    ModulusQ = profile.CiphertextModulusQ
+                    C0 = copyViewToNewArray c0
+                    C1 = copyViewToNewArray c1
+                    C2 = copyViewToNewArray c2
+                }
+
+    let ct2ProfileId (ct: BfvCiphertext2) : int = ct.ProfileId
+    let ct2KeySetId (ct: BfvCiphertext2) : int = ct.KeySetId
+    let ct2DegreeN (ct: BfvCiphertext2) : int = ct.DegreeN
+    let ct2PlaintextModulusT (ct: BfvCiphertext2) : int = ct.PlaintextModulusT
+    let ct2ModulusQ (ct: BfvCiphertext2) : int = ct.ModulusQ
+    let ct2C0 (ct: BfvCiphertext2) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C0)
+    let ct2C1 (ct: BfvCiphertext2) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C1)
+
+    let ct3ProfileId (ct: BfvCiphertext3) : int = ct.ProfileId
+    let ct3KeySetId (ct: BfvCiphertext3) : int = ct.KeySetId
+    let ct3DegreeN (ct: BfvCiphertext3) : int = ct.DegreeN
+    let ct3PlaintextModulusT (ct: BfvCiphertext3) : int = ct.PlaintextModulusT
+    let ct3ModulusQ (ct: BfvCiphertext3) : int = ct.ModulusQ
+    let ct3C0 (ct: BfvCiphertext3) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C0)
+    let ct3C1 (ct: BfvCiphertext3) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C1)
+    let ct3C2 (ct: BfvCiphertext3) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C2)
+
+    let ct2MatchesContext (ctx: BfvPublicContext) (ct: BfvCiphertext2) : bool =
+        ct.ProfileId = ctx.Profile.ProfileId
+        && ct.KeySetId = ctx.KeySetId
+        && ct.DegreeN = ctx.Profile.DegreeN
+        && ct.PlaintextModulusT = ctx.Profile.PlaintextModulusT
+        && ct.ModulusQ = ctx.Profile.CiphertextModulusQ
+
+    let ct3MatchesContext (ctx: BfvPublicContext) (ct: BfvCiphertext3) : bool =
+        ct.ProfileId = ctx.Profile.ProfileId
+        && ct.KeySetId = ctx.KeySetId
+        && ct.DegreeN = ctx.Profile.DegreeN
+        && ct.PlaintextModulusT = ctx.Profile.PlaintextModulusT
+        && ct.ModulusQ = ctx.Profile.CiphertextModulusQ
+
+    // Componentwise 2-component + 2-component addition -> separate owned 2-component ciphertext.
+    let addCt2Ct2 (ctx: BfvPublicContext) (a: BfvCiphertext2) (b: BfvCiphertext2) : Result<BfvCiphertext2, BfvError> =
+        if not (ct2MatchesContext ctx a) || not (ct2MatchesContext ctx b) then
+            Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            let q = ctx.Profile.CiphertextModulusQ
+            let out0 : int array = Array.zeroCreate n
+            let out1 : int array = Array.zeroCreate n
+            match BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray a.C0)) (View.asReadOnly (View.ofArray b.C0)) (View.ofArray out0),
+                  BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray a.C1)) (View.asReadOnly (View.ofArray b.C1)) (View.ofArray out1) with
+            | Ok (), Ok () ->
+                Ok { ProfileId = a.ProfileId; KeySetId = a.KeySetId; DegreeN = n; PlaintextModulusT = a.PlaintextModulusT; ModulusQ = q; C0 = out0; C1 = out1 }
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+
+    // Unrelinearized BFV 2 -> 3 Square (FHE-ADL-S02):
+    //   d0 = round(t * (lift(c0) * lift(c0)) / q) mod q
+    //   d1 = round((2 * t) * (lift(c0) * lift(c1)) / q) mod q
+    //   d2 = round(t * (lift(c1) * lift(c1)) / q) mod q
+    // Preserves input ct 100% unmodified in separate owned output arrays.
+    let squareCt2 (ctx: BfvPublicContext) (ct: BfvCiphertext2) : Result<BfvCiphertext3, BfvError> =
+        if not (ct2MatchesContext ctx ct) then
+            Error InvalidBfvParameters
+        else
+            let p = ctx.Profile
+            let n = p.DegreeN
+            let t = p.PlaintextModulusT
+            let q = p.CiphertextModulusQ
+            let d0 : int array = Array.zeroCreate n
+            let d1 : int array = Array.zeroCreate n
+            let d2 : int array = Array.zeroCreate n
+            let c0Ro = View.asReadOnly (View.ofArray ct.C0)
+            let c1Ro = View.asReadOnly (View.ofArray ct.C1)
+            match BfvScale.liftedBfvMulScaleRoundInto p.RoundingTieRule n t q c0Ro c0Ro (View.ofArray d0) with
+            | Error e -> Error e
+            | Ok () ->
+                match BfvScale.liftedBfvMulScaleRoundInto p.RoundingTieRule n (t + t) q c0Ro c1Ro (View.ofArray d1) with
+                | Error e -> Error e
+                | Ok () ->
+                    match BfvScale.liftedBfvMulScaleRoundInto p.RoundingTieRule n t q c1Ro c1Ro (View.ofArray d2) with
+                    | Error e -> Error e
+                    | Ok () ->
+                        Ok {
+                            ProfileId = ct.ProfileId
+                            KeySetId = ct.KeySetId
+                            DegreeN = n
+                            PlaintextModulusT = ct.PlaintextModulusT
+                            ModulusQ = q
+                            C0 = d0
+                            C1 = d1
+                            C2 = d2
+                        }
+
+    // Padded 3-component + 2-component addition (ct2 padded with zero third component, FHE-ADL-S02).
+    // Returns separate owned 3-component output without mutating either input.
+    let addCt3Ct2 (ctx: BfvPublicContext) (ct3: BfvCiphertext3) (ct2: BfvCiphertext2) : Result<BfvCiphertext3, BfvError> =
+        if not (ct3MatchesContext ctx ct3) || not (ct2MatchesContext ctx ct2) then
+            Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            let q = ctx.Profile.CiphertextModulusQ
+            let out0 : int array = Array.zeroCreate n
+            let out1 : int array = Array.zeroCreate n
+            match BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray ct3.C0)) (View.asReadOnly (View.ofArray ct2.C0)) (View.ofArray out0),
+                  BfvRing.polyAddModQInto n q (View.asReadOnly (View.ofArray ct3.C1)) (View.asReadOnly (View.ofArray ct2.C1)) (View.ofArray out1) with
+            | Ok (), Ok () ->
+                Ok {
+                    ProfileId = ct3.ProfileId
+                    KeySetId = ct3.KeySetId
+                    DegreeN = n
+                    PlaintextModulusT = ct3.PlaintextModulusT
+                    ModulusQ = q
+                    C0 = out0
+                    C1 = out1
+                    C2 = copyArray ct3.C2
+                }
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+
+    // HelloFHE depth-1 quadratic circuit: Enc(x) -> Enc3(x * x + x) without mutating input Enc(x).
+    let evalQuadraticX2PlusX (ctx: BfvPublicContext) (ct: BfvCiphertext2) : Result<BfvCiphertext3, BfvError> =
+        match squareCt2 ctx ct with
+        | Error e -> Error e
+        | Ok sq -> addCt3Ct2 ctx sq ct

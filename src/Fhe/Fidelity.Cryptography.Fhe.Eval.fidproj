@@ -1,0 +1,24 @@
+[package]
+name = "Fidelity.Cryptography.Fhe.Eval"
+version = "0.2.0"
+description = "Standalone evaluator-only Pure-NTU Clef BFV sub-package (FHE-ADL-S03: zero secret key types, zero decrypt capability)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+
+[build]
+output = "fidelity_cryptography_fhe_eval"
+output_kind = "library"
+sources = [
+    "Contracts.clef",
+    "BfvRing.clef",
+    "BfvScale.clef",
+    "BfvEval.clef"
+]
