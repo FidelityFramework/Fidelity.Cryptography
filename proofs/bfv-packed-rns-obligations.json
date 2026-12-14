@@ -31,7 +31,7 @@
     {
       "id": "BFV-RELIN-OBL-04",
       "tier": "Tier 2-4",
-      "claim": "4-limb RNS-gadget relinearization (3 -> 2 components) with centered e2[k] in (-q_k/2, q_k/2] preserves depth-1 + relin noise bound <= 2^64 << Delta/2 = 2^103 (39+ bits margin) and 0-branch 64-bit CT RNS decrypt preserves client/evaluator non-interference.",
+      "claim": "4-limb RNS-gadget relinearization (3 -> 2 components) with centered e2[k] in (-q_k/2, q_k/2] preserves depth-1 + relin noise bound <= 2^64 << Delta/2 = 2^103 (39+ bits declared margin; BigInteger oracle measures max 2^39.18 constant and 2^51.70 full 8192-lane packed at N=8192) and 0-branch 64-bit CT RNS decrypt preserves client/evaluator non-interference.",
       "status": "Open"
     }
   ]

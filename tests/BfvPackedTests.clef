@@ -133,6 +133,66 @@ let rnsDecryptScaleRoundMutantWithSecretBranch (p0: int) (p1: int) (p2: int) (p3
     let negMask = d >>> 63
     (mAdj &&& negMask) ||| (d &&& (~~~negMask))
 
+// Compiled Clef secret-branch mutant for L1-tiled forward NTT (#77 item 3):
+// Mirrors BfvNttRnsEval.nttForwardTiledRawInPlace (7 public structural jumps) + 1 real secret-dependent branch
+// inside the butterfly loop calling mutantRnsSecretBranchSink -> emits exact 8 conditional jumps in ELF (caught by budget <= 7)!
+let nttForwardTiledMutantWithSecretBranch (n: int) (logN: int) (p: int) (mu: int) (psi: int array) (buf: int array) : unit =
+    let tileW = if n < 128 then n else 128
+    let tileHalf = tileW >>> 1
+    let mutable stageShift = logN
+    let mutable halfLen = n >>> 1
+    while halfLen >= tileW do
+        let step = halfLen <<< 1
+        let mutable start = 0
+        while start < n do
+            let m = (n + start) >>> stageShift
+            let w = psi.[m]
+            let mutable j = start
+            let limit = start + halfLen
+            while j < limit do
+                let u = buf.[j]
+                let v = BfvNttRnsEval.barrettMulMod30 p mu buf.[j + halfLen] w
+                let s = u + v
+                let ds = s - p
+                let ms = ds >>> 63
+                buf.[j] <- (s &&& ms) ||| (ds &&& (~~~ms))
+                let d = u - v
+                buf.[j + halfLen] <- d + (p &&& (d >>> 63))
+                j <- j + 1
+            start <- start + step
+        halfLen <- halfLen >>> 1
+        stageShift <- stageShift - 1
+    let innerStartShift = stageShift
+    let mutable tileStart = 0
+    while tileStart < n do
+        let tileEnd = tileStart + tileW
+        let mutable h = tileHalf
+        let mutable sh = innerStartShift
+        while h >= 1 do
+            let step = h <<< 1
+            let mutable start = tileStart
+            while start < tileEnd do
+                let m = (n + start) >>> sh
+                let w = psi.[m]
+                let mutable j = start
+                let limit = start + h
+                while j < limit do
+                    let u = buf.[j]
+                    // Deliberate secret-dependent branch calling a helper (cannot lower to cmov -> 8th jcc in ELF!).
+                    let vBase = BfvNttRnsEval.barrettMulMod30 p mu buf.[j + h] w
+                    let v = if u = p then mutantRnsSecretBranchSink u else vBase
+                    let s = u + v
+                    let ds = s - p
+                    let ms = ds >>> 63
+                    buf.[j] <- (s &&& ms) ||| (ds &&& (~~~ms))
+                    let d = u - v
+                    buf.[j + h] <- d + (p &&& (d >>> 63))
+                    j <- j + 1
+                start <- start + step
+            h <- h >>> 1
+            sh <- sh - 1
+        tileStart <- tileStart + tileW
+
 // Run packed active-length & split S+1 verification for a given RNS profile (N=64, 256, or 8192).
 let runPackedProfileSuite (st: int array) (prof: BfvRnsProfile) (tag: string) (seedBase: int) : unit =
     let n = prof.DegreeN
@@ -351,10 +411,16 @@ let runBuiltInSuite () : int =
         && (match BfvNttRnsEval.createNttPlan 64 q0 mu0 false badZetaSquare with Error InvalidBfvParameters -> true | _ -> false)
         && (match BfvNttRnsEval.createNttPlan 64 q0 (mu0 - 1) false z64_0 with Error InvalidBfvParameters -> true | _ -> false)
         && (match BfvNttRnsEval.createNttPlan 64 q0 (mu0 + 1) false z64_0 with Error InvalidBfvParameters -> true | _ -> false)
-        // B1 counterexample: non-built-in prime p=1073712257 (eps=0.907, r0>=3p reachable) & composite modulus MUST be refused!
+        // B1 single-reason counterexample: p=1073712257 is a valid prime with exact mu and valid primitive 128th root,
+        // refused solely by the CRYPTO-ADL-03 built-in (p, mu) restriction; 1073692671 is an additional composite-modulus check (#77 item 6).
         && (match BfvNttRnsEval.createNttPlan 64 1073712257 536885695 false 129174354 with Error InvalidBfvParameters -> true | _ -> false)
         && (match BfvNttRnsEval.createNttPlan 64 1073692671 536895489 false 730605332 with Error InvalidBfvParameters -> true | _ -> false)
         && (match BfvNttRnsEval.createNttPlan 64 q0 mu0 false z64_0 with Ok _ -> true | Error _ -> false)
+        // #77 item 5: checked public Barrett wrapper enforces built-in (p, mu) pair and canonical a, b in [0, p-1].
+        && (match BfvNttRnsEval.barrettMulMod30Checked q0 mu0 (q0 - 1) (q0 - 1) with Ok 1 -> true | _ -> false)
+        && (match BfvNttRnsEval.barrettMulMod30Checked 1073712257 536885695 1 1 with Error InvalidBfvParameters -> true | _ -> false)
+        && (match BfvNttRnsEval.barrettMulMod30Checked q0 mu0 q0 1 with Error (NonCanonicalCoefficient 0) -> true | _ -> false)
+        && (match BfvNttRnsEval.barrettMulMod30Checked q0 mu0 1 q0 with Error (NonCanonicalCoefficient 1) -> true | _ -> false)
         && (match BfvNttRns.rnsDecryptScaleRoundConstantTime (View.asReadOnly (View.ofArray badLimb2Ph)) with Error (NonCanonicalCoefficient 2) -> true | _ -> false)
         && not (BfvNttRnsEval.isValidRnsProfile badProfErrB)
         && not (BfvNttRnsEval.isValidRnsProfile badProfN256Sec)
@@ -362,7 +428,12 @@ let runBuiltInSuite () : int =
         && (BfvNttRnsEval.barrettMulMod30 q0 mu0 (q0 - 1) (q0 - 1) = 1)
         && (BfvNttRnsEval.barrettMulModT65537 65536 65536 = 1)
         && (rnsDecryptScaleRoundMutantWithSecretBranch 0 0 0 0 = 0)
-    checkTest st rootValOk "NTT primitive 2N-th root & CRYPTO-ADL-03 built-in modulus admission (rejects p=1073712257), bad RNS profile & exact bad limb index rejection"
+    // Retain compiled NTT secret-branch mutant (#77 item 3) in ELF
+    let mutPsi : int array = Array.zeroCreate 64
+    let mutBuf : int array = Array.zeroCreate 64
+    mutPsi.[0] <- 1
+    nttForwardTiledMutantWithSecretBranch 64 6 q0 mu0 mutPsi mutBuf
+    checkTest st (rootValOk && mutBuf.[0] = 0) "NTT primitive 2N-th root, CRYPTO-ADL-03 built-in modulus & barrettMulMod30Checked validation, bad RNS profile & exact bad limb index rejection"
 
     // 2. Exact coefficient-for-coefficient equality: NTT untiled == NTT L1-tiled == BfvRing schoolbook on N=64 and N=256!
     let mutable nttEqOk = true
@@ -613,6 +684,44 @@ let runBuiltInSuite () : int =
         | _ -> false
     checkTest st (ref64 && ref256 && prod8192Ok && allZero ent64 && allZero ent256 && allZero entKg8 && allZero entPk8 && allZero entSk8 && allZero entExh && allZero entDetPk && allZero entDetSk && allZero entRewrap) "Production N=8192 RNS (IACR 2024/463, CRYPTO-ADL-04, #75): *WithRandom packs [0,6,100]->[0,42,10100], refuses N=64/256 & DeterministicInternalKey, zeroizes all caller entropy"
 
+    // 7 (#77 item 4): Evaluator & decrypt context-mismatch negative controls (cross-KeySetId and cross-ProfileId/DegreeN -> InvalidBfvParameters)
+    let ctxMismatchOk =
+        match BfvNttRns.rnsKeygenInternal pRns64 701 (View.asReadOnly (View.ofArray (makeSeed32 420))),
+              BfvNttRns.rnsKeygenInternal pRns64 702 (View.asReadOnly (View.ofArray (makeSeed32 421))),
+              BfvNttRns.rnsKeygenInternal (BfvNttRnsEval.bfvRnsProfile256 ()) 701 (View.asReadOnly (View.ofArray (makeSeed32 422))) with
+        | Ok (skA, ekA), Ok (skB, ekB), Ok (sk256, ek256) ->
+            let ctxA = BfvNttRns.rnsEncryptionPublicContext ekA
+            let ctxB = BfvNttRns.rnsEncryptionPublicContext ekB
+            let ctx256 = BfvNttRns.rnsEncryptionPublicContext ek256
+            let pt64m : int array = Array.zeroCreate 64
+            pt64m.[0] <- 6
+            let ok =
+                match BfvNttRns.rnsEncryptPublicInternal ekA (View.asReadOnly (View.ofArray pt64m)) (View.asReadOnly (View.ofArray (makeSeed32 423))),
+                      BfvNttRns.rnsEncryptPublicInternal ekB (View.asReadOnly (View.ofArray pt64m)) (View.asReadOnly (View.ofArray (makeSeed32 424))) with
+                | Ok ctA, Ok ctB ->
+                    match BfvNttRnsEval.rnsSquareCt2 ctxA ctA with
+                    | Error _ -> false
+                    | Ok ct3A ->
+                        let dp : int array = Array.zeroCreate 64
+                        let dp256 : int array = Array.zeroCreate 256
+                        // Mismatched KeySetId (701 vs 702)
+                        let addKs = match BfvNttRnsEval.rnsAddCt2Ct2 ctxA ctA ctB with Error InvalidBfvParameters -> true | _ -> false
+                        let sqKs = match BfvNttRnsEval.rnsSquareCt2 ctxB ctA with Error InvalidBfvParameters -> true | _ -> false
+                        let relKs = match BfvNttRnsEval.rnsRelinearizeCt3ToCt2 ctxB ct3A with Error InvalidBfvParameters -> true | _ -> false
+                        let decKs = match BfvNttRns.rnsDecryptCt2Into skB ctA (View.ofArray dp) with Error InvalidBfvParameters -> true | _ -> false
+                        // Mismatched ProfileId/DegreeN (N=64 vs N=256)
+                        let sqProf = match BfvNttRnsEval.rnsSquareCt2 ctx256 ctA with Error InvalidBfvParameters -> true | _ -> false
+                        let relProf = match BfvNttRnsEval.rnsRelinearizeCt3ToCt2 ctx256 ct3A with Error InvalidBfvParameters -> true | _ -> false
+                        let decProf = match BfvNttRns.rnsDecryptCt2Into sk256 ctA (View.ofArray dp256) with Error InvalidBfvParameters -> true | _ -> false
+                        addKs && sqKs && relKs && decKs && sqProf && relProf && decProf
+                | _ -> false
+            BfvNttRns.destroyRnsSecretKey skA
+            BfvNttRns.destroyRnsSecretKey skB
+            BfvNttRns.destroyRnsSecretKey sk256
+            ok
+        | _ -> false
+    checkTest st ctxMismatchOk "Evaluator & decrypt context-mismatch isolation (#77 item 4): mismatched KeySetId and ProfileId/DegreeN refused with InvalidBfvParameters across Add/Square/Relin/Decrypt"
+
     let passed = st.[0]
     let failed = st.[1]
     Console.writeln $"BfvPackedTests: {passed} passed, {failed} failed"
@@ -634,7 +743,7 @@ let evalSpec (spec: string) : int =
             colons.[cCount] <- idx
             cCount <- cCount + 1
         idx <- idx + 1
-    if cCount < 3 then
+    if cCount < 2 then
         Console.ewriteln "ERR:malformed"
         2
     else
@@ -764,6 +873,59 @@ let evalSpec (spec: string) : int =
                             let sf1 = joinIntsCsv f1
                             Console.writeln $"OK:{y0}:{sf0}|{sf1}"
                             0
+        elif sliceEqualsAscii bytes 0 opEnd "rns-packed-ct" && cCount = 2 then
+            // #77 item 1: full S-lane packed HelloFHE plaintext (values up to 100 across all N lanes) for exact BigInteger packed noise measurement!
+            let profId = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
+            let stg = parseIntDecimal bytes (colons.[1] + 1) len
+            let prof =
+                if profId = 103 then BfvNttRnsEval.bfvRnsProfile8192 ()
+                elif profId = 102 then BfvNttRnsEval.bfvRnsProfile256 ()
+                else BfvNttRnsEval.bfvRnsProfile64 ()
+            let n = prof.DegreeN
+            match BfvNttRnsEval.createPlaintextSlotPlan n,
+                  BfvNttRns.rnsKeygenInternal prof 889 (View.asReadOnly (View.ofArray (makeSeed32 stg))) with
+            | Error _, _ | _, Error _ -> Console.writeln "ERR:kg"; 0
+            | Ok slotPlan, Ok (sk, ek) ->
+                let ctx = BfvNttRns.rnsEncryptionPublicContext ek
+                let slots : int array = Array.zeroCreate n
+                let expSlots : int array = Array.zeroCreate n
+                let mutable j = 0
+                while j < n do
+                    let xv =
+                        if j = 0 then 0
+                        elif j = 1 then 6
+                        elif j = 2 then 100
+                        else 100 - (j &&& 63)
+                    slots.[j] <- xv
+                    expSlots.[j] <- xv * xv + xv
+                    j <- j + 1
+                let ptIn : int array = Array.zeroCreate n
+                let ptExp : int array = Array.zeroCreate n
+                match BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray slots)) 0 n (View.ofArray ptIn),
+                      BfvNttRnsEval.encodePackedSlotsInto slotPlan (View.asReadOnly (View.ofArray expSlots)) (View.ofArray ptExp) with
+                | Ok (), Ok () ->
+                    match BfvNttRns.rnsEncryptPublicInternal ek (View.asReadOnly (View.ofArray ptIn)) (View.asReadOnly (View.ofArray (makeSeed32 (stg + 1)))) with
+                    | Error _ -> BfvNttRns.destroyRnsSecretKey sk; Console.writeln "ERR:enc"; 0
+                    | Ok ct2 ->
+                        match BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct2 with
+                        | Error _ -> BfvNttRns.destroyRnsSecretKey sk; Console.writeln "ERR:eval"; 0
+                        | Ok ctRel ->
+                            let decPt : int array = Array.zeroCreate n
+                            match BfvNttRns.rnsDecryptCt2Into sk ctRel (View.ofArray decPt) with
+                            | Error _ -> BfvNttRns.destroyRnsSecretKey sk; Console.writeln "ERR:dec"; 0
+                            | Ok () ->
+                                let decOk = arraysEqual decPt ptExp
+                                let f0 = copyRoToArr (BfvNttRnsEval.rnsCt2C0Flat ctRel)
+                                let f1 = copyRoToArr (BfvNttRnsEval.rnsCt2C1Flat ctRel)
+                                BfvNttRns.destroyRnsSecretKey sk
+                                if not decOk then Console.writeln "ERR:decmismatch"; 0
+                                else
+                                    let sExp = joinIntsCsv ptExp
+                                    let sf0 = joinIntsCsv f0
+                                    let sf1 = joinIntsCsv f1
+                                    Console.writeln $"OK:{sExp}|{sf0}|{sf1}"
+                                    0
+                | _ -> BfvNttRns.destroyRnsSecretKey sk; Console.writeln "ERR:pack"; 0
         else
             Console.ewriteln "ERR:unknown-op"
             2

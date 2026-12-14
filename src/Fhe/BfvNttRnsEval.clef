@@ -39,8 +39,11 @@ signature
     type BfvRnsCiphertext2
     type BfvRnsCiphertext3
 
-    // 30-bit & t=65537 branchless Barrett modular arithmetic (0 div/idiv, 0 FP, 0 branches)
+    // 30-bit & t=65537 branchless Barrett modular arithmetic (0 div/idiv, 0 FP, 0 branches).
+    // Precondition on fast barrettMulMod30 (#77): (p, mu) MUST be one of the 11 audited built-in RNS pairs
+    // (worst-case remainder r0 < 2.94*p < 3*p) and inputs a, b in [0, 2^30); external callers should use barrettMulMod30Checked.
     val barrettMulMod30 (p: int) (mu: int) (a: int) (b: int) : int
+    val barrettMulMod30Checked (p: int) (mu: int) (a: int) (b: int) : Result<int, BfvError>
     val barrettMulModT65537 (a: int) (b: int) : int
 
     // Validated primitive 2N-th root NTT plan (rejects non-primitive zeta with InvalidBfvParameters)
@@ -318,6 +321,17 @@ module BfvNttRnsEval : gradeZero =
             if bskPrimes.[j] = modulusP && bskMus.[j] = barrettMu then found <- true
             j <- j + 1
         found
+
+    // Checked public wrapper for barrettMulMod30 (#77 item 5): enforces audited built-in (p, mu) pair and canonical a, b in [0, p-1].
+    let barrettMulMod30Checked (p: int) (mu: int) (a: int) (b: int) : Result<int, BfvError> =
+        if not (isBuiltIn30BitModulus p mu) then
+            Error InvalidBfvParameters
+        elif a < 0 || a >= p then
+            Error (NonCanonicalCoefficient 0)
+        elif b < 0 || b >= p then
+            Error (NonCanonicalCoefficient 1)
+        else
+            Ok (barrettMulMod30 p mu a b)
 
     // Validate primitive 2N-th root of unity (for power-of-two N, zeta^N == p - 1 mod p is necessary and sufficient!),
     // exact audited built-in (p, mu) pair (CRYPTO-ADL-03), and N * N^{-1} == 1 mod p.
@@ -743,7 +757,7 @@ module BfvNttRnsEval : gradeZero =
 
     // Built-in BEHZ RNS profiles (4-limb Q = 120b, 6-limb B = 180b, m_sk = 30b, t = 65537).
     // N=64 and N=256 are explicitly VerificationOnlyNonAdmitted (MaxSecureLog2Q = 0, DeterministicInternalOnly).
-    // N=8192 is genuinely 128-bit IACR 2024/463 admitted (log2(Q)=120 <= 200 for CBD_1, Depth1+Relin noise 48 << log2(Delta/2)=103).
+    // N=8192 is genuinely 128-bit IACR 2024/463 admitted (log2(Q)=120 <= 200 for CBD_1, Depth1+Relin noise <= 2^64 << log2(Delta/2)=103).
     let bfvRnsProfile64 () : BfvRnsProfile =
         {
             ProfileId = 101

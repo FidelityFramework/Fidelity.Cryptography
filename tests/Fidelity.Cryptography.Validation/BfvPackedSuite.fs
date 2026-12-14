@@ -257,8 +257,8 @@ let private verifyElfGates
             ("BfvNttRnsEval", "ctSubIfGe", 0)
             ("BfvNttRnsEval", "barrettMulMod30", 0)
             ("BfvNttRnsEval", "barrettMulModT65537", 0)
-            ("BfvNttRnsEval", "nttForwardTiledRawInPlace", 14)
-            ("BfvNttRnsEval", "nttInverseTiledRawInPlace", 16)
+            ("BfvNttRnsEval", "nttForwardTiledRawInPlace", 7)
+            ("BfvNttRnsEval", "nttInverseTiledRawInPlace", 8)
             ("BfvNttRns", "ctSubIfGe", 0)
             ("BfvNttRns", "rnsDecryptScaleRoundConstantTimeRaw", 0)
             ("BfvNttRns", "validateRnsPlaintextPoly", 3)
@@ -288,7 +288,9 @@ let private verifyElfGates
                 let cnt = lines |> Array.filter (fun l -> (callTargetRx rnsDecRawSym).IsMatch(l)) |> Array.length
                 record (cnt = 1) $"RNS decrypt call-site gate: {fnName} calls rnsDecryptScaleRoundConstantTimeRaw {cnt} times (expected exact 1)."
 
-        // 2b. Compiled Clef secret-branch mutant control: must fail budget <= 0 with exact "has 1 conditional jumps (budget <= 0)"!
+        // 2b. Compiled Clef secret-branch mutant controls:
+        //     - rnsDecryptScaleRoundMutantWithSecretBranch: must fail budget <= 0 with exact "has 1 conditional jumps (budget <= 0)"
+        //     - nttForwardTiledMutantWithSecretBranch (#77 item 3): must fail budget <= 7 with exact "has 8 conditional jumps (budget <= 7)"
         let compiledMutantOk =
             let mutRx = Regex(@"^clef_(?:m\d+_)?rnsDecryptScaleRoundMutantWithSecretBranch$")
             match funcs |> Map.toSeq |> Seq.tryFind (fun (k, _) -> mutRx.IsMatch(k)) with
@@ -298,6 +300,15 @@ let private verifyElfGates
                 | Ok _ -> false
                 | Error msg -> msg.Contains("has 1 conditional jumps (budget <= 0)")
         record compiledMutantOk "CT RNS branch gate compiled Clef mutant control failed: expected rnsDecryptScaleRoundMutantWithSecretBranch to fail with 'has 1 conditional jumps (budget <= 0)'."
+        let compiledNttMutantOk =
+            let mutRx = Regex(@"^clef_(?:m\d+_)?nttForwardTiledMutantWithSecretBranch$")
+            match funcs |> Map.toSeq |> Seq.tryFind (fun (k, _) -> mutRx.IsMatch(k)) with
+            | None -> false
+            | Some (mutSym, mutLines) ->
+                match checkCtBranchBudget "BfvPackedTests.nttForwardTiledMutantWithSecretBranch" mutSym mutLines 7 with
+                | Ok _ -> false
+                | Error msg -> msg.Contains("has 8 conditional jumps (budget <= 7)")
+        record compiledNttMutantOk "CT NTT branch gate compiled Clef mutant control (#77 item 3) failed: expected nttForwardTiledMutantWithSecretBranch to fail with 'has 8 conditional jumps (budget <= 7)'."
 
         // 3. Exact Octets.zeroize & Keccak.zeroize call-count gate across secret-bearing BfvNttRns functions
         let octZeroRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
@@ -343,7 +354,7 @@ let private verifyElfGates
         // 5. Gate negative controls
         record (hasHardwareDivision [| "  201000:\t48 f7 f9             \tidiv   %rcx" |]).IsSome "ELF gate neg failed on idiv."
         record (hasFloatingPoint [| "  201004:\tf2 0f 59 c1          \tmulsd  %xmm1,%xmm0" |]).IsSome "ELF gate neg failed on mulsd."
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across BfvRing+BfvNttRnsEval+BfvNttRns+Keccak 0 div/idiv & {zeroFpPass}/{totalSyms} 0 FP; CT RNS branch gate {ctPass}/{ctJumpBudgets.Length} (compiled Clef mutant caught={compiledMutantOk}); exact Octets/Keccak zeroize counts {zPass}/{exactZeroizeChecks.Length}; FHE-ADL-S03 BfvNttRnsEval zero-secret-symbol={evalCustodyOk}")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across BfvRing+BfvNttRnsEval+BfvNttRns+Keccak 0 div/idiv & {zeroFpPass}/{totalSyms} 0 FP; CT RNS/NTT branch gate {ctPass}/{ctJumpBudgets.Length} (decrypt mutant caught={compiledMutantOk}, NTT mutant caught={compiledNttMutantOk}); exact Octets/Keccak zeroize counts {zPass}/{exactZeroizeChecks.Length}; FHE-ADL-S03 BfvNttRnsEval zero-secret-symbol={evalCustodyOk}")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -629,7 +640,57 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                 else record false $"Malformed rns-quad-ct payload #{idx}."
                             else record false $"rns-quad-ct failed #{idx}: '{line}'"
                         let nsText = String.concat ", " noiseSummary
-                        notes.Add($"Independent .NET BigInteger depth-1 + relin noise measurement (x=100->10100, Delta/2=2^103.0): {nOk}/{noiseSpecs.Length} within declared bounds ({nsText})")
+                        notes.Add($"Independent .NET BigInteger depth-1 + relin noise measurement (constant x=100->10100, Delta/2=2^103.0): {nOk}/{noiseSpecs.Length} within declared bounds ({nsText})")
+
+                    // 3g (#77 item 1). Full S-lane PACKED HelloFHE plaintext (all N lanes active, values up to 100) depth-1 + relin noise measurement!
+                    let packedNoiseSpecs = [
+                        (101, 64, 54, 84)
+                        (102, 256, 58, 85)
+                        (103, 8192, 64, 86)
+                    ]
+                    let packedNoiseCmds = packedNoiseSpecs |> List.map (fun (pid, _, _, stg) -> $"rns-packed-ct:{pid}:{stg}")
+                    match evalManyChunked binaryPath repoRoot packedNoiseCmds with
+                    | Error e -> record false $"rns-packed-ct noise batch failed: {e}"
+                    | Ok outLines ->
+                        let parseCsv (s: string) = s.Split(',') |> Array.map BigInteger.Parse
+                        let crtPolyQ (flat: BigInteger array) (n: int) : BigInteger array =
+                            Array.init n (fun k ->
+                                let mutable acc = 0I
+                                for i = 0 to 3 do
+                                    let xi = posModBig (flat.[i * n + k] * qHatInv.[i]) qPrimes.[i]
+                                    acc <- acc + xi * qHat.[i]
+                                posModBig acc Q)
+                        let halfQ = Q / 2I
+                        let pNoiseSummary = ResizeArray<string>()
+                        let mutable pnOk = 0
+                        for idx = 0 to packedNoiseSpecs.Length - 1 do
+                            let (pid, n, declBound, stg) = packedNoiseSpecs.[idx]
+                            let line = outLines.[idx]
+                            if line.StartsWith("OK:") then
+                                let parts = line.Substring(3).Split('|')
+                                if parts.Length = 3 then
+                                    let ptExp = parseCsv parts.[0]
+                                    let f0 = crtPolyQ (parseCsv parts.[1]) n
+                                    let f1 = crtPolyQ (parseCsv parts.[2]) n
+                                    let sPoly = deriveRnsSecretS (int64 pid) 889L stg n
+                                    let f1s = bigNegacyclicMulSparseTernaryModQ Q f1 sPoly
+                                    let mutable maxNoise = 0I
+                                    for k = 0 to n - 1 do
+                                        let ph = posModBig (f0.[k] + f1s.[k]) Q
+                                        let target = posModBig (deltaBig * ptExp.[k]) Q
+                                        let mutable diff = posModBig (ph - target) Q
+                                        if diff > halfQ then diff <- diff - Q
+                                        let absN = BigInteger.Abs(diff)
+                                        if absN > maxNoise then maxNoise <- absN
+                                    let maxBits = if maxNoise = 0I then 0.0 else BigInteger.Log(maxNoise, 2.0)
+                                    let ok = maxBits <= float declBound && declBound <= 96
+                                    if ok then pnOk <- pnOk + 1
+                                    record ok $"#77 packed noise bound check (N={n}, all S lanes active): measured max |noise|=2^{maxBits:F2} vs declared 2^{declBound} (Delta/2=2^103)."
+                                    pNoiseSummary.Add($"N={n}: max=2^{maxBits:F2} <= 2^{declBound}")
+                                else record false $"Malformed rns-packed-ct payload #{idx}."
+                            else record false $"rns-packed-ct failed #{idx}: '{line}'"
+                        let pnsText = String.concat ", " pNoiseSummary
+                        notes.Add($"Independent .NET BigInteger FULL-PACKED (all S lanes active, values up to 100) depth-1 + relin noise (#77): {pnOk}/{packedNoiseSpecs.Length} within declared bounds ({pnsText})")
 
                     // 4 (B3). Pure-loop differential performance measurements (subtracts iters=0 setup/spawn/keygen/encrypt baseline!):
                     //         Separately reports: (a) scalar kernel NTT vs schoolbook & tiled vs untiled,
