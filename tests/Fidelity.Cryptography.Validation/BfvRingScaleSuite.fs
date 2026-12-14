@@ -307,8 +307,8 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 else
                     let np = Int32.Parse(m.Groups.[1].Value)
                     let nf = Int32.Parse(m.Groups.[2].Value)
-                    let ok = r.ExitCode = 0 && nf = 0 && np = 25
-                    record ok $"Native BfvRingScaleTests failed (exit={r.ExitCode}, passed={np}, failed={nf}, expected exact 25): {r.StdErr}"
+                    let ok = r.ExitCode = 0 && nf = 0 && np = 26
+                    record ok $"Native BfvRingScaleTests failed (exit={r.ExitCode}, passed={np}, failed={nf}, expected exact 26): {r.StdErr}"
                     notes.Add($"Native BfvRingScaleTests built-in suite (negacyclic fold, accumulator bounds, decode-margin fixture, lifted 7-limb scale/round, CRYPTO-ADL-13): {np} passed, {nf} failed")
 
             // 3. Independent .NET BigInteger exact mathematical differential oracle:
@@ -437,9 +437,58 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                     liftExpected.Add($"OK:{String.Join(',', refLifted |> Array.map string)}")
                     liftLabels.Add($"lifted-mul-tie tie={tieId} q=170 t=17 b0={b0}")
 
-            let allSpecs = Seq.concat [ negSpecs; decodeSpecs; liftSpecs ] |> Seq.toList
-            let allExpected = Seq.concat [ negExpected; decodeExpected; liftExpected ] |> Seq.toArray
-            let allLabels = Seq.concat [ negLabels; decodeLabels; liftLabels ] |> Seq.toArray
+            //    3e. Exact .NET BigInteger cross-check of unsigned-plaintext depth-1 bound & IACR 2024/463 Table 5.2 / HE Std Table 1 (#65, CRYPTO-ADL-13)
+            let depth1Specs = ResizeArray<string>()
+            let depth1Expected = ResizeArray<string>()
+            let depth1Labels = ResizeArray<string>()
+            let bigBitLen (x: BigInteger) = int (x.GetBitLength())
+            let depth1Cases = [
+                (0, 1, 8192, 65537, 20, 58, 214)
+                (0, 1, 8192, 65537, 20, 76, 214)   // 76b: 2^75 <= minQ -> MUST fail NoiseMarginHolds (M1 boundary!)
+                (0, 1, 8192, 65537, 20, 77, 214)   // 77b: 2^76 > minQ -> passes SK, fails PK
+                (1, 1, 8192, 65537, 20, 77, 214)
+                (1, 1, 8192, 65537, 20, 79, 214)
+                (1, 1, 8192, 65537, 20, 110, 214)
+                (1, 1, 8192, 65537, 20, 216, 214)  // Rejected under IACR 2024/463 Table 5.2 (214)
+                (1, 0, 8192, 65537, 20, 216, 218)  // Admitted under HE Standard v1.1 Table 1 (218)
+                (1, 1, 16384, 65537, 20, 110, 430)
+                (0, 1, 4096, 257, 20, 60, 106)
+                (1, 1, 4096, 257, 20, 60, 106)
+            ]
+            for (modeId, basisId, n, t, bErr, bitLenQ, maxSec) in depth1Cases do
+                let nB = BigInteger(n)
+                let tB = BigInteger(t)
+                let bB = BigInteger(bErr)
+                let vFresh = if modeId = 0 then bB else bB * (2I * nB + 1I)
+                let vDepth1 =
+                    tB * nB * (nB + 4I) * vFresh
+                    + tB * tB * nB * (nB + 6I)
+                    + (nB + 1I) * vFresh
+                    + nB * nB
+                let minQ = 2I * tB * vDepth1 + 2I * tB * tB
+                let freshBits = bigBitLen vFresh
+                let depth1Bits = bigBitLen vDepth1
+                let reqMinBitLen = bigBitLen minQ + 1
+                let log2N = bigBitLen (BigInteger(n - 1))
+                let liftedBits = log2N + 2 * (bitLenQ - 1)
+                let sa = if bitLenQ <= maxSec then 1 else 0
+                let nm = if bitLenQ >= reqMinBitLen then 1 else 0
+                let rm = if reqMinBitLen > 60 then 1 else 0
+                let rl = if liftedBits > 62 then 1 else 0
+                depth1Specs.Add($"depth1:{modeId}:{basisId}:{n}:{t}:{bErr}:{bitLenQ}")
+                depth1Expected.Add($"OK:{maxSec}:{sa}:{freshBits}:{depth1Bits}:{reqMinBitLen}:{nm}:{liftedBits}:{rm}:{rl}")
+                depth1Labels.Add($"depth1 mode={modeId} basis={basisId} N={n} t={t} B={bErr} L={bitLenQ}")
+            // Negative control: unknown mode/basis ID must fail closed
+            depth1Specs.Add("depth1:2:1:8192:65537:20:110")
+            depth1Expected.Add("ERR:invalid-id")
+            depth1Labels.Add("depth1 invalid modeId=2")
+            depth1Specs.Add("depth1:0:2:8192:65537:20:110")
+            depth1Expected.Add("ERR:invalid-id")
+            depth1Labels.Add("depth1 invalid basisId=2")
+
+            let allSpecs = Seq.concat [ negSpecs; decodeSpecs; liftSpecs; depth1Specs ] |> Seq.toList
+            let allExpected = Seq.concat [ negExpected; decodeExpected; liftExpected; depth1Expected ] |> Seq.toArray
+            let allLabels = Seq.concat [ negLabels; decodeLabels; liftLabels; depth1Labels ] |> Seq.toArray
             match evalManyChunked binaryPath repoRoot allSpecs with
             | Error err -> record false $"BigInteger differential eval failed: {err}"
             | Ok actuals ->

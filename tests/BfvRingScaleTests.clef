@@ -289,37 +289,54 @@ let runBuiltInSuite () : int =
     checkTest st (liftedTieAwayOk && liftedTieEvenOk && liftedTieUpOk) "BfvScale (#63): liftedBfvMulScaleRoundInto exact half-way ties (+0.5,+1.5,-0.5,-1.5) across all 3 tie rules"
 
     // -------------------------------------------------------------------------
-    // 4. CRYPTO-ADL-13 / FHE-ADL-01 Evaluation (N=8192, t=65537, IACR 2024/463)
+    // 4. CRYPTO-ADL-13 / FHE-ADL-01 Evaluation (Unsigned-Plaintext Depth-1 Bound + IACR 2024/463 Table 5.2, #65)
     // -------------------------------------------------------------------------
-    // Conservative depth-1 bound: 2*ceil(log2(65537)) + 13 + 5 + 4 = 56 bits.
-    let adlEval55 =
-        match BfvScale.evaluateDepth1Profile 8192 65537 20 55 218 with
+    // For N=8192, t=65537, B_err=20, B_key=1 (ternary secret, sigma=3.19):
+    //   - SecretKeyMode: FreshNoiseBits=5, Depth1NoiseBits=59, RequiredMinBitLength=77 (> 60 -> multi-limb/RNS required)
+    //   - PublicKeyMode: FreshNoiseBits=19 (+2N+1 factor), Depth1NoiseBits=61, RequiredMinBitLength=79 (> 60 -> multi-limb/RNS required)
+    //   - IACR 2024/463 / CIC 1(4):26 Table 5.2 (128-bit classical): MaxSecureLog2Q=214 at N=8192
+    //     (distinct from HE Standard v1.1 Table 1 classical-128 = 218 at N=8192).
+    let adlEval58Sk =
+        match BfvScale.evaluateDepth1Profile SecretKeyMode Iacr2024_463Table5_2Classical128 8192 65537 20 58 with
         | Error _ -> false
         | Ok e ->
-            e.SecurityAdmitted && e.RequiredMinLog2Q = 56 && (not e.NoiseMarginHolds)
-            && e.ModulusFitsSingleSigned64Word && e.LiftedProductBits = 121 && e.RequiresMultiLimbOrRnsForMul
-    checkTest st adlEval55 "BfvScale (CRYPTO-ADL-13): N=8192, t=65537, log2(q)=55 falls below conservative 56-bit depth-1 noise floor"
-
-    let adlEval58 =
-        match BfvScale.evaluateDepth1Profile 8192 65537 20 58 218 with
-        | Error _ -> false
-        | Ok e ->
-            e.SecurityAdmitted && e.RequiredMinLog2Q = 56 && e.NoiseMarginHolds
+            e.MaxSecureLog2Q = 214 && e.SecurityAdmitted
+            && e.FreshNoiseBits = 5 && e.Depth1NoiseBits = 59 && e.RequiredMinBitLength = 77
+            && (not e.NoiseMarginHolds)
             && e.ModulusFitsSingleSigned64Word
-            && e.LiftedProductBits = 127
-            && (not e.LiftedProductFitsSingleSigned64Word)
-            && e.RequiresMultiLimbOrRnsForMul
-    checkTest st adlEval58 "BfvScale (CRYPTO-ADL-13): N=8192, t=65537, log2(q)=58 fits 64-bit word but lifted product (127 bits) requires multi-limb / RNS"
+            && e.RequiresMultiLimbOrRnsForModulus
+            && e.LiftedProductBits = 127 && (not e.LiftedProductFitsSingleSigned64Word) && e.RequiresMultiLimbOrRnsForMul
+    checkTest st adlEval58Sk "BfvScale (#65, CRYPTO-ADL-13): SK N=8192, t=65537, L=58b fails depth-1 bound (req 77b) and lifted mul (127b)"
 
-    let adlEval110 =
-        match BfvScale.evaluateDepth1Profile 8192 65537 20 110 218 with
+    let adlEval77ModeSplit =
+        match BfvScale.evaluateDepth1Profile SecretKeyMode Iacr2024_463Table5_2Classical128 8192 65537 20 77,
+              BfvScale.evaluateDepth1Profile PublicKeyMode Iacr2024_463Table5_2Classical128 8192 65537 20 77 with
+        | Ok sk, Ok pk ->
+            sk.RequiredMinBitLength = 77 && sk.NoiseMarginHolds
+            && pk.FreshNoiseBits = 19 && pk.Depth1NoiseBits = 61 && pk.RequiredMinBitLength = 79 && (not pk.NoiseMarginHolds)
+            && sk.RequiresMultiLimbOrRnsForModulus && pk.RequiresMultiLimbOrRnsForModulus
+        | _ -> false
+    checkTest st adlEval77ModeSplit "BfvScale (#65, FHE-ADL-02): L=77b passes SK (req 77b) but fails PK (req 79b via 2N+1 fresh-noise factor)"
+
+    let adlEval110Pk =
+        match BfvScale.evaluateDepth1Profile PublicKeyMode Iacr2024_463Table5_2Classical128 8192 65537 20 110 with
         | Error _ -> false
         | Ok e ->
-            e.SecurityAdmitted && e.NoiseMarginHolds
+            e.MaxSecureLog2Q = 214 && e.SecurityAdmitted && e.RequiredMinBitLength = 79 && e.NoiseMarginHolds
             && (not e.ModulusFitsSingleSigned64Word)
             && e.LiftedProductBits = 231
-            && e.RequiresMultiLimbOrRnsForMul
-    checkTest st adlEval110 "BfvScale (CRYPTO-ADL-13): N=8192, t=65537, 2-limb RNS log2(q)=110 <= 218 (128-bit PQ security) admitted with wide noise margin"
+            && e.RequiresMultiLimbOrRnsForMul && e.RequiresMultiLimbOrRnsForModulus
+    checkTest st adlEval110Pk "BfvScale (#65, CRYPTO-ADL-13): 2-limb RNS L=110b <= 214 (IACR 2024/463 Table 5.2 classical-128) admitted in PK mode"
+
+    let adlSecurityTableSplit =
+        match BfvScale.evaluateDepth1Profile PublicKeyMode Iacr2024_463Table5_2Classical128 8192 65537 20 216,
+              BfvScale.evaluateDepth1Profile PublicKeyMode HeStandard2018Table1Classical128 8192 65537 20 216,
+              BfvScale.evaluateDepth1Profile PublicKeyMode Iacr2024_463Table5_2Classical128 512 65537 20 110 with
+        | Ok iacr, Ok heStd, Error InvalidBfvParameters ->
+            iacr.MaxSecureLog2Q = 214 && (not iacr.SecurityAdmitted)
+            && heStd.MaxSecureLog2Q = 218 && heStd.SecurityAdmitted
+        | _ -> false
+    checkTest st adlSecurityTableSplit "BfvScale (#65): L=216b rejected under IACR 2024/463 Table 5.2 (214) vs admitted under HE Std v1.1 Table 1 (218); unlisted N=512 fails closed"
 
     let passed = st.[0]
     let failed = st.[1]
@@ -400,6 +417,28 @@ let evalSpec (spec: string) : int =
             match BfvScale.liftedBfvMulScaleRoundInto tie n t q (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out) with
             | Ok () -> let s = joinIntsCsv out in Console.writeln $"OK:{s}"; 0
             | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "depth1" && cCount = 6 then
+            let modeId = parseSignedDecimal bytes (colons.[0] + 1) colons.[1]
+            let basisId = parseSignedDecimal bytes (colons.[1] + 1) colons.[2]
+            let n = parseSignedDecimal bytes (colons.[2] + 1) colons.[3]
+            let t = parseSignedDecimal bytes (colons.[3] + 1) colons.[4]
+            let bErr = parseSignedDecimal bytes (colons.[4] + 1) colons.[5]
+            let bitLenQ = parseSignedDecimal bytes (colons.[5] + 1) len
+            if (modeId <> 0 && modeId <> 1) || (basisId <> 0 && basisId <> 1) then
+                Console.writeln "ERR:invalid-id"
+                0
+            else
+                let mode = if modeId = 0 then SecretKeyMode else PublicKeyMode
+                let basis = if basisId = 0 then HeStandard2018Table1Classical128 else Iacr2024_463Table5_2Classical128
+                match BfvScale.evaluateDepth1Profile mode basis n t bErr bitLenQ with
+                | Ok e ->
+                    let sa = if e.SecurityAdmitted then 1 else 0
+                    let nm = if e.NoiseMarginHolds then 1 else 0
+                    let rm = if e.RequiresMultiLimbOrRnsForModulus then 1 else 0
+                    let rl = if e.RequiresMultiLimbOrRnsForMul then 1 else 0
+                    Console.writeln $"OK:{e.MaxSecureLog2Q}:{sa}:{e.FreshNoiseBits}:{e.Depth1NoiseBits}:{e.RequiredMinBitLength}:{nm}:{e.LiftedProductBits}:{rm}:{rl}"
+                    0
+                | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
         else
             Console.ewriteln "ERR:unknown-op"
             2

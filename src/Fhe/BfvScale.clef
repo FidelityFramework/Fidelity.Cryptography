@@ -32,18 +32,31 @@ type BfvDecodeMarginResult = {
     ExactDecodeMatches: bool
 }
 
+type BfvEncryptionMode =
+    | SecretKeyMode
+    | PublicKeyMode
+
+type BfvSecurityBasis =
+    | HeStandard2018Table1Classical128
+    | Iacr2024_463Table5_2Classical128
+
 type BfvDepth1AdlEvaluation = {
     DegreeN: int
     PlaintextModulusT: int
-    CiphertextLog2Q: int
+    EncryptionMode: BfvEncryptionMode
+    SecurityBasis: BfvSecurityBasis
+    CiphertextBitLength: int
     MaxSecureLog2Q: int
     SecurityAdmitted: bool
-    RequiredMinLog2Q: int
+    FreshNoiseBits: int
+    Depth1NoiseBits: int
+    RequiredMinBitLength: int
     NoiseMarginHolds: bool
     ModulusFitsSingleSigned64Word: bool
     LiftedProductBits: int
     LiftedProductFitsSingleSigned64Word: bool
     RequiresMultiLimbOrRnsForMul: bool
+    RequiresMultiLimbOrRnsForModulus: bool
 }
 
 signature
@@ -60,7 +73,14 @@ signature
         (a: ReadOnlyView<int>)
         (b: ReadOnlyView<int>)
         (outScaledModQ: View<int>) : Result<unit, BfvError>
-    val evaluateDepth1Profile (degreeN: int) (plaintextT: int) (errBoundB: int) (ciphertextLog2Q: int) (maxSecureLog2Q: int) : Result<BfvDepth1AdlEvaluation, BfvError>
+    val maxSecureLog2QForDegree (basis: BfvSecurityBasis) (degreeN: int) : Result<int, BfvError>
+    val evaluateDepth1Profile
+        (mode: BfvEncryptionMode)
+        (basis: BfvSecurityBasis)
+        (degreeN: int)
+        (plaintextT: int)
+        (errBoundB: int)
+        (ciphertextBitLength: int) : Result<BfvDepth1AdlEvaluation, BfvError>
 end
 
 module BfvScale : gradeZero =
@@ -491,39 +511,136 @@ module BfvScale : gradeZero =
                 Octets.zeroize (View.ofArray termLimbs)
                 Ok ()
 
-    // Evaluate CRYPTO-ADL-13 / FHE-ADL-01 depth-1 BFV parameter profile (e.g., N=8192, t=65537, IACR 2024/463):
-    //   - Conservative depth-1 square+add noise budget requires:
-    //       log2(q) >= 2*ceil(log2(t)) + ceil(log2(N)) + ceil(log2(errBoundB)) + 4
-    //   - Lifted intermediate product N * (q/2)^2 requires bit-width:
-    //       ceil(log2(N)) + 2*(ciphertextLog2Q - 1)
-    //     which exceeds 62 bits for any cryptographically usable depth-1 modulus at N=8192, t=65537.
+    // Exact bit-length of unsigned 7-limb magnitude (0 -> 0; positive x -> floor(log2(x)) + 1).
+    let bigBitLength (limbs: int array) (off: int) : int =
+        let mutable k = NUM_LIMBS - 1
+        let mutable topIdx = -1
+        while k >= 0 && topIdx = -1 do
+            if limbs.[off + k] <> 0 then topIdx <- k
+            k <- k - 1
+        if topIdx = -1 then 0
+        else topIdx * LIMB_BITS + BfvRing.bitLengthPositive limbs.[off + topIdx]
+
+    // Cited security-table rows for ternary secret (sigma = 3.19, lambda = 128-bit classical security):
+    //   - HeStandard2018Table1Classical128: HomomorphicEncryption.org Standard v1.1 (2018), Table 1 (128-bit classical).
+    //   - Iacr2024_463Table5_2Classical128: Bossuat et al., "Security Guidelines for Implementing Homomorphic Encryption",
+    //       IACR ePrint 2024/463 / CIC 1(4):26 (https://cic.iacr.org/p/1/4/26), Table 5.2 (lambda=128, ternary secret,
+    //       sigma=3.19; Section 4.3.1 removes quantum-adversary parameter sets).
+    // Fails closed on unlisted degrees (no unvalidated caller magic literals, #65).
+    let maxSecureLog2QForDegree (basis: BfvSecurityBasis) (degreeN: int) : Result<int, BfvError> =
+        match basis with
+        | HeStandard2018Table1Classical128 ->
+            if degreeN = 1024 then Ok 27
+            elif degreeN = 2048 then Ok 54
+            elif degreeN = 4096 then Ok 109
+            elif degreeN = 8192 then Ok 218
+            elif degreeN = 16384 then Ok 438
+            elif degreeN = 32768 then Ok 881
+            else Error InvalidBfvParameters
+        | Iacr2024_463Table5_2Classical128 ->
+            if degreeN = 1024 then Ok 26
+            elif degreeN = 2048 then Ok 53
+            elif degreeN = 4096 then Ok 106
+            elif degreeN = 8192 then Ok 214
+            elif degreeN = 16384 then Ok 430
+            elif degreeN = 32768 then Ok 868
+            else Error InvalidBfvParameters
+
+    // Strict worst-case depth-1 (x*x + x, unrelinearized 2->3 Square + Add) BFV decode bound (#65, CRYPTO-ADL-13):
+    // Derived for R = Z[X]/(X^N + 1) with expansion factor delta_R = N, ternary/CBD secret B_key = 1,
+    // error bound B_err = errBoundB, unsigned canonical plaintexts m in [0, t-1] (matching Bfv.clef),
+    // and remainder rho = q mod t <= t - 1 (Fan & Vercauteren 2012/144 Section 4 structure):
+    //   1. Fresh encryption noise:
+    //        SecretKeyMode: V_fresh = B_err
+    //        PublicKeyMode: V_fresh = B_err * (2*N + 1)  (for ternary u, s: e1 + e2*s - e_pk*u)
+    //   2. Quotient polynomial bound for unsigned m in [0, t-1]:
+    //        |q*K| = |c0 + c1*s - Delta*m - v| <= q/2 + N*(q/2) + q + q/(2t) => ||K||_inf <= (N + 4) / 2.
+    //   3. Unrelinearized Square + Add worst-case noise (zero relinearization error, FHE-ADL-S02):
+    //        V_depth1 = t * N * (N + 4) * V_fresh            (from 2*t*K*v)
+    //                 + t^2 * N * (N + 6)                    (from 2*rho*K*m + rho*Q_m + (rho/q)*Delta*m^2)
+    //                 + (N + 1) * V_fresh + N^2              (from (t/q)*v^2 + r_round + additive fresh v)
+    //   4. Exact decoding threshold (t * V_depth1 + rho * ||m||_inf < q/2 => q > minQ = 2*t*V_depth1 + 2*t^2):
+    //      For an L-bit modulus q in [2^(L-1), 2^L - 1]:
+    //        - Security: q < 2^L <= 2^MaxSecureLog2Q holds whenever L <= MaxSecureLog2Q.
+    //        - Noise margin: q >= 2^(L-1) > minQ holds for EVERY L-bit modulus iff L - 1 >= bitLength(minQ),
+    //          i.e., L >= RequiredMinBitLength = bitLength(minQ) + 1 (zero off-by-one ambiguity on either check!).
+    //   5. Lifted intermediate product N * (q/2)^2 for q < 2^L requires bit-width:
+    //        ceil(log2(N)) + 2 * (L - 1).
+    // Evaluated in exact 7-limb radix-2^28 (196-bit) integer arithmetic with zero hardware div and zero FP.
     let evaluateDepth1Profile
+        (mode: BfvEncryptionMode)
+        (basis: BfvSecurityBasis)
         (degreeN: int)
         (plaintextT: int)
         (errBoundB: int)
-        (ciphertextLog2Q: int)
-        (maxSecureLog2Q: int) : Result<BfvDepth1AdlEvaluation, BfvError> =
-        if not (BfvRing.isPowerOfTwo degreeN) || plaintextT < 2 || errBoundB <= 0 || ciphertextLog2Q <= 2 || maxSecureLog2Q <= 2 then
+        (ciphertextBitLength: int) : Result<BfvDepth1AdlEvaluation, BfvError> =
+        if not (BfvRing.isPowerOfTwo degreeN) || degreeN > 32768 || plaintextT < 2 || plaintextT > 1073741824 || errBoundB <= 0 || errBoundB > 1073741824 || ciphertextBitLength <= 2 then
             Error InvalidBfvParameters
         else
-            let log2N = BfvRing.bitLengthPositive (degreeN - 1)
-            let log2T = BfvRing.bitLengthPositive (plaintextT - 1)
-            let log2B = BfvRing.bitLengthPositive errBoundB
-            // Depth-1 invariant noise after x*x + x: ~ t * N * B_err * 8 -> decoding needs q > 2*t * noise -> + 2*log2T + log2N + log2B + 4
-            let reqMinLog2Q = (log2T + log2T) + log2N + log2B + 4
-            let liftedBits = log2N + (ciphertextLog2Q - 1) + (ciphertextLog2Q - 1)
-            let fitsWord = ciphertextLog2Q <= 60
-            let liftedFitsWord = liftedBits <= 62
-            Ok {
-                DegreeN = degreeN
-                PlaintextModulusT = plaintextT
-                CiphertextLog2Q = ciphertextLog2Q
-                MaxSecureLog2Q = maxSecureLog2Q
-                SecurityAdmitted = ciphertextLog2Q <= maxSecureLog2Q
-                RequiredMinLog2Q = reqMinLog2Q
-                NoiseMarginHolds = ciphertextLog2Q >= reqMinLog2Q
-                ModulusFitsSingleSigned64Word = fitsWord
-                LiftedProductBits = liftedBits
-                LiftedProductFitsSingleSigned64Word = liftedFitsWord
-                RequiresMultiLimbOrRnsForMul = not liftedFitsWord
-            }
+            match maxSecureLog2QForDegree basis degreeN with
+            | Error e -> Error e
+            | Ok maxSecureLog2Q ->
+                let vFresh =
+                    match mode with
+                    | SecretKeyMode -> errBoundB
+                    | PublicKeyMode -> errBoundB * (2 * degreeN + 1)
+                let freshNoiseBits = BfvRing.bitLengthPositive vFresh
+
+                // Exact 7-limb accumulation of V_depth1
+                let tmp : int array = Array.zeroCreate NUM_LIMBS
+                let vDepth1 : int array = Array.zeroCreate NUM_LIMBS
+                let termBuf : int array = Array.zeroCreate NUM_LIMBS
+                let minQ : int array = Array.zeroCreate NUM_LIMBS
+
+                // Term 1: t * N * (N + 4) * vFresh
+                bigMulNonNegInts (degreeN * (degreeN + 4)) vFresh tmp 0
+                bigMulByScalarInto tmp 0 plaintextT termBuf 0
+                bigAddMagInPlace vDepth1 0 termBuf 0
+
+                // Term 2: t^2 * N * (N + 6)
+                bigMulNonNegInts (degreeN * (degreeN + 6)) plaintextT tmp 0
+                bigMulByScalarInto tmp 0 plaintextT termBuf 0
+                bigAddMagInPlace vDepth1 0 termBuf 0
+
+                // Term 3: (N + 1) * vFresh + N^2
+                bigMulNonNegInts (degreeN + 1) vFresh termBuf 0
+                bigAddMagInPlace vDepth1 0 termBuf 0
+                bigMulNonNegInts degreeN degreeN termBuf 0
+                bigAddMagInPlace vDepth1 0 termBuf 0
+
+                let depth1NoiseBits = bigBitLength vDepth1 0
+
+                // Decoding threshold: minQ = 2 * t * V_depth1 + 2 * t^2.
+                // Every L-bit modulus q >= 2^(L-1) exceeds minQ iff L >= bitLength(minQ) + 1.
+                bigMulByScalarInto vDepth1 0 plaintextT tmp 0
+                bigAddMagInPlace minQ 0 tmp 0
+                bigAddMagInPlace minQ 0 tmp 0
+                bigMulNonNegInts plaintextT plaintextT termBuf 0
+                bigAddMagInPlace minQ 0 termBuf 0
+                bigAddMagInPlace minQ 0 termBuf 0
+
+                let reqMinBitLength = (bigBitLength minQ 0) + 1
+                let log2N = BfvRing.bitLengthPositive (degreeN - 1)
+                let liftedBits = log2N + (ciphertextBitLength - 1) + (ciphertextBitLength - 1)
+                let fitsWord = ciphertextBitLength <= 60
+                let liftedFitsWord = liftedBits <= 62
+                let modRequiresMultiLimb = reqMinBitLength > 60
+
+                Ok {
+                    DegreeN = degreeN
+                    PlaintextModulusT = plaintextT
+                    EncryptionMode = mode
+                    SecurityBasis = basis
+                    CiphertextBitLength = ciphertextBitLength
+                    MaxSecureLog2Q = maxSecureLog2Q
+                    SecurityAdmitted = ciphertextBitLength <= maxSecureLog2Q
+                    FreshNoiseBits = freshNoiseBits
+                    Depth1NoiseBits = depth1NoiseBits
+                    RequiredMinBitLength = reqMinBitLength
+                    NoiseMarginHolds = ciphertextBitLength >= reqMinBitLength
+                    ModulusFitsSingleSigned64Word = fitsWord
+                    LiftedProductBits = liftedBits
+                    LiftedProductFitsSingleSigned64Word = liftedFitsWord
+                    RequiresMultiLimbOrRnsForMul = not liftedFitsWord
+                    RequiresMultiLimbOrRnsForModulus = modRequiresMultiLimb
+                }
