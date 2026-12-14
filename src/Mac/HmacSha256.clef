@@ -8,6 +8,7 @@ module Fidelity.Cryptography.Mac.HmacSha256
 
 open Fidelity.Cryptography.Core.Contracts
 open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
 
 signature
     val computeInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac32: View<int>) : Result<unit, CryptoError>
@@ -23,27 +24,6 @@ module HmacSha256 : gradeZero =
     let literal IPAD_BYTE = 54
     let literal OPAD_BYTE = 92
 
-    let kConstants : int array =
-        [ 1116352408; 1899447441; 3049323471; 3921009573
-          961987163; 1508970993; 2453635748; 2870763221
-          3624381080; 310598401; 607225278; 1426881987
-          1925078388; 2162078206; 2614888103; 3248222580
-          3835390401; 4022224774; 264347078; 604807628
-          770255983; 1249150122; 1555081692; 1996064986
-          2554220882; 2821834349; 2952996808; 3210313671
-          3336571891; 3584528711; 113926993; 338241895
-          666307205; 773529912; 1294757372; 1396182291
-          1695183700; 1986661051; 2177026350; 2456956037
-          2730485921; 2820302411; 3259730800; 3345764771
-          3516065817; 3600352804; 4094571909; 275423344
-          430227734; 506948616; 659060556; 883997877
-          958139571; 1322822218; 1537002063; 1747873779
-          1955562222; 2024104815; 2227730452; 2361852424
-          2428436474; 2756734187; 3204031479; 3329325298 ]
-
-    let rotr32 (x: int) (n: int) : int =
-        ((x >>> n) ||| (x <<< (32 - n))) &&& W32
-
     let resetSha256State (s: int array) : unit =
         s.[0] <- 1779033703
         s.[1] <- 3144134277
@@ -54,61 +34,7 @@ module HmacSha256 : gradeZero =
         s.[6] <- 528734635
         s.[7] <- 1541459225
 
-    // Zero-division FIPS 180-4 SHA-256 block compression using explicit 2^32 bitmask.
-    let compressBlock (state: int array) (w: int array) (block: int array) : unit =
-        let mutable i = 0
-        while i < 16 do
-            let b = i * 4
-            w.[i] <- (block.[b] <<< 24) ||| (block.[b + 1] <<< 16) ||| (block.[b + 2] <<< 8) ||| block.[b + 3]
-            i <- i + 1
-        while i < 64 do
-            let x15 = w.[i - 15]
-            let s0 = (rotr32 x15 7) ^^^ (rotr32 x15 18) ^^^ (x15 >>> 3)
-            let x2 = w.[i - 2]
-            let s1 = (rotr32 x2 17) ^^^ (rotr32 x2 19) ^^^ (x2 >>> 10)
-            w.[i] <- (w.[i - 16] + s0 + w.[i - 7] + s1) &&& W32
-            i <- i + 1
-        let mutable a = state.[0]
-        let mutable b = state.[1]
-        let mutable c = state.[2]
-        let mutable d = state.[3]
-        let mutable e = state.[4]
-        let mutable f = state.[5]
-        let mutable g = state.[6]
-        let mutable h = state.[7]
-        i <- 0
-        while i < 64 do
-            let bigS1 = (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
-            let ch = (e &&& f) ^^^ ((e ^^^ W32) &&& g)
-            let temp1 = (h + bigS1 + ch + kConstants.[i] + w.[i]) &&& W32
-            let bigS0 = (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
-            let maj = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-            let temp2 = (bigS0 + maj) &&& W32
-            h <- g
-            g <- f
-            f <- e
-            e <- (d + temp1) &&& W32
-            d <- c
-            c <- b
-            b <- a
-            a <- (temp1 + temp2) &&& W32
-            i <- i + 1
-        state.[0] <- (state.[0] + a) &&& W32
-        state.[1] <- (state.[1] + b) &&& W32
-        state.[2] <- (state.[2] + c) &&& W32
-        state.[3] <- (state.[3] + d) &&& W32
-        state.[4] <- (state.[4] + e) &&& W32
-        state.[5] <- (state.[5] + f) &&& W32
-        state.[6] <- (state.[6] + g) &&& W32
-        state.[7] <- (state.[7] + h) &&& W32
-
-    let writeWordBe (dst: int array) (off: int) (word: int) : unit =
-        dst.[off] <- (word >>> 24) &&& 255
-        dst.[off + 1] <- (word >>> 16) &&& 255
-        dst.[off + 2] <- (word >>> 8) &&& 255
-        dst.[off + 3] <- word &&& 255
-
-    // Streaming SHA-256 absorber using pre-allocated state[8], w[64], buf[64], bufLen[1], totalLen[1].
+    // Streaming SHA-256 absorber delegating compression directly to Fidelity.Cryptography.Hash.Sha256 (#46 item 8).
     let absorbView (state: int array) (w: int array) (buf: int array) (meta: int array) (src: ReadOnlyView<int>) : unit =
         let n = View.length src
         let mutable pos = meta.[0]
@@ -117,7 +43,7 @@ module HmacSha256 : gradeZero =
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
-                compressBlock state w buf
+                compress state w buf 0
                 pos <- 0
             i <- i + 1
         meta.[0] <- pos
@@ -130,7 +56,7 @@ module HmacSha256 : gradeZero =
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
-                compressBlock state w buf
+                compress state w buf 0
                 pos <- 0
             i <- i + 1
         meta.[0] <- pos
@@ -145,19 +71,19 @@ module HmacSha256 : gradeZero =
             while pos < BLOCK_LEN do
                 buf.[pos] <- 0
                 pos <- pos + 1
-            compressBlock state w buf
+            compress state w buf 0
             pos <- 0
         while pos < 56 do
             buf.[pos] <- 0
             pos <- pos + 1
         let bitLenHi = (totalBytes >>> 29) &&& W32
         let bitLenLo = (totalBytes <<< 3) &&& W32
-        writeWordBe buf 56 bitLenHi
-        writeWordBe buf 60 bitLenLo
-        compressBlock state w buf
+        writeWord buf 56 bitLenHi
+        writeWord buf 60 bitLenLo
+        compress state w buf 0
         let mutable i = 0
         while i < 8 do
-            writeWordBe out32 (i * 4) state.[i]
+            writeWord out32 (i <<< 2) state.[i]
             i <- i + 1
 
     // Core streaming 4-segment HMAC-SHA256 with deterministic zeroization of all key/pad/state buffers.

@@ -16,6 +16,7 @@ Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.L
 Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
 Fidelity.Cryptography.Kdf = { path = "../src/Kdf/Fidelity.Cryptography.Kdf.fidproj" }
 Fidelity.Cryptography.Kem = { path = "../src/Kem/Fidelity.Cryptography.Kem.fidproj" }
+Fidelity.Cryptography.Kem.Hybrid = { path = "../src/Kem/Fidelity.Cryptography.Kem.Hybrid.fidproj" }
 
 [build]
 output = "HybridTransportTests"

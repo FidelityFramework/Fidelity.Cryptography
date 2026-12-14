@@ -299,7 +299,10 @@ for (const [k, iv, a, p] of inp.gcm) {{
             Ok ()
 
 let private divInstrRx = Regex(@"\t(i?div[lqwb]?)(?:\s|$)", RegexOptions.Compiled)
-let private rodataLoadRx = Regex(@"\tmovz[bw][lq]?\s+[^,\n]*\(%[a-z0-9]+,%[a-z0-9]+", RegexOptions.Compiled)
+// Matches ANY x86-64 base+index memory operand (%reg,%reg[,scale]) including Clef 64-bit int-array loads (#46 item 2).
+let private indexedMemLoadRx = Regex(@"\(%[a-z0-9]+,%[a-z0-9]+", RegexOptions.Compiled)
+// Matches ALL x86-64 conditional jump instructions (excludes unconditional jmp/jmpq) (#46 item 2).
+let private condJumpRx = Regex(@"\t(j(?:n?[abeglopsz]|n?[abgl]e|p[eo]|cxz|ecxz|rcxz))\s", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
 
 let private parseDisassemblyFunctions (disasmText: string) : Map<string, string array> =
@@ -384,21 +387,35 @@ let private verifyElfGates
                         | Some hit ->
                             record false $"Hardware division violation in {sym}: {hit.Trim()}"
 
-        // 2. Verify bitsliceSboxInPlace has ZERO indexed byte-table lookups (true constant-time boolean circuit).
+        // Also scan unified Sha256 symbols linked by HmacSha256 (clef_compress, clef_writeWord, clef_rotateRight, #46 item 8).
+        let sha256Syms = [ "clef_compress"; "clef_writeWord"; "clef_rotateRight"; "clef_hashInto" ] |> List.filter funcs.ContainsKey
+        record (not (List.isEmpty sha256Syms)) "ELF gate: unified Sha256 symbols missing from SymmetricMbsTests ELF."
+        for sym in sha256Syms do
+            totalSyms <- totalSyms + 1
+            match hasHardwareDivision funcs.[sym] with
+            | None ->
+                zeroDivPass <- zeroDivPass + 1
+                record true ""
+            | Some hit ->
+                record false $"Hardware division violation in unified Sha256 symbol {sym}: {hit.Trim()}"
+
+        // 2. Verify bitsliceSboxInPlace has ZERO indexed memory operands (%reg,%reg) AND ZERO conditional jumps (j*) (#46 item 2).
         let mutable sboxCtOk = false
         match modPrefixes.TryGetValue("Aes256Gcm") with
         | true, pfx when funcs.ContainsKey(pfx + "bitsliceSboxInPlace") ->
             let sym = pfx + "bitsliceSboxInPlace"
-            let tblHit = funcs.[sym] |> Array.tryFind (fun l -> rodataLoadRx.IsMatch(l))
-            sboxCtOk <- tblHit.IsNone
-            record sboxCtOk $"AES S-box CT violation: indexed byte load in {sym}: {tblHit}"
+            let tblHit = funcs.[sym] |> Array.tryFind (fun l -> indexedMemLoadRx.IsMatch(l))
+            let brHit = funcs.[sym] |> Array.tryFind (fun l -> condJumpRx.IsMatch(l))
+            sboxCtOk <- tblHit.IsNone && brHit.IsNone
+            record tblHit.IsNone $"AES S-box CT violation: indexed memory load in {sym}: {tblHit}"
+            record brHit.IsNone $"AES S-box CT violation: conditional branch in {sym}: {brHit}"
         | _ -> record false "ELF gate: Aes256Gcm.bitsliceSboxInPlace symbol missing."
 
         // 3. Exact Octets.zeroize call-count gate across module-qualified key-bearing functions (exact equality, never loose >=).
         let zeroizeExactRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
         let zeroizeChecks = [
             ("HmacSha256", "computeCore", 12)
-            ("HkdfSha256", "expandInto", 5)
+            ("HkdfSha256", "expandInto", 7)
             ("ChaCha20Poly1305", "computeAeadTagIntoArray", 5)
             ("Aes256Gcm", "aes256EncryptBlockInto", 6)
             ("Aes256Gcm", "sealInto", 5)
@@ -417,11 +434,15 @@ let private verifyElfGates
                 record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has {cnt} calls to {octetsZeroizeSym} (expected exact {expectedCnt})."
             | _ -> record false $"Zeroization gate: symbol '{modName}.{fnName}' missing."
 
-        // 4. Self-verifying negative control for div/idiv detector.
+        // 4. Self-verifying negative controls for div/idiv, 64-bit Clef int-array indexed table load, and conditional jump detectors (#46 item 2).
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
+        let fakeIntArrayTableLoad = [| "  212f4a:\t48 8b 14 c2          \tmov    (%rdx,%rax,8),%rdx" |]
+        let fakeCondJump = [| "  212f50:\t75 12                \tjne    212f64 <branch>" |]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
+        record (indexedMemLoadRx.IsMatch(fakeIntArrayTableLoad.[0])) "ELF gate negative control failed to catch synthetic Clef 64-bit int-array lookup mov (%rdx,%rax,8),%rdx."
+        record (condJumpRx.IsMatch(fakeCondJump.[0])) "ELF gate negative control failed to catch synthetic conditional branch jne."
 
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+Drbg 0 div/idiv; bitsliceSboxInPlace 0 indexed table loads={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 1 gate self-check")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+Drbg 0 div/idiv; bitsliceSboxInPlace 0 indexed-loads & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 3 gate self-checks")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -511,7 +532,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                         let truncHex = macHex.Substring(0, tagBytes * 2)
                                         if res = "valid" then truncHex = expTagHex
                                         elif res = "invalid" then truncHex <> expTagHex
-                                        else true
+                                        else false
                                 if ok then pCnt <- pCnt + 1
                                 record ok $"Wycheproof HMAC-SHA256 tc{tcId} ({res}) failed: got '{act}'"
                             notes.Add($"Wycheproof v1 HMAC-SHA256 (full 256b + 128b tags): {pCnt}/{hmacMeta.Count} passed")
@@ -541,7 +562,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                 let ok =
                                     if res = "valid" then act = $"OK:{okmHex}"
                                     elif res = "invalid" then act.StartsWith("ERR:")
-                                    else true
+                                    else false
                                 if ok then pCnt <- pCnt + 1
                                 record ok $"Wycheproof HKDF-SHA256 tc{tcId} ({res}) failed: got '{act}'"
                             notes.Add($"Wycheproof v1 HKDF-SHA256: {pCnt}/{hkdfMeta.Count} passed")
@@ -572,7 +593,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                 let ok =
                                     if res = "valid" then act = $"OK:{msgHex}"
                                     elif res = "invalid" then act.StartsWith("ERR:") && act.EndsWith(":1")
-                                    else true
+                                    else false
                                 if ok then pCnt <- pCnt + 1
                                 record ok $"Wycheproof ChaCha20-Poly1305 tc{tcId} ({res}) failed: got '{act}'"
                             notes.Add($"Wycheproof v1 ChaCha20-Poly1305 (valid + invalid + untouched-buffer auth-before-release): {pCnt}/{ccMeta.Count} passed")
@@ -606,7 +627,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                 let ok =
                                     if res = "valid" then act = $"OK:{msgHex}"
                                     elif res = "invalid" then act.StartsWith("ERR:") && act.EndsWith(":1")
-                                    else true
+                                    else false
                                 if ok then pCnt <- pCnt + 1
                                 record ok $"Wycheproof AES-256-GCM tc{tcId} ({res}) failed: got '{act}'"
                             notes.Add($"Wycheproof v1 AES-256-GCM (all 256-bit key/128-bit tag groups across IV sizes 0..2056b + untouched-buffer auth-before-release): {pCnt}/{gcmMeta.Count} passed")
@@ -639,6 +660,68 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                 if ok then dPass <- dPass + 1
                                 record ok $"CTR_DRBG '{lbl}' mismatch: got '{actuals.[i]}', expected 'OK:{expHex}'"
                             notes.Add($"SP 800-90A CTR_DRBG (AES-256, no-df + Block_Cipher_df, instantiate/reseed/additionalInput) vs independent .NET AES reference: {dPass}/{drbgCases.Length} passed")
+
+                        // 8b. Official NIST ACVP SP 800-90A Rev. 1 DRBG vectors:
+                        //     - hmacDRBG-SP800-90Ar1 (ALL 30 SHA2-256, PR=false vectors)
+                        //     - ctrDRBG-SP800-90Ar1 (ALL 45 AES-256, derFunc=true/false, PR=false vectors) (#46 item 3)
+                        let acvpDrbgBase =
+                            Path.Combine(repoRoot, "artifacts/upstream-cache/nist-acvp-sp800-90a-drbg/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files")
+                        let runAcvpDrbg (dirName: string) (targetMode: string) (isCtr: bool) : Result<int * int, string> =
+                            let pDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(acvpDrbgBase, dirName, "prompt.json")))
+                            let eDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(acvpDrbgBase, dirName, "expectedResults.json")))
+                            let expectedMap = Collections.Generic.Dictionary<int, string>()
+                            for eg in eDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                                for et in eg.GetProperty("tests").EnumerateArray() do
+                                    expectedMap.[et.GetProperty("tcId").GetInt32()] <- (jsonStr et "returnedBits").ToLowerInvariant()
+                            let specs = ResizeArray<string>()
+                            let meta = ResizeArray<int * string>()
+                            for grp in pDoc.RootElement.GetProperty("testGroups").EnumerateArray() do
+                                let mode = jsonStr grp "mode"
+                                let pr = grp.GetProperty("predResistance").GetBoolean()
+                                if mode = targetMode && not pr then
+                                    let derFunc = if isCtr then grp.GetProperty("derFunc").GetBoolean() else false
+                                    let retBytes = grp.GetProperty("returnedBitsLen").GetInt32() / 8
+                                    for tc in grp.GetProperty("tests").EnumerateArray() do
+                                        let tcId = tc.GetProperty("tcId").GetInt32()
+                                        let ent = (jsonStr tc "entropyInput").ToLowerInvariant()
+                                        let nonce = (jsonStr tc "nonce").ToLowerInvariant()
+                                        let pers = (jsonStr tc "persoString").ToLowerInvariant()
+                                        let mutable rEnt = ""
+                                        let mutable rAdd = ""
+                                        let genAdds = ResizeArray<string>()
+                                        for oi in tc.GetProperty("otherInput").EnumerateArray() do
+                                            let useKind = jsonStr oi "intendedUse"
+                                            if useKind = "reSeed" then
+                                                rEnt <- (jsonStr oi "entropyInput").ToLowerInvariant()
+                                                rAdd <- (jsonStr oi "additionalInput").ToLowerInvariant()
+                                            elif useKind = "generate" then
+                                                genAdds.Add((jsonStr oi "additionalInput").ToLowerInvariant())
+                                        let add1 = if genAdds.Count >= 1 then genAdds.[0] else ""
+                                        let add2 = if genAdds.Count >= 2 then genAdds.[1] else ""
+                                        if isCtr then
+                                            let dfTag = if derFunc then 1 else 0
+                                            specs.Add($"ctr-drbg:{dfTag}:{ent}:{nonce}:{pers}:{rEnt}:{rAdd}:{add1}:{add2}:{retBytes}")
+                                        else
+                                            specs.Add($"hmac-drbg:{ent}:{nonce}:{pers}:{rEnt}:{rAdd}:{add1}:{add2}:{retBytes}")
+                                        meta.Add((tcId, expectedMap.[tcId]))
+                            match evalManyChunked binaryPath repoRoot (Seq.toList specs) with
+                            | Error err -> Error err
+                            | Ok actuals ->
+                                let mutable okCnt = 0
+                                for i = 0 to meta.Count - 1 do
+                                    let (tcId, expHex) = meta.[i]
+                                    let ok = actuals.[i] = $"OK:{expHex}"
+                                    if ok then okCnt <- okCnt + 1
+                                    record ok $"NIST ACVP {dirName} tc{tcId} mismatch: got '{actuals.[i]}', expected 'OK:{expHex}'"
+                                Ok (okCnt, meta.Count)
+
+                        match runAcvpDrbg "hmacDRBG-SP800-90Ar1" "SHA2-256" false,
+                              runAcvpDrbg "ctrDRBG-SP800-90Ar1" "AES-256" true with
+                        | Error err, _ -> record false err
+                        | _, Error err -> record false err
+                        | Ok (hOk, hTot), Ok (cOk, cTot) ->
+                            record (hTot = 30 && cTot = 45) $"Unexpected NIST ACVP DRBG vector counts: HMAC={hTot} (exp 30), CTR={cTot} (exp 45)"
+                            notes.Add($"Official NIST ACVP SP 800-90A Rev. 1 DRBG corpus (HMAC_DRBG SHA2-256={hOk}/{hTot} + CTR_DRBG AES-256 df/no-df={cOk}/{cTot}): {hOk + cOk}/{hTot + cTot} passed")
 
                         // 9. Offline differential vs SHA-256-verified @noble/hashes 2.5.0 + @noble/ciphers 2.5.0
                         match runNobleDifferential repoRoot binaryPath record notes with

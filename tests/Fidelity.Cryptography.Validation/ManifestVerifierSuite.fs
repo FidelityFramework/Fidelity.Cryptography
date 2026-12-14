@@ -80,6 +80,8 @@ let private admittedErrataTags : Map<string, string> =
         ("nist-acvp-fips203-ml-kem", "FIPS-203-final-2024-08-plus-errata-tracked")
         ("nist-acvp-fips204-ml-dsa", "FIPS-204-final-2024-08-plus-errata-tracked")
         ("nist-acvp-fips205-slh-dsa", "FIPS-205-final-2024-08-no-open-errata")
+        ("nist-acvp-sp800-90a-drbg", "SP-800-90A-Rev1-final-no-open-errata")
+        ("ietf-cfrg-xwing-draft09", "ietf-cfrg-xwing-draft09-appendix-c-kat")
         ("wycheproof-classical-and-aead", "wycheproof-v1-canonical-strict-acceptance")
         ("noble-post-quantum", "noble-pq-0.8.0-fp64-falcon-excluded-quantakrypto-lessons-enforced")
         ("noble-hashes", "noble-hashes-2.5.0-rfc7693-blake2s-and-fips202-oracle")

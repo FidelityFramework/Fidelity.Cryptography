@@ -390,12 +390,68 @@
           "bytes": 42092,
           "sha256": "49256ae1fbb2e7117b5e739e5406907ae5a67d3900f5781c4897219502ad3937",
           "localPath": null
-        },
+        }
+      ]
+    },
+    {
+      "id": "ietf-cfrg-xwing-draft09",
+      "category": "AuthoritativeKat",
+      "standard": "IETF-CFRG-XWing-Draft09",
+      "algorithms": ["X-Wing", "ML-KEM-768", "X25519"],
+      "repositoryUrl": "https://github.com/dconnolly/draft-connolly-cfrg-xwing-kem",
+      "commitSha": "984c2f7a93b8f8d8f8073ebb53f9f4ce50b5babd",
+      "releaseTag": "draft-connolly-cfrg-xwing-kem-09",
+      "license": "CC0-1.0",
+      "auditReference": "Official IETF CFRG draft-connolly-cfrg-xwing-kem-09 Appendix C test vectors (#28, #47)",
+      "errataDisposition": "ietf-cfrg-xwing-draft09-appendix-c-kat",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
         {
           "path": "tests/manifests/xwing-draft09-kats.json",
           "bytes": 15330,
           "sha256": "8482a128272c8fa0d8ce4e6a9d6ceb01690657ee338024af9b90d3dd4d361721",
           "localPath": "tests/manifests/xwing-draft09-kats.json"
+        }
+      ]
+    },
+    {
+      "id": "nist-acvp-sp800-90a-drbg",
+      "category": "NistAcvp",
+      "standard": "SP-800-90A-Rev1",
+      "algorithms": ["HMAC-DRBG-SHA256", "CTR-DRBG-AES256"],
+      "repositoryUrl": "https://github.com/usnistgov/ACVP-Server",
+      "commitSha": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+      "releaseTag": "acvp-server-master-2026-12",
+      "license": "NIST-PD",
+      "auditReference": "NIST ACVP official SP 800-90A Rev. 1 HMAC_DRBG (SHA2-256) and CTR_DRBG (AES-256 with/without df) corpus (#46)",
+      "errataDisposition": "SP-800-90A-Rev1-final-no-open-errata",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "gen-val/json-files/hmacDRBG-SP800-90Ar1/prompt.json",
+          "bytes": 1624431,
+          "sha256": "0117c6c1dc0bf2f4a562436b1093368a8efdcba292eb544339c618edf840cb10",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/hmacDRBG-SP800-90Ar1/expectedResults.json",
+          "bytes": 156197,
+          "sha256": "6f2d0faf6f89839c9a15159c0fcb6c4cef65103ae75527b1bcf3b2423e837b76",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ctrDRBG-SP800-90Ar1/prompt.json",
+          "bytes": 371608,
+          "sha256": "87399ebb19483d34ed714eb11f724d93f218043819c785233c75b4aca9ee8cfd",
+          "localPath": null
+        },
+        {
+          "path": "gen-val/json-files/ctrDRBG-SP800-90Ar1/expectedResults.json",
+          "bytes": 42956,
+          "sha256": "386a4ec47206b585c81464653491473d06aa03433073681aa5d84d7a3da7790c",
+          "localPath": null
         }
       ]
     },
@@ -517,6 +573,42 @@
           "path": "src/abstract/montgomery.ts",
           "bytes": 18677,
           "sha256": "1e8f143fa8890e2fc5f366ccf54c38b25576244f6fc9dc578c12783a07efe007",
+          "localPath": null
+        },
+        {
+          "path": "src/ed25519.ts",
+          "bytes": 30837,
+          "sha256": "c5c9156a7dabecf044fe7596a90d86788f5cb676d7c536c4d27d8efaeaad9d7f",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/edwards.ts",
+          "bytes": 42540,
+          "sha256": "983fa8378cc30f1529316204b804f765867b5bb2d57236489e5c4a8863449151",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/frost.ts",
+          "bytes": 67700,
+          "sha256": "6faf945e577b18281d571cc64ac03e47d8d2a611d23d0fe64b9c8b16e1d964d8",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/hash-to-curve.ts",
+          "bytes": 33550,
+          "sha256": "e0f375f4f454c8f9be2e6ea27344ede940a4a8e58da84465b7ce8a8d47de65ea",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/oprf.ts",
+          "bytes": 33443,
+          "sha256": "0b388ac420c8047a37efca5cfc918665c2e55ceec48703e48bcc2bac509fdbdb",
+          "localPath": null
+        },
+        {
+          "path": "src/abstract/fft.ts",
+          "bytes": 35377,
+          "sha256": "044da4446c3ce7b4dc015eb2b8ca48b6b0a7e47d33cf839502bbafb86ac0e71e",
           "localPath": null
         }
       ]

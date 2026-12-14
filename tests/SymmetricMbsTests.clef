@@ -320,6 +320,50 @@ let runBuiltInSuite () : int =
         // 3rd seal MUST fail closed with ExhaustedRandomness (nonce exhaustion, zero fallback!)
         checkTest st (isExhaustedCrypto (Aes256Gcm.sealMbsEnvelopeInto (View.asReadOnly (View.ofArray aesKey)) budget id1 (View.asReadOnly (View.ofArray mbsPt)) (View.ofArray env3))) "MBS: nonce budget exhaustion fails closed with ExhaustedRandomness"
 
+    // Durable MBS high-water-mark resume + range reservation + Falsified restart-reuse negative controls (#46 item 1)
+    let sameEpochNoHwmRefused =
+        match Aes256Gcm.resumeMbsNonceBudget 7 7 0 100 with
+        | Error InvalidPublicInput -> true
+        | _ -> false
+    checkTest st sameEpochNoHwmRefused "MBS Falsified (#46): re-creating same epoch without durable high-water mark (0) is refused with InvalidPublicInput"
+    let rollbackRefused =
+        match Aes256Gcm.resumeMbsNonceBudget 6 7 10 100 with
+        | Error StaleKeyReference -> true
+        | _ -> false
+    checkTest st rollbackRefused "MBS Falsified (#46): epoch rollback (6 < 7) is refused with StaleKeyReference"
+    let resumedOk =
+        match Aes256Gcm.resumeMbsNonceBudget 7 7 10 100 with
+        | Error _ -> false
+        | Ok rBudget ->
+            let hwm0 = Aes256Gcm.currentMbsHighWaterMark rBudget
+            match Aes256Gcm.reserveMbsNonceRange rBudget 5 with
+            | Error _ -> false
+            | Ok rng5 ->
+                let hwm1 = Aes256Gcm.currentMbsHighWaterMark rBudget
+                let n0 : int array = Array.zeroCreate 12
+                let n4 : int array = Array.zeroCreate 12
+                let r0 = Aes256Gcm.formatMbsNonceFromRangeInto rng5 0 (View.ofArray n0)
+                let r4 = Aes256Gcm.formatMbsNonceFromRangeInto rng5 4 (View.ofArray n4)
+                let n4Valid = isOkUnit r4 && n4.[11] = 14
+                let rOob = Aes256Gcm.formatMbsNonceFromRangeInto rng5 5 (View.ofArray n4)
+                hwm0 = 10 && rng5.StartCounter = 10 && rng5.EndExclusive = 15 && hwm1 = 15
+                && isOkUnit r0 && n0.[11] = 10 && n4Valid
+                && (match rOob with Error InvalidPublicInput -> true | _ -> false) && allEqualByte n4 0
+    checkTest st resumedOk "MBS (#46): durable high-water-mark resume discards [0..9], reserves range [10..15), formats nonces, and rejects out-of-range offset"
+
+    // HKDF-SHA256 alias safety (#46 item 6): outOkm overlapping prk32 across 2 blocks (64B) matches non-aliased output
+    let hkAliasPrk = hexToBytes "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    let hkAliasInfo = hexToBytes "f0f1f2f3f4f5f6f7f8f9"
+    let hkRef64 : int array = Array.zeroCreate 64
+    let hkBuf64 : int array = Array.zeroCreate 64
+    let mutable ai = 0
+    while ai < 32 do
+        hkBuf64.[ai] <- hkAliasPrk.[ai]
+        ai <- ai + 1
+    let rHkRef = HkdfSha256.expandInto (View.asReadOnly (View.ofArray hkAliasPrk)) (View.asReadOnly (View.ofArray hkAliasInfo)) (View.ofArray hkRef64)
+    let rHkAliased = HkdfSha256.expandInto (View.asReadOnly (View.slice 0 31 (View.ofArray hkBuf64))) (View.asReadOnly (View.ofArray hkAliasInfo)) (View.ofArray hkBuf64)
+    checkTest st (isOkUnit rHkRef && isOkUnit rHkAliased && arraysEqual hkBuf64 hkRef64) "HKDF-SHA256 (#46): expandInto is alias-safe when outOkm overlaps prk32 across multiple blocks"
+
     // -------------------------------------------------------------------------
     // 5. SP 800-90A Rev. 1 DRBGs (HMAC_DRBG + CTR_DRBG) + SP 800-90B Health Tripwires
     // -------------------------------------------------------------------------
@@ -382,17 +426,57 @@ let runBuiltInSuite () : int =
         Drbg.ctrDrbgZeroize cSt
         checkTest st (isRndUnavail (Drbg.ctrDrbgReseed cSt (View.asReadOnly (View.ofArray ent48)) emptyView)) "CTR_DRBG(no-df): zeroized state refuses reseed with SourceUnavailable"
 
-    // Undersized entropy rejected on both HMAC_DRBG and CTR_DRBG
+    // Undersized entropy, empty HMAC_DRBG nonce, reseed interval > 2^48, stuck-at-constant RCT, and invalid octet -> InvalidInput (#46 item 5)
     let shortEnt : int array = Array.zeroCreate 16
     let hShort =
-        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray shortEnt)) emptyView emptyView 10 64 with
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray shortEnt)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 10 64 with
         | Error InvalidRequestLength -> true
         | _ -> false
     let cShort =
-        match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray shortEnt)) emptyView emptyView 10 64 with
+        match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray shortEnt)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 10 64 with
         | Error InvalidRequestLength -> true
         | _ -> false
     checkTest st (hShort && cShort) "DRBG: undersized entropy (< 32B) rejected with InvalidRequestLength"
+
+    let hEmptyNonce =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray drbgEnt1)) emptyView emptyView 10 64 with
+        | Error InvalidRequestLength -> true
+        | _ -> false
+    checkTest st hEmptyNonce "HMAC_DRBG (#46): empty nonce rejected with InvalidRequestLength (SP 800-90A §8.6.7)"
+
+    let overReseedH =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray drbgEnt1)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 281474976710657 64 with
+        | Error InvalidRequestLength -> true
+        | _ -> false
+    let overReseedC =
+        match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray ent48)) emptyView emptyView 281474976710657 64 with
+        | Error InvalidRequestLength -> true
+        | _ -> false
+    checkTest st (overReseedH && overReseedC) "DRBG (#46): maxReseedInterval > 2^48 rejected with InvalidRequestLength"
+
+    let stuckEnt : int array = Array.zeroCreate 48
+    fillByte stuckEnt 85
+    let stuckH =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray stuckEnt)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 10 64 with
+        | Error HealthTestFailed -> true
+        | _ -> false
+    let stuckC =
+        match Drbg.ctrDrbgInstantiate false (View.asReadOnly (View.ofArray stuckEnt)) emptyView emptyView 10 64 with
+        | Error HealthTestFailed -> true
+        | _ -> false
+    checkTest st (stuckH && stuckC) "DRBG (#46): stuck-at-constant entropy trips wired SP 800-90B RCT with HealthTestFailed"
+
+    let badOctEnt : int array = Array.zeroCreate 32
+    let mutable bi = 0
+    while bi < 32 do
+        badOctEnt.[bi] <- bi
+        bi <- bi + 1
+    badOctEnt.[5] <- 300
+    let badOctH =
+        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray badOctEnt)) (View.asReadOnly (View.ofArray drbgNonce)) emptyView 10 64 with
+        | Error InvalidInput -> true
+        | _ -> false
+    checkTest st badOctH "DRBG (#46): out-of-range octet maps to InvalidInput (not HealthTestFailed)"
 
     let passed = st.[0]
     let failed = st.[1]
@@ -552,6 +636,41 @@ let evalSpec (spec: string) : int =
                     let g1 = Drbg.ctrDrbgGenerateInto st (View.asReadOnly (View.ofArray add1)) (View.ofArray out1)
                     let g2 = Drbg.ctrDrbgGenerateInto st (View.asReadOnly (View.ofArray add2)) (View.ofArray out2)
                     Drbg.ctrDrbgZeroize st
+                    if isOkRnd g1 && isOkRnd g2 then
+                        let h2 = bytesToHex out2
+                        Console.writeln $"OK:{h2}"
+                        0
+                    else
+                        Console.writeln "ERR:gen"
+                        0
+        elif sliceEqualsAscii bytes 0 opEnd "hmac-drbg" && cCount = 8 then
+            let ent = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let nonce = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let pers = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let rEnt = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let rAdd = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
+            let add1 = hexSliceToBytes bytes (colons.[5] + 1) colons.[6]
+            let add2 = hexSliceToBytes bytes (colons.[6] + 1) colons.[7]
+            let outLen = parseIntDecimal bytes (colons.[7] + 1) len
+            match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray pers)) 16 1024 with
+            | Error _ ->
+                Console.writeln "ERR:inst"
+                0
+            | Ok st ->
+                let reseedOk =
+                    if rEnt.Length > 0 then
+                        isOkRnd (Drbg.hmacDrbgReseed st (View.asReadOnly (View.ofArray rEnt)) (View.asReadOnly (View.ofArray rAdd)))
+                    else true
+                if not reseedOk then
+                    Drbg.hmacDrbgZeroize st
+                    Console.writeln "ERR:reseed"
+                    0
+                else
+                    let out1 : int array = Array.zeroCreate outLen
+                    let out2 : int array = Array.zeroCreate outLen
+                    let g1 = Drbg.hmacDrbgGenerateInto st (View.asReadOnly (View.ofArray add1)) (View.ofArray out1)
+                    let g2 = Drbg.hmacDrbgGenerateInto st (View.asReadOnly (View.ofArray add2)) (View.ofArray out2)
+                    Drbg.hmacDrbgZeroize st
                     if isOkRnd g1 && isOkRnd g2 then
                         let h2 = bytesToHex out2
                         Console.writeln $"OK:{h2}"

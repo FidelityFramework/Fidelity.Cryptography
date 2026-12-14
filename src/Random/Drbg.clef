@@ -37,7 +37,12 @@ module Drbg : gradeZero =
     let literal CTR_BLOCK_LEN = 16
     let literal CTR_SEED_LEN = 48
     let literal MIN_ENTROPY_BYTES = 32
+    let literal MIN_NONCE_BYTES = 16
     let literal MAX_SP800_90A_REQ_BYTES = 65536
+    // SP 800-90A Table 2/3 maximum reseed interval = 2^48.
+    let literal MAX_SP800_90A_RESEED_INTERVAL = 281474976710656
+    // SP 800-90B §4.4.1 Repetition Count Test cutoff for octet-granularity 256-bit entropy input.
+    let literal ENTROPY_RCT_CUTOFF = 8
 
     type HmacDrbgState = {
         K: int array
@@ -179,30 +184,33 @@ module Drbg : gradeZero =
         st.ReseedCounter
 
     let hmacDrbgInstantiate (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<HmacDrbgState, RandomError> =
-        if View.length entropy < MIN_ENTROPY_BYTES || maxReseedInterval <= 0 || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
+        if View.length entropy < MIN_ENTROPY_BYTES || View.length nonce < MIN_NONCE_BYTES || maxReseedInterval <= 0 || maxReseedInterval > MAX_SP800_90A_RESEED_INTERVAL || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
             Error InvalidRequestLength
         elif not (validateOctetsOk entropy) || not (validateOctetsOk nonce) || not (validateOctetsOk personalization) then
-            Error HealthTestFailed
+            Error InvalidInput
         else
-            let kArr : int array = Array.zeroCreate HMAC_OUT_LEN
-            let vArr : int array = Array.zeroCreate HMAC_OUT_LEN
-            let mutable i = 0
-            while i < HMAC_OUT_LEN do
-                vArr.[i] <- 1
-                i <- i + 1
-            let st : HmacDrbgState = {
-                K = kArr
-                V = vArr
-                MaxReseedInterval = maxReseedInterval
-                MaxBytesPerRequest = maxBytesPerRequest
-                ReseedCounter = 1
-                Zeroized = false
-            }
-            match hmacDrbgUpdate3 st entropy nonce personalization with
-            | Error err ->
-                hmacDrbgZeroize st
-                Error err
-            | Ok () -> Ok st
+            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+            | Error err -> Error err
+            | Ok () ->
+                let kArr : int array = Array.zeroCreate HMAC_OUT_LEN
+                let vArr : int array = Array.zeroCreate HMAC_OUT_LEN
+                let mutable i = 0
+                while i < HMAC_OUT_LEN do
+                    vArr.[i] <- 1
+                    i <- i + 1
+                let st : HmacDrbgState = {
+                    K = kArr
+                    V = vArr
+                    MaxReseedInterval = maxReseedInterval
+                    MaxBytesPerRequest = maxBytesPerRequest
+                    ReseedCounter = 1
+                    Zeroized = false
+                }
+                match hmacDrbgUpdate3 st entropy nonce personalization with
+                | Error err ->
+                    hmacDrbgZeroize st
+                    Error err
+                | Ok () -> Ok st
 
     let hmacDrbgReseed (st: HmacDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError> =
         if st.Zeroized then
@@ -210,16 +218,19 @@ module Drbg : gradeZero =
         elif View.length entropy < MIN_ENTROPY_BYTES then
             Error InvalidRequestLength
         elif not (validateOctetsOk entropy) || not (validateOctetsOk additionalInput) then
-            Error HealthTestFailed
+            Error InvalidInput
         else
-            let empty : int array = Array.zeroCreate 0
-            match hmacDrbgUpdate3 st entropy additionalInput (View.asReadOnly (View.ofArray empty)) with
-            | Error err ->
-                hmacDrbgZeroize st
-                Error err
+            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+            | Error err -> Error err
             | Ok () ->
-                st.ReseedCounter <- 1
-                Ok ()
+                let empty : int array = Array.zeroCreate 0
+                match hmacDrbgUpdate3 st entropy additionalInput (View.asReadOnly (View.ofArray empty)) with
+                | Error err ->
+                    hmacDrbgZeroize st
+                    Error err
+                | Ok () ->
+                    st.ReseedCounter <- 1
+                    Ok ()
 
     let hmacDrbgGenerateInto (st: HmacDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError> =
         let reqLen = View.length outBytes
@@ -234,7 +245,7 @@ module Drbg : gradeZero =
             Error InvalidRequestLength
         elif not (validateOctetsOk additionalInput) then
             Octets.zeroize outBytes
-            Error HealthTestFailed
+            Error InvalidInput
         else
             let empty : int array = Array.zeroCreate 0
             let emptyView = View.asReadOnly (View.ofArray empty)
@@ -280,6 +291,8 @@ module Drbg : gradeZero =
                         st.ReseedCounter <- st.ReseedCounter + 1
                         Ok ()
 
+    // Caller supplies platform TRNG/OS health attestation (sourceHealthy) alongside RandomSourceDescriptor;
+    // RCT on entropy inputs is additionally enforced inside hmacDrbgInstantiate/hmacDrbgReseed (#46 item 5).
     let hmacDrbgGenerateCheckedInto
         (st: HmacDrbgState)
         (sourceDesc: RandomSourceDescriptor)
@@ -487,86 +500,92 @@ module Drbg : gradeZero =
         st.ReseedCounter
 
     let ctrDrbgInstantiate (useDerivationFunction: bool) (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) (maxReseedInterval: int) (maxBytesPerRequest: int) : Result<CtrDrbgState, RandomError> =
-        if maxReseedInterval <= 0 || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
+        if maxReseedInterval <= 0 || maxReseedInterval > MAX_SP800_90A_RESEED_INTERVAL || maxBytesPerRequest <= 0 || maxBytesPerRequest > MAX_SP800_90A_REQ_BYTES then
             Error InvalidRequestLength
         elif not (validateOctetsOk entropy) || not (validateOctetsOk nonce) || not (validateOctetsOk personalization) then
-            Error HealthTestFailed
-        elif useDerivationFunction && View.length entropy < MIN_ENTROPY_BYTES then
+            Error InvalidInput
+        elif useDerivationFunction && (View.length entropy < MIN_ENTROPY_BYTES || View.length nonce < MIN_NONCE_BYTES) then
             Error InvalidRequestLength
         elif (not useDerivationFunction) && (View.length entropy <> CTR_SEED_LEN || View.length personalization > CTR_SEED_LEN || View.length nonce <> 0) then
             Error InvalidRequestLength
         else
-            let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
-            let seedRes =
-                if useDerivationFunction then
-                    blockCipherDf48 entropy nonce personalization seed48
-                else
-                    let persLen = View.length personalization
-                    let mutable i = 0
-                    while i < CTR_SEED_LEN do
-                        let pByte = if i < persLen then personalization.[i] else 0
-                        seed48.[i] <- entropy.[i] ^^^ pByte
-                        i <- i + 1
-                    Ok ()
-            match seedRes with
-            | Error err ->
-                Octets.zeroize (View.ofArray seed48)
-                Error err
+            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+            | Error err -> Error err
             | Ok () ->
-                let st : CtrDrbgState = {
-                    Key = Array.zeroCreate CTR_KEY_LEN
-                    V = Array.zeroCreate CTR_BLOCK_LEN
-                    UseDerivationFunction = useDerivationFunction
-                    MaxReseedInterval = maxReseedInterval
-                    MaxBytesPerRequest = maxBytesPerRequest
-                    ReseedCounter = 1
-                    Zeroized = false
-                }
-                let uRes = ctrDrbgUpdate st seed48
-                Octets.zeroize (View.ofArray seed48)
-                match uRes with
+                let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
+                let seedRes =
+                    if useDerivationFunction then
+                        blockCipherDf48 entropy nonce personalization seed48
+                    else
+                        let persLen = View.length personalization
+                        let mutable i = 0
+                        while i < CTR_SEED_LEN do
+                            let pByte = if i < persLen then personalization.[i] else 0
+                            seed48.[i] <- entropy.[i] ^^^ pByte
+                            i <- i + 1
+                        Ok ()
+                match seedRes with
                 | Error err ->
-                    ctrDrbgZeroize st
+                    Octets.zeroize (View.ofArray seed48)
                     Error err
-                | Ok () -> Ok st
+                | Ok () ->
+                    let st : CtrDrbgState = {
+                        Key = Array.zeroCreate CTR_KEY_LEN
+                        V = Array.zeroCreate CTR_BLOCK_LEN
+                        UseDerivationFunction = useDerivationFunction
+                        MaxReseedInterval = maxReseedInterval
+                        MaxBytesPerRequest = maxBytesPerRequest
+                        ReseedCounter = 1
+                        Zeroized = false
+                    }
+                    let uRes = ctrDrbgUpdate st seed48
+                    Octets.zeroize (View.ofArray seed48)
+                    match uRes with
+                    | Error err ->
+                        ctrDrbgZeroize st
+                        Error err
+                    | Ok () -> Ok st
 
     let ctrDrbgReseed (st: CtrDrbgState) (entropy: ReadOnlyView<int>) (additionalInput: ReadOnlyView<int>) : Result<unit, RandomError> =
         if st.Zeroized then
             Error SourceUnavailable
         elif not (validateOctetsOk entropy) || not (validateOctetsOk additionalInput) then
-            Error HealthTestFailed
+            Error InvalidInput
         elif st.UseDerivationFunction && View.length entropy < MIN_ENTROPY_BYTES then
             Error InvalidRequestLength
         elif (not st.UseDerivationFunction) && (View.length entropy <> CTR_SEED_LEN || View.length additionalInput > CTR_SEED_LEN) then
             Error InvalidRequestLength
         else
-            let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
-            let seedRes =
-                if st.UseDerivationFunction then
-                    let empty : int array = Array.zeroCreate 0
-                    blockCipherDf48 entropy additionalInput (View.asReadOnly (View.ofArray empty)) seed48
-                else
-                    let addLen = View.length additionalInput
-                    let mutable i = 0
-                    while i < CTR_SEED_LEN do
-                        let aByte = if i < addLen then additionalInput.[i] else 0
-                        seed48.[i] <- entropy.[i] ^^^ aByte
-                        i <- i + 1
-                    Ok ()
-            match seedRes with
-            | Error err ->
-                Octets.zeroize (View.ofArray seed48)
-                Error err
+            match checkRepetitionCountTest entropy ENTROPY_RCT_CUTOFF with
+            | Error err -> Error err
             | Ok () ->
-                let uRes = ctrDrbgUpdate st seed48
-                Octets.zeroize (View.ofArray seed48)
-                match uRes with
+                let seed48 : int array = Array.zeroCreate CTR_SEED_LEN
+                let seedRes =
+                    if st.UseDerivationFunction then
+                        let empty : int array = Array.zeroCreate 0
+                        blockCipherDf48 entropy additionalInput (View.asReadOnly (View.ofArray empty)) seed48
+                    else
+                        let addLen = View.length additionalInput
+                        let mutable i = 0
+                        while i < CTR_SEED_LEN do
+                            let aByte = if i < addLen then additionalInput.[i] else 0
+                            seed48.[i] <- entropy.[i] ^^^ aByte
+                            i <- i + 1
+                        Ok ()
+                match seedRes with
                 | Error err ->
-                    ctrDrbgZeroize st
+                    Octets.zeroize (View.ofArray seed48)
                     Error err
                 | Ok () ->
-                    st.ReseedCounter <- 1
-                    Ok ()
+                    let uRes = ctrDrbgUpdate st seed48
+                    Octets.zeroize (View.ofArray seed48)
+                    match uRes with
+                    | Error err ->
+                        ctrDrbgZeroize st
+                        Error err
+                    | Ok () ->
+                        st.ReseedCounter <- 1
+                        Ok ()
 
     let ctrDrbgGenerateInto (st: CtrDrbgState) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, RandomError> =
         let reqLen = View.length outBytes
@@ -581,7 +600,7 @@ module Drbg : gradeZero =
             Error InvalidRequestLength
         elif not (validateOctetsOk additionalInput) then
             Octets.zeroize outBytes
-            Error HealthTestFailed
+            Error InvalidInput
         elif (not st.UseDerivationFunction) && View.length additionalInput > CTR_SEED_LEN then
             Octets.zeroize outBytes
             Error InvalidRequestLength
@@ -650,6 +669,8 @@ module Drbg : gradeZero =
                         st.ReseedCounter <- st.ReseedCounter + 1
                         Ok ()
 
+    // Caller supplies platform TRNG/OS health attestation (sourceHealthy) alongside RandomSourceDescriptor;
+    // RCT on entropy inputs is additionally enforced inside ctrDrbgInstantiate/ctrDrbgReseed (#46 item 5).
     let ctrDrbgGenerateCheckedInto
         (st: CtrDrbgState)
         (sourceDesc: RandomSourceDescriptor)

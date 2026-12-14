@@ -168,6 +168,7 @@ module X25519 : gradeZero =
     // RFC 7748 §5 constant-time Montgomery ladder scalar multiplication (raw output, including all-zero for low-order points).
     let scalarMultRawInto (scalar32: ReadOnlyView<int>) (uCoord32: ReadOnlyView<int>) (outShared32: View<int>) : Result<unit, CryptoError> =
         if View.length scalar32 <> KEY_LEN || View.length uCoord32 <> KEY_LEN || View.length outShared32 <> KEY_LEN then
+            Octets.zeroize outShared32
             Error InvalidLength
         else
             let badS = Octets.findInvalidOctet scalar32

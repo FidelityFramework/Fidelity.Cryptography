@@ -12,12 +12,6 @@ module Fidelity.Cryptography.Symmetric.Aes256Gcm
 open Fidelity.Cryptography.Core.Contracts
 open Fidelity.Cryptography.Core.Octets
 
-type MbsEpochNonceBudget = {
-    KeyEpoch: int
-    MaxInvocations: int
-    mutable IssuedCount: int
-}
-
 type MbsRecordIdentity = {
     StoreId: int
     RecordId: int
@@ -25,11 +19,22 @@ type MbsRecordIdentity = {
     KeyEpoch: int
 }
 
+type MbsNonceRange = {
+    KeyEpoch: int
+    StartCounter: int
+    EndExclusive: int
+}
+
 signature
+    type MbsEpochNonceBudget
     val aes256EncryptBlockInto (key32: ReadOnlyView<int>) (block16: ReadOnlyView<int>) (outBlock16: View<int>) : Result<unit, CryptoError>
     val sealInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
     val openInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
     val createMbsNonceBudget (keyEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError>
+    val resumeMbsNonceBudget (keyEpoch: int) (previousEpoch: int) (durableHighWaterMark: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError>
+    val currentMbsHighWaterMark (budget: MbsEpochNonceBudget) : int
+    val reserveMbsNonceRange (budget: MbsEpochNonceBudget) (count: int) : Result<MbsNonceRange, CryptoError>
+    val formatMbsNonceFromRangeInto (range: MbsNonceRange) (offsetInRange: int) (outNonce12: View<int>) : Result<unit, CryptoError>
     val reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError>
     val buildMbsTrustedAadInto (id: MbsRecordIdentity) (outAad34: View<int>) : Result<unit, CryptoError>
     val sealMbsEnvelopeInto (key32: ReadOnlyView<int>) (budget: MbsEpochNonceBudget) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
@@ -48,8 +53,16 @@ module Aes256Gcm : gradeZero =
     let literal MBS_HEADER_LEN = 18
     let literal MBS_OVERHEAD = 34
     let literal MBS_AAD_LEN = 34
-    // SP 800-38D §8.3: at most 2^32 - 2 blocks (~64 GiB) per key/IV; deterministic counter budget <= 2^32 - 1.
+    // SP 800-38D §5.2.1.1: plaintext/ciphertext length <= 2^39 - 256 bits = 2^36 - 32 bytes (68,719,476,704 bytes).
+    let literal MAX_GCM_PLAINTEXT_BYTES = 68719476704
+    // SP 800-38D §8.3: deterministic counter budget <= 2^32 - 1.
     let literal MAX_MBS_INVOCATIONS = 4294967295
+
+    type MbsEpochNonceBudget = {
+        KeyEpoch: int
+        MaxInvocations: int
+        mutable IssuedCount: int
+    }
 
     let rconTable : int array = [ 1; 2; 4; 8; 16; 32; 64 ]
 
@@ -608,9 +621,9 @@ module Aes256Gcm : gradeZero =
         hW.[3] <- loadU32BeArray hBytes 12
         Octets.zeroize (View.ofArray hBytes)
 
-    // SP 800-38D AES-256-GCM Seal.
+    // SP 800-38D AES-256-GCM Seal (enforces §5.2.1.1 max plaintext length <= 2^36 - 32 bytes, #46 item 4).
     let sealInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError> =
-        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length outTag16 <> TAG_LEN || View.length plaintext <> View.length outCiphertext then
+        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length outTag16 <> TAG_LEN || View.length plaintext <> View.length outCiphertext || View.length plaintext > MAX_GCM_PLAINTEXT_BYTES then
             Error InvalidLength
         else
             let badK = Octets.findInvalidOctet key32
@@ -643,9 +656,9 @@ module Aes256Gcm : gradeZero =
                 Octets.zeroize (View.ofArray tagArr)
                 Ok ()
 
-    // SP 800-38D AES-256-GCM Open (authentication-before-release: outPlaintext is untouched on tag failure).
+    // SP 800-38D AES-256-GCM Open (authentication-before-release: outPlaintext is untouched on tag failure; enforces §5.2.1.1 length guard).
     let openInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError> =
-        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length tag16 <> TAG_LEN || View.length ciphertext <> View.length outPlaintext then
+        if View.length key32 <> KEY_LEN || View.length iv <= 0 || View.length tag16 <> TAG_LEN || View.length ciphertext <> View.length outPlaintext || View.length ciphertext > MAX_GCM_PLAINTEXT_BYTES then
             Error InvalidLength
         else
             let badK = Octets.findInvalidOctet key32
@@ -678,12 +691,63 @@ module Aes256Gcm : gradeZero =
                 Octets.zeroize (View.ofArray computedTag)
                 if tagOk then Ok () else Error AuthenticationFailed
 
-    // MBS Epoch Nonce Budget & Canonical Sealing Envelope (Key-Custody-Entropy-and-Sealing).
+    // MBS Epoch Nonce Budget & Durable High-Water-Mark Resume (Key-Custody-Entropy-and-Sealing, #46 item 1).
     let createMbsNonceBudget (keyEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError> =
         if keyEpoch < 0 || keyEpoch > W32 || maxInvocations <= 0 || maxInvocations > MAX_MBS_INVOCATIONS then
             Error InvalidPublicInput
         else
             Ok { KeyEpoch = keyEpoch; MaxInvocations = maxInvocations; IssuedCount = 0 }
+
+    // Resume an MBS nonce budget after restart or epoch rotation using a durably persisted high-water mark.
+    //   - Refuses epoch rollback (keyEpoch < previousEpoch) with StaleKeyReference.
+    //   - Refuses re-creating the SAME epoch without a strictly positive durable high-water mark (durableHighWaterMark <= 0)
+    //     with InvalidPublicInput, preventing post-restart nonce reuse under the same key.
+    //   - Refuses exhausted high-water marks (durableHighWaterMark >= maxInvocations) with ExhaustedRandomness.
+    //   - On valid restart at the same epoch, discards all unused pre-restart counters [0 .. durableHighWaterMark - 1].
+    let resumeMbsNonceBudget (keyEpoch: int) (previousEpoch: int) (durableHighWaterMark: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError> =
+        if keyEpoch < 0 || keyEpoch > W32 || previousEpoch < 0 || previousEpoch > W32 || maxInvocations <= 0 || maxInvocations > MAX_MBS_INVOCATIONS || durableHighWaterMark < 0 then
+            Error InvalidPublicInput
+        elif keyEpoch < previousEpoch then
+            Error StaleKeyReference
+        elif keyEpoch = previousEpoch && durableHighWaterMark <= 0 then
+            Error InvalidPublicInput
+        elif durableHighWaterMark >= maxInvocations then
+            Error ExhaustedRandomness
+        else
+            Ok { KeyEpoch = keyEpoch; MaxInvocations = maxInvocations; IssuedCount = durableHighWaterMark }
+
+    let currentMbsHighWaterMark (budget: MbsEpochNonceBudget) : int =
+        budget.IssuedCount
+
+    // Atomically reserve a contiguous range [StartCounter, EndExclusive) of nonces so the MBS/Platform owner
+    // can durably persist EndExclusive as the new high-water mark before issuing any nonce in the range.
+    let reserveMbsNonceRange (budget: MbsEpochNonceBudget) (count: int) : Result<MbsNonceRange, CryptoError> =
+        if count <= 0 || count > MAX_MBS_INVOCATIONS then
+            Error InvalidPublicInput
+        elif budget.IssuedCount < 0 || budget.IssuedCount > budget.MaxInvocations - count then
+            Error ExhaustedRandomness
+        else
+            let startCtr = budget.IssuedCount
+            let endExcl = startCtr + count
+            budget.IssuedCount <- endExcl
+            Ok { KeyEpoch = budget.KeyEpoch; StartCounter = startCtr; EndExclusive = endExcl }
+
+    let formatMbsNonceFromRangeInto (range: MbsNonceRange) (offsetInRange: int) (outNonce12: View<int>) : Result<unit, CryptoError> =
+        if View.length outNonce12 <> MBS_NONCE_LEN then
+            Error InvalidLength
+        elif range.KeyEpoch < 0 || range.KeyEpoch > W32 || range.StartCounter < 0 || range.EndExclusive <= range.StartCounter || offsetInRange < 0 || range.StartCounter + offsetInRange >= range.EndExclusive then
+            Octets.zeroize outNonce12
+            Error InvalidPublicInput
+        else
+            let ctr = range.StartCounter + offsetInRange
+            let buf : int array = Array.zeroCreate 12
+            storeU32BeArray buf 0 range.KeyEpoch
+            storeU64BeArray buf 4 ctr
+            let mutable i = 0
+            while i < 12 do
+                outNonce12.[i] <- buf.[i]
+                i <- i + 1
+            Ok ()
 
     // Deterministic unique 96-bit MBS nonce = epoch_u32_be || counter_u64_be; fails closed on exhaustion (zero fallback).
     let reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError> =

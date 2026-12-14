@@ -56,6 +56,20 @@ module HkdfSha256 : gradeZero =
                 Octets.zeroize outOkm
                 Error (InvalidOctet badInfo)
             else
+                // Copy PRK and info into local buffers before writing outOkm so aliasing outOkm with prk32/info is safe (#46 item 6).
+                let prkCopy : int array = Array.zeroCreate HASH_LEN
+                let mutable cp = 0
+                while cp < HASH_LEN do
+                    prkCopy.[cp] <- prk32.[cp]
+                    cp <- cp + 1
+                let infoLen = View.length info
+                let infoCopy : int array = Array.zeroCreate infoLen
+                cp <- 0
+                while cp < infoLen do
+                    infoCopy.[cp] <- info.[cp]
+                    cp <- cp + 1
+                let prkView = View.asReadOnly (View.ofArray prkCopy)
+                let infoView = View.asReadOnly (View.ofArray infoCopy)
                 // ceil(okmLen / 32) without hardware division: (okmLen + 31) >>> 5.
                 let nBlocks = (okmLen + 31) >>> 5
                 let empty : int array = Array.zeroCreate 0
@@ -70,7 +84,7 @@ module HkdfSha256 : gradeZero =
                     let prevView =
                         if blockIdx = 1 then View.asReadOnly (View.ofArray empty)
                         else View.asReadOnly (View.ofArray tBlock)
-                    let r = HmacSha256.compute3Into prk32 prevView info (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock)
+                    let r = HmacSha256.compute3Into prkView prevView infoView (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock)
                     match r with
                     | Error err ->
                         errOpt <- Some err
@@ -85,6 +99,8 @@ module HkdfSha256 : gradeZero =
                         written <- written + take
                     blockIdx <- blockIdx + 1
                 Octets.zeroize (View.ofArray tBlock)
+                Octets.zeroize (View.ofArray prkCopy)
+                Octets.zeroize (View.ofArray infoCopy)
                 match errOpt with
                 | Some err ->
                     Octets.zeroize outOkm

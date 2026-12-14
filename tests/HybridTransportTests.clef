@@ -375,6 +375,10 @@ let runBuiltInSuite () : int =
             let rt = Hybrid.readSessionTranscriptHashInto sess (View.ofArray th1)
             let mixedCk : int array = Array.zeroCreate 32
             let rMix = Hybrid.mixPskIntoChainingKeyInto (View.asReadOnly (View.ofArray wgProtoHash)) sess (View.ofArray mixedCk)
+            let kdf3Ck : int array = Array.zeroCreate 32
+            let kdf3Tau2 : int array = Array.zeroCreate 32
+            let kdf3Key : int array = Array.zeroCreate 32
+            let rKdf3 = Hybrid.mixPskKdf3Into (View.asReadOnly (View.ofArray wgProtoHash)) sess (View.ofArray kdf3Ck) (View.ofArray kdf3Tau2) (View.ofArray kdf3Key)
             Hybrid.teardownSession sess
             let activeAfter = Hybrid.isSessionActive sess
             let staleOut : int array = Array.zeroCreate 32
@@ -390,17 +394,27 @@ let runBuiltInSuite () : int =
             fillByte staleOut 170
             let rmStale = Hybrid.mixPskIntoChainingKeyInto (View.asReadOnly (View.ofArray wgProtoHash)) sess (View.ofArray staleOut)
             let staleWiped4 = allEqualByte staleOut 0
+            let stCk : int array = Array.zeroCreate 32
+            let stT2 : int array = Array.zeroCreate 32
+            let stK3 : int array = Array.zeroCreate 32
+            fillByte stCk 170; fillByte stT2 170; fillByte stK3 170
+            let rk3Stale = Hybrid.mixPskKdf3Into (View.asReadOnly (View.ofArray wgProtoHash)) sess (View.ofArray stCk) (View.ofArray stT2) (View.ofArray stK3)
+            let staleWiped5 = allEqualByte stCk 0 && allEqualByte stT2 0 && allEqualByte stK3 0
             activeBefore
-            && isOkUnit rp && isOkUnit rc && isOkUnit rt && isOkUnit rMix
-            && arraysEqual mixedCk ck1
+            && isOkUnit rp && isOkUnit rc && isOkUnit rt && isOkUnit rMix && isOkUnit rKdf3
+            && arraysEqual mixedCk ck1 && arraysEqual kdf3Ck ck1
             && (not (X25519.isAllZero32 (View.asReadOnly (View.ofArray psk1))))
             && (not (X25519.isAllZero32 (View.asReadOnly (View.ofArray ck1))))
+            && (not (X25519.isAllZero32 (View.asReadOnly (View.ofArray kdf3Tau2))))
+            && (not (X25519.isAllZero32 (View.asReadOnly (View.ofArray kdf3Key))))
+            && (not (arraysEqual kdf3Ck kdf3Tau2)) && (not (arraysEqual kdf3Tau2 kdf3Key))
             && (not activeAfter)
             && isErrTag rpStale "StaleKeyReference" && staleWiped1
             && isErrTag rcStale "StaleKeyReference" && staleWiped2
             && isErrTag rtStale "StaleKeyReference" && staleWiped3
             && isErrTag rmStale "StaleKeyReference" && staleWiped4
-    checkTest st wgOk "WireGuard hybrid session derives 256-bit PSK/mix-seed, mixes chaining key, and enforces teardown StaleKeyReference erasure"
+            && isErrTag rk3Stale "StaleKeyReference" && staleWiped5
+    checkTest st wgOk "WireGuard hybrid session derives 256-bit PSK/mix-seed, executes full KDF3 (ck/tau2/kappa), and enforces teardown StaleKeyReference erasure"
 
     // Bound responder-side deriveWireGuardHybridSessionDecaps matches initiator PSK and changes on tampered mlKemCt
     let mlDSeed = hexToBytes "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
@@ -466,6 +480,32 @@ let runBuiltInSuite () : int =
             | Error _, Ok s -> Hybrid.teardownSession s; false
             | Error _, Error _ -> false
     checkTest st boundMatchOk "WireGuard deriveWireGuardHybridSessionDecaps binds ML-KEM-768 decaps + X25519 DH and changes PSK on tampered ct"
+
+    // Exact ek/dk binding negative control (#47 item 3): mismatched mlKemPk1184 vs dk[1152..2336) refused with InvalidPublicInput
+    let mismatchPk = cloneArray boundPk
+    mismatchPk.[0] <- mismatchPk.[0] ^^^ 1
+    let ekDkMismatchRefused =
+        match Hybrid.deriveWireGuardHybridSessionDecaps
+                (View.asReadOnly (View.ofArray boundDk))
+                (View.asReadOnly (View.ofArray bobSk))
+                (View.asReadOnly (View.ofArray anchor32))
+                (View.asReadOnly (View.ofArray alicePk))
+                (View.asReadOnly (View.ofArray bobPk))
+                (View.asReadOnly (View.ofArray alicePk))
+                (View.asReadOnly (View.ofArray mismatchPk))
+                (View.asReadOnly (View.ofArray boundCt))
+                (View.asReadOnly (View.ofArray ceremonyId)) with
+        | Error InvalidPublicInput -> true
+        | Ok s -> Hybrid.teardownSession s; false
+        | Error _ -> false
+    checkTest st ekDkMismatchRefused "WireGuard (#47): deriveWireGuardHybridSessionDecaps refuses mismatched mlKemPk1184 vs dk[1152..2336) with InvalidPublicInput"
+
+    // X25519.scalarMultRawInto zeroes outShared32 on InvalidLength (#47 item 5)
+    let xBadOut : int array = Array.zeroCreate 32
+    fillByte xBadOut 170
+    let shortSk : int array = Array.zeroCreate 16
+    let rXBadLen = X25519.scalarMultRawInto (View.asReadOnly (View.ofArray shortSk)) (View.asReadOnly (View.ofArray bobPk)) (View.ofArray xBadOut)
+    checkTest st (isErrTag rXBadLen "InvalidLength" && allEqualByte xBadOut 0) "X25519 (#47): scalarMultRawInto zeros outShared32 on InvalidLength"
 
     // Transcript binding: changing ceremonyId changes PSK and mix seed
     let wgDiffCid =
@@ -662,6 +702,45 @@ let evalSpec (spec: string) : int =
                 let tg = cryptoErrTag e
                 Console.writeln $"ERR:{tg}"
                 0
+        elif sliceEqualsAscii bytes 0 opEnd "wg-kdf3" && cCount = 2 then
+            let ckHexIn = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let cidIn = hexSliceToBytes bytes (colons.[1] + 1) len
+            let mlD = hexToBytes "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+            let mlZ = hexToBytes "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"
+            let mlM = hexToBytes "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f"
+            let pkM : int array = Array.zeroCreate 1184
+            let dkM : int array = Array.zeroCreate 2400
+            let ctM : int array = Array.zeroCreate 1088
+            let ssM : int array = Array.zeroCreate 32
+            let _ = MlKem.keygenInternal MlKem768Param (View.asReadOnly (View.ofArray mlD)) (View.asReadOnly (View.ofArray mlZ)) (View.ofArray pkM) (View.ofArray dkM)
+            let _ = MlKem.encapsInternal MlKem768Param (View.asReadOnly (View.ofArray pkM)) (View.asReadOnly (View.ofArray mlM)) (View.ofArray ctM) (View.ofArray ssM)
+            let xSs = hexToBytes "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+            let anc = hexToBytes "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa"
+            let iPk = hexToBytes "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            let rPk = hexToBytes "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+            match Hybrid.deriveWireGuardHybridSession (View.asReadOnly (View.ofArray ssM)) (View.asReadOnly (View.ofArray xSs)) (View.asReadOnly (View.ofArray anc)) (View.asReadOnly (View.ofArray iPk)) (View.asReadOnly (View.ofArray rPk)) (View.asReadOnly (View.ofArray iPk)) (View.asReadOnly (View.ofArray pkM)) (View.asReadOnly (View.ofArray ctM)) (View.asReadOnly (View.ofArray cidIn)) with
+            | Error e ->
+                let tg = cryptoErrTag e
+                Console.writeln $"ERR:{tg}"
+                0
+            | Ok sess ->
+                let q32 : int array = Array.zeroCreate 32
+                let outCk : int array = Array.zeroCreate 32
+                let outT2 : int array = Array.zeroCreate 32
+                let outK3 : int array = Array.zeroCreate 32
+                let rq = Hybrid.readSessionPskInto sess (View.ofArray q32)
+                let rk = Hybrid.mixPskKdf3Into (View.asReadOnly (View.ofArray ckHexIn)) sess (View.ofArray outCk) (View.ofArray outT2) (View.ofArray outK3)
+                Hybrid.teardownSession sess
+                if isOkUnit rq && isOkUnit rk then
+                    let qh = bytesToHex q32
+                    let ckh = bytesToHex outCk
+                    let t2h = bytesToHex outT2
+                    let k3h = bytesToHex outK3
+                    Console.writeln $"OK:{qh}:{ckh}:{t2h}:{k3h}"
+                    0
+                else
+                    Console.writeln "ERR:kdf3"
+                    0
         else
             Console.ewriteln "ERR:unknown-op"
             2

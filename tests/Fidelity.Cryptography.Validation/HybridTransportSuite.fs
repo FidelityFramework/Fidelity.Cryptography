@@ -215,9 +215,11 @@ registerHooks({
       const f = specifier.slice("@noble/hashes/".length).replace(/\.js$/, ".ts");
       return { url: pathToFileURL(path.join(hashesDir, f)).href, shortCircuit: true };
     }
-    if (specifier === "@noble/curves/ed25519.js") return { url: "virtual:x25519-only", shortCircuit: true };
+    if (specifier === "@noble/curves/ed25519.js") {
+      return { url: pathToFileURL(path.join(curvesDir, "ed25519.ts")).href, shortCircuit: true };
+    }
     if (specifier === "@noble/curves/nist.js") return { url: "virtual:nist-disabled", shortCircuit: true };
-    if (specifier === "@noble/curves/abstract/edwards.js" || specifier === "@noble/curves/abstract/weierstrass.js") {
+    if (specifier === "@noble/curves/abstract/weierstrass.js") {
       return { url: "virtual:empty-types", shortCircuit: true };
     }
     if (specifier.startsWith("@noble/curves/")) {
@@ -228,21 +230,6 @@ registerHooks({
   },
   load(url, context, nextLoad) {
     if (url === "virtual:empty-types") return { format: "module", shortCircuit: true, source: "export {};" };
-    if (url === "virtual:x25519-only") {
-      const montUrl = pathToFileURL(path.join(curvesDir, "abstract/montgomery.ts")).href;
-      return {
-        format: "module", shortCircuit: true,
-        source: `
-          import { montgomery } from ${JSON.stringify(montUrl)};
-          const P = (1n << 255n) - 19n;
-          export const x25519 = montgomery({
-            P, type: "x25519",
-            adjustScalarBytes(b) { b[0] &= 248; b[31] &= 127; b[31] |= 64; return b; },
-            powPminus2(x) { const m = (a) => ((a % P) + P) % P; let r = 1n, b = m(x), e = P - 2n; while (e > 0n) { if (e & 1n) r = (r * b) % P; b = (b * b) % P; e >>= 1n; } return r; }
-          });
-        `
-      };
-    }
     if (url === "virtual:nist-disabled") {
       return {
         format: "module", shortCircuit: true,
@@ -267,7 +254,7 @@ registerHooks({
 
 const { blake2s } = await import(pathToFileURL(path.join(hashesDir, "blake2.ts")).href);
 const { hmac } = await import(pathToFileURL(path.join(hashesDir, "hmac.ts")).href);
-const { x25519 } = await import("virtual:x25519-only");
+const { x25519 } = await import(pathToFileURL(path.join(curvesDir, "ed25519.ts")).href);
 const { ml_kem768_x25519 } = await import(pathToFileURL(path.join(pqDir, "hybrid.ts")).href);
 
 const fromHex = (h) => h.length === 0 ? new Uint8Array(0) : Uint8Array.from(Buffer.from(h, "hex"));
@@ -332,8 +319,48 @@ for (const it of items) {
                                         if ok then diffPass <- diffPass + 1
                                         record ok $"Noble differential '{lbl}' mismatch: clef='{cOut}' vs noble='{nOut}'"
                                     nIdx <- nIdx + 4
-                                notes.Add($"Offline differential vs verbatim SHA-256-verified @noble/hashes 2.5.0 + @noble/curves 2.5.0 + @noble/post-quantum 0.7.0 hybrid.ts ml_kem768_x25519 (12 BLAKE2s/HMAC + 10 X25519 + 20 X-Wing keygen/encaps/decaps/implicit-reject): {diffPass}/{expectedTotal} passed")
-                                Ok ()
+                                notes.Add($"Offline differential vs verbatim SHA-256-verified @noble/hashes 2.5.0 + @noble/curves 2.5.0 (ed25519.ts x25519) + @noble/post-quantum 0.8.0 (hybrid.ts ml_kem768_x25519) (12 BLAKE2s/HMAC + 10 X25519 + 20 X-Wing keygen/encaps/decaps/implicit-reject): {diffPass}/{expectedTotal} passed")
+
+                                // WireGuard Noise IKpsk2 KDF3(C, Q) differential against verbatim @noble/hashes blake2s + hmac (#47 item 2)
+                                let wgCkHex = "60e26daef327efc02ec335e2a025d2d016eb4206f87277f52d38d1988b78cd36"
+                                let wgCidHex = "77672d6b6466332d766563746f722d31"
+                                match evalManyChunked binaryPath repoRoot [ $"wg-kdf3:{wgCkHex}:{wgCidHex}" ] with
+                                | Error err -> Error err
+                                | Ok wgOut ->
+                                    let parts = wgOut.[0].Split(':')
+                                    if parts.Length <> 5 || parts.[0] <> "OK" then
+                                        record false $"WireGuard KDF3 native op failed: '{wgOut.[0]}'"
+                                        Ok ()
+                                    else
+                                        let qHex, ckOut, t2Out, k3Out = parts.[1], parts.[2], parts.[3], parts.[4]
+                                        let kdf3Js = $"""
+import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
+const hashesDir = path.join(process.cwd(), "artifacts/upstream-cache/noble-hashes/c8d739c12a1cde9b4431b3f3115a3fa2282479dc/src");
+const {{ blake2s }} = await import(pathToFileURL(path.join(hashesDir, "blake2.ts")).href);
+const {{ hmac }} = await import(pathToFileURL(path.join(hashesDir, "hmac.ts")).href);
+const fromHex = (h) => Uint8Array.from(Buffer.from(h, "hex"));
+const toHex = (b) => Buffer.from(b).toString("hex");
+const cat = (a, b) => {{ const r = new Uint8Array(a.length + b.length); r.set(a, 0); r.set(b, a.length); return r; }};
+const C = fromHex("{wgCkHex}");
+const Q = fromHex("{qHex}");
+const temp = hmac(blake2s, C, Q);
+const tau1 = hmac(blake2s, temp, new Uint8Array([1]));
+const tau2 = hmac(blake2s, temp, cat(tau1, new Uint8Array([2])));
+const tau3 = hmac(blake2s, temp, cat(tau2, new Uint8Array([3])));
+console.log("OK:" + toHex(tau1) + ":" + toHex(tau2) + ":" + toHex(tau3));
+"""
+                                        match runProcess "node" repoRoot [ "--experimental-strip-types"; "--input-type=module"; "-e"; kdf3Js ] None 30_000 with
+                                        | Error err -> Error err
+                                        | Ok kr when kr.TimedOut || kr.ExitCode <> 0 ->
+                                            Error $"WireGuard KDF3 Noble oracle failed: {kr.StdErr}{kr.StdOut}"
+                                        | Ok kr ->
+                                            let expLine = kr.StdOut.Trim()
+                                            let actLine = $"OK:{ckOut}:{t2Out}:{k3Out}"
+                                            let ok = actLine = expLine
+                                            record ok $"WireGuard KDF3 differential mismatch: clef='{actLine}' vs noble='{expLine}'"
+                                            notes.Add($"WireGuard Noise IKpsk2 KDF3(C, Q) (tau1/tau2/tau3) differential vs verbatim @noble/hashes blake2s+hmac: {(if ok then 1 else 0)}/1 matched")
+                                            Ok ()
 
 let private divInstrRx = Regex(@"\t(i?div[lqwb]?)(?:\s|$)", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
@@ -424,7 +451,7 @@ let private verifyElfGates
             ("Blake2s", "compress", 2)
             ("Blake2s", "zeroize", 2)
             ("Blake2s", "hmacInto", 9)
-            ("X25519", "scalarMultRawInto", 21)
+            ("X25519", "scalarMultRawInto", 22)
             ("X25519", "scalarMultInto", 1)
             ("Hybrid", "xWingCombineInto", 1)
             ("Hybrid", "xWingExpandSecret", 3)
@@ -434,6 +461,7 @@ let private verifyElfGates
             ("Hybrid", "deriveWireGuardHybridSession", 7)
             ("Hybrid", "deriveWireGuardHybridSessionDecaps", 2)
             ("Hybrid", "mixPskIntoChainingKeyInto", 6)
+            ("Hybrid", "mixPskKdf3Into", 17)
             ("Hybrid", "teardownSession", 3)
         ]
         let mutable zeroizePass = 0
@@ -486,6 +514,7 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
         let buildTargets = [
             "src/Hash/Fidelity.Cryptography.Hash.fidproj"
             "src/Kem/Fidelity.Cryptography.Kem.fidproj"
+            "src/Kem/Fidelity.Cryptography.Kem.Hybrid.fidproj"
             "tests/HybridTransportTests.fidproj"
         ]
         let mutable buildErr : string option = None
