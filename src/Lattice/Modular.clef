@@ -12,11 +12,26 @@ signature
     val isCanonical (q: int) (a: int) : bool
     val modAdd (q: int) (a: int) (b: int) : int
     val modSub (q: int) (a: int) (b: int) : int
+    val modAddVerified (q: int) (a: int) (b: int) : int
+        require (2 <= q && q <= 1073741824 && 0 <= a && a < q && 0 <= b && b < q)
+        ensure fun r -> 0 <= r && r < q
+    val modSubVerified (q: int) (a: int) (b: int) : int
+        require (2 <= q && q <= 1073741824 && 0 <= a && a < q && 0 <= b && b < q)
+        ensure fun r -> 0 <= r && r < q
     val modAddChecked (q: int) (a: int) (b: int) : Result<int, ModError>
     val modSubChecked (q: int) (a: int) (b: int) : Result<int, ModError>
     val makeBarrettContract (ringId: LatticeRingId) (l: int) (q: int) : Result<BarrettLimbContract, ModError>
     val barrettReduceRaw (c: BarrettLimbContract) (z: int) : int
     val barrettMulRaw (c: BarrettLimbContract) (a: int) (b: int) : int
+    val barrettReduceStepVerified (q: int) (rPrime: int) : int
+        require (2 <= q && q <= 1073741824 && 0 <= rPrime && rPrime < 3 * q)
+        ensure fun r -> 0 <= r && r < q
+    val barrettMulMlKemVerified (a: int) (b: int) : int
+        require (0 <= a && a < 3329 && 0 <= b && b < 3329)
+        ensure fun r -> 0 <= r && r < 3329
+    val barrettMulBfv65537Verified (a: int) (b: int) : int
+        require (0 <= a && a < 65537 && 0 <= b && b < 65537)
+        ensure fun r -> 0 <= r && r < 65537
     val barrettMulChecked (c: BarrettLimbContract) (a: int) (b: int) : Result<int, ModError>
     val lazyReductionBudgetFits (q: int) (k: int) (accWidthBits: int) : bool
     val makeMontgomeryContract (ringId: LatticeRingId) (radixBits: int) (q: int) : Result<MontgomeryLimbContract, ModError>
@@ -43,16 +58,26 @@ signature
 end
 module Modular : gradeZero =
     let literal MAX_NATIVE_LIMB_L = 30
+    let literal MAX_MODPOW_Q = 1073741824
 
     let isCanonical (q: int) (a: int) : bool =
         q > 1 && a >= 0 && a < q
 
-    // Branchless conditional subtraction: given 0 <= x < 2q, returns x - q if x >= q else x.
-    // Relies on signed arithmetic right-shift (diff >>> 63 is -1 when diff < 0, 0 when diff >= 0).
+    // Pure branchless conditional subtraction via Bits.select (0 branches, 0 cmov, width-independent across 32/64-bit targets; #9, #41).
     let subIfGe (x: int) (q: int) : int =
-        let diff = x - q
-        let negMask = diff >>> 63
-        diff + (q &&& negMask)
+        Bits.select (x >= q) (x - q) x
+
+    // Contract-verified single conditional subtraction: 0 <= x < 2q -> 0 <= r < q.
+    let subIfGeVerified (x: int) (q: int) : int =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= x && x < 2 * q)
+        ensure fun r -> 0 <= r && r < q
+        Bits.select (x >= q) (x - q) x
+
+    // Contract-verified first Barrett subtraction: 0 <= x < 3q -> 0 <= r < 2q.
+    let subIfGe3Verified (x: int) (q: int) : int =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= x && x < 3 * q)
+        ensure fun r -> 0 <= r && r < 2 * q
+        Bits.select (x >= q) (x - q) x
 
     // Canonical branchless modular addition for 0 <= a, b < q.
     let modAdd (q: int) (a: int) (b: int) : int =
@@ -61,20 +86,73 @@ module Modular : gradeZero =
     // Canonical branchless modular subtraction for 0 <= a, b < q.
     let modSub (q: int) (a: int) (b: int) : int =
         let diff = a - b
-        let negMask = diff >>> 63
-        diff + (q &&& negMask)
+        Bits.select (diff < 0) (diff + q) diff
+
+    // Contract-verified modular addition (Tier 2 bounds + Tier 4a branchless CT; #9).
+    let modAddVerified (q: int) (a: int) (b: int) : int =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= a && a < q && 0 <= b && b < q)
+        ensure fun r -> 0 <= r && r < q
+        subIfGeVerified (a + b) q
+
+    // Contract-verified modular subtraction (Tier 2 bounds + Tier 4a branchless CT; #9).
+    let modSubVerified (q: int) (a: int) (b: int) : int =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= a && a < q && 0 <= b && b < q)
+        ensure fun r -> 0 <= r && r < q
+        let diff = a - b
+        Bits.select (diff < 0) (diff + q) diff
+
+    // Contract-verified two-step branchless Barrett tail reduction: 0 <= rPrime < 3q -> 0 <= r < q (#9).
+    let barrettReduceStepVerified (q: int) (rPrime: int) : int =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= rPrime && rPrime < 3 * q)
+        ensure fun r -> 0 <= r && r < q
+        let r1 = subIfGe3Verified rPrime q
+        subIfGeVerified r1 q
+
+    // End-to-end Tier 2 + Tier 4a verified Barrett multiplication for ML-KEM (l=12, q=3329, mu=5039; #9):
+    // Derives z < 2^24, z_hi < 2^13, p < 2^26, 0 <= r_prime < 3q, and 0 <= r < q directly on the actual shift-based code!
+    let barrettMulMlKemVerified (a: int) (b: int) : int =
+        require (0 <= a && a < 3329 && 0 <= b && b < 3329)
+        ensure fun r -> 0 <= r && r < 3329
+        let z = a * b
+        prove (0 <= z && z <= 11075584 && z < 16777216)
+        let zHi = z >>> 11
+        prove (0 <= zHi && zHi < 8192)
+        let p = zHi * 5039
+        prove (0 <= p && p < 67108864)
+        let qHat = p >>> 13
+        let rPrime = z - qHat * 3329
+        prove (0 <= rPrime && rPrime < 3 * 3329)
+        barrettReduceStepVerified 3329 rPrime
+
+    // End-to-end Tier 2 + Tier 4a verified Barrett multiplication for BFV limb q=65537 (l=17, mu=262140; #9):
+    // Derives z < 2^34, z_hi < 2^18, p < 2^36, 0 <= r_prime < 3q, and 0 <= r < q directly on the actual shift-based code!
+    let barrettMulBfv65537Verified (a: int) (b: int) : int =
+        require (0 <= a && a < 65537 && 0 <= b && b < 65537)
+        ensure fun r -> 0 <= r && r < 65537
+        let z = a * b
+        prove (0 <= z && z <= 4294967296 && z < 17179869184)
+        let zHi = z >>> 16
+        prove (0 <= zHi && zHi < 262144)
+        let p = zHi * 262140
+        prove (0 <= p && p < 68719476736)
+        let qHat = p >>> 18
+        prove (65536 * qHat <= 65535 * zHi)
+        prove (65537 * qHat <= 65536 * zHi)
+        let rPrime = z - qHat * 65537
+        prove (0 <= rPrime && rPrime < 3 * 65537)
+        barrettReduceStepVerified 65537 rPrime
 
     let modAddChecked (q: int) (a: int) (b: int) : Result<int, ModError> =
-        if q <= 1 then Error InvalidRingParameters
-        elif not (isCanonical q a) then Error (NonCanonicalElement a)
-        elif not (isCanonical q b) then Error (NonCanonicalElement b)
-        else Ok (modAdd q a b)
+        if q < 2 || q > MAX_MODPOW_Q then Error InvalidRingParameters
+        elif a < 0 || a >= q then Error (NonCanonicalElement a)
+        elif b < 0 || b >= q then Error (NonCanonicalElement b)
+        else Ok (modAddVerified q a b)
 
     let modSubChecked (q: int) (a: int) (b: int) : Result<int, ModError> =
-        if q <= 1 then Error InvalidRingParameters
-        elif not (isCanonical q a) then Error (NonCanonicalElement a)
-        elif not (isCanonical q b) then Error (NonCanonicalElement b)
-        else Ok (modSub q a b)
+        if q < 2 || q > MAX_MODPOW_Q then Error InvalidRingParameters
+        elif a < 0 || a >= q then Error (NonCanonicalElement a)
+        elif b < 0 || b >= q then Error (NonCanonicalElement b)
+        else Ok (modSubVerified q a b)
 
     // Construct a worked fixed-point Barrett limb contract per HelloFHE Cache-Aware Compilation:
     // l >= 2, l <= 30 (exact signed 64-bit intermediate p < 2^(2l+2) <= 2^62 < 2^63),
@@ -85,18 +163,21 @@ module Modular : gradeZero =
         else
             let loBound = 1 <<< (l - 1)
             let hiBound = 1 <<< l
-            if q <= loBound || q >= hiBound then
+            if q <= loBound || q >= hiBound || q > MAX_MODPOW_Q then
                 Error InvalidRingParameters
             else
                 let twoPow2L = 1 <<< (2 * l)
                 let mu = twoPow2L / q
-                Ok {
-                    RingId = ringId
-                    LimbWidthL = l
-                    ModulusQ = q
-                    MultiplierMu = mu
-                    MaxInputExclusive = q
-                }
+                if mu <= 0 then
+                    Error InvalidRingParameters
+                else
+                    Ok {
+                        RingId = ringId
+                        LimbWidthL = l
+                        ModulusQ = q
+                        MultiplierMu = mu
+                        MaxInputExclusive = q
+                    }
 
     // Worked Barrett reduction for 0 <= z < q^2 (exact intermediate capacity < 2^(2l+2)):
     // z_hi = floor(z / 2^(l-1))
@@ -142,18 +223,22 @@ module Modular : gradeZero =
         else
             let maxAcc = (1 <<< accWidthBits) - 1
             let qm1 = q - 1
-            if qm1 > maxAcc / qm1 then
+            if qm1 <= 0 || qm1 > maxAcc / qm1 then
                 false
             else
                 let maxTerm = qm1 * qm1
-                k <= maxAcc / maxTerm
+                if maxTerm <= 0 then false
+                else k <= maxAcc / maxTerm
 
     // Compute q^(-1) mod 2^radixBits via Newton-Hensel lifting (odd q only).
     let computeOddInvModPow2 (q: int) (radixBits: int) : int =
+        require (2 <= radixBits && radixBits <= MAX_NATIVE_LIMB_L && q >= 3)
         let mask = (1 <<< radixBits) - 1
         let mutable inv = 1
         let mutable bits = 1
         while bits < radixBits do
+            invariant (1 <= bits)
+            decreases (radixBits - bits)
             let term = (2 - ((q * inv) &&& mask)) &&& mask
             inv <- (inv * term) &&& mask
             bits <- bits * 2
@@ -161,10 +246,13 @@ module Modular : gradeZero =
 
     // Compute R^2 mod q using exact repeated doubling modulo q (avoids R^2 overflow).
     let computeR2ModQ (q: int) (radixBits: int) : int =
+        require (2 <= radixBits && radixBits <= MAX_NATIVE_LIMB_L && 3 <= q && q <= MAX_MODPOW_Q)
         let mutable acc = 1
         let mutable i = 0
         let totalDoublings = 2 * radixBits
         while i < totalDoublings do
+            invariant (0 <= i && i <= totalDoublings)
+            decreases (totalDoublings - i)
             acc <- modAdd q acc acc
             i <- i + 1
         acc
@@ -172,7 +260,7 @@ module Modular : gradeZero =
     let makeMontgomeryContract (ringId: LatticeRingId) (radixBits: int) (q: int) : Result<MontgomeryLimbContract, ModError> =
         if radixBits < 2 || radixBits > MAX_NATIVE_LIMB_L then
             Error InvalidRingParameters
-        elif q <= 2 || (q % 2) = 0 then
+        elif q <= 2 || q > MAX_MODPOW_Q || (q % 2) = 0 then
             Error InvalidRingParameters
         else
             let r = 1 <<< radixBits
@@ -183,14 +271,17 @@ module Modular : gradeZero =
                 let qInv = computeOddInvModPow2 q radixBits
                 let negQInv = (r - qInv) &&& mask
                 let r2 = computeR2ModQ q radixBits
-                Ok {
-                    RingId = ringId
-                    ModulusQ = q
-                    RadixBits = radixBits
-                    RadixMask = mask
-                    NegQInvModR = negQInv
-                    R2ModQ = r2
-                }
+                if mask < 0 || negQInv < 0 || r2 < 0 then
+                    Error InvalidRingParameters
+                else
+                    Ok {
+                        RingId = ringId
+                        ModulusQ = q
+                        RadixBits = radixBits
+                        RadixMask = mask
+                        NegQInvModR = negQInv
+                        R2ModQ = r2
+                    }
 
     // Montgomery reduction: given 0 <= t < q * R, computes canonical t * R^(-1) mod q in [0, q - 1].
     let montReduce (c: MontgomeryLimbContract) (t: int) : int =
@@ -210,7 +301,7 @@ module Modular : gradeZero =
     // Validate MontgomeryLimbContract internal consistency before checked arithmetic (#40 item 3).
     let isValidMontgomeryContract (c: MontgomeryLimbContract) : bool =
         if c.RadixBits < 2 || c.RadixBits > MAX_NATIVE_LIMB_L then false
-        elif c.ModulusQ <= 2 || (c.ModulusQ % 2) = 0 then false
+        elif c.ModulusQ <= 2 || c.ModulusQ > MAX_MODPOW_Q || (c.ModulusQ % 2) = 0 then false
         else
             let r = 1 <<< c.RadixBits
             if c.ModulusQ >= r then false
@@ -231,18 +322,21 @@ module Modular : gradeZero =
             let prodM = montMul c aM bM
             Ok (fromMontgomery c prodM)
 
-    // Private exact modular exponentiation for pre-validated 2 <= q <= 2^30, exp >= 0.
-    let literal MAX_MODPOW_Q = 1073741824
-
+    // Private exact modular exponentiation for pre-validated 2 <= q <= 2^30, exp >= 0 (at most 63 binary steps).
     let modPowRaw (q: int) (baseVal: int) (exp: int) : int =
+        require (2 <= q && q <= MAX_MODPOW_Q && exp >= 0)
         let mutable result = 1 % q
         let mutable cur = ((baseVal % q) + q) % q
         let mutable e = exp
-        while e > 0 do
+        let mutable steps = 0
+        while e > 0 && steps < 63 do
+            invariant (0 <= steps && steps <= 63)
+            decreases (63 - steps)
             if (e &&& 1) = 1 then
                 result <- (result * cur) % q
             cur <- (cur * cur) % q
             e <- e >>> 1
+            steps <- steps + 1
         result
 
     // Public checked modular exponentiation (#40 item 3): prevents q=0 div-by-zero and (q-1)^2 64-bit overflow.
@@ -392,3 +486,84 @@ module Modular : gradeZero =
         NegQInvModR = 12287
         R2ModQ = 10952
     }
+
+    // =========================================================================
+    // Unified Lattice Proof Slice (#9, #2, CRYPTO-ADL-05, CRYPTO-ADL-10):
+    //   Zero-runtime-byte erased Tier 2-3 capacity/range proofs and Tier 4a
+    //   Product-PHG constant-time non-interference proofs for ModAdd, ModSub,
+    //   and worked BarrettLimb (ML-KEM q=3329, BFV q=65537, BFV 30-bit limb).
+    // =========================================================================
+
+    prove mod_add_bounds_and_capacity (q: int) (a: int) (b: int) =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= a && a < q && 0 <= b && b < q)
+        let s = a + b
+        prove (0 <= s && s <= 2 * q - 2 && s < 2 * q)
+        let r = modAddVerified q a b
+        ensure (0 <= r && r < q)
+
+    prove mod_sub_bounds_and_capacity (q: int) (a: int) (b: int) =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= a && a < q && 0 <= b && b < q)
+        let diff = a - b
+        prove (0 - q < diff && diff < q)
+        let r = modSubVerified q a b
+        ensure (0 <= r && r < q)
+
+    prove mod_add_mlkem_q3329 (a: int) (b: int) =
+        require (0 <= a && a < 3329 && 0 <= b && b < 3329)
+        let s = a + b
+        prove (0 <= s && s <= 6656 && s < 6658)
+        let r = modAddVerified 3329 a b
+        ensure (0 <= r && r < 3329)
+
+    prove mod_add_bfv_q65537 (a: int) (b: int) =
+        require (0 <= a && a < 65537 && 0 <= b && b < 65537)
+        let s = a + b
+        prove (0 <= s && s <= 131072 && s < 131074)
+        let r = modAddVerified 65537 a b
+        ensure (0 <= r && r < 65537)
+
+    prove mod_add_bfv_30bit (a: int) (b: int) =
+        require (0 <= a && a < 1073643521 && 0 <= b && b < 1073643521)
+        let s = a + b
+        prove (0 <= s && s <= 2147287040 && s < 2147287042)
+        let r = modAddVerified 1073643521 a b
+        ensure (0 <= r && r < 1073643521)
+
+    // Tier 4a Product-PHG constant-time non-interference (branch & memory-address independence):
+    prove ct_sub_if_ge (q: int) (x1: int) (x2: int) =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= x1 && x1 < 2 * q && 0 <= x2 && x2 < 2 * q)
+        let _ = (Trace.of (subIfGeVerified x1 q), Trace.of (subIfGeVerified x2 q)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mod_add (q: int) (a1: int) (b1: int) (a2: int) (b2: int) =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= a1 && a1 < q && 0 <= b1 && b1 < q && 0 <= a2 && a2 < q && 0 <= b2 && b2 < q)
+        let _ = (Trace.of (modAddVerified q a1 b1), Trace.of (modAddVerified q a2 b2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mod_sub (q: int) (a1: int) (b1: int) (a2: int) (b2: int) =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= a1 && a1 < q && 0 <= b1 && b1 < q && 0 <= a2 && a2 < q && 0 <= b2 && b2 < q)
+        let _ = (Trace.of (modSubVerified q a1 b1), Trace.of (modSubVerified q a2 b2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_barrett_tail (q: int) (r1: int) (r2: int) =
+        require (2 <= q && q <= MAX_MODPOW_Q && 0 <= r1 && r1 < 3 * q && 0 <= r2 && r2 < 3 * q)
+        let _ = (Trace.of (barrettReduceStepVerified q r1), Trace.of (barrettReduceStepVerified q r2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_barrett_mul_mlkem_verified (a1: int) (b1: int) (a2: int) (b2: int) =
+        require (0 <= a1 && a1 < 3329 && 0 <= b1 && b1 < 3329 && 0 <= a2 && a2 < 3329 && 0 <= b2 && b2 < 3329)
+        let _ = (Trace.of (barrettMulMlKemVerified a1 b1), Trace.of (barrettMulMlKemVerified a2 b2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_barrett_mul_bfv65537_verified (a1: int) (b1: int) (a2: int) (b2: int) =
+        require (0 <= a1 && a1 < 65537 && 0 <= b1 && b1 < 65537 && 0 <= a2 && a2 < 65537 && 0 <= b2 && b2 < 65537)
+        let _ = (Trace.of (barrettMulBfv65537Verified a1 b1), Trace.of (barrettMulBfv65537Verified a2 b2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_barrett_reduce_raw (c: BarrettLimbContract) (z1: int) (z2: int) =
+        let _ = (Trace.of (barrettReduceRaw c z1), Trace.of (barrettReduceRaw c z2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_barrett_mul_raw (c: BarrettLimbContract) (a1: int) (b1: int) (a2: int) (b2: int) =
+        let _ = (Trace.of (barrettMulRaw c a1 b1), Trace.of (barrettMulRaw c a2 b2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()

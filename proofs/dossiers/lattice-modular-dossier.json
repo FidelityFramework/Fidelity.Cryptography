@@ -1,0 +1,205 @@
+{
+  "checks": {
+    "failed": 0,
+    "notes": [
+      "Native Clef LatticeModularTests built \u0026 passed 72 checks (worked l=3,q=7,a=6,b=5-\u003E2, two-correction witness, exhaustive l=2..5, full-width ML-KEM/ML-DSA/FN-DSA/BFV sweeps, #34 root-order positive \u0026 zeta=49 negative controls, lazy-reduction budgets, canonicality/constructor rejections).",
+      "Cross-checked 729 native Clef (add, sub, Barrett, Montgomery) tuples against exact .NET BigInteger across q in {7, 3329, 12289, 65537, 8380417, 1073643521}.",
+      "1 fault-injection control confirmed corrupted modular result rejection."
+    ],
+    "passed": 802,
+    "suite": "LatticeModular"
+  },
+  "correspondence": [
+    {
+      "clefProofKernelLemma": "ct_sub_if_ge",
+      "clefSymbol": "Modular.subIfGeVerified",
+      "rocqTheorem": "sub_if_ge_canonical_and_exact",
+      "tierScope": "T2 bounds (0\u003C=x\u003C2q -\u003E 0\u003C=r\u003Cq) \u002B T4a CT \u002B MLIR/ELF zero-branch \u002B Rocq exact congruence"
+    },
+    {
+      "clefProofKernelLemma": "mod_add_bounds_and_capacity / mod_add_mlkem_q3329 / mod_add_bfv_q65537 / mod_add_bfv_30bit / ct_mod_add",
+      "clefSymbol": "Modular.modAddVerified",
+      "rocqTheorem": "mod_add_canonical_and_congruent / ct_observation_indistinguishable_mod_add",
+      "tierScope": "T2 bounds \u0026 2q-2 capacity \u002B T4a CT \u002B MLIR/ELF zero-branch \u002B Rocq exact congruence \u0026 cRHL"
+    },
+    {
+      "clefProofKernelLemma": "mod_sub_bounds_and_capacity / ct_mod_sub",
+      "clefSymbol": "Modular.modSubVerified",
+      "rocqTheorem": "mod_sub_canonical_and_congruent",
+      "tierScope": "T2 bounds \u002B T4a CT \u002B MLIR/ELF zero-branch \u002B Rocq exact congruence"
+    },
+    {
+      "clefProofKernelLemma": "ct_barrett_tail",
+      "clefSymbol": "Modular.barrettReduceStepVerified",
+      "rocqTheorem": "barrett_reduce_canonical_and_congruent",
+      "tierScope": "T2 3q-\u003Eq reduction \u002B T4a CT \u002B MLIR/ELF zero-branch \u002B Rocq exact congruence"
+    },
+    {
+      "clefProofKernelLemma": "inline T2 proofs (z\u003C2^24, zHi\u003C2^13, p\u003C2^26, 0\u003C=rPrime\u003C3q, 0\u003C=r\u003Cq) \u002B ct_barrett_mul_mlkem_verified",
+      "clefSymbol": "Modular.barrettMulMlKemVerified",
+      "rocqTheorem": "mlkem_q3329_barrett_exact / ct_observation_indistinguishable_barrett_reduce",
+      "tierScope": "End-to-end T2 producer-derived bounds \u0026 rPrime\u003C3q on real shift code \u002B T4a CT \u002B MLIR/ELF zero-branch \u002B Rocq exact congruence"
+    },
+    {
+      "clefProofKernelLemma": "inline T2 proofs (z\u003C2^34, zHi\u003C2^18, p\u003C2^36, 0\u003C=rPrime\u003C3q, 0\u003C=r\u003Cq) \u002B ct_barrett_mul_bfv65537_verified",
+      "clefSymbol": "Modular.barrettMulBfv65537Verified",
+      "rocqTheorem": "bfv_q65537_barrett_exact / ct_observation_indistinguishable_barrett_reduce",
+      "tierScope": "End-to-end T2 producer-derived bounds \u0026 rPrime\u003C3q on real shift code \u002B T4a CT \u002B MLIR/ELF zero-branch \u002B Rocq exact congruence"
+    },
+    {
+      "clefProofKernelLemma": "BarrettLimbContract T1 invariant \u002B ct_barrett_reduce_raw / ct_barrett_mul_raw",
+      "clefSymbol": "Modular.barrettReduceRaw / barrettMulRaw",
+      "rocqTheorem": "barrett_intermediate_capacity / barrett_r_prime_bounds / bfv_30bit_barrett_exact",
+      "tierScope": "T1 type invariant \u002B T4a CT \u002B MLIR/ELF zero-branch in Clef; universal 2\u003C=l\u003C=30 capacity/rPrime\u003C3q/exact congruence in Rocq (generic symbolic-l \u0026 30-bit T2 tracked in Open)"
+    }
+  ],
+  "falsified": [
+    {
+      "category": "Removed producer range guard in real Modular.clef",
+      "expectedGate": "Clef ProofKernel CCS8483 [PreconditionUnsettled]",
+      "id": "MUT-1-REMOVED-PRODUCER-GUARD",
+      "observedOutcome": "Rejected real Modular.clef mutation with CCS8483 [PreconditionUnsettled] (exit=1)",
+      "rejected": true
+    },
+    {
+      "category": "Narrowed ModAdd intermediate carrier (\u003C 2q-2) in real Modular.clef",
+      "expectedGate": "Clef ProofKernel CCS8483 [ContractUnsettled]",
+      "id": "MUT-2A-NARROWED-ADD-CARRIER",
+      "observedOutcome": "Rejected real Modular.clef mutation with CCS8483 [ContractUnsettled] (exit=1)",
+      "rejected": true
+    },
+    {
+      "category": "Narrowed Barrett rPrime bound (\u003C 3q) in real Modular.clef",
+      "expectedGate": "Clef ProofKernel CCS8483 [ContractUnsettled]",
+      "id": "MUT-2B-NARROWED-BARRETT-RPRIME",
+      "observedOutcome": "Rejected real Modular.clef mutation with CCS8483 [ContractUnsettled] (exit=1)",
+      "rejected": true
+    },
+    {
+      "category": "Secret-dependent branch substituted for Bits.select in real Modular.clef",
+      "expectedGate": "Clef ProofKernel T4 Trace.ensureSameBranches CCS8482 [ContractRefuted]",
+      "id": "MUT-3-SECRET-BRANCH",
+      "observedOutcome": "Rejected real Modular.clef mutation with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "category": "Perturbed libraryCallableInterfaceDigest in SourceProofReceipt",
+      "expectedGate": "verifySourceProofReceipt fail-closed",
+      "id": "MUT-4A-PERTURBED-IFACE-DIGEST",
+      "observedOutcome": "Rejected: SourceProofReceipt mismatch (libraryCallableInterfaceDigest): pinned=0000000000000000 live=3febb88adcf070ca",
+      "rejected": true
+    },
+    {
+      "category": "Perturbed libraryMlirSha256 in SourceProofReceipt",
+      "expectedGate": "verifySourceProofReceipt fail-closed",
+      "id": "MUT-4B-PERTURBED-MLIR-SHA256",
+      "observedOutcome": "Rejected: SourceProofReceipt mismatch (libraryMlirSha256): pinned=0000000000000000 live=819d37cf9fc54c001a682c653ae1ea4969dee807655ac0ba338ec8aaa82a7c0d",
+      "rejected": true
+    },
+    {
+      "category": "Perturbed executableBinarySha256 in SourceProofReceipt",
+      "expectedGate": "verifySourceProofReceipt fail-closed",
+      "id": "MUT-4C-PERTURBED-ELF-SHA256",
+      "observedOutcome": "Rejected: SourceProofReceipt mismatch (executableBinarySha256): pinned=0000000000000000 live=ffd7769f451c3c8cbd3e9a6893e367cf5d3870d8234d20c04c93e4bf1393bf8a",
+      "rejected": true
+    },
+    {
+      "category": "Perturbed Rocq .v against stale .glob",
+      "expectedGate": "FSharp.Data.Rocq GlobStaleForSource",
+      "id": "MUT-4D-STALE-ROCQ-GLOB",
+      "observedOutcome": "Rejected: LatticeModular.v: stale .glob: it records digest df23d05cfaab0b59bee05afee342dc93, and the source has c9a05739b0e804dd4934ce7ebcc59b78. Recompile, or pass --allow-stale for lexical data only",
+      "rejected": true
+    }
+  ],
+  "governingAdls": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-03",
+    "CRYPTO-ADL-05",
+    "CRYPTO-ADL-10",
+    "FHE-ADL-S05"
+  ],
+  "guarantees": {
+    "clefProofKernel": {
+      "admissionVerdict": "admitted",
+      "callableInterfaceDigest": "3febb88adcf070ca",
+      "contractsProved": 100,
+      "contractsRefuted": 0,
+      "contractsT2": 84,
+      "contractsT3": 0,
+      "contractsT4": 16,
+      "contractsTotal": 100,
+      "contractsUnsettled": 0,
+      "obligationsPending": 0,
+      "obligationsStatic": 54,
+      "obligationsTotal": 54,
+      "obligationsViolated": 0,
+      "package": "Fidelity.Cryptography.Lattice",
+      "schema": "clef.dossier.v1",
+      "version": "0.2.0"
+    },
+    "loweringEvidence": {
+      "ctElfSymbolsVerifiedZeroBranchZeroDiv": 12,
+      "executableBinarySha256": "ffd7769f451c3c8cbd3e9a6893e367cf5d3870d8234d20c04c93e4bf1393bf8a",
+      "libraryMlirSha256": "819d37cf9fc54c001a682c653ae1ea4969dee807655ac0ba338ec8aaa82a7c0d",
+      "mlirBranchlessFunctionsVerified": 12
+    },
+    "rocqAuditor": {
+      "admittedCount": 0,
+      "axiomsCount": 0,
+      "globMd5": "3301921e90630e1fe507c3c2542170a1",
+      "globStatus": "Current",
+      "moduleName": "FidelityCryptoProofs.LatticeModular",
+      "rocqchkVerified": true,
+      "sourceMd5": "df23d05cfaab0b59bee05afee342dc93",
+      "sourcePath": "LatticeModular.v",
+      "theorems": [
+        "sub_if_ge_canonical_and_exact",
+        "mod_add_canonical_and_congruent",
+        "mod_sub_canonical_and_congruent",
+        "pow2_pos",
+        "barrett_intermediate_capacity",
+        "barrett_r_prime_bounds",
+        "barrett_reduce_canonical_and_congruent",
+        "mlkem_q3329_barrett_exact",
+        "bfv_q65537_barrett_exact",
+        "bfv_30bit_barrett_exact",
+        "ct_observation_indistinguishable_mod_add",
+        "ct_observation_indistinguishable_barrett_reduce",
+        "leaky_branch_breaks_ct_noninterference"
+      ]
+    }
+  },
+  "issueRefs": [
+    "#9",
+    "#2"
+  ],
+  "openItems": [
+    {
+      "id": "OPEN-GENERIC-SYMBOLIC-BARRETT-T2",
+      "note": "Concrete shift-based ML-KEM (q=3329, l=12) and BFV (q=65537, l=17) Barrett kernels discharge z \u003C 2^(2l), zHi \u003C 2^(l\u002B1), p \u003C 2^(2l\u002B2), 0 \u003C= rPrime \u003C 3q, and 0 \u003C= r \u003C q end-to-end in Clef ProofKernel T2. Generic symbolic-l barrettReduceRaw and 30-bit q=1073643521 (where p \u003C 2^62 exceeds Clef\u0027s current 10^15 linear-solver overflow guard) discharge T1 type invariants \u002B T4a CT in Clef and full universal capacity \u002B rPrime \u003C 3q \u002B congruence in zero-axiom Rocq (barrett_intermediate_capacity, barrett_r_prime_bounds, bfv_30bit_barrett_exact).",
+      "scope": "Generic symbolic-l barrettReduceRaw and 30-bit bfv30BitBarrett in Clef ProofKernel T2"
+    },
+    {
+      "id": "OPEN-CLUTCH-PRHL",
+      "note": "ModAdd and BarrettLimb are deterministic modular kernels with zero randomized sampling. Probabilistic cryptographic game-theory (pRHL / Renyi divergence) proofs for ML-KEM, ML-DSA, and FN-DSA target the Clutch / Approxis family on Iris/Rocq (CRYPTO-ADL-10) and are tracked in #12, #15, and #21.",
+      "scope": "Probabilistic game-theory (pRHL / approximate couplings)"
+    }
+  ],
+  "restsOn": [
+    "Target CPU constant-time execution contract for integer add/sub/mul, public shift, and bitwise and/or/xor/setge masking instructions",
+    "Link between Rocq constant-time observation model (eval_sub_if_ge_ct) and compiled artifact is established by Clef T4a Trace.ensureSameBranches/Trace.ensureSameMemoryAddresses, MLIR zero-branch/zero-select audit, and x86-64 ELF objdump gate bound via SourceProofReceipt",
+    "Clef 0.5.0-selfhost ProofKernel \u002B Alex bitwise Bits.select lowering \u002B LLVM/LLD target backend bound to SourceProofReceipt hashes",
+    "Rocq 9.3.0 kernel (rocqchk -norec) and FSharp.Data.Rocq .glob digest verification (zero axioms, zero Admitted)"
+  ],
+  "schema": "fidelity.cryptography.dossier.v1",
+  "sourceProofReceipt": {
+    "executableBinarySha256": "ffd7769f451c3c8cbd3e9a6893e367cf5d3870d8234d20c04c93e4bf1393bf8a",
+    "executableCallableInterfaceDigest": "200cc7b5d875d664",
+    "libraryCallableInterfaceDigest": "3febb88adcf070ca",
+    "libraryMlirSha256": "819d37cf9fc54c001a682c653ae1ea4969dee807655ac0ba338ec8aaa82a7c0d",
+    "rocqGlobMd5": "3301921e90630e1fe507c3c2542170a1",
+    "rocqSourceMd5": "df23d05cfaab0b59bee05afee342dc93",
+    "sourceContractsSha256": "52f09fbe2377255b4b9a827ea40ae5f85e34c4de3c39eca91e2a974652b153c5",
+    "sourceModularSha256": "25c32c1703688927b3297b0732011125cb13d3680b61ea742a9ee6e42139a5d6"
+  }
+}

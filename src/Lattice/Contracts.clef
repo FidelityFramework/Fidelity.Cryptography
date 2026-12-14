@@ -20,8 +20,9 @@ type LatticeRingDescriptor = {
     RootOrder: int
 }
 
-// Worked fixed-point Barrett limb contract (HelloFHE Cache-Aware Compilation, #8):
+// Worked fixed-point Barrett limb contract (HelloFHE Cache-Aware Compilation, #8, #9):
 // 2^(l - 1) < q < 2^l, mu = floor(2^(2l) / q), canonical inputs in [0, q - 1].
+// Type-attached invariant automatically discharges shift/carrier bounds at every use site (0 runtime bytes).
 type BarrettLimbContract = {
     RingId: LatticeRingId
     LimbWidthL: int
@@ -29,6 +30,7 @@ type BarrettLimbContract = {
     MultiplierMu: int
     MaxInputExclusive: int
 }
+    invariant (2 <= LimbWidthL && LimbWidthL <= 30 && 2 <= ModulusQ && ModulusQ <= 1073741824 && MultiplierMu > 0 && MaxInputExclusive = ModulusQ)
 
 // Montgomery reduction limb contract: odd modulus q < R = 2^RadixBits,
 // NegQInvModR = -q^(-1) mod R, R2ModQ = R^2 mod q.
@@ -40,6 +42,7 @@ type MontgomeryLimbContract = {
     NegQInvModR: int
     R2ModQ: int
 }
+    invariant (2 <= RadixBits && RadixBits <= 30 && 3 <= ModulusQ && ModulusQ <= 1073741824 && RadixMask >= 0 && NegQInvModR >= 0 && R2ModQ >= 0)
 
 type ModError =
     | NonCanonicalElement of int

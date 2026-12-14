@@ -11,12 +11,17 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../../FSharp.Data.Rocq/src/FSharp.Data.Rocq/FSharp.Data.Rocq.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="FsiRunner.fs" />
     <Compile Include="ProviderSelectionSuite.fs" />
     <Compile Include="Sha256ArithmeticSuite.fs" />
     <Compile Include="ManifestVerifierSuite.fs" />
     <Compile Include="Fips202DifferentialSuite.fs" />
     <Compile Include="LatticeModularSuite.fs" />
+    <Compile Include="LatticeDossierSuite.fs" />
     <Compile Include="MlKemAcvpSuite.fs" />
     <Compile Include="MlDsaAcvpSuite.fs" />
     <Compile Include="SlhDsaAcvpSuite.fs" />

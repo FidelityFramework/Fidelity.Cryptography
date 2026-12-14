@@ -351,6 +351,22 @@ let runBuiltInSuite () : int =
     checkTest st (isErrBarrett 4 (Modular.makeBarrettContract BfvRnsLimb 31 1073741825)) "makeBarrettContract rejects l > 30"
     checkTest st (isErrMont 4 (Modular.makeMontgomeryContract BfvRnsLimb 8 100)) "makeMontgomeryContract rejects even q"
 
+    // 9. Contract-verified proof-slice entrypoints (#9): ModAdd, ModSub, Barrett 3q->q tail, and full ML-KEM/BFV Barrett kernels
+    let verAddOk = Modular.modAddVerified 3329 2000 2000 = 671 && Modular.modAddVerified 65537 65536 65536 = 65535 && Modular.modAddVerified 1073643521 1073643520 1073643520 = 1073643519
+    let verSubOk = Modular.modSubVerified 3329 10 20 = 3319 && Modular.modSubVerified 65537 0 1 = 65536
+    let verBarTailOk = Modular.barrettReduceStepVerified 3329 9986 = 3328 && Modular.barrettReduceStepVerified 50 103 = 3 && Modular.barrettReduceStepVerified 1073643521 2147287043 = 1
+    let verBarKemOk =
+        Modular.barrettMulMlKemVerified 0 0 = 0
+        && Modular.barrettMulMlKemVerified 3328 3328 = 1
+        && Modular.barrettMulMlKemVerified 1729 2580 = (1729 * 2580) % 3329
+        && Modular.barrettMulMlKemVerified 3328 3327 = 2
+    let verBarBfvOk =
+        Modular.barrettMulBfv65537Verified 0 0 = 0
+        && Modular.barrettMulBfv65537Verified 65536 65536 = 1
+        && Modular.barrettMulBfv65537Verified 12345 54321 = (12345 * 54321) % 65537
+        && Modular.barrettMulBfv65537Verified 65536 65535 = 2
+    checkTest st (verAddOk && verSubOk && verBarTailOk && verBarKemOk && verBarBfvOk) "Contract-verified proof-slice entrypoints (modAddVerified, modSubVerified, barrettReduceStepVerified, barrettMulMlKemVerified, barrettMulBfv65537Verified) exact (#9)"
+
     Console.writeln $"LatticeModularTests: passed={st.[0]}, failed={st.[1]}"
     if st.[1] = 0 then 0 else 1
 

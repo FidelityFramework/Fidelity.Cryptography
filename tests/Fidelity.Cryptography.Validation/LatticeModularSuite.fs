@@ -148,8 +148,8 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 else
                     let nativePassed = Int32.Parse(m.Groups.[1].Value)
                     let nativeFailed = Int32.Parse(m.Groups.[2].Value)
-                    if nativeFailed <> 0 || nativePassed <> 71 then
-                        Error $"LatticeModularSuite: unexpected native counts passed={nativePassed}, failed={nativeFailed} (expected exact 71)."
+                    if nativeFailed <> 0 || nativePassed <> 72 then
+                        Error $"LatticeModularSuite: unexpected native counts passed={nativePassed}, failed={nativeFailed} (expected exact 72)."
                     else
                         let pairs = buildDifferentialPairs ()
                         let expecteds = pairs |> List.map (fun (r, a, b) -> expectedLine r a b) |> Array.ofList
