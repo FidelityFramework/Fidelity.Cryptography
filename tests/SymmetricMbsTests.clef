@@ -715,6 +715,87 @@ let runBuiltInSuite () : int =
             MbsSealing.zeroizeStore staticStore
             checkTest st (misRefused && dblRefused && roundOk) "MBS Static Backing (#62): provisionStaticBacking + createStoreInBacking enforces exact footprint, single binding, and zero-array-alloc seal/open/rekey"
 
+    // B1 negative control (#71): external Aes256Gcm.createMbsBudgetTable is strictly isolated from MbsSealing's private budget table (cannot overwrite slot 0 or induce nonce reuse).
+    let b1Cfg : MbsStoreConfig = {
+        StoreId = 9101; SlotCount = 2; MaxPlaintextBytes = 64
+        InitialKeyEpoch = 3; LastDurableEpoch = 2; MaxInvocationsPerEpoch = 100; RekeyReserveMargin = 8
+    }
+    match MbsSealing.createStore b1Cfg (View.asReadOnly (View.ofArray mbsKey1)), Aes256Gcm.createMbsBudgetTable (), Aes256Gcm.createMbsNonceBudget 3 2 100 with
+    | Ok b1Store, Ok extTbl, Ok fakeBud ->
+        match MbsSealing.allocateRecordHandle b1Store with
+        | Error _ ->
+            MbsSealing.zeroizeStore b1Store
+            checkTest st false "MBS B1 isolation (#71): allocateRecordHandle failed"
+        | Ok hB1 ->
+            let ptB1 = String.toBytes "b1-nonce-isolation"
+            let rB1a = MbsSealing.putRecord b1Store hB1 1 (View.asReadOnly (View.ofArray ptB1))
+            let envB1a : int array = Array.zeroCreate (ptB1.Length + 34)
+            let _ = MbsSealing.readCommittedEnvelopeInto b1Store hB1 (View.ofArray envB1a)
+            // Attacker writes a fresh counter-0 budget into slot 0 of its own table: MUST NOT touch MbsSealing's store!
+            Aes256Gcm.setMbsBudgetTableSlot extTbl 0 fakeBud
+            let rB1b = MbsSealing.putRecord b1Store hB1 1 (View.asReadOnly (View.ofArray ptB1))
+            let envB1b : int array = Array.zeroCreate (ptB1.Length + 34)
+            let _ = MbsSealing.readCommittedEnvelopeInto b1Store hB1 (View.ofArray envB1b)
+            let snapB1 = MbsSealing.snapshotStore b1Store
+            let mutable noncesDistinct = false
+            let mutable ni = 6
+            while ni < 18 do
+                if envB1a.[ni] <> envB1b.[ni] then noncesDistinct <- true
+                ni <- ni + 1
+            Aes256Gcm.clearMbsBudgetTableSlot extTbl 0
+            MbsSealing.zeroizeStore b1Store
+            checkTest st (isOkUnit rB1a && isOkUnit rB1b && snapB1.DurableHighWaterMark = 2 && noncesDistinct) "MBS B1 isolation (#71): external MbsBudgetTable slot-0 write cannot alter MbsSealing private budget or cause nonce reuse"
+    | _ -> checkTest st false "MBS B1 isolation (#71): setup failed"
+
+    // B2 recycling controls (#71):
+    //   1) 100 sequential store provision+bind+zeroize cycles (> POOL_STORES=16), verifying zeroized tokens fail closed.
+    //   2) 5000 allocateRecordHandle+evictRecord cycles in a 2-slot store (> 4096), verifying no spurious ResourceExhausted and evicted handles fail closed.
+    let mutable storeCycleOk = true
+    let mutable staleClosedOk = true
+    let mutable scI = 0
+    while scI < 100 && storeCycleOk && staleClosedOk do
+        let rCfg : MbsStoreConfig = {
+            StoreId = 9200 + scI; SlotCount = 2; MaxPlaintextBytes = 64
+            InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 100; RekeyReserveMargin = 8
+        }
+        match MbsSealing.provisionStaticBacking 2 64 with
+        | Error _ -> storeCycleOk <- false
+        | Ok bk ->
+            match MbsSealing.createStoreInBacking bk rCfg (View.asReadOnly (View.ofArray mbsKey1)) with
+            | Error _ -> storeCycleOk <- false
+            | Ok stR ->
+                MbsSealing.zeroizeStore stR
+                match MbsSealing.allocateRecordHandle stR with
+                | Error UnavailableCapability -> ()
+                | _ -> staleClosedOk <- false
+        scI <- scI + 1
+    checkTest st (storeCycleOk && staleClosedOk) "MBS B2 recycling (#71): 100 sequential store provision/bind/zeroize cycles succeed (>16 pool slots) and zeroized tokens fail closed"
+
+    let hCfg : MbsStoreConfig = {
+        StoreId = 9300; SlotCount = 2; MaxPlaintextBytes = 64
+        InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 10000; RekeyReserveMargin = 8
+    }
+    match MbsSealing.createStore hCfg (View.asReadOnly (View.ofArray mbsKey1)) with
+    | Error _ -> checkTest st false "MBS B2 handle recycling (#71): createStore failed"
+    | Ok hStore ->
+        let mutable handleCycleOk = true
+        let mutable evictedClosedOk = true
+        let mutable hi = 0
+        while hi < 5000 && handleCycleOk && evictedClosedOk do
+            match MbsSealing.allocateRecordHandle hStore with
+            | Error _ -> handleCycleOk <- false
+            | Ok hh ->
+                match MbsSealing.evictRecord hStore hh with
+                | Error _ -> handleCycleOk <- false
+                | Ok () ->
+                    if hi = 0 || hi = 4999 then
+                        match MbsSealing.snapshotSlot hStore hh with
+                        | Error StaleKeyReference -> ()
+                        | _ -> evictedClosedOk <- false
+            hi <- hi + 1
+        MbsSealing.zeroizeStore hStore
+        checkTest st (handleCycleOk && evictedClosedOk) "MBS B2 handle recycling (#71): 5000 allocate/evict handle cycles succeed (>4096) and evicted handles fail closed with StaleKeyReference"
+
     // HKDF-SHA256 alias safety (#46 item 6): outOkm overlapping prk32 across 2 blocks (64B) matches non-aliased output
     let hkAliasPrk = hexToBytes "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
     let hkAliasInfo = hexToBytes "f0f1f2f3f4f5f6f7f8f9"
@@ -1184,11 +1265,60 @@ let evalSpec (spec: string) : int =
             Console.ewriteln "ERR:unknown-op"
             2
 
-// Allocation probe (#62): runs `iters` MBS seal+open cycles inside a pre-provisioned static backing store.
-let runMbsAllocProbe (iters: int) : int =
+// Zero-allocation fixed-width decimal writer for probe markers (00..99, pure .rodata strings, #71 m1).
+let writeDigitZeroAlloc (d: int) : unit =
+    if d = 0 then Console.write "0"
+    elif d = 1 then Console.write "1"
+    elif d = 2 then Console.write "2"
+    elif d = 3 then Console.write "3"
+    elif d = 4 then Console.write "4"
+    elif d = 5 then Console.write "5"
+    elif d = 6 then Console.write "6"
+    elif d = 7 then Console.write "7"
+    elif d = 8 then Console.write "8"
+    else Console.write "9"
+
+let writeTwoDigitZeroAlloc (n: int) : unit =
+    let clamped = if n < 0 then 0 elif n > 99 then 99 else n
+    let mutable tens = 0
+    let mutable rem = clamped
+    while rem >= 10 do
+        rem <- rem - 10
+        tens <- tens + 1
+    writeDigitZeroAlloc tens
+    writeDigitZeroAlloc rem
+
+// Provision probe (#71): runs `count` static-backing provisions + store bindings + zeroizations with zero heap growth.
+let runMbsProvisionProbe (count: int) : int =
+    let key32 = hexToBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let cfg : MbsStoreConfig = {
+        StoreId = 7776; SlotCount = 2; MaxPlaintextBytes = 64
+        InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 10000; RekeyReserveMargin = 16
+    }
+    let mutable ok = true
+    let mutable doneCnt = 0
+    while doneCnt < count && ok do
+        match MbsSealing.provisionStaticBacking 2 64 with
+        | Error _ -> ok <- false
+        | Ok backing ->
+            match MbsSealing.createStoreInBacking backing cfg (View.asReadOnly (View.ofArray key32)) with
+            | Error _ -> ok <- false
+            | Ok store -> MbsSealing.zeroizeStore store
+        doneCnt <- doneCnt + 1
+    if ok then
+        Console.write "MBS_PROVISION_PROBE_OK:"
+        writeTwoDigitZeroAlloc doneCnt
+        Console.writeln ""
+        0
+    else 1
+
+// Allocation probe (#62, #71): runs `iters` MBS seal+open cycles inside static `.bss` backing (`0 B/cycle` heap growth).
+// When `injectHeapFault` is true, retains one small dynamic heap array per cycle as a live fault-injection negative for the `0L` gate.
+let runMbsAllocProbeMode (iters: int) (injectHeapFault: bool) : int =
     let key32 = hexToBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
     let pt = String.toBytes "mbs-zero-alloc-probe-payload-32b"
     let outPt : int array = Array.zeroCreate pt.Length
+    let faultSink : int array array = Array.zeroCreate 32
     let cfg : MbsStoreConfig = {
         StoreId = 7777; SlotCount = 2; MaxPlaintextBytes = 64
         InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 10000; RekeyReserveMargin = 16
@@ -1203,8 +1333,9 @@ let runMbsAllocProbe (iters: int) : int =
             | Error _ -> 1
             | Ok h ->
                 let mutable ok = true
-                let mutable i = 0
-                while i < iters && ok do
+                let mutable faultAcc = 0
+                let mutable doneIters = 0
+                while doneIters < iters && ok do
                     match MbsSealing.putRecord store h 1 (View.asReadOnly (View.ofArray pt)) with
                     | Error _ -> ok <- false
                     | Ok () ->
@@ -1212,19 +1343,61 @@ let runMbsAllocProbe (iters: int) : int =
                         | Error _ -> ok <- false
                         | Ok () ->
                             if not (arraysEqual outPt pt) then ok <- false
-                    i <- i + 1
+                    if injectHeapFault && doneIters < 32 then
+                        let leak : int array = Array.zeroCreate (8 + (doneIters &&& 1))
+                        leak.[0] <- outPt.[0] ^^^ doneIters
+                        faultSink.[doneIters] <- leak
+                        faultAcc <- faultAcc + faultSink.[doneIters].[0]
+                    doneIters <- doneIters + 1
                 MbsSealing.zeroizeStore store
-                if ok then
-                    Console.writeln $"MBS_ALLOC_PROBE_OK:{iters}"
+                if ok && faultAcc >= 0 then
+                    Console.write "MBS_ALLOC_PROBE_OK:"
+                    writeTwoDigitZeroAlloc doneIters
+                    Console.writeln ""
                     0
                 else 1
 
+// Fail-closed table-exhaustion fault-injection negative (#71 Cycle 2 B1):
+// exhausts all 16 public budget tables BEFORE the first MbsSealing store is created,
+// then verifies MbsSealing.createStore fails closed with ResourceExhausted (no recursion/crash).
+let runMbsTableExhaustProbe () : int =
+    let mutable okCount = 0
+    let mutable i = 0
+    while i < 16 do
+        match Aes256Gcm.createMbsBudgetTable () with
+        | Ok _ -> okCount <- okCount + 1
+        | Error _ -> ()
+        i <- i + 1
+    let key32 = hexToBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let cfg : MbsStoreConfig = {
+        StoreId = 7799; SlotCount = 2; MaxPlaintextBytes = 64
+        InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 1000; RekeyReserveMargin = 16
+    }
+    let refused =
+        match MbsSealing.createStore cfg (View.asReadOnly (View.ofArray key32)) with
+        | Error ResourceExhausted -> true
+        | _ -> false
+    if okCount = 16 && refused then
+        Console.writeln "MBS_TABLE_EXHAUST_FAIL_CLOSED_OK"
+        0
+    else 1
+
 [<EntryPoint>]
 let main (argv: string array) : int =
-    if argv.Length = 2 && argv.[0] = "--mbs-alloc-probe" then
+    if argv.Length = 1 && argv.[0] = "--mbs-table-exhaust-probe" then
+        runMbsTableExhaustProbe ()
+    elif argv.Length = 2 && argv.[0] = "--mbs-provision-probe" then
+        let bytes = String.toBytes argv.[1]
+        let cnt = parseIntDecimal bytes 0 bytes.Length
+        runMbsProvisionProbe cnt
+    elif argv.Length = 2 && argv.[0] = "--mbs-alloc-probe" then
         let bytes = String.toBytes argv.[1]
         let iters = parseIntDecimal bytes 0 bytes.Length
-        runMbsAllocProbe iters
+        runMbsAllocProbeMode iters false
+    elif argv.Length = 2 && argv.[0] = "--mbs-alloc-fault-probe" then
+        let bytes = String.toBytes argv.[1]
+        let iters = parseIntDecimal bytes 0 bytes.Length
+        runMbsAllocProbeMode iters true
     elif argv.Length >= 2 && argv.[0] = "--eval-many" then
         let mutable rc = 0
         let mutable i = 1

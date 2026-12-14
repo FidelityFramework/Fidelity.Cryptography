@@ -493,42 +493,38 @@ let private verifyElfGatesFromDisasm
                 record ok $"MBS zero-alloc ELF gate (#62): {modName}.{fnName} ({sym}) contains forbidden heap allocator call: {hit}"
             | _ -> record false $"MBS zero-alloc ELF gate (#62): symbol '{modName}.{fnName}' missing."
 
-        // Verify MbsSealing seal/open/rekey paths perform ZERO dynamic array allocations (no calloc/variable-size malloc,
-        // and no ptScratch array creation in step1RekeyResealInactiveSlots; Clef 0.5.0 boxes only fixed <=64B Result/record wrappers).
-        let arrayAllocRx = Regex(@"\tcallq?\s+.*<(?:calloc|realloc|aligned_alloc|posix_memalign)[^>]*>", RegexOptions.Compiled)
-        let smallConstEdiRx = Regex(@"\tmov\s+\$0x(?:[0-9a-f]|1[0-9a-f]|2[0-9a-f]|3[0-9a-f]|40),%edi\b", RegexOptions.Compiled)
-        let instrLineRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t[a-z]", RegexOptions.Compiled)
-        let findDynamicArrayAlloc (lines: string array) : string option =
-            match lines |> Array.tryFind (fun l -> arrayAllocRx.IsMatch(l)) with
-            | Some hit -> Some hit
-            | None ->
-                let instrs = lines |> Array.filter (fun l -> instrLineRx.IsMatch(l))
-                let mutable bad : string option = None
-                for li = 0 to instrs.Length - 1 do
-                    if bad.IsNone && heapAllocCallRx.IsMatch(instrs.[li]) then
-                        let wStart = max 0 (li - 12)
-                        let hasSmallConst = instrs.[wStart .. li - 1] |> Array.exists (fun wl -> smallConstEdiRx.IsMatch(wl))
-                        if not hasSmallConst then
-                            bad <- Some instrs.[li]
-                bad
+        // Strict zero-allocator ELF gate (#71): smallConstEdiRx exemption REMOVED — ANY allocator or boxing call
+        // (malloc, calloc, realloc, aligned_alloc, posix_memalign, __phg_box_*) on MBS provision/seal/open/rekey fails.
+        let strictAllocCallRx = Regex(@"\tcallq?\s+.*<(?:malloc|calloc|realloc|aligned_alloc|posix_memalign|__phg_box_[^>]*)[^>]*>", RegexOptions.Compiled)
+        let findForbiddenAlloc (lines: string array) : string option =
+            lines |> Array.tryFind (fun l -> strictAllocCallRx.IsMatch(l))
 
-        let mbsNoArrayAllocFns = [
+        let mbsZeroAllocPathFns = [
+            ("MbsSealing", "provisionStaticBacking")
+            ("MbsSealing", "createStoreInBacking")
+            ("MbsSealing", "step1ReserveNonceRange")
             ("MbsSealing", "step2SealIntoPrivateBuffer")
+            ("MbsSealing", "step3WriteInactiveSlot")
+            ("MbsSealing", "step4AtomicCommit")
+            ("MbsSealing", "step5ReclaimPriorSlot")
+            ("MbsSealing", "putRecord")
             ("MbsSealing", "openEnvelopeWithTrustedIdentityInto")
+            ("MbsSealing", "openRecordInto")
             ("MbsSealing", "step1RekeyResealInactiveSlots")
+            ("MbsSealing", "step2RekeyAtomicCommit")
         ]
-        let mutable noArrayAllocPass = 0
-        for (modName, fnName) in mbsNoArrayAllocFns do
+        let mutable mbsZeroAllocPass = 0
+        for (modName, fnName) in mbsZeroAllocPathFns do
             match modPrefixes.TryGetValue(modName) with
             | true, pfx when funcs.ContainsKey(pfx + fnName) ->
                 let sym = pfx + fnName
-                let hit = findDynamicArrayAlloc funcs.[sym]
+                let hit = findForbiddenAlloc funcs.[sym]
                 let ok = hit.IsNone
-                if ok then noArrayAllocPass <- noArrayAllocPass + 1
-                record ok $"MBS no-array-alloc ELF gate (#62): {modName}.{fnName} ({sym}) has dynamic/large array allocation: {hit}"
-            | _ -> record false $"MBS no-array-alloc ELF gate (#62): symbol '{modName}.{fnName}' missing."
+                if ok then mbsZeroAllocPass <- mbsZeroAllocPass + 1
+                record ok $"MBS strict zero-alloc ELF gate (#71): {modName}.{fnName} ({sym}) contains forbidden allocator/box call: {hit}"
+            | _ -> record false $"MBS strict zero-alloc ELF gate (#71): symbol '{modName}.{fnName}' missing."
 
-        // 4. Self-verifying negative controls for div/idiv, NOP exclusion + indexed & base-only table lookups, %rsi mutation, heap-alloc gate, and conditional jump detectors (#46, #54, #62, #68, #70).
+        // 4. Self-verifying negative controls for div/idiv, NOP exclusion + indexed & base-only table lookups, %rsi mutation, strict zero-alloc gate (including small-const malloc & __phg_box_*), and conditional jump detectors (#46, #54, #62, #68, #70, #71).
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeNopPad = [| "  214a00:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)" |]
         let fakeIntArrayTableLoad = [| "  212f4a:\t48 8b 14 c2          \tmov    (%rdx,%rax,8),%rdx" |]
@@ -544,7 +540,8 @@ let private verifyElfGatesFromDisasm
         let fakeMovslq = [| "  212f51:\t48 63 c2             \tmovslq %edx,%rax" |]
         let fakeMovsdSse = [| "  212f51:\tf2 0f 10 06          \tmovsd  (%rsi),%xmm0" |]
         let fakeMalloc = [| "  212f54:\te8 11 22 33 44       \tcall   201020 <malloc@plt>" |]
-        let fakeDynArrayMalloc = [| "  212f50:\t48 89 c7             \tmov    %rax,%rdi"; "  212f54:\te8 11 22 33 44       \tcall   201020 <malloc@plt>" |]
+        let fakeSmallConstMalloc = [| "  212f50:\tbf 10 00 00 00       \tmov    $0x10,%edi"; "  212f54:\te8 11 22 33 44       \tcall   201020 <malloc@plt>" |]
+        let fakeBoxCall = [| "  212f54:\te8 11 22 33 44       \tcall   201020 <__phg_box_i64ref>" |]
         let fakeCondJump = [| "  212f52:\t75 12                \tjne    212f64 <branch>" |]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
         record (findForbiddenSboxMemoryAccess fakeNopPad).IsNone "ELF gate self-check false-positived on nopl 0x0(%rax,%rax,1) alignment padding (#54)."
@@ -561,10 +558,11 @@ let private verifyElfGatesFromDisasm
         record (findForbiddenSboxMemoryAccess fakeMovslq).IsNone "ELF gate positive control false-positived on movslq %edx,%rax (#70)."
         record (findForbiddenSboxMemoryAccess fakeMovsdSse).IsNone "ELF gate positive control false-positived on SSE movsd (%rsi),%xmm0 (#70)."
         record (heapAllocCallRx.IsMatch(fakeMalloc.[0])) "ELF gate negative control failed to catch synthetic malloc@plt call (#62)."
-        record (findDynamicArrayAlloc fakeDynArrayMalloc).IsSome "ELF gate negative control failed to catch synthetic dynamic-size array malloc (%rax -> %rdi) (#62)."
+        record (findForbiddenAlloc fakeSmallConstMalloc).IsSome "ELF gate fault-injection negative (#71) failed to catch 16-byte small-constant malloc@plt (previously exempted by smallConstEdiRx)."
+        record (findForbiddenAlloc fakeBoxCall).IsSome "ELF gate fault-injection negative (#71) failed to catch __phg_box_i64ref boxing call."
         record (condJumpRx.IsMatch(fakeCondJump.[0])) "ELF gate negative control failed to catch synthetic conditional branch jne."
 
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched; MBS zero-alloc core {zeroAllocPass}/{zeroAllocFns.Length} + MbsSealing no-array-alloc {noArrayAllocPass}/{mbsNoArrayAllocFns.Length} + 17 gate self-checks")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 forbidden-mem & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched; MBS zero-alloc core {zeroAllocPass}/{zeroAllocFns.Length} + MbsSealing strict zero-alloc {mbsZeroAllocPass}/{mbsZeroAllocPathFns.Length} (smallConstEdiRx removed) + 18 gate self-checks")
 
 let private evaluateNativeRunResult
     (runRes: Result<FsiRunResult, string>)
@@ -948,27 +946,71 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                             record false $"MBS interop unexpected output on case #{idx}: '{line}'"
                     notes.Add($"MBS canonical AES-256-GCM envelope byte-interoperability vs .NET AesGcm (0B, 16B, 47B, 128B payloads): {mbsInteropPass}/{mbsInteropCases.Length} exact matches")
 
-                // 9c. Live runtime allocation probe (memusage): 1 vs 20 full MBS putRecord+openRecordInto cycles inside static backing (#62)
-                let runMemProbe (iters: int) : Result<int64 * int64, string> =
-                    match runProcess "memusage" repoRoot [ binaryPath; "--mbs-alloc-probe"; string iters ] None 30_000 with
+                // 9c. Live runtime allocation probes (memusage, #62, #71):
+                //   - Provision probe: 01 vs 20 static-backing provisions (>16 pool slots -> proves recycling + 0 B heap/malloc growth).
+                //   - Cycle probe: 01 vs 20 full MBS putRecord+openRecordInto cycles -> strictly 0 B/cycle across heap total, heap peak, stack peak, and malloc call count.
+                //   - Live fault-injection negative: 01 vs 20 cycles with intentional per-cycle heap alloc -> MUST fail the 0L gate.
+                let runMemProbeFlag (flag: string) (marker: string) (countArg: string) : Result<int64 * int64 * int64 * int64, string> =
+                    match runProcess "memusage" repoRoot [ binaryPath; flag; countArg ] None 30_000 with
                     | Error err -> Error err
-                    | Ok r when r.TimedOut || r.ExitCode <> 0 -> Error $"memusage probe({iters}) failed (exit={r.ExitCode}): {r.StdErr}"
+                    | Ok r when r.TimedOut || r.ExitCode <> 0 -> Error $"memusage {flag}({countArg}) failed (exit={r.ExitCode}): {r.StdErr}"
                     | Ok r ->
-                        let combined = r.StdOut + "\n" + r.StdErr
-                        let mPeak = Regex.Match(combined, @"heap peak:\s*(\d+),\s*stack peak:\s*(\d+)")
-                        if not (combined.Contains($"MBS_ALLOC_PROBE_OK:{iters}")) || not mPeak.Success then
-                            Error $"Could not parse memusage output for probe({iters})"
+                        let combined = Regex.Replace(r.StdOut + "\n" + r.StdErr, @"\x1B\[[0-9;]*[mK]", "")
+                        let mSum = Regex.Match(combined, @"heap total:\s*(\d+),\s*heap peak:\s*(\d+),\s*stack peak:\s*(\d+)")
+                        let mMalloc = Regex.Match(combined, @"malloc\|\s*(\d+)")
+                        let expectedMarker = $"{marker}:{countArg}"
+                        if not (combined.Contains(expectedMarker)) || not mSum.Success || not mMalloc.Success then
+                            Error $"Could not parse memusage output or missing marker '{expectedMarker}' for {flag}({countArg})"
                         else
-                            Ok (Int64.Parse(mPeak.Groups.[1].Value), Int64.Parse(mPeak.Groups.[2].Value))
+                            Ok (
+                                Int64.Parse(mSum.Groups.[1].Value),
+                                Int64.Parse(mSum.Groups.[2].Value),
+                                Int64.Parse(mSum.Groups.[3].Value),
+                                Int64.Parse(mMalloc.Groups.[1].Value)
+                            )
 
-                match runMemProbe 1, runMemProbe 20 with
-                | Ok (hp1, sp1), Ok (hp20, sp20) ->
-                    let perCycleB = (hp20 - hp1) / 19L
-                    // Zero array allocations on seal/open path; Clef 0.5.0 boxes only small <=64B Result/record wrappers (~512 B/cycle vs >5 KB with array allocations).
-                    record (sp1 = sp20 && perCycleB <= 640L) $"MBS runtime allocation probe (#62): unexpected growth hp1={hp1} hp20={hp20} ({perCycleB} B/cycle) sp1={sp1} sp20={sp20}"
-                    notes.Add($"MBS static-backing runtime allocation probe (memusage, #62): 1-cycle heapPeak={hp1}B stackPeak={sp1}B vs 20-cycle heapPeak={hp20}B stackPeak={sp20}B (delta={perCycleB} B/cycle; 0 array allocs, Clef 0.5.0 Result/record boxing only)")
+                let checkZeroPerCycleGate (htL: int64) (hpL: int64) (spL: int64) (mcL: int64) (htH: int64) (hpH: int64) (spH: int64) (mcH: int64) (steps: int64) : bool * int64 =
+                    let deltaPeak = hpH - hpL
+                    let deltaTotal = htH - htL
+                    let deltaMalloc = mcH - mcL
+                    let perStepB = if steps > 0L then deltaPeak / steps else deltaPeak
+                    (spL = spH && deltaPeak = 0L && deltaTotal = 0L && deltaMalloc = 0L && perStepB = 0L), perStepB
+
+                match runMemProbeFlag "--mbs-provision-probe" "MBS_PROVISION_PROBE_OK" "00", runMemProbeFlag "--mbs-provision-probe" "MBS_PROVISION_PROBE_OK" "01", runMemProbeFlag "--mbs-provision-probe" "MBS_PROVISION_PROBE_OK" "20" with
+                | Ok (pt0, pp0, psp0, pm0), Ok (pt1, pp1, psp1, pm1), Ok (pt20, pp20, psp20, pm20) ->
+                    let firstOk, firstB = checkZeroPerCycleGate pt0 pp0 psp0 pm0 pt1 pp1 psp1 pm1 1L
+                    let provOk, perProvB = checkZeroPerCycleGate pt1 pp1 psp1 pm1 pt20 pp20 psp20 pm20 19L
+                    record firstOk $"MBS static-backing first-provision probe (#71): non-zero heap growth 00->01 total={pt0}->{pt1} peak={pp0}->{pp1} ({firstB} B) stack={psp0}->{psp1} mallocs={pm0}->{pm1}"
+                    record provOk $"MBS static-backing provision probe (#71): non-zero growth 01->20 total={pt1}->{pt20} peak={pp1}->{pp20} ({perProvB} B/prov) stack={psp1}->{psp20} mallocs={pm1}->{pm20}"
+                    notes.Add($"MBS static-backing provision probe (memusage, #71): 00 vs 01 vs 20 provisions (>16 recycled pool slots) heapTotal={pt0}B->{pt1}B->{pt20}B heapPeak={pp0}B->{pp1}B->{pp20}B stackPeak={psp0}B->{psp1}B->{psp20}B mallocCalls={pm0}->{pm1}->{pm20} (delta=0B, 0 mallocs; PlacementKind.Static .bss)")
+                | Error e, _, _ | _, Error e, _ | _, _, Error e ->
+                    record false $"MBS static-backing provision probe (#71) failed: {e}"
+
+                // 9d. Fail-closed table-exhaustion fault-injection negative (#71): exhaust all 16 public budget tables before first createStore -> must return ResourceExhausted (no crash).
+                match runProcess binaryPath repoRoot [ "--mbs-table-exhaust-probe" ] None 30_000 with
+                | Ok r when not r.TimedOut && r.ExitCode = 0 && r.StdOut.Contains("MBS_TABLE_EXHAUST_FAIL_CLOSED_OK") ->
+                    record true ""
+                    notes.Add("MBS table-exhaustion fault-injection negative (#71): 16 exhausted public tables -> createStore failed closed with ResourceExhausted (exit=0)")
+                | Ok r ->
+                    record false $"MBS table-exhaustion fault-injection negative (#71) failed (exit={r.ExitCode}): {r.StdOut}{r.StdErr}"
+                | Error e ->
+                    record false $"MBS table-exhaustion fault-injection negative (#71) error: {e}"
+
+                match runMemProbeFlag "--mbs-alloc-probe" "MBS_ALLOC_PROBE_OK" "01", runMemProbeFlag "--mbs-alloc-probe" "MBS_ALLOC_PROBE_OK" "20" with
+                | Ok (ht1, hp1, sp1, mc1), Ok (ht20, hp20, sp20, mc20) ->
+                    let cycleOk, perCycleB = checkZeroPerCycleGate ht1 hp1 sp1 mc1 ht20 hp20 sp20 mc20 19L
+                    record cycleOk $"MBS runtime allocation probe (#71): non-zero growth 1->20 total={ht1}->{ht20} peak={hp1}->{hp20} ({perCycleB} B/cycle, threshold=0L) stack={sp1}->{sp20} mallocs={mc1}->{mc20}"
+                    notes.Add($"MBS static-backing runtime allocation probe (memusage, #71): 01 vs 20 cycles heapTotal={ht1}B->{ht20}B heapPeak={hp1}B->{hp20}B stackPeak={sp1}B->{sp20}B mallocCalls={mc1}->{mc20} (delta=0B, 0 B/cycle, 0 mallocs; 0L strict gate)")
                 | Error e, _ | _, Error e ->
-                    record false $"MBS runtime allocation probe (#62) failed: {e}"
+                    record false $"MBS runtime allocation probe (#71) failed: {e}"
+
+                match runMemProbeFlag "--mbs-alloc-fault-probe" "MBS_ALLOC_PROBE_OK" "01", runMemProbeFlag "--mbs-alloc-fault-probe" "MBS_ALLOC_PROBE_OK" "20" with
+                | Ok (fht1, fhp1, fsp1, fmc1), Ok (fht20, fhp20, fsp20, fmc20) ->
+                    let faultPassed, faultPerCycleB = checkZeroPerCycleGate fht1 fhp1 fsp1 fmc1 fht20 fhp20 fsp20 fmc20 19L
+                    record (not faultPassed && fhp20 > fhp1 && fht20 > fht1 && fmc20 > fmc1) $"MBS 0L memusage gate fault-injection negative (#71) failed to reject intentional heap growth (total={fht1}->{fht20}, peak={fhp1}->{fhp20}, mallocs={fmc1}->{fmc20}, delta={faultPerCycleB} B/cycle)"
+                    notes.Add($"MBS 0L memusage gate live fault-injection negative (#71): caught intentional per-cycle heap alloc (total {fht1}B->{fht20}B, peak {fhp1}B->{fhp20}B, mallocs {fmc1}->{fmc20}, +{faultPerCycleB} B/cycle)")
+                | Error e, _ | _, Error e ->
+                    record false $"MBS 0L memusage gate fault-injection negative (#71) failed to run: {e}"
 
                 // 10. Honest FSharp.Data.Rocq Substantiation Dossier obligation scaffolds check
                 let dossiers = [
