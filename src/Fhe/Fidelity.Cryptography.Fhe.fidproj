@@ -22,5 +22,7 @@ sources = [
     "BfvRing.clef",
     "BfvScale.clef",
     "BfvEval.clef",
-    "Bfv.clef"
+    "Bfv.clef",
+    "BfvNttRnsEval.clef",
+    "BfvNttRns.clef"
 ]

@@ -20,5 +20,6 @@ sources = [
     "Contracts.clef",
     "BfvRing.clef",
     "BfvScale.clef",
-    "BfvEval.clef"
+    "BfvEval.clef",
+    "BfvNttRnsEval.clef"
 ]

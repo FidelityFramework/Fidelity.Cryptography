@@ -1,0 +1,23 @@
+[package]
+name = "Fidelity.Cryptography.BfvPackedTests"
+version = "0.2.0"
+description = "Native Clef verification suite for BFV packed SIMD, negacyclic NTT, multi-limb BEHZ RNS, and relinearization (#26)"
+
+[compilation]
+target = "console"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Fhe = { path = "../src/Fhe/Fidelity.Cryptography.Fhe.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.BfvPackedTests"
+output_kind = "console"
+sources = [
+    "BfvPackedTests.clef"
+]

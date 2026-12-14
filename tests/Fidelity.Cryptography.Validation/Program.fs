@@ -18,6 +18,7 @@ type private CliOptions = {
     RunMerkle: bool
     RunBfvRing: bool
     RunBfv: bool
+    RunBfvPacked: bool
     ExplicitSelection: bool
     SawAllFlag: bool
     SawIndividualSuite: bool
@@ -52,6 +53,7 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
         RunMerkle = false
         RunBfvRing = false
         RunBfv = false
+        RunBfvPacked = false
         ExplicitSelection = false
         SawAllFlag = false
         SawIndividualSuite = false
@@ -62,11 +64,11 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
             if opts.SawAllFlag && opts.SawIndividualSuite then
                 Error "Conflicting CLI options: '--all' cannot be combined with individual suite flags."
             elif opts.ExplicitSelection then Ok opts
-            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true }
+            else Ok { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true }
         else
             match argv.[idx] with
             | "--all" ->
-                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; ExplicitSelection = true; SawAllFlag = true }
+                loop (idx + 1) { opts with RunProviderSelection = true; RunSha256 = true; RunManifest = true; RunFips202 = true; RunLattice = true; RunMlKem = true; RunMlDsa = true; RunSlhDsa = true; RunFnDsa = true; RunSymmetric = true; RunHybrid = true; RunMerkle = true; RunBfvRing = true; RunBfv = true; RunBfvPacked = true; ExplicitSelection = true; SawAllFlag = true }
             | "--provider-selection" ->
                 loop (idx + 1) { opts with RunProviderSelection = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--sha256" ->
@@ -95,13 +97,15 @@ let private parseArgs (argv: string array) : Result<CliOptions, string> =
                 loop (idx + 1) { opts with RunBfvRing = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--bfv" ->
                 loop (idx + 1) { opts with RunBfv = true; ExplicitSelection = true; SawIndividualSuite = true }
+            | "--bfv-packed" ->
+                loop (idx + 1) { opts with RunBfvPacked = true; ExplicitSelection = true; SawIndividualSuite = true }
             | "--root" ->
                 if idx + 1 >= argv.Length then
                     Error "Missing path argument for --root."
                 else
                     loop (idx + 2) { opts with RepoRoot = Some argv.[idx + 1] }
             | unknown ->
-                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --bfv-ring, --bfv, --root <path>."
+                Error $"Unknown option '{unknown}'. Valid options: --all, --provider-selection, --sha256, --manifest, --fips202, --lattice, --mlkem, --mldsa, --slhdsa, --fndsa, --symmetric, --hybrid, --merkle, --bfv-ring, --bfv, --bfv-packed, --root <path>."
     loop 0 initial
 
 let private reportSuite (name: string) (passed: int) (failed: int) (notes: string list) : bool =
@@ -206,6 +210,11 @@ let main (argv: string array) : int =
 
             if opts.RunBfv then
                 match BfvSuite.run repoRoot with
+                | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
+                | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
+
+            if opts.RunBfvPacked then
+                match BfvPackedSuite.run repoRoot with
                 | Error err -> eprintfn "[FAIL] %s" err; allOk <- false
                 | Ok o -> if not (reportSuite o.Name o.Passed o.Failed o.Notes) then allOk <- false
 

@@ -1,0 +1,38 @@
+{
+  "schema": "fidelity-cryptography-rocq-obligations/v1",
+  "issue": 26,
+  "status": "proposed-law-inventory-not-an-admitted-proof-package",
+  "dossierState": "Open",
+  "governingAuthority": [
+    "https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/26",
+    "https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Implementation-and-Acceptance",
+    "https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Architectural-Decision-Ledger"
+  ],
+  "proofPipeline": "CCS/Baker -> Alex -> Composer batched cvc5 (Tier 1-3 lemmas) -> mode shift -> Tier 4 Rocq (no cold-start standalone proofs)",
+  "obligations": [
+    {
+      "id": "BFV-NTT-OBL-01",
+      "tier": "Tier 1-2",
+      "claim": "Branchless 30-bit Barrett multiply (barrettMulMod30) and t=65537 Barrett multiply (barrettMulModT65537) never overflow signed 64-bit int and return exact (a * b) mod p in [0, p-1].",
+      "status": "Open"
+    },
+    {
+      "id": "BFV-NTT-OBL-02",
+      "tier": "Tier 2-3",
+      "claim": "Merged-twist Cooley-Tukey / Gentleman-Sande negacyclic NTT (untiled and L1-tiled) with validated primitive 2N-th root (zeta^N == -1 mod p) computes exact negacyclic convolution mod (X^N + 1, p).",
+      "status": "Open"
+    },
+    {
+      "id": "BFV-RNS-OBL-03",
+      "tier": "Tier 2-3",
+      "claim": "BEHZ RNS basis conversion FastBconv(Q -> Bsk) and FastBconvSK(Bsk -> Q) over 4-limb Q (120b), 6-limb B (180b), and m_sk (30b) satisfy |w| < B/2 for all N <= 8192 and preserve exact CRT correspondence.",
+      "status": "Open"
+    },
+    {
+      "id": "BFV-RELIN-OBL-04",
+      "tier": "Tier 2-4",
+      "claim": "4-limb RNS-gadget relinearization (3 -> 2 components) with centered e2[k] in (-q_k/2, q_k/2] preserves depth-1 + relin noise bound <= 2^64 << Delta/2 = 2^103 (39+ bits margin) and 0-branch 64-bit CT RNS decrypt preserves client/evaluator non-interference.",
+      "status": "Open"
+    }
+  ]
+}

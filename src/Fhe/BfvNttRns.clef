@@ -1,0 +1,837 @@
+///{ First-party Pure-NTU Clef BFV Multi-Limb RNS Client Secret Custody, KeyGen + RNS-Gadget
+     Relinearization KeyGen, Packed/Scalar Encrypt, and 0-Branch Constant-Time RNS Decrypt (#26).
+     Strictly enforces FHE-ADL-S03 (client-only module, NEVER linked into Fidelity.Cryptography.Fhe.Eval),
+     CRYPTO-ADL-04 (unforgeable BfvKeyProvenance on BfvRnsSecretKey & BfvRnsEncryptionKey), and
+     branchless plaintext validation + constant-time 64-bit integer RNS decryption:
+       - Generates s <- CBD_1, pk = (-(a*s + e), a), and 4-limb RNS gadget relinearization keys
+         rlk[k] = (-(a_k*s + e_k) + g_k*s^2, a_k) in NTT domain (ePrint 2018/117 §5).
+       - Constant-time RNS decrypt computes phase = c0 + c1*s (+ c2*s^2) in NTT domain and decodes
+         round(t * phase / Q) mod t via 0-branch 64-bit fixed-point integer CRT scaling (ZERO div/idiv,
+         ZERO floating point, ZERO secret-dependent branches).
+       - Deterministic zeroization via Octets.zeroize & Keccak.zeroize on every secret buffer & exit path.
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Fhe.BfvNttRns
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvEval
+open Fidelity.Cryptography.Fhe.Bfv
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+
+signature
+    type BfvRnsSecretKey
+    type BfvRnsEncryptionKey
+
+    val rnsDecryptScaleRoundConstantTime (phaseQ4: ReadOnlyView<int>) : Result<int, BfvError>
+
+    val rnsKeygenInternal (profile: BfvRnsProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvRnsSecretKey * BfvRnsEncryptionKey, BfvError>
+    val rnsKeygenWithRandom
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvRnsSecretKey * BfvRnsEncryptionKey, CryptoError>
+
+    val rnsImportExternalPublicKey (ctx: BfvRnsPublicContext) : BfvRnsEncryptionKey
+    val rnsEncryptionPublicContext (ek: BfvRnsEncryptionKey) : BfvRnsPublicContext
+    val rnsEncryptionKeyProvenance (ek: BfvRnsEncryptionKey) : BfvKeyProvenance
+
+    val rnsSecretKeyProfileId (sk: BfvRnsSecretKey) : int
+    val rnsSecretKeySetId (sk: BfvRnsSecretKey) : int
+    val rnsSecretKeyProvenance (sk: BfvRnsSecretKey) : BfvKeyProvenance
+    val isRnsSecretKeyDestroyed (sk: BfvRnsSecretKey) : bool
+    val destroyRnsSecretKey (sk: BfvRnsSecretKey) : unit
+
+    val rnsEncryptSecretInternal (sk: BfvRnsSecretKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError>
+    val rnsEncryptPublicInternal (ek: BfvRnsEncryptionKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError>
+
+    val rnsEncryptSecretWithRandom
+        (sk: BfvRnsSecretKey)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvRnsCiphertext2, CryptoError>
+
+    val rnsEncryptPublicWithRandom
+        (ek: BfvRnsEncryptionKey)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvRnsCiphertext2, CryptoError>
+
+    val rnsDecryptCt2Into (sk: BfvRnsSecretKey) (ct: BfvRnsCiphertext2) (outPlaintext: View<int>) : Result<unit, BfvError>
+    val rnsDecryptCt3Into (sk: BfvRnsSecretKey) (ct: BfvRnsCiphertext3) (outPlaintext: View<int>) : Result<unit, BfvError>
+end
+
+module BfvNttRns : gradeZero =
+    let literal SEED_LEN = 32
+    let literal Q_LIMBS = 4
+    let literal T_65537 = 65537
+    let literal MASK_58 = 288230376151711743
+    let literal HALF_2_30 = 536870912
+
+    let literal Q0 = 1073692673
+    let literal Q1 = 1073643521
+    let literal Q2 = 1073479681
+    let literal Q3 = 1073430529
+    let literal Q0_MU = 536895488
+    let literal Q1_MU = 536920068
+    let literal Q2_MU = 537002015
+    let literal Q3_MU = 537026604
+    let literal Q_HAT_INV_0 = 225407160
+    let literal Q_HAT_INV_1 = 258770241
+    let literal Q_HAT_INV_2 = 897361249
+    let literal Q_HAT_INV_3 = 765469865
+    let literal FLOOR_2_58_DIV_Q0 = 268447744
+    let literal FLOOR_2_58_DIV_Q1 = 268460034
+    let literal FLOOR_2_58_DIV_Q2 = 268501007
+    let literal FLOOR_2_58_DIV_Q3 = 268513302
+
+    let qPrimes : int array = [ 1073692673; 1073643521; 1073479681; 1073430529 ]
+    let qMus : int array = [ 536895488; 536920068; 537002015; 537026604 ]
+    let deltaModQ : int array = [ 404053929; 1032081; 540531; 134651759 ]
+
+    // Domain separation tags (15 ASCII bytes each): "FIDELITY-RNS-KG", "FIDELITY-RNS-SK", "FIDELITY-RNS-PK"
+    let tagRnsKg : int array = [ 70; 73; 68; 69; 76; 73; 84; 89; 45; 82; 78; 83; 45; 75; 71 ]
+    let tagRnsSk : int array = [ 70; 73; 68; 69; 76; 73; 84; 89; 45; 82; 78; 83; 45; 83; 75 ]
+    let tagRnsPk : int array = [ 70; 73; 68; 69; 76; 73; 84; 89; 45; 82; 78; 83; 45; 80; 75 ]
+
+    type BfvRnsSecretKey = {
+        Profile: BfvRnsProfile
+        KeySetId: int
+        Provenance: BfvKeyProvenance
+        SNttFlat: int array
+        S2NttFlat: int array
+        PlansQ: BfvNttPlan array
+        mutable Destroyed: bool
+    }
+
+    type BfvRnsEncryptionKey = {
+        Context: BfvRnsPublicContext
+        Provenance: BfvKeyProvenance
+        PlansQ: BfvNttPlan array
+    }
+
+    let ctSubIfGe (x: int) (m: int) : int =
+        let d = x - m
+        let negMask = d >>> 63
+        (x &&& negMask) ||| (d &&& (~~~negMask))
+
+    let ctAddMod (p: int) (a: int) (b: int) : int =
+        ctSubIfGe (a + b) p
+
+    let ctNegMod (p: int) (a: int) : int =
+        let nzMask = (0 - a) >>> 63
+        (p - a) &&& nzMask
+
+    // 0-branch constant-time 64-bit integer RNS decrypt scale/round (ePrint 2018/117 §4.3):
+    //   Computes round(t * phase / Q) mod t directly from 4 canonical residues (p0, p1, p2, p3) mod Q0..Q3:
+    //     xi_i = [p_i * q_hat_i^{-1}]_{q_i} < 2^30
+    //     s = sum_{i=0..3} xi_i * floor(2^58 / q_i) < 4 * 2^58 = 2^60 < 2^62 (zero 64-bit overflow!)
+    //     frac = s & (2^58 - 1); m = ((t * (frac >>> 28) + 2^29) >>> 30) mod t.
+    //   ZERO conditional jumps, ZERO hardware div/idiv, ZERO floating point!
+    let rnsDecryptScaleRoundConstantTimeRaw (p0: int) (p1: int) (p2: int) (p3: int) : int =
+        let xi0 = BfvNttRnsEval.barrettMulMod30 Q0 Q0_MU p0 Q_HAT_INV_0
+        let xi1 = BfvNttRnsEval.barrettMulMod30 Q1 Q1_MU p1 Q_HAT_INV_1
+        let xi2 = BfvNttRnsEval.barrettMulMod30 Q2 Q2_MU p2 Q_HAT_INV_2
+        let xi3 = BfvNttRnsEval.barrettMulMod30 Q3 Q3_MU p3 Q_HAT_INV_3
+        let s = (xi0 * FLOOR_2_58_DIV_Q0) + (xi1 * FLOOR_2_58_DIV_Q1) + (xi2 * FLOOR_2_58_DIV_Q2) + (xi3 * FLOOR_2_58_DIV_Q3)
+        let frac = s &&& MASK_58
+        let mRaw = ((T_65537 * (frac >>> 28)) + HALF_2_30) >>> 30
+        ctSubIfGe mRaw T_65537
+
+    let rnsDecryptScaleRoundConstantTime (phaseQ4: ReadOnlyView<int>) : Result<int, BfvError> =
+        if View.length phaseQ4 <> Q_LIMBS then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < Q_LIMBS do
+                let v = phaseQ4.[i]
+                let isBad = (v >>> 63) ||| (((qPrimes.[i] - 1) - v) >>> 63)
+                let isFirst = isBad &&& (badIdx >>> 63)
+                badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (NonCanonicalCoefficient badIdx)
+            else
+                Ok (rnsDecryptScaleRoundConstantTimeRaw phaseQ4.[0] phaseQ4.[1] phaseQ4.[2] phaseQ4.[3])
+
+    // Constant-time full-pass plaintext validation (zero secret-dependent branches inside coeff loop, #74).
+    let validateRnsPlaintextPoly (p: BfvRnsProfile) (pt: ReadOnlyView<int>) : Result<unit, BfvError> =
+        if View.length pt <> p.DegreeN then
+            Error InvalidBfvLength
+        else
+            let tMinus1 = p.PlaintextModulusT - 1
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < p.DegreeN do
+                let v = pt.[i]
+                let isBad = (v >>> 63) ||| ((tMinus1 - v) >>> 63)
+                let isFirst = isBad &&& (badIdx >>> 63)
+                badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
+                i <- i + 1
+            if badIdx <> -1 then Error (CoefficientBoundExceeded badIdx)
+            else Ok ()
+
+    let validateSeed32 (seed32: ReadOnlyView<int>) : Result<unit, BfvError> =
+        if View.length seed32 <> SEED_LEN then
+            Error InvalidBfvLength
+        else
+            let bad = Octets.findInvalidOctet seed32
+            if bad <> -1 then Error (NonCanonicalCoefficient bad)
+            else Ok ()
+
+    let initRnsSamplerShake (tag: int array) (subTag: int) (profileId: int) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<KeccakState, BfvError> =
+        let hdr : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < 15 do
+            hdr.[i] <- tag.[i]
+            i <- i + 1
+        hdr.[15] <- subTag &&& 255
+        hdr.[16] <- (profileId >>> 56) &&& 255
+        hdr.[17] <- (profileId >>> 48) &&& 255
+        hdr.[18] <- (profileId >>> 40) &&& 255
+        hdr.[19] <- (profileId >>> 32) &&& 255
+        hdr.[20] <- (profileId >>> 24) &&& 255
+        hdr.[21] <- (profileId >>> 16) &&& 255
+        hdr.[22] <- (profileId >>> 8) &&& 255
+        hdr.[23] <- profileId &&& 255
+        hdr.[24] <- (keySetId >>> 56) &&& 255
+        hdr.[25] <- (keySetId >>> 48) &&& 255
+        hdr.[26] <- (keySetId >>> 40) &&& 255
+        hdr.[27] <- (keySetId >>> 32) &&& 255
+        hdr.[28] <- (keySetId >>> 24) &&& 255
+        hdr.[29] <- (keySetId >>> 16) &&& 255
+        hdr.[30] <- (keySetId >>> 8) &&& 255
+        hdr.[31] <- keySetId &&& 255
+        let st = Keccak.createShake256 ()
+        match Keccak.absorb st (View.asReadOnly (View.ofArray hdr)),
+              Keccak.absorb st seed32 with
+        | Ok (), Ok () ->
+            Octets.zeroize (View.ofArray hdr)
+            Ok st
+        | _ ->
+            Octets.zeroize (View.ofArray hdr)
+            Keccak.zeroize st
+            Error InvalidBfvParameters
+
+    // Sample centered binomial CBD_1 (eta=1, P(0)=1/2, P(+1)=1/4, P(-1)=1/4) into signed {-1, 0, +1} (0 branches inside loop).
+    let sampleCbd1SignedPoly (st: KeccakState) (n: int) (outSigned: int array) : Result<unit, BfvError> =
+        let bufLen = (n + 3) >>> 2
+        let buf : int array = Array.zeroCreate bufLen
+        match Keccak.squeezeInto st (View.ofArray buf) with
+        | Error _ ->
+            Octets.zeroize (View.ofArray buf)
+            Error InvalidBfvParameters
+        | Ok () ->
+            let mutable i = 0
+            while i < n do
+                let b = buf.[i >>> 2]
+                let pair = (b >>> ((i &&& 3) <<< 1)) &&& 3
+                let bit0 = pair &&& 1
+                let bit1 = pair >>> 1
+                outSigned.[i] <- bit0 - bit1
+                i <- i + 1
+            Octets.zeroize (View.ofArray buf)
+            Ok ()
+
+    let popcount4 (x: int) : int =
+        (x &&& 1) + ((x >>> 1) &&& 1) + ((x >>> 2) &&& 1) + ((x >>> 3) &&& 1)
+
+    // Sample centered binomial CBD_4 (|e| <= 4) into signed [-4, +4] (0 branches inside loop).
+    let sampleCbd4SignedPoly (st: KeccakState) (n: int) (outSigned: int array) : Result<unit, BfvError> =
+        let buf : int array = Array.zeroCreate n
+        match Keccak.squeezeInto st (View.ofArray buf) with
+        | Error _ ->
+            Octets.zeroize (View.ofArray buf)
+            Error InvalidBfvParameters
+        | Ok () ->
+            let mutable i = 0
+            while i < n do
+                let octet = buf.[i]
+                outSigned.[i] <- popcount4 (octet &&& 15) - popcount4 ((octet >>> 4) &&& 15)
+                i <- i + 1
+            Octets.zeroize (View.ofArray buf)
+            Ok ()
+
+    // Sample uniform polynomial in [0, qi - 1] for a 30-bit prime qi using 4-byte SHAKE256 rejection sampling.
+    let sampleUniformMod30Poly (st: KeccakState) (n: int) (qi: int) (dstFlat: int array) (dstOff: int) : Result<unit, BfvError> =
+        let mask30 = 1073741823
+        let chunk : int array = Array.zeroCreate 4
+        let mutable i = 0
+        let mutable failed = false
+        while i < n && not failed do
+            match Keccak.squeezeInto st (View.ofArray chunk) with
+            | Error _ -> failed <- true
+            | Ok () ->
+                let raw = chunk.[0] ||| (chunk.[1] <<< 8) ||| (chunk.[2] <<< 16) ||| (chunk.[3] <<< 24)
+                let cand = raw &&& mask30
+                if cand < qi then
+                    dstFlat.[dstOff + i] <- cand
+                    i <- i + 1
+        Octets.zeroize (View.ofArray chunk)
+        if failed then Error InvalidBfvParameters else Ok ()
+
+    let buildQPlans (n: int) : Result<BfvNttPlan array, BfvError> =
+        let p0 = match BfvNttRnsEval.rnsLimbQZeta n 0 with Ok z -> BfvNttRnsEval.createNttPlan n Q0 Q0_MU false z | Error e -> Error e
+        let p1 = match BfvNttRnsEval.rnsLimbQZeta n 1 with Ok z -> BfvNttRnsEval.createNttPlan n Q1 Q1_MU false z | Error e -> Error e
+        let p2 = match BfvNttRnsEval.rnsLimbQZeta n 2 with Ok z -> BfvNttRnsEval.createNttPlan n Q2 Q2_MU false z | Error e -> Error e
+        let p3 = match BfvNttRnsEval.rnsLimbQZeta n 3 with Ok z -> BfvNttRnsEval.createNttPlan n Q3 Q3_MU false z | Error e -> Error e
+        match p0, p1, p2, p3 with
+        | Ok r0, Ok r1, Ok r2, Ok r3 -> Ok [ r0; r1; r2; r3 ]
+        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
+
+    let reduceSignedToModQ (n: int) (qi: int) (srcSigned: int array) (dst: int array) : unit =
+        let mutable k = 0
+        while k < n do
+            let v = srcSigned.[k]
+            dst.[k] <- v + (qi &&& (v >>> 63))
+            k <- k + 1
+
+    let rnsImportExternalPublicKey (ctx: BfvRnsPublicContext) : BfvRnsEncryptionKey =
+        let n = (BfvNttRnsEval.rnsContextProfile ctx).DegreeN
+        let plans =
+            match buildQPlans n with
+            | Ok arr -> arr
+            | Error _ -> [ ]
+        { Context = ctx; Provenance = DeterministicInternalKey; PlansQ = plans }
+
+    let rnsEncryptionPublicContext (ek: BfvRnsEncryptionKey) : BfvRnsPublicContext = ek.Context
+    let rnsEncryptionKeyProvenance (ek: BfvRnsEncryptionKey) : BfvKeyProvenance = ek.Provenance
+    let rnsSecretKeyProfileId (sk: BfvRnsSecretKey) : int = sk.Profile.ProfileId
+    let rnsSecretKeySetId (sk: BfvRnsSecretKey) : int = sk.KeySetId
+    let rnsSecretKeyProvenance (sk: BfvRnsSecretKey) : BfvKeyProvenance = sk.Provenance
+    let isRnsSecretKeyDestroyed (sk: BfvRnsSecretKey) : bool = sk.Destroyed
+
+    let destroyRnsSecretKey (sk: BfvRnsSecretKey) : unit =
+        Octets.zeroize (View.ofArray sk.SNttFlat)
+        Octets.zeroize (View.ofArray sk.S2NttFlat)
+        sk.Destroyed <- true
+
+    // Internal RNS KeyGen core carrying explicit entropy provenance (#26 + #75):
+    //   1. s <- CBD_1(seed32), compute NTT(s) and NTT(s^2) in each of 4 Q limbs.
+    //   2. pk1 = a <- Uniform_Q, e <- CBD_4, pk0 = -(a*s + e) mod Q.
+    //   3. 4-limb RNS gadget relinearization keys (ePrint 2018/117 §5):
+    //      for gadget k in 0..3: a_k <- Uniform_Q, e_k <- CBD_4,
+    //      rlk0[k][i] = NTT(-(a_k*s + e_k) + delta_{i,k} * s^2), rlk1[k][i] = NTT(a_k).
+    let rnsKeygenCore (profile: BfvRnsProfile) (keySetId: int) (seed32: ReadOnlyView<int>) (provenance: BfvKeyProvenance) : Result<BfvRnsSecretKey * BfvRnsEncryptionKey, BfvError> =
+        if not (BfvNttRnsEval.isValidRnsProfile profile) || keySetId <= 0 then
+            Error InvalidBfvParameters
+        else
+            match validateSeed32 seed32, buildQPlans profile.DegreeN with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok plansQ ->
+                let n = profile.DegreeN
+                let stride = Q_LIMBS * n
+                match initRnsSamplerShake tagRnsKg 1 profile.ProfileId keySetId seed32 with
+                | Error e -> Error e
+                | Ok st ->
+                    let sSigned : int array = Array.zeroCreate n
+                    let eSigned : int array = Array.zeroCreate n
+                    let sNttFlat : int array = Array.zeroCreate stride
+                    let s2NttFlat : int array = Array.zeroCreate stride
+                    let pk0Flat : int array = Array.zeroCreate stride
+                    let pk1Flat : int array = Array.zeroCreate stride
+                    let rlk0NttFlat : int array = Array.zeroCreate (Q_LIMBS * stride)
+                    let rlk1NttFlat : int array = Array.zeroCreate (Q_LIMBS * stride)
+                    let tmpA : int array = Array.zeroCreate n
+                    let tmpB : int array = Array.zeroCreate n
+                    let tmpC : int array = Array.zeroCreate n
+
+                    let mutable failFlag = false
+                    match sampleCbd1SignedPoly st n sSigned with
+                    | Error _ -> failFlag <- true
+                    | Ok () ->
+                        // Compute NTT(s) and NTT(s^2) per limb i
+                        let mutable i = 0
+                        while i < Q_LIMBS && not failFlag do
+                            let qi = qPrimes.[i]
+                            let mui = qMus.[i]
+                            let off = i * n
+                            reduceSignedToModQ n qi sSigned tmpA
+                            match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                            | Error _ -> failFlag <- true
+                            | Ok () ->
+                                let mutable k = 0
+                                while k < n do
+                                    let sv = tmpB.[k]
+                                    sNttFlat.[off + k] <- sv
+                                    s2NttFlat.[off + k] <- BfvNttRnsEval.barrettMulMod30 qi mui sv sv
+                                    k <- k + 1
+                            i <- i + 1
+
+                        // Sample pk1 = a uniform in Q and e <- CBD_4, compute pk0 = -(a*s + e) mod Q
+                        if not failFlag then
+                            match sampleCbd4SignedPoly st n eSigned with
+                            | Error _ -> failFlag <- true
+                            | Ok () ->
+                                i <- 0
+                                while i < Q_LIMBS && not failFlag do
+                                    let qi = qPrimes.[i]
+                                    let mui = qMus.[i]
+                                    let off = i * n
+                                    match sampleUniformMod30Poly st n qi pk1Flat off with
+                                    | Error _ -> failFlag <- true
+                                    | Ok () ->
+                                        let aSlice = View.asReadOnly (View.slice off (off + n - 1) (View.ofArray pk1Flat))
+                                        match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] aSlice (View.ofArray tmpA) with
+                                        | Error _ -> failFlag <- true
+                                        | Ok () ->
+                                            let mutable k = 0
+                                            while k < n do
+                                                tmpA.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpA.[k] sNttFlat.[off + k]
+                                                k <- k + 1
+                                            match BfvNttRnsEval.nttInverseTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                            | Error _ -> failFlag <- true
+                                            | Ok () ->
+                                                reduceSignedToModQ n qi eSigned tmpC
+                                                k <- 0
+                                                while k < n do
+                                                    pk0Flat.[off + k] <- ctNegMod qi (ctAddMod qi tmpB.[k] tmpC.[k])
+                                                    k <- k + 1
+                                    i <- i + 1
+
+                        // Generate 4-limb RNS gadget relinearization keys rlk[g] (g = 0..3) in NTT domain
+                        let mutable g = 0
+                        while g < Q_LIMBS && not failFlag do
+                            match sampleCbd4SignedPoly st n eSigned with
+                            | Error _ -> failFlag <- true
+                            | Ok () ->
+                                let gBase = g * stride
+                                i <- 0
+                                while i < Q_LIMBS && not failFlag do
+                                    let qi = qPrimes.[i]
+                                    let mui = qMus.[i]
+                                    let off = i * n
+                                    let rlkOff = gBase + off
+                                    match sampleUniformMod30Poly st n qi tmpA 0 with
+                                    | Error _ -> failFlag <- true
+                                    | Ok () ->
+                                        reduceSignedToModQ n qi eSigned tmpC
+                                        match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB),
+                                              BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpC)) (View.ofArray tmpA) with
+                                        | Ok (), Ok () ->
+                                            let mutable k = 0
+                                            while k < n do
+                                                let akNtt = tmpB.[k]
+                                                let prod = BfvNttRnsEval.barrettMulMod30 qi mui akNtt sNttFlat.[off + k]
+                                                let baseR0 = ctNegMod qi (ctAddMod qi prod tmpA.[k])
+                                                let r0 = if i = g then ctAddMod qi baseR0 s2NttFlat.[off + k] else baseR0
+                                                rlk0NttFlat.[rlkOff + k] <- r0
+                                                rlk1NttFlat.[rlkOff + k] <- akNtt
+                                                k <- k + 1
+                                        | _ -> failFlag <- true
+                                    i <- i + 1
+                            g <- g + 1
+
+                    Keccak.zeroize st
+                    Octets.zeroize (View.ofArray sSigned)
+                    Octets.zeroize (View.ofArray eSigned)
+                    Octets.zeroize (View.ofArray tmpA)
+                    Octets.zeroize (View.ofArray tmpB)
+                    Octets.zeroize (View.ofArray tmpC)
+
+                    if failFlag then
+                        Octets.zeroize (View.ofArray sNttFlat)
+                        Octets.zeroize (View.ofArray s2NttFlat)
+                        Error InvalidBfvParameters
+                    else
+                        match BfvNttRnsEval.createRnsPublicContext
+                                profile keySetId
+                                (View.asReadOnly (View.ofArray pk0Flat))
+                                (View.asReadOnly (View.ofArray pk1Flat))
+                                (View.asReadOnly (View.ofArray rlk0NttFlat))
+                                (View.asReadOnly (View.ofArray rlk1NttFlat)) with
+                        | Error e ->
+                            Octets.zeroize (View.ofArray sNttFlat)
+                            Octets.zeroize (View.ofArray s2NttFlat)
+                            Error e
+                        | Ok pubCtx ->
+                            let sk : BfvRnsSecretKey = {
+                                Profile = profile
+                                KeySetId = keySetId
+                                Provenance = provenance
+                                SNttFlat = sNttFlat
+                                S2NttFlat = s2NttFlat
+                                PlansQ = plansQ
+                                Destroyed = false
+                            }
+                            let ek : BfvRnsEncryptionKey = {
+                                Context = pubCtx
+                                Provenance = provenance
+                                PlansQ = plansQ
+                            }
+                            Ok (sk, ek)
+
+    let rnsKeygenInternal (profile: BfvRnsProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvRnsSecretKey * BfvRnsEncryptionKey, BfvError> =
+        rnsKeygenCore profile keySetId seed32 DeterministicInternalKey
+
+    // Deterministic RNS Secret-Key Encryption (*Internal): c0 = -(a*s) + e + Delta*m mod Q, c1 = a.
+    let rnsEncryptSecretInternal (sk: BfvRnsSecretKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError> =
+        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile sk.Profile) then
+            Error InvalidBfvParameters
+        else
+            match validateRnsPlaintextPoly sk.Profile plaintextPoly, validateSeed32 seed32 with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                let p = sk.Profile
+                let n = p.DegreeN
+                let stride = Q_LIMBS * n
+                match initRnsSamplerShake tagRnsSk 2 p.ProfileId sk.KeySetId seed32 with
+                | Error e -> Error e
+                | Ok st ->
+                    let eSigned : int array = Array.zeroCreate n
+                    let c0Flat : int array = Array.zeroCreate stride
+                    let c1Flat : int array = Array.zeroCreate stride
+                    let tmpA : int array = Array.zeroCreate n
+                    let tmpB : int array = Array.zeroCreate n
+                    let tmpE : int array = Array.zeroCreate n
+                    let mutable failFlag = false
+                    match sampleCbd4SignedPoly st n eSigned with
+                    | Error _ -> failFlag <- true
+                    | Ok () ->
+                        let mutable i = 0
+                        while i < Q_LIMBS && not failFlag do
+                            let qi = qPrimes.[i]
+                            let mui = qMus.[i]
+                            let di = deltaModQ.[i]
+                            let off = i * n
+                            match sampleUniformMod30Poly st n qi c1Flat off with
+                            | Error _ -> failFlag <- true
+                            | Ok () ->
+                                let aSlice = View.asReadOnly (View.slice off (off + n - 1) (View.ofArray c1Flat))
+                                match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] aSlice (View.ofArray tmpA) with
+                                | Error _ -> failFlag <- true
+                                | Ok () ->
+                                    let mutable k = 0
+                                    while k < n do
+                                        tmpA.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpA.[k] sk.SNttFlat.[off + k]
+                                        k <- k + 1
+                                    match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                    | Error _ -> failFlag <- true
+                                    | Ok () ->
+                                        reduceSignedToModQ n qi eSigned tmpE
+                                        k <- 0
+                                        while k < n do
+                                            let negAs = ctNegMod qi tmpB.[k]
+                                            let dm = BfvNttRnsEval.barrettMulMod30 qi mui di plaintextPoly.[k]
+                                            c0Flat.[off + k] <- ctAddMod qi (ctAddMod qi negAs tmpE.[k]) dm
+                                            k <- k + 1
+                            i <- i + 1
+                    Keccak.zeroize st
+                    Octets.zeroize (View.ofArray eSigned)
+                    Octets.zeroize (View.ofArray tmpA)
+                    Octets.zeroize (View.ofArray tmpB)
+                    Octets.zeroize (View.ofArray tmpE)
+                    if failFlag then
+                        Octets.zeroize (View.ofArray c0Flat)
+                        Error InvalidBfvParameters
+                    else
+                        BfvNttRnsEval.createRnsCiphertext2 p sk.KeySetId (View.asReadOnly (View.ofArray c0Flat)) (View.asReadOnly (View.ofArray c1Flat))
+
+    // Deterministic RNS Public-Key Encryption (*Internal): u <- CBD_1, e0,e1 <- CBD_4, c0 = pk0*u + e0 + Delta*m, c1 = pk1*u + e1.
+    let rnsEncryptPublicInternal (ek: BfvRnsEncryptionKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError> =
+        let ctx = ek.Context
+        let p = BfvNttRnsEval.rnsContextProfile ctx
+        let keySetId = BfvNttRnsEval.rnsContextKeySetId ctx
+        if not (BfvNttRnsEval.isValidRnsProfile p) || ek.PlansQ.Length <> Q_LIMBS then
+            Error InvalidBfvParameters
+        else
+            match validateRnsPlaintextPoly p plaintextPoly, validateSeed32 seed32 with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                let n = p.DegreeN
+                let stride = Q_LIMBS * n
+                match initRnsSamplerShake tagRnsPk 3 p.ProfileId keySetId seed32 with
+                | Error e -> Error e
+                | Ok st ->
+                    let uSigned : int array = Array.zeroCreate n
+                    let e0Signed : int array = Array.zeroCreate n
+                    let e1Signed : int array = Array.zeroCreate n
+                    let c0Flat : int array = Array.zeroCreate stride
+                    let c1Flat : int array = Array.zeroCreate stride
+                    let tmpU : int array = Array.zeroCreate n
+                    let tmpUNtt : int array = Array.zeroCreate n
+                    let tmpP : int array = Array.zeroCreate n
+                    let tmpRes : int array = Array.zeroCreate n
+                    let tmpE : int array = Array.zeroCreate n
+                    let mutable failFlag = false
+                    match sampleCbd1SignedPoly st n uSigned,
+                          sampleCbd4SignedPoly st n e0Signed,
+                          sampleCbd4SignedPoly st n e1Signed with
+                    | Ok (), Ok (), Ok () ->
+                        let mutable i = 0
+                        while i < Q_LIMBS && not failFlag do
+                            let qi = qPrimes.[i]
+                            let mui = qMus.[i]
+                            let di = deltaModQ.[i]
+                            let off = i * n
+                            reduceSignedToModQ n qi uSigned tmpU
+                            match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpU)) (View.ofArray tmpUNtt),
+                                  BfvNttRnsEval.rnsContextPk0Limb ctx i,
+                                  BfvNttRnsEval.rnsContextPk1Limb ctx i with
+                            | Ok (), Ok pk0Limb, Ok pk1Limb ->
+                                // c0[i] = pk0[i]*u + e0 + Delta_i*m
+                                match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] pk0Limb (View.ofArray tmpP) with
+                                | Error _ -> failFlag <- true
+                                | Ok () ->
+                                    let mutable k = 0
+                                    while k < n do
+                                        tmpP.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpP.[k] tmpUNtt.[k]
+                                        k <- k + 1
+                                    match BfvNttRnsEval.nttInverseTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpP)) (View.ofArray tmpRes) with
+                                    | Error _ -> failFlag <- true
+                                    | Ok () ->
+                                        reduceSignedToModQ n qi e0Signed tmpE
+                                        k <- 0
+                                        while k < n do
+                                            let dm = BfvNttRnsEval.barrettMulMod30 qi mui di plaintextPoly.[k]
+                                            c0Flat.[off + k] <- ctAddMod qi (ctAddMod qi tmpRes.[k] tmpE.[k]) dm
+                                            k <- k + 1
+                                // c1[i] = pk1[i]*u + e1
+                                if not failFlag then
+                                    match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] pk1Limb (View.ofArray tmpP) with
+                                    | Error _ -> failFlag <- true
+                                    | Ok () ->
+                                        let mutable k = 0
+                                        while k < n do
+                                            tmpP.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpP.[k] tmpUNtt.[k]
+                                            k <- k + 1
+                                        match BfvNttRnsEval.nttInverseTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpP)) (View.ofArray tmpRes) with
+                                        | Error _ -> failFlag <- true
+                                        | Ok () ->
+                                            reduceSignedToModQ n qi e1Signed tmpE
+                                            k <- 0
+                                            while k < n do
+                                                c1Flat.[off + k] <- ctAddMod qi tmpRes.[k] tmpE.[k]
+                                                k <- k + 1
+                            | _ -> failFlag <- true
+                            i <- i + 1
+                    | _ -> failFlag <- true
+                    Keccak.zeroize st
+                    Octets.zeroize (View.ofArray uSigned)
+                    Octets.zeroize (View.ofArray e0Signed)
+                    Octets.zeroize (View.ofArray e1Signed)
+                    Octets.zeroize (View.ofArray tmpU)
+                    Octets.zeroize (View.ofArray tmpUNtt)
+                    Octets.zeroize (View.ofArray tmpP)
+                    Octets.zeroize (View.ofArray tmpRes)
+                    Octets.zeroize (View.ofArray tmpE)
+                    if failFlag then
+                        Octets.zeroize (View.ofArray c0Flat)
+                        Octets.zeroize (View.ofArray c1Flat)
+                        Error InvalidBfvParameters
+                    else
+                        BfvNttRnsEval.createRnsCiphertext2 p keySetId (View.asReadOnly (View.ofArray c0Flat)) (View.asReadOnly (View.ofArray c1Flat))
+
+    let mapRandomErr (e: RandomError) : CryptoError =
+        match e with
+        | SourceExhausted -> ExhaustedRandomness
+        | SourceUnavailable -> UnavailableCapability
+        | InvalidRequestLength -> InvalidLength
+        | InvalidInput -> InvalidPublicInput
+        | HealthTestFailed -> DeviceFault
+
+    let mapBfvErr (e: BfvError) : CryptoError =
+        match e with
+        | InvalidBfvLength -> InvalidLength
+        | _ -> InvalidPublicInput
+
+    // RandomSource-gated public RNS KeyGen (CRYPTO-ADL-04): refuses VerificationOnlyNonAdmitted profiles & zeroizes entropy32.
+    let rnsKeygenWithRandom
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvRnsSecretKey * BfvRnsEncryptionKey, CryptoError> =
+        if View.length entropy32 <> SEED_LEN then
+            Octets.zeroize entropy32
+            Error InvalidLength
+        elif not (BfvNttRnsEval.isProductionAdmittedRnsProfile profile) then
+            Octets.zeroize entropy32
+            Error InvalidPublicInput
+        else
+            let req : RandomRequest = { ByteCount = SEED_LEN; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize entropy32
+                Error (mapRandomErr re)
+            | Ok () ->
+                let res = rnsKeygenCore profile keySetId (View.asReadOnly entropy32) ValidatedRandomSourceKey
+                Octets.zeroize entropy32
+                match res with
+                | Ok pair -> Ok pair
+                | Error be -> Error (mapBfvErr be)
+
+    let rnsEncryptSecretWithRandom
+        (sk: BfvRnsSecretKey)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvRnsCiphertext2, CryptoError> =
+        if View.length entropy32 <> SEED_LEN then
+            Octets.zeroize entropy32
+            Error InvalidLength
+        elif sk.Destroyed || sk.Provenance <> ValidatedRandomSourceKey || not (BfvNttRnsEval.isProductionAdmittedRnsProfile sk.Profile) then
+            Octets.zeroize entropy32
+            Error InvalidPublicInput
+        else
+            let req : RandomRequest = { ByteCount = SEED_LEN; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize entropy32
+                Error (mapRandomErr re)
+            | Ok () ->
+                let res = rnsEncryptSecretInternal sk plaintextPoly (View.asReadOnly entropy32)
+                Octets.zeroize entropy32
+                match res with
+                | Ok ct -> Ok ct
+                | Error be -> Error (mapBfvErr be)
+
+    let rnsEncryptPublicWithRandom
+        (ek: BfvRnsEncryptionKey)
+        (plaintextPoly: ReadOnlyView<int>)
+        (sourceDesc: RandomSourceDescriptor)
+        (requestsIssued: int)
+        (entropy32: View<int>) : Result<BfvRnsCiphertext2, CryptoError> =
+        if View.length entropy32 <> SEED_LEN then
+            Octets.zeroize entropy32
+            Error InvalidLength
+        elif ek.Provenance <> ValidatedRandomSourceKey || not (BfvNttRnsEval.isProductionAdmittedRnsProfile (BfvNttRnsEval.rnsContextProfile ek.Context)) then
+            Octets.zeroize entropy32
+            Error InvalidPublicInput
+        else
+            let req : RandomRequest = { ByteCount = SEED_LEN; RequirePredictionResistance = false }
+            match validateRandomRequest sourceDesc requestsIssued req with
+            | Error re ->
+                Octets.zeroize entropy32
+                Error (mapRandomErr re)
+            | Ok () ->
+                let res = rnsEncryptPublicInternal ek plaintextPoly (View.asReadOnly entropy32)
+                Octets.zeroize entropy32
+                match res with
+                | Ok ct -> Ok ct
+                | Error be -> Error (mapBfvErr be)
+
+    // Constant-time 2-component RNS decrypt: phase = c0 + c1*s mod Q, then 0-branch 64-bit integer CRT scale/round!
+    let rnsDecryptCt2Into (sk: BfvRnsSecretKey) (ct: BfvRnsCiphertext2) (outPlaintext: View<int>) : Result<unit, BfvError> =
+        let p = sk.Profile
+        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile p) then
+            Error InvalidBfvParameters
+        elif BfvNttRnsEval.rnsCt2ProfileId ct <> p.ProfileId
+             || BfvNttRnsEval.rnsCt2KeySetId ct <> sk.KeySetId
+             || BfvNttRnsEval.rnsCt2DegreeN ct <> p.DegreeN
+             || BfvNttRnsEval.rnsCt2PlaintextModulusT ct <> p.PlaintextModulusT then
+            Error InvalidBfvParameters
+        elif View.length outPlaintext <> p.DegreeN then
+            Error InvalidBfvLength
+        else
+            let n = p.DegreeN
+            let c0Flat = BfvNttRnsEval.rnsCt2C0Flat ct
+            let c1Flat = BfvNttRnsEval.rnsCt2C1Flat ct
+            let phaseFlat : int array = Array.zeroCreate (Q_LIMBS * n)
+            let tmpNtt : int array = Array.zeroCreate n
+            let tmpProd : int array = Array.zeroCreate n
+            let mutable failFlag = false
+            let mutable i = 0
+            while i < Q_LIMBS && not failFlag do
+                let qi = qPrimes.[i]
+                let mui = qMus.[i]
+                let off = i * n
+                let c1Slice = View.slice off (off + n - 1) c1Flat
+                match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c1Slice (View.ofArray tmpNtt) with
+                | Error _ -> failFlag <- true
+                | Ok () ->
+                    let mutable k = 0
+                    while k < n do
+                        tmpNtt.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpNtt.[k] sk.SNttFlat.[off + k]
+                        k <- k + 1
+                    match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmpNtt)) (View.ofArray tmpProd) with
+                    | Error _ -> failFlag <- true
+                    | Ok () ->
+                        k <- 0
+                        while k < n do
+                            phaseFlat.[off + k] <- ctAddMod qi c0Flat.[off + k] tmpProd.[k]
+                            k <- k + 1
+                i <- i + 1
+            if not failFlag then
+                let o1 = n
+                let o2 = n + n
+                let o3 = o2 + n
+                let mutable k = 0
+                while k < n do
+                    outPlaintext.[k] <- rnsDecryptScaleRoundConstantTimeRaw phaseFlat.[k] phaseFlat.[o1 + k] phaseFlat.[o2 + k] phaseFlat.[o3 + k]
+                    k <- k + 1
+            Octets.zeroize (View.ofArray tmpNtt)
+            Octets.zeroize (View.ofArray tmpProd)
+            Octets.zeroize (View.ofArray phaseFlat)
+            if failFlag then Error InvalidBfvParameters else Ok ()
+
+    // Constant-time 3-component RNS decrypt: phase = c0 + c1*s + c2*s^2 mod Q, then 0-branch 64-bit integer CRT scale/round!
+    let rnsDecryptCt3Into (sk: BfvRnsSecretKey) (ct: BfvRnsCiphertext3) (outPlaintext: View<int>) : Result<unit, BfvError> =
+        let p = sk.Profile
+        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile p) then
+            Error InvalidBfvParameters
+        elif BfvNttRnsEval.rnsCt3ProfileId ct <> p.ProfileId
+             || BfvNttRnsEval.rnsCt3KeySetId ct <> sk.KeySetId
+             || BfvNttRnsEval.rnsCt3DegreeN ct <> p.DegreeN
+             || BfvNttRnsEval.rnsCt3PlaintextModulusT ct <> p.PlaintextModulusT then
+            Error InvalidBfvParameters
+        elif View.length outPlaintext <> p.DegreeN then
+            Error InvalidBfvLength
+        else
+            let n = p.DegreeN
+            let c0Flat = BfvNttRnsEval.rnsCt3C0Flat ct
+            let c1Flat = BfvNttRnsEval.rnsCt3C1Flat ct
+            let c2Flat = BfvNttRnsEval.rnsCt3C2Flat ct
+            let phaseFlat : int array = Array.zeroCreate (Q_LIMBS * n)
+            let tmp1 : int array = Array.zeroCreate n
+            let tmp2 : int array = Array.zeroCreate n
+            let tmpSum : int array = Array.zeroCreate n
+            let mutable failFlag = false
+            let mutable i = 0
+            while i < Q_LIMBS && not failFlag do
+                let qi = qPrimes.[i]
+                let mui = qMus.[i]
+                let off = i * n
+                let c1Slice = View.slice off (off + n - 1) c1Flat
+                let c2Slice = View.slice off (off + n - 1) c2Flat
+                match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c1Slice (View.ofArray tmp1),
+                      BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c2Slice (View.ofArray tmp2) with
+                | Ok (), Ok () ->
+                    let mutable k = 0
+                    while k < n do
+                        let t1 = BfvNttRnsEval.barrettMulMod30 qi mui tmp1.[k] sk.SNttFlat.[off + k]
+                        let t2 = BfvNttRnsEval.barrettMulMod30 qi mui tmp2.[k] sk.S2NttFlat.[off + k]
+                        tmp1.[k] <- ctAddMod qi t1 t2
+                        k <- k + 1
+                    match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmp1)) (View.ofArray tmpSum) with
+                    | Error _ -> failFlag <- true
+                    | Ok () ->
+                        k <- 0
+                        while k < n do
+                            phaseFlat.[off + k] <- ctAddMod qi c0Flat.[off + k] tmpSum.[k]
+                            k <- k + 1
+                | _ -> failFlag <- true
+                i <- i + 1
+            if not failFlag then
+                let o1 = n
+                let o2 = n + n
+                let o3 = o2 + n
+                let mutable k = 0
+                while k < n do
+                    outPlaintext.[k] <- rnsDecryptScaleRoundConstantTimeRaw phaseFlat.[k] phaseFlat.[o1 + k] phaseFlat.[o2 + k] phaseFlat.[o3 + k]
+                    k <- k + 1
+            Octets.zeroize (View.ofArray tmp1)
+            Octets.zeroize (View.ofArray tmp2)
+            Octets.zeroize (View.ofArray tmpSum)
+            Octets.zeroize (View.ofArray phaseFlat)
+            if failFlag then Error InvalidBfvParameters else Ok ()

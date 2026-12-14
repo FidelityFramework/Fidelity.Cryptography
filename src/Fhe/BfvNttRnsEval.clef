@@ -1,0 +1,1530 @@
+///{ First-party Pure-NTU Clef BFV Packed SIMD, Negacyclic NTT, Cache-Aware Tiled Kernels,
+     Multi-Limb BEHZ RNS (ePrint 2018/117), and RNS-Gadget Relinearization Evaluator (#26).
+     Strictly enforces FHE-ADL-S03 client/evaluator custody separation:
+       - Carries ONLY public RNS parameter profiles, validated NTT plans, packed SIMD slot encoder/decoder
+         (t = 65537 == 1 mod 2N), public evaluation context (pk0, pk1, 4-limb RNS gadget rlk0/rlk1),
+         and opaque 2-component / 3-component RNS ciphertexts.
+       - Imports ZERO secret-key types, ZERO Hash/RNG modules, and exposes ZERO decryption routines;
+         links cleanly into the standalone Fidelity.Cryptography.Fhe.Eval evaluator library.
+       - All modular arithmetic uses branchless single-multiply 64-bit Barrett reduction over 30-bit
+         NTT-friendly primes (p < 2^30, 16384 | (p - 1)) and t = 65537: ZERO hardware div/idiv,
+         ZERO floating point, ZERO exceptions.
+     Signature-sealed, gradeZero.
+}///
+module Fidelity.Cryptography.Fhe.BfvNttRnsEval
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvEval
+
+type BfvRnsProfile = {
+    ProfileId: int
+    DegreeN: int
+    PlaintextModulusT: int
+    LimbCountQ: int
+    LimbCountB: int
+    TotalLog2Q: int
+    SecretDistribution: BfvSecretDistribution
+    ErrorDistribution: BfvErrorDistribution
+    EntropyContract: BfvEntropyContract
+    SecurityEstimate: BfvSecurityEstimate
+    ErrorBoundB: int
+    Depth1RelinNoiseBoundLog2: int
+    MaxSecureLog2Q: int
+}
+
+signature
+    type BfvNttPlan
+    type BfvRnsPublicContext
+    type BfvRnsCiphertext2
+    type BfvRnsCiphertext3
+
+    // 30-bit & t=65537 branchless Barrett modular arithmetic (0 div/idiv, 0 FP, 0 branches)
+    val barrettMulMod30 (p: int) (mu: int) (a: int) (b: int) : int
+    val barrettMulModT65537 (a: int) (b: int) : int
+
+    // Validated primitive 2N-th root NTT plan (rejects non-primitive zeta with InvalidBfvParameters)
+    val createNttPlan (degreeN: int) (modulusP: int) (barrettMu: int) (isT65537: bool) (zeta2N: int) : Result<BfvNttPlan, BfvError>
+    val nttPlanDegreeN (plan: BfvNttPlan) : int
+    val nttPlanModulusP (plan: BfvNttPlan) : int
+
+    // Negacyclic NTT (untiled reference + cache-aware L1-tiled kernel; bit-for-bit identical)
+    val nttForwardInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError>
+    val nttInverseInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError>
+    val nttForwardTiledInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError>
+    val nttInverseTiledInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError>
+    val negacyclicMulNttInto (plan: BfvNttPlan) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError>
+    val negacyclicMulNttTiledInto (plan: BfvNttPlan) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError>
+
+    // Packed SIMD slot encoding/decoding over t = 65537 (65537 == 1 mod 2N)
+    val createPlaintextSlotPlan (degreeN: int) : Result<BfvNttPlan, BfvError>
+    val encodePackedSlotsInto (plan: BfvNttPlan) (activeSlots: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError>
+    val decodePackedSlotsInto (plan: BfvNttPlan) (ptPoly: ReadOnlyView<int>) (outSlots: View<int>) : Result<unit, BfvError>
+    val encodeHelloFhePackedSliceInto (plan: BfvNttPlan) (inputs: ReadOnlyView<int>) (startOffset: int) (activeCount: int) (outPoly: View<int>) : Result<unit, BfvError>
+    val packedBatchCount (degreeN: int) (totalInputs: int) : Result<int, BfvError>
+
+    // Built-in BEHZ RNS profiles (4-limb Q = 120b, 6-limb B = 180b, m_sk = 30b, t = 65537)
+    val bfvRnsProfile64 () : BfvRnsProfile
+    val bfvRnsProfile256 () : BfvRnsProfile
+    val bfvRnsProfile8192 () : BfvRnsProfile
+    val isValidRnsProfile (p: BfvRnsProfile) : bool
+    val isProductionAdmittedRnsProfile (p: BfvRnsProfile) : bool
+
+    // RNS basis accessors & checked scalar BEHZ ePrint 2018/117 basis conversions (for BigInteger CRT oracle)
+    val rnsLimbQPrime (limbIdx: int) : Result<int, BfvError>
+    val rnsLimbQMu (limbIdx: int) : Result<int, BfvError>
+    val rnsLimbQDelta (limbIdx: int) : Result<int, BfvError>
+    val rnsLimbQHatInv (limbIdx: int) : Result<int, BfvError>
+    val rnsLimbQFloor2Pow58DivQ (limbIdx: int) : Result<int, BfvError>
+    val rnsLimbQZeta (degreeN: int) (limbIdx: int) : Result<int, BfvError>
+    val fastBasisConvQToBskScalarInto (xQ4: ReadOnlyView<int>) (outBsk7: View<int>) : Result<unit, BfvError>
+    val fastBasisConvBskToQExactScalarInto (wB6: ReadOnlyView<int>) (wMsk: int) (outQ4: View<int>) : Result<unit, BfvError>
+    val behzMulScaleRoundPolyInto (ctx: BfvRnsPublicContext) (aFlatQ: ReadOnlyView<int>) (bFlatQ: ReadOnlyView<int>) (multT: int) (outFlatQ: View<int>) : Result<unit, BfvError>
+
+    // Evaluator-only public context & ciphertext constructors / accessors (FHE-ADL-S03)
+    val createRnsPublicContext
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (pk0Flat: ReadOnlyView<int>)
+        (pk1Flat: ReadOnlyView<int>)
+        (rlk0NttFlat: ReadOnlyView<int>)
+        (rlk1NttFlat: ReadOnlyView<int>) : Result<BfvRnsPublicContext, BfvError>
+
+    val rnsContextProfile (ctx: BfvRnsPublicContext) : BfvRnsProfile
+    val rnsContextKeySetId (ctx: BfvRnsPublicContext) : int
+    val rnsContextPk0Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError>
+    val rnsContextPk1Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError>
+
+    val createRnsCiphertext2
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (c0Flat: ReadOnlyView<int>)
+        (c1Flat: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError>
+
+    val createRnsCiphertext3
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (c0Flat: ReadOnlyView<int>)
+        (c1Flat: ReadOnlyView<int>)
+        (c2Flat: ReadOnlyView<int>) : Result<BfvRnsCiphertext3, BfvError>
+
+    val rnsCt2ProfileId (ct: BfvRnsCiphertext2) : int
+    val rnsCt2KeySetId (ct: BfvRnsCiphertext2) : int
+    val rnsCt2DegreeN (ct: BfvRnsCiphertext2) : int
+    val rnsCt2PlaintextModulusT (ct: BfvRnsCiphertext2) : int
+    val rnsCt2C0Flat (ct: BfvRnsCiphertext2) : ReadOnlyView<int>
+    val rnsCt2C1Flat (ct: BfvRnsCiphertext2) : ReadOnlyView<int>
+
+    val rnsCt3ProfileId (ct: BfvRnsCiphertext3) : int
+    val rnsCt3KeySetId (ct: BfvRnsCiphertext3) : int
+    val rnsCt3DegreeN (ct: BfvRnsCiphertext3) : int
+    val rnsCt3PlaintextModulusT (ct: BfvRnsCiphertext3) : int
+    val rnsCt3C0Flat (ct: BfvRnsCiphertext3) : ReadOnlyView<int>
+    val rnsCt3C1Flat (ct: BfvRnsCiphertext3) : ReadOnlyView<int>
+    val rnsCt3C2Flat (ct: BfvRnsCiphertext3) : ReadOnlyView<int>
+
+    // Evaluator-only homomorphic operations (input immutability preserved; zero secret custody)
+    val rnsAddCt2Ct2 (ctx: BfvRnsPublicContext) (a: BfvRnsCiphertext2) (b: BfvRnsCiphertext2) : Result<BfvRnsCiphertext2, BfvError>
+    val rnsAddCt3Ct2 (ctx: BfvRnsPublicContext) (ct3: BfvRnsCiphertext3) (ct2: BfvRnsCiphertext2) : Result<BfvRnsCiphertext3, BfvError>
+    val rnsSquareCt2 (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : Result<BfvRnsCiphertext3, BfvError>
+    val rnsRelinearizeCt3ToCt2 (ctx: BfvRnsPublicContext) (ct3: BfvRnsCiphertext3) : Result<BfvRnsCiphertext2, BfvError>
+    val rnsEvalQuadraticUnrelin (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : Result<BfvRnsCiphertext3, BfvError>
+    val rnsEvalQuadraticRelinearized (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : Result<BfvRnsCiphertext2, BfvError>
+end
+
+module BfvNttRnsEval : gradeZero =
+    let literal T_65537 = 65537
+    let literal T_65537_MU = 1073725440
+    let literal HELLO_FHE_MAX_X = 100
+    let literal Q_LIMBS = 4
+    let literal B_LIMBS = 6
+    let literal BSK_LIMBS = 7
+    let literal MIN_30B_PRIME = 536870913
+    let literal MAX_30B_PRIME = 1073741823
+    let literal L1_TILE_N = 128
+
+    // 11 distinct 30-bit NTT-friendly primes (< 2^30, 16384 | (p - 1)):
+    //   Q = q0*q1*q2*q3 (120b, 128-bit secure for N=8192 under IACR 2024/463 CBD_1 <= 200b)
+    //   B = b0..b5 (180b, B/2 = 2^179 >> 2^154 worst-case |w| for BEHZ FastBconvSK at N=8192)
+    //   m_sk = 1072611329 (30b Shenoy-Kumaresan auxiliary prime, ePrint 2018/117 Algorithm 1)
+    let qPrimes : int array = [ 1073692673; 1073643521; 1073479681; 1073430529 ]
+    let qMus : int array = [ 536895488; 536920068; 537002015; 537026604 ]
+    let bPrimes : int array = [ 1073299457; 1073233921; 1073184769; 1073135617; 1073053697; 1072857089 ]
+    let bMus : int array = [ 537092186; 537124983; 537149584; 537174186; 537215196; 537313644 ]
+    let literal M_SK_PRIME = 1072611329
+    let literal M_SK_MU = 537436755
+
+    let bskPrimes : int array = [ 1073299457; 1073233921; 1073184769; 1073135617; 1073053697; 1072857089; 1072611329 ]
+    let bskMus : int array = [ 537092186; 537124983; 537149584; 537174186; 537215196; 537313644; 537436755 ]
+
+    // Exact CRT & BEHZ ePrint 2018/117 precomputed constants
+    let deltaModQ : int array = [ 404053929; 1032081; 540531; 134651759 ]
+    let qHatInv : int array = [ 225407160; 258770241; 897361249; 765469865 ]
+    let bHatInv : int array = [ 716241914; 607160499; 158498948; 959061428; 73659068; 704768611 ]
+    let qInvModBsk : int array = [ 354131996; 704256072; 1049764914; 465797741; 644343826; 154279691; 801635306 ]
+    let bModQ : int array = [ 530947752; 207639746; 801507062; 512402613 ]
+    let literal B_INV_MOD_MSK = 45621159
+    let floor2Pow58DivQ : int array = [ 268447744; 268460034; 268501007; 268513302 ]
+
+    // q_hat[i] mod bsk[j] (7 rows x 4 cols, row-major j*4 + i)
+    let qHatModBsk : int array = [
+        835302353; 494645779; 846751082; 359308145;
+        921837038; 646093271; 719077478; 362229887;
+        332644663; 483269245; 870994911; 186646078;
+        147748375; 1062095832; 494720135; 756029427;
+        168633117; 450949301; 789476524; 332597620;
+        467809707; 832315654; 147887488; 589706394;
+        67313830; 581286550; 974294552; 732421053
+    ]
+
+    // b_hat[j] mod q[i] (4 rows x 6 cols, row-major i*6 + j)
+    let bHatModQ : int array = [
+        289851109; 861982478; 51224621; 583551138; 1004287354; 389034092;
+        16581607; 786951885; 817668846; 565371293; 635964658; 1013795254;
+        791322288; 365607075; 841412403; 567856391; 582516279; 511561631;
+        211132813; 498565385; 398852308; 1047997276; 306791963; 17589485
+    ]
+
+    // b_hat[j] mod m_sk (6 entries)
+    let bHatModMsk : int array = [ 200922677; 391432116; 670151744; 732978470; 431725423; 133538964 ]
+
+    // Validated primitive 2N-th roots of unity (zeta^N == p - 1 mod p)
+    let zQ64 : int array = [ 730605332; 640515181; 254450336; 393875468 ]
+    let zBsk64 : int array = [ 890522337; 508684047; 655700177; 636484092; 128715659; 865456353; 346590964 ]
+    let zQ256 : int array = [ 80764455; 97336874; 932272714; 828931751 ]
+    let zBsk256 : int array = [ 270666986; 323821528; 191217685; 635273551; 140858714; 347420370; 88085200 ]
+    let zQ8192 : int array = [ 1035643497; 343882384; 87457091; 763650354 ]
+    let zBsk8192 : int array = [ 286201539; 1028406055; 1043933975; 196716077; 489592460; 614298219; 32501506 ]
+
+    type BfvNttPlan = {
+        DegreeN: int
+        LogN: int
+        ModulusP: int
+        BarrettMu: int
+        IsT65537: bool
+        NInv: int
+        PsiBr: int array
+        PsiInvBr: int array
+    }
+
+    type BfvRnsPublicContext = {
+        Profile: BfvRnsProfile
+        KeySetId: int
+        Pk0Flat: int array
+        Pk1Flat: int array
+        Rlk0NttFlat: int array
+        Rlk1NttFlat: int array
+        PlansQ: BfvNttPlan array
+        PlansBsk: BfvNttPlan array
+    }
+
+    type BfvRnsCiphertext2 = {
+        ProfileId: int
+        KeySetId: int
+        DegreeN: int
+        PlaintextModulusT: int
+        C0Flat: int array
+        C1Flat: int array
+    }
+
+    type BfvRnsCiphertext3 = {
+        ProfileId: int
+        KeySetId: int
+        DegreeN: int
+        PlaintextModulusT: int
+        C0Flat: int array
+        C1Flat: int array
+        C2Flat: int array
+    }
+
+    // Branchless conditional subtraction: returns (if x >= m then x - m else x).
+    let ctSubIfGe (x: int) (m: int) : int =
+        let d = x - m
+        let negMask = d >>> 63
+        (x &&& negMask) ||| (d &&& (~~~negMask))
+
+    // Branchless modular add & sub for canonical a, b in [0, p-1].
+    let ctAddMod (p: int) (a: int) (b: int) : int =
+        ctSubIfGe (a + b) p
+
+    let ctSubMod (p: int) (a: int) (b: int) : int =
+        let d = a - b
+        let negMask = d >>> 63
+        d + (p &&& negMask)
+
+    // Single-multiply 64-bit branchless Barrett multiply for 30-bit prime p in (2^29, 2^30):
+    //   mu = floor(2^59 / p) < 2^30; a, b in [0, p-1] => prod = a*b < 2^60,
+    //   (prod >>> 29) < 2^31 => (prod >>> 29) * mu < 2^61 < 2^62 (zero overflow!).
+    //   r = prod - qEst * p is in [0, 3p - 1] => exact via two branchless ctSubIfGe.
+    let barrettMulMod30 (p: int) (mu: int) (a: int) (b: int) : int =
+        let prod = a * b
+        let qEst = ((prod >>> 29) * mu) >>> 30
+        let r0 = prod - (qEst * p)
+        let r1 = ctSubIfGe r0 p
+        ctSubIfGe r1 p
+
+    // Single-multiply 64-bit branchless Barrett multiply for t = 65537 (mu = floor(2^46 / 65537) = 1073725440).
+    let barrettMulModT65537 (a: int) (b: int) : int =
+        let prod = a * b
+        let qEst = ((prod >>> 16) * T_65537_MU) >>> 30
+        let r0 = prod - (qEst * T_65537)
+        let r1 = ctSubIfGe r0 T_65537
+        ctSubIfGe r1 T_65537
+
+    let mulModPlan (p: int) (mu: int) (isT65537: bool) (a: int) (b: int) : int =
+        if isT65537 then barrettMulModT65537 a b
+        else barrettMulMod30 p mu a b
+
+    // Modular exponentiation by repeated squaring (used only during plan setup; zero div/idiv).
+    let powMod (p: int) (mu: int) (isT65537: bool) (baseVal: int) (expVal: int) : int =
+        let mutable res = 1
+        let mutable b = baseVal
+        let mutable e = expVal
+        while e > 0 do
+            if (e &&& 1) = 1 then
+                res <- mulModPlan p mu isT65537 res b
+            b <- mulModPlan p mu isT65537 b b
+            e <- e >>> 1
+        res
+
+    let bitReverse (x: int) (bits: int) : int =
+        let mutable v = x
+        let mutable r = 0
+        let mutable i = 0
+        while i < bits do
+            r <- (r <<< 1) ||| (v &&& 1)
+            v <- v >>> 1
+            i <- i + 1
+        r
+
+    let log2PowerOfTwo (n: int) : int =
+        let mutable v = n
+        let mutable k = 0
+        while v > 1 do
+            v <- v >>> 1
+            k <- k + 1
+        k
+
+    // Restrict 30-bit NTT plans strictly to the 11 audited built-in (p, mu) pairs (CRYPTO-ADL-03, #26 B1):
+    // every built-in prime has proven worst-case Barrett remainder r0 < 2.94*p < 3*p so 2 corrections are exact.
+    let isBuiltIn30BitModulus (modulusP: int) (barrettMu: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < Q_LIMBS && not found do
+            if qPrimes.[i] = modulusP && qMus.[i] = barrettMu then found <- true
+            i <- i + 1
+        let mutable j = 0
+        while j < BSK_LIMBS && not found do
+            if bskPrimes.[j] = modulusP && bskMus.[j] = barrettMu then found <- true
+            j <- j + 1
+        found
+
+    // Validate primitive 2N-th root of unity (for power-of-two N, zeta^N == p - 1 mod p is necessary and sufficient!),
+    // exact audited built-in (p, mu) pair (CRYPTO-ADL-03), and N * N^{-1} == 1 mod p.
+    let createNttPlan (degreeN: int) (modulusP: int) (barrettMu: int) (isT65537: bool) (zeta2N: int) : Result<BfvNttPlan, BfvError> =
+        let modOk =
+            if isT65537 then modulusP = T_65537 && barrettMu = T_65537_MU
+            else isBuiltIn30BitModulus modulusP barrettMu
+        if not (BfvRing.isPowerOfTwo degreeN) || degreeN < 2 || degreeN > 8192 || not modOk then
+            Error InvalidBfvParameters
+        elif zeta2N < 2 || zeta2N >= modulusP then
+            Error InvalidBfvParameters
+        else
+            let zPowN = powMod modulusP barrettMu isT65537 zeta2N degreeN
+            let nInv = powMod modulusP barrettMu isT65537 degreeN (modulusP - 2)
+            let nInvOk = mulModPlan modulusP barrettMu isT65537 degreeN nInv = 1
+            if zPowN <> modulusP - 1 || not nInvOk then
+                Error InvalidBfvParameters
+            else
+                let logN = log2PowerOfTwo degreeN
+                let zetaInv = powMod modulusP barrettMu isT65537 zeta2N (degreeN + degreeN - 1)
+                let psiBr : int array = Array.zeroCreate degreeN
+                let psiInvBr : int array = Array.zeroCreate degreeN
+                let mutable cur = 1
+                let mutable curInv = 1
+                let mutable i = 0
+                while i < degreeN do
+                    let br = bitReverse i logN
+                    psiBr.[br] <- cur
+                    psiInvBr.[br] <- curInv
+                    cur <- mulModPlan modulusP barrettMu isT65537 cur zeta2N
+                    curInv <- mulModPlan modulusP barrettMu isT65537 curInv zetaInv
+                    i <- i + 1
+                Ok {
+                    DegreeN = degreeN
+                    LogN = logN
+                    ModulusP = modulusP
+                    BarrettMu = barrettMu
+                    IsT65537 = isT65537
+                    NInv = nInv
+                    PsiBr = psiBr
+                    PsiInvBr = psiInvBr
+                }
+
+    let nttPlanDegreeN (plan: BfvNttPlan) : int = plan.DegreeN
+    let nttPlanModulusP (plan: BfvNttPlan) : int = plan.ModulusP
+
+    // Branchless full-pass canonical validation over [0, p-1] (zero secret-dependent branches).
+    let findFirstNonCanonical (n: int) (p: int) (v: ReadOnlyView<int>) : int =
+        let pMinus1 = p - 1
+        let mutable badIdx = -1
+        let mutable i = 0
+        while i < n do
+            let x = v.[i]
+            let isBad = (x >>> 63) ||| ((pMinus1 - x) >>> 63)
+            let isFirst = isBad &&& (badIdx >>> 63)
+            badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
+            i <- i + 1
+        badIdx
+
+    // In-place Cooley-Tukey merged-twist forward negacyclic NTT (untiled reference).
+    let nttForwardRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
+        let n = plan.DegreeN
+        let p = plan.ModulusP
+        let mu = plan.BarrettMu
+        let isT = plan.IsT65537
+        let psi = plan.PsiBr
+        let mutable m = 1
+        let mutable halfLen = n >>> 1
+        while halfLen >= 1 do
+            let step = halfLen <<< 1
+            let mutable start = 0
+            while start < n do
+                let w = psi.[m]
+                m <- m + 1
+                let mutable j = start
+                let limit = start + halfLen
+                while j < limit do
+                    let u = buf.[j]
+                    let v = mulModPlan p mu isT buf.[j + halfLen] w
+                    buf.[j] <- ctAddMod p u v
+                    buf.[j + halfLen] <- ctSubMod p u v
+                    j <- j + 1
+                start <- start + step
+            halfLen <- halfLen >>> 1
+
+    // In-place Gentleman-Sande merged-twist inverse negacyclic NTT (untiled reference).
+    let nttInverseRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
+        let n = plan.DegreeN
+        let p = plan.ModulusP
+        let mu = plan.BarrettMu
+        let isT = plan.IsT65537
+        let psiInv = plan.PsiInvBr
+        let mutable halfLen = 1
+        let mutable stageShift = 1
+        while halfLen < n do
+            let step = halfLen <<< 1
+            let mutable m = n >>> stageShift
+            let mutable start = 0
+            while start < n do
+                let w = psiInv.[m]
+                m <- m + 1
+                let mutable j = start
+                let limit = start + halfLen
+                while j < limit do
+                    let u = buf.[j]
+                    let v = buf.[j + halfLen]
+                    buf.[j] <- ctAddMod p u v
+                    buf.[j + halfLen] <- mulModPlan p mu isT (ctSubMod p u v) w
+                    j <- j + 1
+                start <- start + step
+            halfLen <- step
+            stageShift <- stageShift + 1
+        let nInv = plan.NInv
+        let mutable i = 0
+        while i < n do
+            buf.[i] <- mulModPlan p mu isT buf.[i] nInv
+            i <- i + 1
+
+    // Cache-aware L1-tiled forward negacyclic NTT (bit-for-bit identical to nttForwardRawInPlace):
+    //   1. Outer stages (halfLen >= L1_TILE_N/2): full-array passes.
+    //   2. Inner stages (halfLen < L1_TILE_N/2): tile-by-tile over L1-resident slices of width L1_TILE_N (1 KiB).
+    let nttForwardTiledRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
+        let n = plan.DegreeN
+        let p = plan.ModulusP
+        let mu = plan.BarrettMu
+        let isT = plan.IsT65537
+        let psi = plan.PsiBr
+        let tileW = if n < L1_TILE_N then n else L1_TILE_N
+        let tileHalf = tileW >>> 1
+        // 1. Outer stages (step > tileW, i.e., halfLen >= tileW)
+        let mutable stageShift = plan.LogN
+        let mutable halfLen = n >>> 1
+        while halfLen >= tileW do
+            let step = halfLen <<< 1
+            let mutable start = 0
+            while start < n do
+                let m = (n + start) >>> stageShift
+                let w = psi.[m]
+                let mutable j = start
+                let limit = start + halfLen
+                while j < limit do
+                    let u = buf.[j]
+                    let v = mulModPlan p mu isT buf.[j + halfLen] w
+                    buf.[j] <- ctAddMod p u v
+                    buf.[j + halfLen] <- ctSubMod p u v
+                    j <- j + 1
+                start <- start + step
+            halfLen <- halfLen >>> 1
+            stageShift <- stageShift - 1
+        // 2. L1-resident tiled inner stages
+        let innerStartShift = stageShift
+        let mutable tileStart = 0
+        while tileStart < n do
+            let tileEnd = tileStart + tileW
+            let mutable h = tileHalf
+            let mutable sh = innerStartShift
+            while h >= 1 do
+                let step = h <<< 1
+                let mutable start = tileStart
+                while start < tileEnd do
+                    let m = (n + start) >>> sh
+                    let w = psi.[m]
+                    let mutable j = start
+                    let limit = start + h
+                    while j < limit do
+                        let u = buf.[j]
+                        let v = mulModPlan p mu isT buf.[j + h] w
+                        buf.[j] <- ctAddMod p u v
+                        buf.[j + h] <- ctSubMod p u v
+                        j <- j + 1
+                    start <- start + step
+                h <- h >>> 1
+                sh <- sh - 1
+            tileStart <- tileStart + tileW
+
+    // Cache-aware L1-tiled inverse negacyclic NTT (bit-for-bit identical to nttInverseRawInPlace):
+    //   1. Inner stages first (tile-by-tile over 1 KiB L1-resident slices).
+    //   2. Outer stages across full array, then multiply by N^{-1} mod p.
+    let nttInverseTiledRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
+        let n = plan.DegreeN
+        let p = plan.ModulusP
+        let mu = plan.BarrettMu
+        let isT = plan.IsT65537
+        let psiInv = plan.PsiInvBr
+        let tileW = if n < L1_TILE_N then n else L1_TILE_N
+        let tileHalf = tileW >>> 1
+        // 1. L1-resident tiled inner stages (h = 1 .. tileHalf)
+        let mutable tileStart = 0
+        while tileStart < n do
+            let tileEnd = tileStart + tileW
+            let mutable h = 1
+            let mutable sh = 1
+            while h <= tileHalf do
+                let step = h <<< 1
+                let mutable start = tileStart
+                while start < tileEnd do
+                    let m = (n + start) >>> sh
+                    let w = psiInv.[m]
+                    let mutable j = start
+                    let limit = start + h
+                    while j < limit do
+                        let u = buf.[j]
+                        let v = buf.[j + h]
+                        buf.[j] <- ctAddMod p u v
+                        buf.[j + h] <- mulModPlan p mu isT (ctSubMod p u v) w
+                        j <- j + 1
+                    start <- start + step
+                h <- step
+                sh <- sh + 1
+            tileStart <- tileStart + tileW
+        // 2. Outer stages (halfLen = tileW .. n/2)
+        let mutable halfLen = tileW
+        let mutable stageShift = (log2PowerOfTwo tileW) + 1
+        while halfLen < n do
+            let step = halfLen <<< 1
+            let mutable start = 0
+            while start < n do
+                let m = (n + start) >>> stageShift
+                let w = psiInv.[m]
+                let mutable j = start
+                let limit = start + halfLen
+                while j < limit do
+                    let u = buf.[j]
+                    let v = buf.[j + halfLen]
+                    buf.[j] <- ctAddMod p u v
+                    buf.[j + halfLen] <- mulModPlan p mu isT (ctSubMod p u v) w
+                    j <- j + 1
+                start <- start + step
+            halfLen <- step
+            stageShift <- stageShift + 1
+        let nInv = plan.NInv
+        let mutable i = 0
+        while i < n do
+            buf.[i] <- mulModPlan p mu isT buf.[i] nInv
+            i <- i + 1
+
+    let copyRoToArrN (n: int) (src: ReadOnlyView<int>) (dst: int array) : unit =
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- src.[i]
+            i <- i + 1
+
+    let copyArrToViewN (n: int) (src: int array) (dst: View<int>) : unit =
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- src.[i]
+            i <- i + 1
+
+    let nttTransformCore (tiled: bool) (forward: bool) (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
+        let n = plan.DegreeN
+        if View.length src <> n || View.length dst <> n then
+            Error InvalidBfvLength
+        else
+            let bad = findFirstNonCanonical n plan.ModulusP src
+            if bad <> -1 then
+                Error (NonCanonicalCoefficient bad)
+            else
+                let tmp : int array = Array.zeroCreate n
+                copyRoToArrN n src tmp
+                if forward then
+                    if tiled then nttForwardTiledRawInPlace plan tmp
+                    else nttForwardRawInPlace plan tmp
+                else
+                    if tiled then nttInverseTiledRawInPlace plan tmp
+                    else nttInverseRawInPlace plan tmp
+                copyArrToViewN n tmp dst
+                Octets.zeroize (View.ofArray tmp)
+                Ok ()
+
+    let nttForwardInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
+        nttTransformCore false true plan src dst
+
+    let nttInverseInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
+        nttTransformCore false false plan src dst
+
+    let nttForwardTiledInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
+        nttTransformCore true true plan src dst
+
+    let nttInverseTiledInto (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
+        nttTransformCore true false plan src dst
+
+    let negacyclicMulNttCore (tiled: bool) (plan: BfvNttPlan) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError> =
+        let n = plan.DegreeN
+        if View.length a <> n || View.length b <> n || View.length outPoly <> n then
+            Error InvalidBfvLength
+        else
+            let badA = findFirstNonCanonical n plan.ModulusP a
+            let badB = findFirstNonCanonical n plan.ModulusP b
+            if badA <> -1 then Error (NonCanonicalCoefficient badA)
+            elif badB <> -1 then Error (NonCanonicalCoefficient badB)
+            else
+                let fa : int array = Array.zeroCreate n
+                let fb : int array = Array.zeroCreate n
+                copyRoToArrN n a fa
+                copyRoToArrN n b fb
+                if tiled then
+                    nttForwardTiledRawInPlace plan fa
+                    nttForwardTiledRawInPlace plan fb
+                else
+                    nttForwardRawInPlace plan fa
+                    nttForwardRawInPlace plan fb
+                let p = plan.ModulusP
+                let mu = plan.BarrettMu
+                let isT = plan.IsT65537
+                let mutable i = 0
+                while i < n do
+                    fa.[i] <- mulModPlan p mu isT fa.[i] fb.[i]
+                    i <- i + 1
+                if tiled then nttInverseTiledRawInPlace plan fa
+                else nttInverseRawInPlace plan fa
+                copyArrToViewN n fa outPoly
+                Octets.zeroize (View.ofArray fa)
+                Octets.zeroize (View.ofArray fb)
+                Ok ()
+
+    let negacyclicMulNttInto (plan: BfvNttPlan) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError> =
+        negacyclicMulNttCore false plan a b outPoly
+
+    let negacyclicMulNttTiledInto (plan: BfvNttPlan) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError> =
+        negacyclicMulNttCore true plan a b outPoly
+
+    // Packed SIMD slot plan over t = 65537 (65537 == 1 mod 2N for N = 64, 256, 8192).
+    let createPlaintextSlotPlan (degreeN: int) : Result<BfvNttPlan, BfvError> =
+        let zt =
+            if degreeN = 64 then 13987
+            elif degreeN = 256 then 15028
+            elif degreeN = 8192 then 81
+            else 0
+        if zt = 0 then Error InvalidBfvParameters
+        else createNttPlan degreeN T_65537 T_65537_MU true zt
+
+    // Encode activeSlots (0 <= len <= N) into a packed polynomial mod (X^N+1, t=65537):
+    //   Zero-pads inactive slots [len..N-1] explicitly, then runs inverse negacyclic NTT mod t.
+    let encodePackedSlotsInto (plan: BfvNttPlan) (activeSlots: ReadOnlyView<int>) (outPoly: View<int>) : Result<unit, BfvError> =
+        let n = plan.DegreeN
+        let activeLen = View.length activeSlots
+        if not plan.IsT65537 || plan.ModulusP <> T_65537 then
+            Error InvalidBfvParameters
+        elif activeLen < 0 || activeLen > n || View.length outPoly <> n then
+            Error InvalidBfvLength
+        else
+            let tMinus1 = T_65537 - 1
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < activeLen do
+                let v = activeSlots.[i]
+                let isBad = (v >>> 63) ||| ((tMinus1 - v) >>> 63)
+                let isFirst = isBad &&& (badIdx >>> 63)
+                badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (CoefficientBoundExceeded badIdx)
+            else
+                let buf : int array = Array.zeroCreate n
+                let mutable j = 0
+                while j < activeLen do
+                    buf.[j] <- activeSlots.[j]
+                    j <- j + 1
+                // Explicit zero padding across [activeLen .. n-1]
+                while j < n do
+                    buf.[j] <- 0
+                    j <- j + 1
+                nttInverseTiledRawInPlace plan buf
+                copyArrToViewN n buf outPoly
+                Octets.zeroize (View.ofArray buf)
+                Ok ()
+
+    // Decode packed polynomial mod (X^N+1, t=65537) back into all N SIMD lanes via forward negacyclic NTT mod t.
+    let decodePackedSlotsInto (plan: BfvNttPlan) (ptPoly: ReadOnlyView<int>) (outSlots: View<int>) : Result<unit, BfvError> =
+        if not plan.IsT65537 || plan.ModulusP <> T_65537 then
+            Error InvalidBfvParameters
+        else
+            nttForwardTiledInto plan ptPoly outSlots
+
+    // Strict HelloFHE Increment 4 packed slice encoder (enforces 0 <= x <= 100 on all active elements,
+    // supports active lengths 1, 3, S-1, S and multi-batch S+1 splitting with zero padding preserved!).
+    let encodeHelloFhePackedSliceInto
+        (plan: BfvNttPlan)
+        (inputs: ReadOnlyView<int>)
+        (startOffset: int)
+        (activeCount: int)
+        (outPoly: View<int>) : Result<unit, BfvError> =
+        let n = plan.DegreeN
+        let total = View.length inputs
+        if not plan.IsT65537 || plan.ModulusP <> T_65537 then
+            Error InvalidBfvParameters
+        elif startOffset < 0 || activeCount < 0 || activeCount > n || activeCount > total || startOffset > (total - activeCount) || View.length outPoly <> n then
+            Error InvalidBfvLength
+        else
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < activeCount do
+                let v = inputs.[startOffset + i]
+                let isBad = (v >>> 63) ||| ((HELLO_FHE_MAX_X - v) >>> 63)
+                let isFirst = isBad &&& (badIdx >>> 63)
+                badIdx <- ((startOffset + i) &&& isFirst) ||| (badIdx &&& (~~~isFirst))
+                i <- i + 1
+            if badIdx <> -1 then
+                Error (CoefficientBoundExceeded badIdx)
+            else
+                let buf : int array = Array.zeroCreate n
+                let mutable j = 0
+                while j < activeCount do
+                    buf.[j] <- inputs.[startOffset + j]
+                    j <- j + 1
+                while j < n do
+                    buf.[j] <- 0
+                    j <- j + 1
+                nttInverseTiledRawInPlace plan buf
+                copyArrToViewN n buf outPoly
+                Octets.zeroize (View.ofArray buf)
+                Ok ()
+
+    // Compute exact batch count ceil(totalInputs / degreeN) for power-of-two degreeN without hardware division!
+    let packedBatchCount (degreeN: int) (totalInputs: int) : Result<int, BfvError> =
+        if not (BfvRing.isPowerOfTwo degreeN) || degreeN < 2 || totalInputs < 0 then
+            Error InvalidBfvParameters
+        elif totalInputs = 0 then
+            Ok 0
+        else
+            let logN = log2PowerOfTwo degreeN
+            Ok (((totalInputs - 1) >>> logN) + 1)
+
+    // Built-in BEHZ RNS profiles (4-limb Q = 120b, 6-limb B = 180b, m_sk = 30b, t = 65537).
+    // N=64 and N=256 are explicitly VerificationOnlyNonAdmitted (MaxSecureLog2Q = 0, DeterministicInternalOnly).
+    // N=8192 is genuinely 128-bit IACR 2024/463 admitted (log2(Q)=120 <= 200 for CBD_1, Depth1+Relin noise 48 << log2(Delta/2)=103).
+    let bfvRnsProfile64 () : BfvRnsProfile =
+        {
+            ProfileId = 101
+            DegreeN = 64
+            PlaintextModulusT = T_65537
+            LimbCountQ = Q_LIMBS
+            LimbCountB = B_LIMBS
+            TotalLog2Q = 120
+            SecretDistribution = CenteredBinomialEta1
+            ErrorDistribution = Cbd4Error
+            EntropyContract = DeterministicInternalOnly
+            SecurityEstimate = VerificationOnlyNonAdmitted
+            ErrorBoundB = 4
+            Depth1RelinNoiseBoundLog2 = 54
+            MaxSecureLog2Q = 0
+        }
+
+    let bfvRnsProfile256 () : BfvRnsProfile =
+        {
+            ProfileId = 102
+            DegreeN = 256
+            PlaintextModulusT = T_65537
+            LimbCountQ = Q_LIMBS
+            LimbCountB = B_LIMBS
+            TotalLog2Q = 120
+            SecretDistribution = CenteredBinomialEta1
+            ErrorDistribution = Cbd4Error
+            EntropyContract = DeterministicInternalOnly
+            SecurityEstimate = VerificationOnlyNonAdmitted
+            ErrorBoundB = 4
+            Depth1RelinNoiseBoundLog2 = 58
+            MaxSecureLog2Q = 0
+        }
+
+    let bfvRnsProfile8192 () : BfvRnsProfile =
+        {
+            ProfileId = 103
+            DegreeN = 8192
+            PlaintextModulusT = T_65537
+            LimbCountQ = Q_LIMBS
+            LimbCountB = B_LIMBS
+            TotalLog2Q = 120
+            SecretDistribution = CenteredBinomialEta1
+            ErrorDistribution = Cbd4Error
+            EntropyContract = RequireValidatedRandomSource
+            SecurityEstimate = Security128BitIacr2024_463
+            ErrorBoundB = 4
+            Depth1RelinNoiseBoundLog2 = 64
+            MaxSecureLog2Q = 200
+        }
+
+    let isValidRnsProfile (p: BfvRnsProfile) : bool =
+        let degOk = p.DegreeN = 64 || p.DegreeN = 256 || p.DegreeN = 8192
+        let baseOk =
+            p.ProfileId > 0
+            && degOk
+            && p.PlaintextModulusT = T_65537
+            && p.LimbCountQ = Q_LIMBS
+            && p.LimbCountB = B_LIMBS
+            && p.TotalLog2Q = 120
+            && p.ErrorBoundB = 4
+            && p.Depth1RelinNoiseBoundLog2 >= 40
+            && p.Depth1RelinNoiseBoundLog2 <= 96
+        if not baseOk then
+            false
+        else
+            match p.SecurityEstimate with
+            | VerificationOnlyNonAdmitted ->
+                p.MaxSecureLog2Q = 0
+                && p.EntropyContract = DeterministicInternalOnly
+            | Security128BitIacr2024_463 ->
+                p.DegreeN >= 8192
+                && p.MaxSecureLog2Q >= p.TotalLog2Q
+                && p.MaxSecureLog2Q <= 200
+                && p.EntropyContract = RequireValidatedRandomSource
+
+    let isProductionAdmittedRnsProfile (p: BfvRnsProfile) : bool =
+        isValidRnsProfile p
+        && p.SecurityEstimate = Security128BitIacr2024_463
+        && p.EntropyContract = RequireValidatedRandomSource
+
+    let rnsLimbQPrime (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else Ok qPrimes.[limbIdx]
+
+    let rnsLimbQMu (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else Ok qMus.[limbIdx]
+
+    let rnsLimbQDelta (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else Ok deltaModQ.[limbIdx]
+
+    let rnsLimbQHatInv (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else Ok qHatInv.[limbIdx]
+
+    let rnsLimbQFloor2Pow58DivQ (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else Ok floor2Pow58DivQ.[limbIdx]
+
+    let rnsLimbQZeta (degreeN: int) (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        elif degreeN = 64 then Ok zQ64.[limbIdx]
+        elif degreeN = 256 then Ok zQ256.[limbIdx]
+        elif degreeN = 8192 then Ok zQ8192.[limbIdx]
+        else Error InvalidBfvParameters
+
+    let rnsLimbBskZeta (degreeN: int) (limbIdx: int) : Result<int, BfvError> =
+        if limbIdx < 0 || limbIdx >= BSK_LIMBS then Error InvalidBfvParameters
+        elif degreeN = 64 then Ok zBsk64.[limbIdx]
+        elif degreeN = 256 then Ok zBsk256.[limbIdx]
+        elif degreeN = 8192 then Ok zBsk8192.[limbIdx]
+        else Error InvalidBfvParameters
+
+    // BEHZ ePrint 2018/117 FastBconv(Q -> B U {m_sk}) on a single 4-limb residue tuple.
+    let fastBasisConvQToBskScalarRaw (x0: int) (x1: int) (x2: int) (x3: int) (outBsk7: View<int>) : unit =
+        let xi0 = barrettMulMod30 qPrimes.[0] qMus.[0] x0 qHatInv.[0]
+        let xi1 = barrettMulMod30 qPrimes.[1] qMus.[1] x1 qHatInv.[1]
+        let xi2 = barrettMulMod30 qPrimes.[2] qMus.[2] x2 qHatInv.[2]
+        let xi3 = barrettMulMod30 qPrimes.[3] qMus.[3] x3 qHatInv.[3]
+        let mutable j = 0
+        while j < BSK_LIMBS do
+            let pj = bskPrimes.[j]
+            let muj = bskMus.[j]
+            let row = j <<< 2
+            let t0 = barrettMulMod30 pj muj xi0 qHatModBsk.[row]
+            let t1 = barrettMulMod30 pj muj xi1 qHatModBsk.[row + 1]
+            let t2 = barrettMulMod30 pj muj xi2 qHatModBsk.[row + 2]
+            let t3 = barrettMulMod30 pj muj xi3 qHatModBsk.[row + 3]
+            let s01 = ctAddMod pj t0 t1
+            let s23 = ctAddMod pj t2 t3
+            outBsk7.[j] <- ctAddMod pj s01 s23
+            j <- j + 1
+
+    let fastBasisConvQToBskScalarInto (xQ4: ReadOnlyView<int>) (outBsk7: View<int>) : Result<unit, BfvError> =
+        if View.length xQ4 <> Q_LIMBS || View.length outBsk7 <> BSK_LIMBS then
+            Error InvalidBfvLength
+        else
+            let mutable bad = -1
+            let mutable i = 0
+            while i < Q_LIMBS && bad = -1 do
+                let v = xQ4.[i]
+                if v < 0 || v >= qPrimes.[i] then bad <- i
+                i <- i + 1
+            if bad <> -1 then Error (NonCanonicalCoefficient bad)
+            else
+                fastBasisConvQToBskScalarRaw xQ4.[0] xQ4.[1] xQ4.[2] xQ4.[3] outBsk7
+                Ok ()
+
+    // BEHZ ePrint 2018/117 Algorithm 1 FastBconvSK(B U {m_sk} -> Q): exact basis conversion eliminating alpha_B*B!
+    let fastBasisConvBskToQExactScalarRaw (w0: int) (w1: int) (w2: int) (w3: int) (w4: int) (w5: int) (wMsk: int) (outQ4: View<int>) : unit =
+        let xi0 = barrettMulMod30 bPrimes.[0] bMus.[0] w0 bHatInv.[0]
+        let xi1 = barrettMulMod30 bPrimes.[1] bMus.[1] w1 bHatInv.[1]
+        let xi2 = barrettMulMod30 bPrimes.[2] bMus.[2] w2 bHatInv.[2]
+        let xi3 = barrettMulMod30 bPrimes.[3] bMus.[3] w3 bHatInv.[3]
+        let xi4 = barrettMulMod30 bPrimes.[4] bMus.[4] w4 bHatInv.[4]
+        let xi5 = barrettMulMod30 bPrimes.[5] bMus.[5] w5 bHatInv.[5]
+
+        // 1. Evaluate FastBconv(w_B, B, {m_sk})
+        let m0 = barrettMulMod30 M_SK_PRIME M_SK_MU xi0 bHatModMsk.[0]
+        let m1 = barrettMulMod30 M_SK_PRIME M_SK_MU xi1 bHatModMsk.[1]
+        let m2 = barrettMulMod30 M_SK_PRIME M_SK_MU xi2 bHatModMsk.[2]
+        let m3 = barrettMulMod30 M_SK_PRIME M_SK_MU xi3 bHatModMsk.[3]
+        let m4 = barrettMulMod30 M_SK_PRIME M_SK_MU xi4 bHatModMsk.[4]
+        let m5 = barrettMulMod30 M_SK_PRIME M_SK_MU xi5 bHatModMsk.[5]
+        let ms01 = ctAddMod M_SK_PRIME m0 m1
+        let ms23 = ctAddMod M_SK_PRIME m2 m3
+        let ms45 = ctAddMod M_SK_PRIME m4 m5
+        let wAtMsk = ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME ms01 ms23) ms45
+
+        // 2. alpha_sk = [(wAtMsk - wMsk) * B^{-1}]_{m_sk} centered into (-m_sk/2, m_sk/2]
+        let diffMsk = ctSubMod M_SK_PRIME wAtMsk wMsk
+        let alphaRaw = barrettMulMod30 M_SK_PRIME M_SK_MU diffMsk B_INV_MOD_MSK
+        let halfMsk = M_SK_PRIME >>> 1
+        let isNegMask = (halfMsk - alphaRaw) >>> 63
+        let alphaCentered = alphaRaw - (M_SK_PRIME &&& isNegMask)
+
+        // 3. For each q_i in Q: out_i = (FastBconv(w_B, B, {q_i}) - alphaCentered * B) mod q_i
+        let mutable i = 0
+        while i < Q_LIMBS do
+            let qi = qPrimes.[i]
+            let mui = qMus.[i]
+            let row = i * B_LIMBS
+            let q0 = barrettMulMod30 qi mui xi0 bHatModQ.[row]
+            let q1 = barrettMulMod30 qi mui xi1 bHatModQ.[row + 1]
+            let q2 = barrettMulMod30 qi mui xi2 bHatModQ.[row + 2]
+            let q3 = barrettMulMod30 qi mui xi3 bHatModQ.[row + 3]
+            let q4 = barrettMulMod30 qi mui xi4 bHatModQ.[row + 4]
+            let q5 = barrettMulMod30 qi mui xi5 bHatModQ.[row + 5]
+            let qs01 = ctAddMod qi q0 q1
+            let qs23 = ctAddMod qi q2 q3
+            let qs45 = ctAddMod qi q4 q5
+            let wAtQi = ctAddMod qi (ctAddMod qi qs01 qs23) qs45
+            let aModQi = alphaCentered + (qi &&& (alphaCentered >>> 63))
+            let corr = barrettMulMod30 qi mui aModQi bModQ.[i]
+            outQ4.[i] <- ctSubMod qi wAtQi corr
+            i <- i + 1
+
+    let fastBasisConvBskToQExactScalarInto (wB6: ReadOnlyView<int>) (wMsk: int) (outQ4: View<int>) : Result<unit, BfvError> =
+        if View.length wB6 <> B_LIMBS || View.length outQ4 <> Q_LIMBS then
+            Error InvalidBfvLength
+        elif wMsk < 0 || wMsk >= M_SK_PRIME then
+            Error (NonCanonicalCoefficient B_LIMBS)
+        else
+            let mutable bad = -1
+            let mutable j = 0
+            while j < B_LIMBS && bad = -1 do
+                let v = wB6.[j]
+                if v < 0 || v >= bPrimes.[j] then bad <- j
+                j <- j + 1
+            if bad <> -1 then Error (NonCanonicalCoefficient bad)
+            else
+                fastBasisConvBskToQExactScalarRaw wB6.[0] wB6.[1] wB6.[2] wB6.[3] wB6.[4] wB6.[5] wMsk outQ4
+                Ok ()
+
+    // Polynomial-level BEHZ FastBconv(Q -> Bsk): inFlatQ (4*N) -> outFlatBsk (7*N).
+    let fastBasisConvPolyQToBsk (n: int) (inFlatQ: int array) (outFlatBsk: int array) : unit =
+        let xi0 : int array = Array.zeroCreate n
+        let xi1 : int array = Array.zeroCreate n
+        let xi2 : int array = Array.zeroCreate n
+        let xi3 : int array = Array.zeroCreate n
+        let o1 = n
+        let o2 = n + n
+        let o3 = o2 + n
+        let mutable idx = 0
+        while idx < n do
+            xi0.[idx] <- barrettMulMod30 qPrimes.[0] qMus.[0] inFlatQ.[idx] qHatInv.[0]
+            xi1.[idx] <- barrettMulMod30 qPrimes.[1] qMus.[1] inFlatQ.[o1 + idx] qHatInv.[1]
+            xi2.[idx] <- barrettMulMod30 qPrimes.[2] qMus.[2] inFlatQ.[o2 + idx] qHatInv.[2]
+            xi3.[idx] <- barrettMulMod30 qPrimes.[3] qMus.[3] inFlatQ.[o3 + idx] qHatInv.[3]
+            idx <- idx + 1
+        let mutable j = 0
+        while j < BSK_LIMBS do
+            let pj = bskPrimes.[j]
+            let muj = bskMus.[j]
+            let row = j <<< 2
+            let c0 = qHatModBsk.[row]
+            let c1 = qHatModBsk.[row + 1]
+            let c2 = qHatModBsk.[row + 2]
+            let c3 = qHatModBsk.[row + 3]
+            let dstOff = j * n
+            let mutable k = 0
+            while k < n do
+                let t0 = barrettMulMod30 pj muj xi0.[k] c0
+                let t1 = barrettMulMod30 pj muj xi1.[k] c1
+                let t2 = barrettMulMod30 pj muj xi2.[k] c2
+                let t3 = barrettMulMod30 pj muj xi3.[k] c3
+                outFlatBsk.[dstOff + k] <- ctAddMod pj (ctAddMod pj t0 t1) (ctAddMod pj t2 t3)
+                k <- k + 1
+            j <- j + 1
+
+    // Polynomial-level BEHZ Algorithm 1 FastBconvSK(Bsk -> Q): wFlatBsk (7*N) -> outFlatQ (4*N).
+    let fastBasisConvPolyBskToQExact (n: int) (wFlatBsk: int array) (outFlatQ: int array) : unit =
+        let xi : int array = Array.zeroCreate (B_LIMBS * n)
+        let mutable j = 0
+        while j < B_LIMBS do
+            let pj = bPrimes.[j]
+            let muj = bMus.[j]
+            let invj = bHatInv.[j]
+            let off = j * n
+            let mutable k = 0
+            while k < n do
+                xi.[off + k] <- barrettMulMod30 pj muj wFlatBsk.[off + k] invj
+                k <- k + 1
+            j <- j + 1
+        let mskOff = B_LIMBS * n
+        let halfMsk = M_SK_PRIME >>> 1
+        let alphaArr : int array = Array.zeroCreate n
+        let mutable k = 0
+        while k < n do
+            let m0 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[k] bHatModMsk.[0]
+            let m1 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[n + k] bHatModMsk.[1]
+            let m2 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[(n <<< 1) + k] bHatModMsk.[2]
+            let m3 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[3 * n + k] bHatModMsk.[3]
+            let m4 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[(n <<< 2) + k] bHatModMsk.[4]
+            let m5 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[5 * n + k] bHatModMsk.[5]
+            let wAtMsk = ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME m0 m1) (ctAddMod M_SK_PRIME m2 m3)) (ctAddMod M_SK_PRIME m4 m5)
+            let diffMsk = ctSubMod M_SK_PRIME wAtMsk wFlatBsk.[mskOff + k]
+            let alphaRaw = barrettMulMod30 M_SK_PRIME M_SK_MU diffMsk B_INV_MOD_MSK
+            let isNegMask = (halfMsk - alphaRaw) >>> 63
+            alphaArr.[k] <- alphaRaw - (M_SK_PRIME &&& isNegMask)
+            k <- k + 1
+        let mutable i = 0
+        while i < Q_LIMBS do
+            let qi = qPrimes.[i]
+            let mui = qMus.[i]
+            let row = i * B_LIMBS
+            let b0 = bHatModQ.[row]
+            let b1 = bHatModQ.[row + 1]
+            let b2 = bHatModQ.[row + 2]
+            let b3 = bHatModQ.[row + 3]
+            let b4 = bHatModQ.[row + 4]
+            let b5 = bHatModQ.[row + 5]
+            let biModQi = bModQ.[i]
+            let dstOff = i * n
+            let mutable idx = 0
+            while idx < n do
+                let q0 = barrettMulMod30 qi mui xi.[idx] b0
+                let q1 = barrettMulMod30 qi mui xi.[n + idx] b1
+                let q2 = barrettMulMod30 qi mui xi.[(n <<< 1) + idx] b2
+                let q3 = barrettMulMod30 qi mui xi.[3 * n + idx] b3
+                let q4 = barrettMulMod30 qi mui xi.[(n <<< 2) + idx] b4
+                let q5 = barrettMulMod30 qi mui xi.[5 * n + idx] b5
+                let wAtQi = ctAddMod qi (ctAddMod qi (ctAddMod qi q0 q1) (ctAddMod qi q2 q3)) (ctAddMod qi q4 q5)
+                let a = alphaArr.[idx]
+                let aModQi = a + (qi &&& (a >>> 63))
+                let corr = barrettMulMod30 qi mui aModQi biModQi
+                outFlatQ.[dstOff + idx] <- ctSubMod qi wAtQi corr
+                idx <- idx + 1
+            i <- i + 1
+
+    // Full BEHZ ePrint 2018/117 Algorithm 2 RNS polynomial multiply + scale by multT/Q:
+    //   1. Extend aFlatQ, bFlatQ from Q (4 limbs) -> Bsk (7 limbs).
+    //   2. Compute tiled negacyclic NTT product * multT across all 4 Q limbs and all 7 Bsk limbs.
+    //   3. FastFloor: rBsk = FastBconv(yQ -> Bsk); wBsk = (yBsk - rBsk) * Q^{-1} mod Bsk.
+    //   4. FastBconvSK: exact conversion wBsk -> outFlatQ (4 limbs).
+    let behzMulScaleRoundPoly (ctx: BfvRnsPublicContext) (aFlatQ: int array) (bFlatQ: int array) (multT: int) (outFlatQ: int array) : unit =
+        let n = ctx.Profile.DegreeN
+        let aBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+        let bBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+        fastBasisConvPolyQToBsk n aFlatQ aBsk
+        fastBasisConvPolyQToBsk n bFlatQ bBsk
+
+        let yQ : int array = Array.zeroCreate (Q_LIMBS * n)
+        let yBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+        let tmpA : int array = Array.zeroCreate n
+        let tmpB : int array = Array.zeroCreate n
+
+        let mutable i = 0
+        while i < Q_LIMBS do
+            let plan = ctx.PlansQ.[i]
+            let qi = qPrimes.[i]
+            let mui = qMus.[i]
+            let off = i * n
+            let mutable k = 0
+            while k < n do
+                tmpA.[k] <- aFlatQ.[off + k]
+                tmpB.[k] <- bFlatQ.[off + k]
+                k <- k + 1
+            nttForwardTiledRawInPlace plan tmpA
+            nttForwardTiledRawInPlace plan tmpB
+            k <- 0
+            while k < n do
+                tmpA.[k] <- barrettMulMod30 qi mui tmpA.[k] tmpB.[k]
+                k <- k + 1
+            nttInverseTiledRawInPlace plan tmpA
+            k <- 0
+            while k < n do
+                yQ.[off + k] <- barrettMulMod30 qi mui tmpA.[k] multT
+                k <- k + 1
+            i <- i + 1
+
+        let mutable j = 0
+        while j < BSK_LIMBS do
+            let plan = ctx.PlansBsk.[j]
+            let pj = bskPrimes.[j]
+            let muj = bskMus.[j]
+            let off = j * n
+            let mutable k = 0
+            while k < n do
+                tmpA.[k] <- aBsk.[off + k]
+                tmpB.[k] <- bBsk.[off + k]
+                k <- k + 1
+            nttForwardTiledRawInPlace plan tmpA
+            nttForwardTiledRawInPlace plan tmpB
+            k <- 0
+            while k < n do
+                tmpA.[k] <- barrettMulMod30 pj muj tmpA.[k] tmpB.[k]
+                k <- k + 1
+            nttInverseTiledRawInPlace plan tmpA
+            k <- 0
+            while k < n do
+                yBsk.[off + k] <- barrettMulMod30 pj muj tmpA.[k] multT
+                k <- k + 1
+            j <- j + 1
+
+        let rBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+        fastBasisConvPolyQToBsk n yQ rBsk
+        let wBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+        j <- 0
+        while j < BSK_LIMBS do
+            let pj = bskPrimes.[j]
+            let muj = bskMus.[j]
+            let qInvj = qInvModBsk.[j]
+            let off = j * n
+            let mutable k = 0
+            while k < n do
+                let diff = ctSubMod pj yBsk.[off + k] rBsk.[off + k]
+                wBsk.[off + k] <- barrettMulMod30 pj muj diff qInvj
+                k <- k + 1
+            j <- j + 1
+
+        fastBasisConvPolyBskToQExact n wBsk outFlatQ
+
+    let validateFlatQCanonical (n: int) (v: ReadOnlyView<int>) : Result<unit, BfvError> =
+        if View.length v <> Q_LIMBS * n then
+            Error InvalidBfvLength
+        else
+            let mutable bad = -1
+            let mutable i = 0
+            while i < Q_LIMBS && bad = -1 do
+                let qi = qPrimes.[i]
+                let off = i * n
+                let mutable k = 0
+                while k < n && bad = -1 do
+                    let c = v.[off + k]
+                    if c < 0 || c >= qi then bad <- off + k
+                    k <- k + 1
+                i <- i + 1
+            if bad <> -1 then Error (NonCanonicalCoefficient bad)
+            else Ok ()
+
+    let validateFlatRlkCanonical (n: int) (v: ReadOnlyView<int>) : Result<unit, BfvError> =
+        let stride = Q_LIMBS * n
+        if View.length v <> Q_LIMBS * stride then
+            Error InvalidBfvLength
+        else
+            let mutable bad = -1
+            let mutable g = 0
+            while g < Q_LIMBS && bad = -1 do
+                let gOff = g * stride
+                let mutable i = 0
+                while i < Q_LIMBS && bad = -1 do
+                    let qi = qPrimes.[i]
+                    let off = gOff + i * n
+                    let mutable k = 0
+                    while k < n && bad = -1 do
+                        let c = v.[off + k]
+                        if c < 0 || c >= qi then bad <- off + k
+                        k <- k + 1
+                    i <- i + 1
+                g <- g + 1
+            if bad <> -1 then Error (NonCanonicalCoefficient bad)
+            else Ok ()
+
+    let copyRoToNewArray (v: ReadOnlyView<int>) : int array =
+        let n = View.length v
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- v.[i]
+            i <- i + 1
+        dst
+
+    let copyIntArray (src: int array) : int array =
+        let n = src.Length
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- src.[i]
+            i <- i + 1
+        dst
+
+    let buildContextPlans (n: int) : Result<BfvNttPlan array * BfvNttPlan array, BfvError> =
+        let q0 = match rnsLimbQZeta n 0 with Ok z -> createNttPlan n qPrimes.[0] qMus.[0] false z | Error e -> Error e
+        let q1 = match rnsLimbQZeta n 1 with Ok z -> createNttPlan n qPrimes.[1] qMus.[1] false z | Error e -> Error e
+        let q2 = match rnsLimbQZeta n 2 with Ok z -> createNttPlan n qPrimes.[2] qMus.[2] false z | Error e -> Error e
+        let q3 = match rnsLimbQZeta n 3 with Ok z -> createNttPlan n qPrimes.[3] qMus.[3] false z | Error e -> Error e
+        let b0 = match rnsLimbBskZeta n 0 with Ok z -> createNttPlan n bskPrimes.[0] bskMus.[0] false z | Error e -> Error e
+        let b1 = match rnsLimbBskZeta n 1 with Ok z -> createNttPlan n bskPrimes.[1] bskMus.[1] false z | Error e -> Error e
+        let b2 = match rnsLimbBskZeta n 2 with Ok z -> createNttPlan n bskPrimes.[2] bskMus.[2] false z | Error e -> Error e
+        let b3 = match rnsLimbBskZeta n 3 with Ok z -> createNttPlan n bskPrimes.[3] bskMus.[3] false z | Error e -> Error e
+        let b4 = match rnsLimbBskZeta n 4 with Ok z -> createNttPlan n bskPrimes.[4] bskMus.[4] false z | Error e -> Error e
+        let b5 = match rnsLimbBskZeta n 5 with Ok z -> createNttPlan n bskPrimes.[5] bskMus.[5] false z | Error e -> Error e
+        let b6 = match rnsLimbBskZeta n 6 with Ok z -> createNttPlan n bskPrimes.[6] bskMus.[6] false z | Error e -> Error e
+        match q0, q1, q2, q3 with
+        | Ok pq0, Ok pq1, Ok pq2, Ok pq3 ->
+            match b0, b1, b2, b3 with
+            | Ok pb0, Ok pb1, Ok pb2, Ok pb3 ->
+                match b4, b5, b6 with
+                | Ok pb4, Ok pb5, Ok pb6 ->
+                    Ok ([ pq0; pq1; pq2; pq3 ], [ pb0; pb1; pb2; pb3; pb4; pb5; pb6 ])
+                | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+            | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
+        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
+
+    let behzMulScaleRoundPolyInto
+        (ctx: BfvRnsPublicContext)
+        (aFlatQ: ReadOnlyView<int>)
+        (bFlatQ: ReadOnlyView<int>)
+        (multT: int)
+        (outFlatQ: View<int>) : Result<unit, BfvError> =
+        let n = ctx.Profile.DegreeN
+        if multT <= 0 || multT > (T_65537 + T_65537) then
+            Error InvalidBfvParameters
+        elif View.length outFlatQ <> Q_LIMBS * n then
+            Error InvalidBfvLength
+        else
+            match validateFlatQCanonical n aFlatQ, validateFlatQCanonical n bFlatQ with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                let aArr = copyRoToNewArray aFlatQ
+                let bArr = copyRoToNewArray bFlatQ
+                let outArr : int array = Array.zeroCreate (Q_LIMBS * n)
+                behzMulScaleRoundPoly ctx aArr bArr multT outArr
+                copyArrToViewN (Q_LIMBS * n) outArr outFlatQ
+                Ok ()
+
+    let createRnsPublicContext
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (pk0Flat: ReadOnlyView<int>)
+        (pk1Flat: ReadOnlyView<int>)
+        (rlk0NttFlat: ReadOnlyView<int>)
+        (rlk1NttFlat: ReadOnlyView<int>) : Result<BfvRnsPublicContext, BfvError> =
+        if keySetId <= 0 || not (isValidRnsProfile profile) then
+            Error InvalidBfvParameters
+        else
+            let n = profile.DegreeN
+            match validateFlatQCanonical n pk0Flat,
+                  validateFlatQCanonical n pk1Flat,
+                  validateFlatRlkCanonical n rlk0NttFlat,
+                  validateFlatRlkCanonical n rlk1NttFlat with
+            | Ok (), Ok (), Ok (), Ok () ->
+                match buildContextPlans n with
+                | Error e -> Error e
+                | Ok (plansQ, plansBsk) ->
+                    Ok {
+                        Profile = profile
+                        KeySetId = keySetId
+                        Pk0Flat = copyRoToNewArray pk0Flat
+                        Pk1Flat = copyRoToNewArray pk1Flat
+                        Rlk0NttFlat = copyRoToNewArray rlk0NttFlat
+                        Rlk1NttFlat = copyRoToNewArray rlk1NttFlat
+                        PlansQ = plansQ
+                        PlansBsk = plansBsk
+                    }
+            | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
+
+    let rnsContextProfile (ctx: BfvRnsPublicContext) : BfvRnsProfile = ctx.Profile
+    let rnsContextKeySetId (ctx: BfvRnsPublicContext) : int = ctx.KeySetId
+
+    let rnsContextPk0Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            let off = limbIdx * n
+            Ok (View.asReadOnly (View.slice off (off + n - 1) (View.ofArray ctx.Pk0Flat)))
+
+    let rnsContextPk1Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError> =
+        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            let off = limbIdx * n
+            Ok (View.asReadOnly (View.slice off (off + n - 1) (View.ofArray ctx.Pk1Flat)))
+
+    let createRnsCiphertext2
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (c0Flat: ReadOnlyView<int>)
+        (c1Flat: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError> =
+        if keySetId <= 0 || not (isValidRnsProfile profile) then
+            Error InvalidBfvParameters
+        else
+            let n = profile.DegreeN
+            match validateFlatQCanonical n c0Flat, validateFlatQCanonical n c1Flat with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () ->
+                Ok {
+                    ProfileId = profile.ProfileId
+                    KeySetId = keySetId
+                    DegreeN = n
+                    PlaintextModulusT = profile.PlaintextModulusT
+                    C0Flat = copyRoToNewArray c0Flat
+                    C1Flat = copyRoToNewArray c1Flat
+                }
+
+    let createRnsCiphertext3
+        (profile: BfvRnsProfile)
+        (keySetId: int)
+        (c0Flat: ReadOnlyView<int>)
+        (c1Flat: ReadOnlyView<int>)
+        (c2Flat: ReadOnlyView<int>) : Result<BfvRnsCiphertext3, BfvError> =
+        if keySetId <= 0 || not (isValidRnsProfile profile) then
+            Error InvalidBfvParameters
+        else
+            let n = profile.DegreeN
+            match validateFlatQCanonical n c0Flat, validateFlatQCanonical n c1Flat, validateFlatQCanonical n c2Flat with
+            | Error e, _, _ -> Error e
+            | _, Error e, _ -> Error e
+            | _, _, Error e -> Error e
+            | Ok (), Ok (), Ok () ->
+                Ok {
+                    ProfileId = profile.ProfileId
+                    KeySetId = keySetId
+                    DegreeN = n
+                    PlaintextModulusT = profile.PlaintextModulusT
+                    C0Flat = copyRoToNewArray c0Flat
+                    C1Flat = copyRoToNewArray c1Flat
+                    C2Flat = copyRoToNewArray c2Flat
+                }
+
+    let rnsCt2ProfileId (ct: BfvRnsCiphertext2) : int = ct.ProfileId
+    let rnsCt2KeySetId (ct: BfvRnsCiphertext2) : int = ct.KeySetId
+    let rnsCt2DegreeN (ct: BfvRnsCiphertext2) : int = ct.DegreeN
+    let rnsCt2PlaintextModulusT (ct: BfvRnsCiphertext2) : int = ct.PlaintextModulusT
+    let rnsCt2C0Flat (ct: BfvRnsCiphertext2) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C0Flat)
+    let rnsCt2C1Flat (ct: BfvRnsCiphertext2) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C1Flat)
+
+    let rnsCt3ProfileId (ct: BfvRnsCiphertext3) : int = ct.ProfileId
+    let rnsCt3KeySetId (ct: BfvRnsCiphertext3) : int = ct.KeySetId
+    let rnsCt3DegreeN (ct: BfvRnsCiphertext3) : int = ct.DegreeN
+    let rnsCt3PlaintextModulusT (ct: BfvRnsCiphertext3) : int = ct.PlaintextModulusT
+    let rnsCt3C0Flat (ct: BfvRnsCiphertext3) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C0Flat)
+    let rnsCt3C1Flat (ct: BfvRnsCiphertext3) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C1Flat)
+    let rnsCt3C2Flat (ct: BfvRnsCiphertext3) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ct.C2Flat)
+
+    let ct2MatchesRnsCtx (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : bool =
+        ct.ProfileId = ctx.Profile.ProfileId
+        && ct.KeySetId = ctx.KeySetId
+        && ct.DegreeN = ctx.Profile.DegreeN
+        && ct.PlaintextModulusT = ctx.Profile.PlaintextModulusT
+
+    let ct3MatchesRnsCtx (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext3) : bool =
+        ct.ProfileId = ctx.Profile.ProfileId
+        && ct.KeySetId = ctx.KeySetId
+        && ct.DegreeN = ctx.Profile.DegreeN
+        && ct.PlaintextModulusT = ctx.Profile.PlaintextModulusT
+
+    let addFlatQNew (n: int) (a: int array) (b: int array) : int array =
+        let out : int array = Array.zeroCreate (Q_LIMBS * n)
+        let mutable i = 0
+        while i < Q_LIMBS do
+            let qi = qPrimes.[i]
+            let off = i * n
+            let mutable k = 0
+            while k < n do
+                out.[off + k] <- ctAddMod qi a.[off + k] b.[off + k]
+                k <- k + 1
+            i <- i + 1
+        out
+
+    let rnsAddCt2Ct2 (ctx: BfvRnsPublicContext) (a: BfvRnsCiphertext2) (b: BfvRnsCiphertext2) : Result<BfvRnsCiphertext2, BfvError> =
+        if not (ct2MatchesRnsCtx ctx a) || not (ct2MatchesRnsCtx ctx b) then
+            Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            Ok {
+                ProfileId = a.ProfileId
+                KeySetId = a.KeySetId
+                DegreeN = n
+                PlaintextModulusT = a.PlaintextModulusT
+                C0Flat = addFlatQNew n a.C0Flat b.C0Flat
+                C1Flat = addFlatQNew n a.C1Flat b.C1Flat
+            }
+
+    let rnsAddCt3Ct2 (ctx: BfvRnsPublicContext) (ct3: BfvRnsCiphertext3) (ct2: BfvRnsCiphertext2) : Result<BfvRnsCiphertext3, BfvError> =
+        if not (ct3MatchesRnsCtx ctx ct3) || not (ct2MatchesRnsCtx ctx ct2) then
+            Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            Ok {
+                ProfileId = ct3.ProfileId
+                KeySetId = ct3.KeySetId
+                DegreeN = n
+                PlaintextModulusT = ct3.PlaintextModulusT
+                C0Flat = addFlatQNew n ct3.C0Flat ct2.C0Flat
+                C1Flat = addFlatQNew n ct3.C1Flat ct2.C1Flat
+                C2Flat = copyIntArray ct3.C2Flat
+            }
+
+    // Unrelinearized BEHZ RNS 2 -> 3 Square (ePrint 2018/117 Algorithm 2, preserves input immutability!).
+    let rnsSquareCt2 (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : Result<BfvRnsCiphertext3, BfvError> =
+        if not (ct2MatchesRnsCtx ctx ct) then
+            Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            let t = ctx.Profile.PlaintextModulusT
+            let d0 : int array = Array.zeroCreate (Q_LIMBS * n)
+            let d1 : int array = Array.zeroCreate (Q_LIMBS * n)
+            let d2 : int array = Array.zeroCreate (Q_LIMBS * n)
+            behzMulScaleRoundPoly ctx ct.C0Flat ct.C0Flat t d0
+            behzMulScaleRoundPoly ctx ct.C0Flat ct.C1Flat (t + t) d1
+            behzMulScaleRoundPoly ctx ct.C1Flat ct.C1Flat t d2
+            Ok {
+                ProfileId = ct.ProfileId
+                KeySetId = ct.KeySetId
+                DegreeN = n
+                PlaintextModulusT = t
+                C0Flat = d0
+                C1Flat = d1
+                C2Flat = d2
+            }
+
+    // RNS-Gadget Relinearization / Key-Switching (3 -> 2 components, ePrint 2018/117 §5):
+    //   For each gadget limb k in 0..3:
+    //     center e2[k] into (-q_k/2, q_k/2], reduce into every limb q_i, forward-NTT,
+    //     multiply-accumulate by precomputed NTT(rlk0[k][i]) and NTT(rlk1[k][i]), inverse-NTT, add to (f0, f1).
+    let rnsRelinearizeCt3ToCt2 (ctx: BfvRnsPublicContext) (ct3: BfvRnsCiphertext3) : Result<BfvRnsCiphertext2, BfvError> =
+        if not (ct3MatchesRnsCtx ctx ct3) then
+            Error InvalidBfvParameters
+        else
+            let n = ctx.Profile.DegreeN
+            let stride = Q_LIMBS * n
+            let f0 : int array = copyIntArray ct3.C0Flat
+            let f1 : int array = copyIntArray ct3.C1Flat
+            let acc0Ntt : int array = Array.zeroCreate (Q_LIMBS * n)
+            let acc1Ntt : int array = Array.zeroCreate (Q_LIMBS * n)
+            let signedK : int array = Array.zeroCreate n
+            let liftedNtt : int array = Array.zeroCreate n
+
+            let mutable k = 0
+            while k < Q_LIMBS do
+                let qk = qPrimes.[k]
+                let halfQk = qk >>> 1
+                let kOff = k * n
+                let mutable idx = 0
+                while idx < n do
+                    let v = ct3.C2Flat.[kOff + idx]
+                    let isNegMask = (halfQk - v) >>> 63
+                    signedK.[idx] <- v - (qk &&& isNegMask)
+                    idx <- idx + 1
+                let rlkBase = k * stride
+                let mutable i = 0
+                while i < Q_LIMBS do
+                    let qi = qPrimes.[i]
+                    let mui = qMus.[i]
+                    let plan = ctx.PlansQ.[i]
+                    let iOff = i * n
+                    let rlkOff = rlkBase + iOff
+                    idx <- 0
+                    while idx < n do
+                        let sv = signedK.[idx]
+                        // Since |sv| <= qk/2 < qi, if sv < 0 then sv + qi else sv is strictly canonical in [0, qi-1]!
+                        liftedNtt.[idx] <- sv + (qi &&& (sv >>> 63))
+                        idx <- idx + 1
+                    nttForwardTiledRawInPlace plan liftedNtt
+                    idx <- 0
+                    while idx < n do
+                        let lv = liftedNtt.[idx]
+                        let p0 = barrettMulMod30 qi mui lv ctx.Rlk0NttFlat.[rlkOff + idx]
+                        let p1 = barrettMulMod30 qi mui lv ctx.Rlk1NttFlat.[rlkOff + idx]
+                        acc0Ntt.[iOff + idx] <- ctAddMod qi acc0Ntt.[iOff + idx] p0
+                        acc1Ntt.[iOff + idx] <- ctAddMod qi acc1Ntt.[iOff + idx] p1
+                        idx <- idx + 1
+                    i <- i + 1
+                k <- k + 1
+
+            // Only ONE inverse NTT per limb i after summing all 4 gadget terms in NTT domain!
+            let tmp0 : int array = Array.zeroCreate n
+            let tmp1 : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < Q_LIMBS do
+                let qi = qPrimes.[i]
+                let plan = ctx.PlansQ.[i]
+                let iOff = i * n
+                let mutable idx = 0
+                while idx < n do
+                    tmp0.[idx] <- acc0Ntt.[iOff + idx]
+                    tmp1.[idx] <- acc1Ntt.[iOff + idx]
+                    idx <- idx + 1
+                nttInverseTiledRawInPlace plan tmp0
+                nttInverseTiledRawInPlace plan tmp1
+                idx <- 0
+                while idx < n do
+                    f0.[iOff + idx] <- ctAddMod qi f0.[iOff + idx] tmp0.[idx]
+                    f1.[iOff + idx] <- ctAddMod qi f1.[iOff + idx] tmp1.[idx]
+                    idx <- idx + 1
+                i <- i + 1
+
+            Ok {
+                ProfileId = ct3.ProfileId
+                KeySetId = ct3.KeySetId
+                DegreeN = n
+                PlaintextModulusT = ct3.PlaintextModulusT
+                C0Flat = f0
+                C1Flat = f1
+            }
+
+    let rnsEvalQuadraticUnrelin (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : Result<BfvRnsCiphertext3, BfvError> =
+        match rnsSquareCt2 ctx ct with
+        | Error e -> Error e
+        | Ok sq -> rnsAddCt3Ct2 ctx sq ct
+
+    let rnsEvalQuadraticRelinearized (ctx: BfvRnsPublicContext) (ct: BfvRnsCiphertext2) : Result<BfvRnsCiphertext2, BfvError> =
+        match rnsSquareCt2 ctx ct with
+        | Error e -> Error e
+        | Ok sq3 ->
+            match rnsRelinearizeCt3ToCt2 ctx sq3 with
+            | Error e -> Error e
+            | Ok sq2 -> rnsAddCt2Ct2 ctx sq2 ct
