@@ -205,10 +205,12 @@ let private verifyElfGates
             if jCnt <= maxJumps then Ok jCnt
             else Error $"CT decrypt branch gate (#25 #14475): {label} ({sym}) has {jCnt} conditional jumps (budget <= {maxJumps})."
 
+        //    - Bfv.validatePlaintextPoly: <= 3 conditional jumps (length check + public i < N loop exit + final aggregate check; ZERO branches inside coeff loop, #74!)
         let ctJumpBudgets = [
             ("Bfv", "ctSubIfGe", 0)
             ("Bfv", "polyNegateModQInto", 1)
             ("Bfv", "scaleRoundDecodeConstantTimeRaw", 2)
+            ("Bfv", "validatePlaintextPoly", 3)
             ("Bfv", "sampleTernaryPoly", 5)
             ("Bfv", "sampleCbd4ErrorPoly", 5)
             ("Bfv", "decryptCt2Into", 17)
@@ -283,7 +285,7 @@ let private verifyElfGates
             ("Bfv", "decryptCt3Into", 10, 0)
             ("Bfv", "decryptCt2Scalar", 2, 0)
             ("Bfv", "decryptCt3Scalar", 2, 0)
-            ("Bfv", "keygenInternal", 14, 1)
+            ("Bfv", "keygenCore", 14, 1)
             ("Bfv", "encryptSecretInternal", 7, 1)
             ("Bfv", "encryptPublicInternal", 15, 1)
         ]

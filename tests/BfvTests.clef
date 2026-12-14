@@ -89,7 +89,8 @@ let runProfileQuadraticSuite (st: int array) (p: BfvScalarProfile) (tag: string)
     let kgSeed = makeSeed32 seedBase
     match Bfv.keygenInternal p 101 (View.asReadOnly (View.ofArray kgSeed)) with
     | Error _ -> checkTest st false $"{tag}: keygenInternal failed"
-    | Ok (sk, pubCtx) ->
+    | Ok (sk, encKey) ->
+        let pubCtx = Bfv.encryptionPublicContext encKey
         let xs : int array = [ 0; 1; 6; 42; 100 ]
         let exps : int array = [ 0; 2; 42; 1806; 10100 ]
         let ptBuf : int array = Array.zeroCreate p.DegreeN
@@ -108,7 +109,7 @@ let runProfileQuadraticSuite (st: int array) (p: BfvScalarProfile) (tag: string)
                 skAllOk <- false
             | Ok () ->
                 let sPk = makeSeed32 (seedBase + 10 + i)
-                match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sPk)) with
+                match Bfv.encryptPublicInternal encKey (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sPk)) with
                 | Error _ -> pkAllOk <- false
                 | Ok ctPk ->
                     // Snapshot ctPk BEFORE evaluation to prove FHE-ADL-S02 immutability!
@@ -148,8 +149,8 @@ let runProfileQuadraticSuite (st: int array) (p: BfvScalarProfile) (tag: string)
         let sA = makeSeed32 (seedBase + 71)
         let sB = makeSeed32 (seedBase + 72)
         let nonPlaceholderOk =
-            match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)),
-                  Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sB)) with
+            match Bfv.encryptPublicInternal encKey (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)),
+                  Bfv.encryptPublicInternal encKey (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sB)) with
             | Ok ctA, Ok ctB ->
                 let diffC0 = not (viewsEqual (BfvEval.ct2C0 ctA) (BfvEval.ct2C0 ctB))
                 let diffC1 = not (viewsEqual (BfvEval.ct2C1 ctA) (BfvEval.ct2C1 ctB))
@@ -163,8 +164,9 @@ let runProfileQuadraticSuite (st: int array) (p: BfvScalarProfile) (tag: string)
         let kgSeedOther = makeSeed32 (seedBase + 99)
         match Bfv.keygenInternal p 202 (View.asReadOnly (View.ofArray kgSeedOther)) with
         | Error _ -> checkTest st false $"{tag}: second keygenInternal failed"
-        | Ok (skOther, pubCtxOther) ->
-            match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)) with
+        | Ok (skOther, encKeyOther) ->
+            let pubCtxOther = Bfv.encryptionPublicContext encKeyOther
+            match Bfv.encryptPublicInternal encKey (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)) with
             | Error _ -> checkTest st false $"{tag}: encrypt for cross-key test failed"
             | Ok ct101 ->
                 let evalWrongCtx =
@@ -180,7 +182,7 @@ let runProfileQuadraticSuite (st: int array) (p: BfvScalarProfile) (tag: string)
 
         // 4. Secret key destruction (ownership retirement): zeroizes S/S2 and refuses subsequent decrypt/encrypt
         let _ = Bfv.encodeHelloFheScalarInto p 6 (View.ofArray ptBuf)
-        match Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)) with
+        match Bfv.encryptPublicInternal encKey (View.asReadOnly (View.ofArray ptBuf)) (View.asReadOnly (View.ofArray sA)) with
         | Error _ -> checkTest st false $"{tag}: encrypt before destroy failed"
         | Ok ctLive ->
             Bfv.destroySecretKey sk
@@ -386,10 +388,52 @@ let runBuiltInSuite () : int =
                     let rPkExh = match Bfv.encryptPublicWithRandom ctx8 (View.asReadOnly (View.ofArray pt8)) rngDesc 5 (View.ofArray entPkExh) with Error ExhaustedRandomness -> true | _ -> false
                     let pkOk = match rPk with Ok ct -> (match Bfv.decryptCt2Scalar sk8 ct with Ok 6 -> true | _ -> false) | Error _ -> false
                     let skOk = match rSk with Ok ct -> (match Bfv.decryptCt2Scalar sk8 ct with Ok 6 -> true | _ -> false) | Error _ -> false
+                    let provOk = Bfv.secretKeyProvenance sk8 = ValidatedRandomSourceKey && Bfv.encryptionKeyProvenance ctx8 = ValidatedRandomSourceKey
                     Bfv.destroySecretKey sk8
-                    pkOk && skOk && rPkExh && allZero entPk && allZero entSk && allZero entPkExh
-            exhRef && smallRef && posOk && allZero entExh && allZero entSmall && allZero entKg
-    checkTest st rngAdmittedOk "RandomSource (CRYPTO-ADL-04): admitted N=8192 profile runs keygen/PK/SK *WithRandom (6->6), enforces ExhaustedRandomness/InvalidLength, and zeroizes caller entropy"
+                    pkOk && skOk && provOk && rPkExh && allZero entPk && allZero entSk && allZero entPkExh
+            // #75 negative controls:
+            //   (a) keypair from keygenInternal on the EXACT SAME admitted N=8192 profile MUST be refused by *WithRandom encrypt!
+            //   (b) re-wrapping keygenInternal's raw pk0/pk1 via BfvEval.createPublicContext + Bfv.importExternalPublicKey
+            //       MUST STILL carry DeterministicInternalKey and be refused by encryptPublicWithRandom with InvalidPublicInput & entropy zeroized!
+            let detSeed = makeSeed32 216
+            let provRefOk =
+                match Bfv.keygenInternal p8192 402 (View.asReadOnly (View.ofArray detSeed)) with
+                | Error _ -> false
+                | Ok (skDet, ekDet) ->
+                    let pt8b : int array = Array.zeroCreate 8192
+                    let _ = Bfv.encodeHelloFheScalarInto p8192 6 (View.ofArray pt8b)
+                    let entDetPk = makeSeed32 217
+                    let entDetSk = makeSeed32 218
+                    let entRewrap = makeSeed32 220
+                    let detProvOk = Bfv.secretKeyProvenance skDet = DeterministicInternalKey && Bfv.encryptionKeyProvenance ekDet = DeterministicInternalKey
+                    let refPk = match Bfv.encryptPublicWithRandom ekDet (View.asReadOnly (View.ofArray pt8b)) rngDesc 1 (View.ofArray entDetPk) with Error InvalidPublicInput -> true | _ -> false
+                    let refSk = match Bfv.encryptSecretWithRandom skDet (View.asReadOnly (View.ofArray pt8b)) rngDesc 2 (View.ofArray entDetSk) with Error InvalidPublicInput -> true | _ -> false
+                    let rawCtxDet = Bfv.encryptionPublicContext ekDet
+                    let rewrapOk =
+                        match BfvEval.createPublicContext p8192 402 (BfvEval.contextPk0 rawCtxDet) (BfvEval.contextPk1 rawCtxDet) with
+                        | Error _ -> false
+                        | Ok forgedCtx ->
+                            let ekRewrap = Bfv.importExternalPublicKey forgedCtx
+                            Bfv.encryptionKeyProvenance ekRewrap = DeterministicInternalKey
+                            && (match Bfv.encryptPublicWithRandom ekRewrap (View.asReadOnly (View.ofArray pt8b)) rngDesc 1 (View.ofArray entRewrap) with Error InvalidPublicInput -> true | _ -> false)
+                    Bfv.destroySecretKey skDet
+                    detProvOk && refPk && refSk && rewrapOk && allZero entDetPk && allZero entDetSk && allZero entRewrap
+            // #74 control: validatePlaintextPoly reports exact first out-of-range index via full-pass branchless scan
+            let badPt : int array = Array.zeroCreate 64
+            badPt.[17] <- 65537
+            badPt.[41] <- -1
+            let ctPtValOk =
+                let sTmp = makeSeed32 219
+                match Bfv.keygenInternal p64 403 (View.asReadOnly (View.ofArray sTmp)) with
+                | Error _ -> false
+                | Ok (sk64, ctx64) ->
+                    let r1 = match Bfv.encryptPublicInternal ctx64 (View.asReadOnly (View.ofArray badPt)) (View.asReadOnly (View.ofArray sTmp)) with Error (CoefficientBoundExceeded 17) -> true | _ -> false
+                    badPt.[17] <- 0
+                    let r2 = match Bfv.encryptSecretInternal sk64 (View.asReadOnly (View.ofArray badPt)) (View.asReadOnly (View.ofArray sTmp)) with Error (CoefficientBoundExceeded 41) -> true | _ -> false
+                    Bfv.destroySecretKey sk64
+                    r1 && r2
+            exhRef && smallRef && posOk && provRefOk && ctPtValOk && allZero entExh && allZero entSmall && allZero entKg
+    checkTest st rngAdmittedOk "RandomSource (CRYPTO-ADL-04, #74, #75): admitted N=8192 profile runs *WithRandom (6->6), refuses keygenInternal keys with InvalidPublicInput, enforces branchless plaintext validation"
 
     // 5. Cross-profile rejection (N=64 ciphertext presented to N=256 context -> InvalidBfvParameters)
     let sP1 = makeSeed32 301
@@ -397,12 +441,12 @@ let runBuiltInSuite () : int =
     let crossProfOk =
         match Bfv.keygenInternal p64 1 (View.asReadOnly (View.ofArray sP1)),
               Bfv.keygenInternal p256 1 (View.asReadOnly (View.ofArray sP2)) with
-        | Ok (sk1, ctx1), Ok (sk2, ctx2) ->
+        | Ok (sk1, ek1), Ok (sk2, ek2) ->
             let _ = Bfv.encodeHelloFheScalarInto p64 6 (View.ofArray pt64)
             let ok =
-                match Bfv.encryptPublicInternal ctx1 (View.asReadOnly (View.ofArray pt64)) (View.asReadOnly (View.ofArray sP2)) with
+                match Bfv.encryptPublicInternal ek1 (View.asReadOnly (View.ofArray pt64)) (View.asReadOnly (View.ofArray sP2)) with
                 | Ok ct64 ->
-                    let evalBad = match BfvEval.squareCt2 ctx2 ct64 with Error InvalidBfvParameters -> true | _ -> false
+                    let evalBad = match BfvEval.squareCt2 (Bfv.encryptionPublicContext ek2) ct64 with Error InvalidBfvParameters -> true | _ -> false
                     let decBad = match Bfv.decryptCt2Scalar sk2 ct64 with Error InvalidBfvParameters -> true | _ -> false
                     evalBad && decBad
                 | Error _ -> false
@@ -453,16 +497,16 @@ let evalSpec (spec: string) : int =
             let encSeed = makeSeed32 (seedTag + 50)
             match Bfv.keygenInternal p 77 (View.asReadOnly (View.ofArray kgSeed)) with
             | Error _ -> Console.writeln "ERR:kg"; 0
-            | Ok (sk, pubCtx) ->
+            | Ok (sk, ek) ->
                 let pt : int array = Array.zeroCreate p.DegreeN
                 let _ = Bfv.encodeHelloFheScalarInto p x (View.ofArray pt)
                 let ctRes =
-                    if mode = 0 then Bfv.encryptPublicInternal pubCtx (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray encSeed))
+                    if mode = 0 then Bfv.encryptPublicInternal ek (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray encSeed))
                     else Bfv.encryptSecretInternal sk (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray encSeed))
                 match ctRes with
                 | Error _ -> Bfv.destroySecretKey sk; Console.writeln "ERR:enc"; 0
                 | Ok ct2 ->
-                    match BfvEval.evalQuadraticX2PlusX pubCtx ct2 with
+                    match BfvEval.evalQuadraticX2PlusX (Bfv.encryptionPublicContext ek) ct2 with
                     | Error _ -> Bfv.destroySecretKey sk; Console.writeln "ERR:eval"; 0
                     | Ok ct3 ->
                         match Bfv.decryptCt3Scalar sk ct3 with

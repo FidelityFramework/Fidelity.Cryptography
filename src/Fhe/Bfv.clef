@@ -24,29 +24,39 @@ open Fidelity.Cryptography.Fhe.BfvRing
 open Fidelity.Cryptography.Fhe.BfvScale
 open Fidelity.Cryptography.Fhe.BfvEval
 
+type BfvKeyProvenance =
+    | DeterministicInternalKey
+    | ValidatedRandomSourceKey
+
 signature
     type BfvSecretKey
+    type BfvEncryptionKey
 
     val scaleRoundDecodeConstantTime (t: int) (q: int) (phase: int) : Result<int, BfvError>
 
     val encodeScalarConstantInto (profile: BfvScalarProfile) (m: int) (outPoly: View<int>) : Result<unit, BfvError>
     val encodeHelloFheScalarInto (profile: BfvScalarProfile) (x: int) (outPoly: View<int>) : Result<unit, BfvError>
 
-    val keygenInternal (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvSecretKey * BfvPublicContext, BfvError>
+    val keygenInternal (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvSecretKey * BfvEncryptionKey, BfvError>
     val keygenWithRandom
         (profile: BfvScalarProfile)
         (keySetId: int)
         (sourceDesc: RandomSourceDescriptor)
         (requestsIssued: int)
-        (entropy32: View<int>) : Result<BfvSecretKey * BfvPublicContext, CryptoError>
+        (entropy32: View<int>) : Result<BfvSecretKey * BfvEncryptionKey, CryptoError>
+
+    val importExternalPublicKey (ctx: BfvPublicContext) : BfvEncryptionKey
+    val encryptionPublicContext (ek: BfvEncryptionKey) : BfvPublicContext
+    val encryptionKeyProvenance (ek: BfvEncryptionKey) : BfvKeyProvenance
 
     val secretKeyProfileId (sk: BfvSecretKey) : int
     val secretKeySetId (sk: BfvSecretKey) : int
+    val secretKeyProvenance (sk: BfvSecretKey) : BfvKeyProvenance
     val isSecretKeyDestroyed (sk: BfvSecretKey) : bool
     val destroySecretKey (sk: BfvSecretKey) : unit
 
     val encryptSecretInternal (sk: BfvSecretKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError>
-    val encryptPublicInternal (ctx: BfvPublicContext) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError>
+    val encryptPublicInternal (ek: BfvEncryptionKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError>
 
     val encryptSecretWithRandom
         (sk: BfvSecretKey)
@@ -56,7 +66,7 @@ signature
         (entropy32: View<int>) : Result<BfvCiphertext2, CryptoError>
 
     val encryptPublicWithRandom
-        (ctx: BfvPublicContext)
+        (ek: BfvEncryptionKey)
         (plaintextPoly: ReadOnlyView<int>)
         (sourceDesc: RandomSourceDescriptor)
         (requestsIssued: int)
@@ -78,9 +88,18 @@ module Bfv : gradeZero =
     type BfvSecretKey = {
         Profile: BfvScalarProfile
         KeySetId: int
+        Provenance: BfvKeyProvenance
         S: int array
         S2: int array
         mutable Destroyed: bool
+    }
+
+    // Opaque client-side encryption key carrying unforgeable keygen provenance (#75, CRYPTO-ADL-04):
+    // ONLY keygenWithRandom can mint ValidatedRandomSourceKey; importExternalPublicKey & keygenInternal
+    // ALWAYS tag DeterministicInternalKey, preventing any public re-wrapping bypass.
+    type BfvEncryptionKey = {
+        Context: BfvPublicContext
+        Provenance: BfvKeyProvenance
     }
 
     // Domain separation tags (ASCII bytes) for SHAKE256 samplers.
@@ -183,19 +202,23 @@ module Bfv : gradeZero =
             Error InvalidBfvParameters
         elif View.length outPoly <> profile.DegreeN then
             Error InvalidBfvLength
-        elif m < 0 || m >= profile.PlaintextModulusT then
-            Error (CoefficientBoundExceeded 0)
         else
-            outPoly.[0] <- m
-            let mutable i = 1
-            while i < profile.DegreeN do
-                outPoly.[i] <- 0
-                i <- i + 1
-            Ok ()
+            // Branchless aggregate range check (#74): out-of-range iff m < 0 or m > t - 1 (exact across all int64).
+            let outOfRange = (m >>> 63) ||| (((profile.PlaintextModulusT - 1) - m) >>> 63)
+            if outOfRange <> 0 then
+                Error (CoefficientBoundExceeded 0)
+            else
+                outPoly.[0] <- m
+                let mutable i = 1
+                while i < profile.DegreeN do
+                    outPoly.[i] <- 0
+                    i <- i + 1
+                Ok ()
 
     // Strict HelloFHE Increment 1/3 admitted scalar input range: 0 <= x <= 100 (rejects -1 and 101).
     let encodeHelloFheScalarInto (profile: BfvScalarProfile) (x: int) (outPoly: View<int>) : Result<unit, BfvError> =
-        if x < 0 || x > HELLO_FHE_MAX_X then
+        let outOfRange = (x >>> 63) ||| ((HELLO_FHE_MAX_X - x) >>> 63)
+        if outOfRange <> 0 then
             Error (CoefficientBoundExceeded 0)
         else
             encodeScalarConstantInto profile x outPoly
@@ -332,22 +355,33 @@ module Bfv : gradeZero =
             dst.[i] <- ctSubIfGe (dst.[i] + dm) q
             i <- i + 1
 
+    // Constant-time full-pass plaintext validation (#74): accumulates first out-of-range index over all N
+    // coefficients using pure bitwise masks with ZERO secret-dependent branches and ZERO early exit.
     let validatePlaintextPoly (p: BfvScalarProfile) (pt: ReadOnlyView<int>) : Result<unit, BfvError> =
         if View.length pt <> p.DegreeN then
             Error InvalidBfvLength
         else
+            let tMinus1 = p.PlaintextModulusT - 1
             let mutable badIdx = -1
             let mutable i = 0
-            while i < p.DegreeN && badIdx = -1 do
+            while i < p.DegreeN do
                 let v = pt.[i]
-                if v < 0 || v >= p.PlaintextModulusT then
-                    badIdx <- i
+                let isBad = (v >>> 63) ||| ((tMinus1 - v) >>> 63)
+                let isFirst = isBad &&& (badIdx >>> 63)
+                badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
                 i <- i + 1
             if badIdx <> -1 then Error (CoefficientBoundExceeded badIdx)
             else Ok ()
 
+    let importExternalPublicKey (ctx: BfvPublicContext) : BfvEncryptionKey =
+        { Context = ctx; Provenance = DeterministicInternalKey }
+
+    let encryptionPublicContext (ek: BfvEncryptionKey) : BfvPublicContext = ek.Context
+    let encryptionKeyProvenance (ek: BfvEncryptionKey) : BfvKeyProvenance = ek.Provenance
+
     let secretKeyProfileId (sk: BfvSecretKey) : int = sk.Profile.ProfileId
     let secretKeySetId (sk: BfvSecretKey) : int = sk.KeySetId
+    let secretKeyProvenance (sk: BfvSecretKey) : BfvKeyProvenance = sk.Provenance
     let isSecretKeyDestroyed (sk: BfvSecretKey) : bool = sk.Destroyed
 
     let destroySecretKey (sk: BfvSecretKey) : unit =
@@ -355,11 +389,11 @@ module Bfv : gradeZero =
         Octets.zeroize (View.ofArray sk.S2)
         sk.Destroyed <- true
 
-    // Deterministic KeyGen (*Internal, CRYPTO-ADL-04):
+    // Internal keygen core carrying explicit entropy provenance (#75, CRYPTO-ADL-04):
     //   s <- CBD_1(seed32), s^2 <- s*s mod (X^N+1, q) [constant-time],
     //   a <- Uniform_q(seed32), e <- CBD_4(seed32),
     //   pk = (pk0 = -(a*s + e) mod q, pk1 = a).
-    let keygenInternal (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvSecretKey * BfvPublicContext, BfvError> =
+    let keygenCore (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) (provenance: BfvKeyProvenance) : Result<BfvSecretKey * BfvEncryptionKey, BfvError> =
         if not (validateProfile profile) || keySetId <= 0 then
             Error InvalidBfvParameters
         else
@@ -413,17 +447,26 @@ module Bfv : gradeZero =
                                     let sk : BfvSecretKey = {
                                         Profile = profile
                                         KeySetId = keySetId
+                                        Provenance = provenance
                                         S = sArr
                                         S2 = s2Arr
                                         Destroyed = false
                                     }
-                                    Ok (sk, pubCtx)
+                                    let ek : BfvEncryptionKey = {
+                                        Context = pubCtx
+                                        Provenance = provenance
+                                    }
+                                    Ok (sk, ek)
                         | Error err, _ | _, Error err ->
                             Octets.zeroize (View.ofArray sArr)
                             Octets.zeroize (View.ofArray s2Arr)
                             Octets.zeroize (View.ofArray asArr)
                             Octets.zeroize (View.ofArray eArr)
                             Error err
+
+    // Deterministic KeyGen (*Internal, CRYPTO-ADL-04): tags keypair as DeterministicInternalKey (refused by *WithRandom encrypt).
+    let keygenInternal (profile: BfvScalarProfile) (keySetId: int) (seed32: ReadOnlyView<int>) : Result<BfvSecretKey * BfvEncryptionKey, BfvError> =
+        keygenCore profile keySetId seed32 DeterministicInternalKey
 
     // Deterministic Secret-Key Encryption (*Internal, supports FHE-ADL-02 SK mode):
     //   a <- Uniform_q, e <- CBD_4, c0 = (-(a*s) + e + Delta*m) mod q, c1 = a.
@@ -475,7 +518,8 @@ module Bfv : gradeZero =
 
     // Deterministic Public-Key Encryption (*Internal, supports FHE-ADL-02 PK mode):
     //   u <- CBD_1, e0, e1 <- CBD_4, c0 = (pk0*u + e0 + Delta*m) mod q, c1 = (pk1*u + e1) mod q.
-    let encryptPublicInternal (ctx: BfvPublicContext) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError> =
+    let encryptPublicInternal (ek: BfvEncryptionKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvCiphertext2, BfvError> =
+        let ctx = ek.Context
         let p = BfvEval.contextProfile ctx
         let keySetId = BfvEval.contextKeySetId ctx
         if not (validateProfile p) then
@@ -555,7 +599,7 @@ module Bfv : gradeZero =
         (keySetId: int)
         (sourceDesc: RandomSourceDescriptor)
         (requestsIssued: int)
-        (entropy32: View<int>) : Result<BfvSecretKey * BfvPublicContext, CryptoError> =
+        (entropy32: View<int>) : Result<BfvSecretKey * BfvEncryptionKey, CryptoError> =
         if View.length entropy32 <> SEED_LEN then
             Octets.zeroize entropy32
             Error InvalidLength
@@ -569,7 +613,7 @@ module Bfv : gradeZero =
                 Octets.zeroize entropy32
                 Error (mapRandomErr re)
             | Ok () ->
-                let res = keygenInternal profile keySetId (View.asReadOnly entropy32)
+                let res = keygenCore profile keySetId (View.asReadOnly entropy32) ValidatedRandomSourceKey
                 Octets.zeroize entropy32
                 match res with
                 | Ok pair -> Ok pair
@@ -584,7 +628,7 @@ module Bfv : gradeZero =
         if View.length entropy32 <> SEED_LEN then
             Octets.zeroize entropy32
             Error InvalidLength
-        elif sk.Destroyed || not (BfvEval.isProductionAdmittedProfile sk.Profile) then
+        elif sk.Destroyed || sk.Provenance <> ValidatedRandomSourceKey || not (BfvEval.isProductionAdmittedProfile sk.Profile) then
             Octets.zeroize entropy32
             Error InvalidPublicInput
         else
@@ -601,7 +645,7 @@ module Bfv : gradeZero =
                 | Error be -> Error (mapBfvErr be)
 
     let encryptPublicWithRandom
-        (ctx: BfvPublicContext)
+        (ek: BfvEncryptionKey)
         (plaintextPoly: ReadOnlyView<int>)
         (sourceDesc: RandomSourceDescriptor)
         (requestsIssued: int)
@@ -609,7 +653,7 @@ module Bfv : gradeZero =
         if View.length entropy32 <> SEED_LEN then
             Octets.zeroize entropy32
             Error InvalidLength
-        elif not (BfvEval.isProductionAdmittedProfile (BfvEval.contextProfile ctx)) then
+        elif ek.Provenance <> ValidatedRandomSourceKey || not (BfvEval.isProductionAdmittedProfile (BfvEval.contextProfile ek.Context)) then
             Octets.zeroize entropy32
             Error InvalidPublicInput
         else
@@ -619,7 +663,7 @@ module Bfv : gradeZero =
                 Octets.zeroize entropy32
                 Error (mapRandomErr re)
             | Ok () ->
-                let res = encryptPublicInternal ctx plaintextPoly (View.asReadOnly entropy32)
+                let res = encryptPublicInternal ek plaintextPoly (View.asReadOnly entropy32)
                 Octets.zeroize entropy32
                 match res with
                 | Ok ct -> Ok ct
