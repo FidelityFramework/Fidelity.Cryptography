@@ -1,0 +1,273 @@
+{
+  "schema": "fidelity.cryptography.dossier.v1",
+  "dossierId": "slhdsa",
+  "title": "SLH-DSA (FIPS 205, 12 SHA2/SHAKE Sets) Tier 2-4 Substantiation Dossier",
+  "issueRef": "Fidelity.Cryptography#17",
+  "adlRefs": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-02",
+    "CRYPTO-ADL-04",
+    "CRYPTO-ADL-05",
+    "CRYPTO-ADL-08",
+    "CRYPTO-ADL-10",
+    "CRYPTO-ADL-11",
+    "CRYPTO-ADL-12"
+  ],
+  "sourceProofReceipt": {
+    "sourceVerifyContractsSha256": "1bb5b55ba4000c31e991e3732247395d073d9cfbc0d56a8c266f5ea415276e32",
+    "sourceSlhDsaCoreSha256": "e06ce1370399b7216d2c7642f603bac354816135a37e6bb29e4ffc185c5d6379",
+    "sourceSlhDsaVerifySha256": "77f0fb1f31dc4c7fa468511e92d0659dc20a8af071fe01691fd2f4b1c3e980bd",
+    "sourceSlhDsaSha256": "794374aed4b65b3cd81d1ab465d4e316c8dd553618beb7153b875273006f2943",
+    "libraryCallableInterfaceDigest": "9d9acf6cfe55deba",
+    "libraryMlirSha256": "9d19d236c5cd9a7a026bc21d0de4f322755f248849f8f08c0a751ffd05a000b1",
+    "executableCallableInterfaceDigest": "afd16e754c231572",
+    "executableBinarySha256": "5b66a089cc56215bcd818323d2ca948f53bf96fd40f255d6994dc292cdf13416",
+    "rocqSourceMd5": "8a41bb160ed06ae294b1c7bf936336a5",
+    "rocqGlobMd5": "8c86b2353117e4c611cd125480cf8165"
+  },
+  "clefProofKernel": {
+    "schema": "clef.dossier.v1",
+    "package": "Fidelity.Cryptography.Signature@0.2.0",
+    "callableInterfaceDigest": "9d9acf6cfe55deba",
+    "fnCount": 447,
+    "obligationsTotal": 1743,
+    "obligationsStatic": 913,
+    "obligationsPending": 830,
+    "obligationsViolated": 0,
+    "contractsTotal": 355,
+    "contractsProved": 355,
+    "contractsT2": 311,
+    "contractsT3": 0,
+    "contractsT4": 44,
+    "contractsRefuted": 0,
+    "contractsUnsettled": 0,
+    "externAssumptions": 0,
+    "admissionVerdict": "admitted_with_open_assumptions",
+    "compilerOpenCount": 15
+  },
+  "rocqAuditor": {
+    "logicalPrefix": "SlhDsaProofs",
+    "module": "SlhDsaProofs.SlhDsaDossier",
+    "sourcePath": "proofs/rocq/slhdsa/SlhDsaDossier.v",
+    "theoremsProved": 6,
+    "theoremsClosedUnderGlobalContext": 6,
+    "axiomsCount": 0,
+    "admittedCount": 0,
+    "rocqchkVerified": true,
+    "fsharpDataRocqVerified": true,
+    "tablesCrossCheckedAgainstClef": 7
+  },
+  "guarantees": [
+    {
+      "clefSymbol": "SlhDsaCore.adrsBytesOf / setLayer / setTree / setType / setKeypair / setChain / setTreeHeight / setIndex / setHashAddr / copySubtree / copyKeypairAddr (ADRS_* 0..6)",
+      "clefProofKernelLemma": "adrsBytesOf ensure \u002B all 10 ADRS setters require (adrs.Length \u003E= 32) statically discharged across SlhDsaCore/SlhDsaVerify/SlhDsa",
+      "rocqTheorem": "slhdsa_adrs32_length_and_injective / slhdsa_adrsc22_length_and_injective / slhdsa_adrs_types_pairwise_distinct",
+      "tierScope": "T2 production zero-OOB ADRS bounds \u002B 7/7 Clef/Rocq ADRS_* tag equality \u002B Rocq full 32B ADRS \u0026 22B ADRS^c disjointness and domain-separation injectivity"
+    },
+    {
+      "clefSymbol": "VerifyContracts.slhDsaParamsOf (12 SHA2/SHAKE 128/192/256 s/f parameter sets)",
+      "clefProofKernelLemma": "slhDsaParamsOf build require/prove (h=d*th, 3\u003C=th\u003C=9, wotsLen=2*n\u002B3, 15*wotsLen1\u003C4096, k*a\u003C=8*mdB)",
+      "rocqTheorem": "slhdsa_fips205_params_valid",
+      "tierScope": "T2 production parameter invariants discharged at all 12 call sites \u002B Rocq FIPS 205 Table 2 theorem"
+    },
+    {
+      "clefSymbol": "SlhDsaCore.computeRootInto \u002B SlhDsa.forsTreehash / merkleSign",
+      "clefProofKernelLemma": "computeRootInto / forsTreehash / merkleSign require (adrs.Length \u003E= 32)",
+      "rocqTheorem": "slhdsa_merkle_compute_root_equiv",
+      "tierScope": "T2 production ADRS buffer bounds \u002B Rocq inductive arbitrary-height Merkle/XMSS/FORS root reconstruction equivalence"
+    },
+    {
+      "clefSymbol": "SlhDsaCore.wotsChainGen / wotsChainVer / rotr32 \u002B SlhDsa.signInternal / SlhDsaVerify.verifyInternal",
+      "clefProofKernelLemma": "rotr32 require/ensure \u002B ct_slhdsa_rotr32 \u002B wotsChainGen / wotsChainVer require (adrs.Length \u003E= 32)",
+      "rocqTheorem": "slhdsa_wots_chain_composition",
+      "tierScope": "T2/T4a production SHA-256 CT \u0026 ADRS bounds \u002B ELF zero-div/exact-zeroize gate \u002B Rocq WOTS\u002B chain composition \u002B full 12-set NIST ACVP FIPS 205 \u0026 Noble suite"
+    }
+  ],
+  "checks": {
+    "liveSuiteLabel": "SlhDsaAcvpSuite (ALL 12 FIPS 205 ACVP sets \u002B @noble/post-quantum 0.8.0 \u002B ELF CT/zeroize \u002B memusage)",
+    "liveChecksPassed": 1677,
+    "rocqTheoremsClosed": 6,
+    "tablesCrossChecked": 7,
+    "liveNotes": [
+      "Native Clef SlhDsaTests built-in suite (\u002B standalone Signature.Verify build, SHA-512 KATs, KeyStation cosigner): 98 passed, 0 failed",
+      "Runtime-measured peak allocation (glibc memusage with bench-noop baseline subtraction) \u0026 in-process execution verified across all 12 FIPS 205 sets (12/12 passed; volatile wall-clock ms omitted from deterministic dossier receipt)",
+      "Official NIST ACVP FIPS 205 corpus (120/120 keyGen \u002B 624/624 sigGen \u002B 504/504 sigVer = 1248/1248; plus 104/104 native-hash HashSLH-DSA ACVP vectors)",
+      "Live native negative controls on mutated ACVP SLH-DSA-SHA2-128f vector (flipped R, flipped HT auth, short pk, short sig, 256B ctx): 5/5 passed",
+      "Machine-code ELF gate (objdump): 132/132 symbols across Sha256\u002BSha512\u002BKeccak\u002BSlhDsaCore\u002BSlhDsaVerify\u002BSlhDsa zero-div/idiv; exact Octets/Keccak zeroize counts 6/6 matched; self-check=True",
+      "Offline differential oracle vs @noble/post-quantum 0.8.0 (ALL 12 SLH-DSA sets: keygen \u002B pure/HashSLH-DSA sign \u002B verify): 66/66 matched"
+    ]
+  },
+  "falsified": [
+    {
+      "id": "LIVE-SLHDSA-MALFORMED-ACVP",
+      "category": "Live native FIPS 205 malformed-input \u0026 ELF CT/zeroize negative controls",
+      "expectedGate": "SignatureInvalid / MalformedPublicKey / MalformedSignature / InvalidContextLength \u002B objdump zero-div \u0026 exact zeroize counts",
+      "observedOutcome": "Live native negative controls on mutated ACVP SLH-DSA-SHA2-128f vector (flipped R, flipped HT auth, short pk, short sig, 256B ctx): 5/5 passed; Machine-code ELF gate (objdump): 132/132 symbols across Sha256\u002BSha512\u002BKeccak\u002BSlhDsaCore\u002BSlhDsaVerify\u002BSlhDsa zero-div/idiv; exact Octets/Keccak zeroize counts 6/6 matched; self-check=True",
+      "rejected": true
+    },
+    {
+      "id": "MUT-SLHDSA-PARAMS-HEIGHT",
+      "category": "Real-source production VerifyContracts.slhDsaParamsOf h = d * treeHeight violation",
+      "expectedGate": "CCS8482 [PreconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/VerifyContracts.clef\u0027 with CCS8482 [PreconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-SLHDSA-ADRS-LEN",
+      "category": "Real-source production SlhDsaCore.adrsBytesOf invalid compressed length violation",
+      "expectedGate": "CCS8482 [PostconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/SlhDsaCore.clef\u0027 with CCS8482 [PostconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-SLHDSA-ADRS-ALLOC",
+      "category": "Real-source production SlhDsaVerify undersized ADRS buffer (22 \u003C 32) rejected by setType/wotsChainVer require",
+      "expectedGate": "CCS8482 [PreconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/SlhDsaVerify.clef\u0027 with CCS8482 [PreconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-SLHDSA-CT-ROTR32",
+      "category": "Real-source production SlhDsaCore.rotr32 Tier 4a secret branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/SlhDsaCore.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-SLHDSA-RECEIPT-TAMPER",
+      "category": "Fail-closed dossier reconciler \u0026 FSharp.Data.Rocq GlobStaleForSource",
+      "expectedGate": "reconcileCommittedDossierFiles \u002B GlobStaleForSource",
+      "observedOutcome": "Rejected mutated .v vs stale .glob (GlobStaleForSource), missing dossier file, and 1-byte tampered JSON/MD files through the production reconciler.",
+      "rejected": true
+    }
+  ],
+  "restsOn": [
+    {
+      "id": "REST-SLHDSA-HASH",
+      "category": "Cryptographic assumption",
+      "statement": "SHA-256, SHA-512, and SHAKE256 tweakable-hash (T_l, F, H, PRF, PRF_msg, H_msg) collision, second-preimage, and pseudorandom-function security (NIST FIPS 205)."
+    },
+    {
+      "id": "REST-SLHDSA-TARGET-CT",
+      "category": "Hardware/ISA contract",
+      "statement": "Target CPU word shifts, bitwise ops, and fixed-index hash state loads execute in constant time; zero div/idiv and exact Octets/Keccak zeroize call counts verified on compiled ELF binary."
+    },
+    {
+      "id": "REST-SLHDSA-TOOLCHAIN",
+      "category": "Verified toolchain",
+      "statement": "Clef ProofKernel (clef.dossier.v1, 355/355 contracts proved, 0 violated, 43/43 audited), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier."
+    }
+  ],
+  "compilerOpen": [
+    {
+      "function": "readWord",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= offset, offset \u002B 3 \u003C input.Length"
+    },
+    {
+      "function": "readWordBE",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C buf.Length"
+    },
+    {
+      "function": "writeWordBE",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C dst.Length"
+    },
+    {
+      "function": "finalizeState",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= pos, pos \u003C block.Length"
+    },
+    {
+      "function": "loadU32Le",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C src.Length"
+    },
+    {
+      "function": "readLe32",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C buf.Length"
+    },
+    {
+      "function": "copySlice",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "copyViewToArr",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "copyArrToView",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "readWord32BE",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C b.Length"
+    },
+    {
+      "function": "shakeAbsorb3AndSqueeze",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= inpOff, inpOff \u002B inpLen \u003C= inp.Length"
+    },
+    {
+      "function": "copyArrToView",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "build",
+      "kind": "extern_ffi",
+      "reason": "",
+      "abi": "js_extern",
+      "restsOn": "foreign_abi_contract"
+    },
+    {
+      "function": "absorbOne",
+      "kind": "extern_ffi",
+      "reason": "",
+      "abi": "js_extern",
+      "restsOn": "foreign_abi_contract"
+    },
+    {
+      "function": "writeU64BE",
+      "kind": "extern_ffi",
+      "reason": "",
+      "abi": "js_extern",
+      "restsOn": "foreign_abi_contract"
+    }
+  ],
+  "open": [
+    {
+      "id": "OPEN-CLUTCH-PRHL-SLHDSA",
+      "category": "Tier 4b Clutch/Approxis probabilistic game-theory",
+      "statement": "Formal SLH-DSA / SPHINCS\u002B EUF-CMA multi-target tweakable-hash game-hopping reduction in Clutch/Approxis (CRYPTO-ADL-10) consuming discharged T2/T4a/Rocq lemmas as mode-shift hypotheses."
+    },
+    {
+      "id": "OPEN-HASH-ARRBOUNDS-83",
+      "category": "Tier 2 transitive Hash ArrBounds",
+      "statement": "Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Fidelity.Cryptography.Hash (tracked in Fidelity.Cryptography#83, M1)."
+    },
+    {
+      "id": "OPEN-SIG-ARRBOUNDS-84",
+      "category": "Tier 2 Signature loop ArrBounds",
+      "statement": "Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Fidelity.Cryptography#84, M4)."
+    }
+  ]
+}

@@ -1,0 +1,291 @@
+{
+  "schema": "fidelity.cryptography.dossier.v1",
+  "dossierId": "mldsa",
+  "title": "ML-DSA 44 / 65 / 87 (FIPS 204) Tier 2-4 Substantiation Dossier",
+  "issueRef": "Fidelity.Cryptography#15",
+  "adlRefs": [
+    "CRYPTO-ADL-01",
+    "CRYPTO-ADL-02",
+    "CRYPTO-ADL-03",
+    "CRYPTO-ADL-04",
+    "CRYPTO-ADL-05",
+    "CRYPTO-ADL-10",
+    "CRYPTO-ADL-11",
+    "CRYPTO-ADL-12"
+  ],
+  "sourceProofReceipt": {
+    "sourceVerifyContractsSha256": "1bb5b55ba4000c31e991e3732247395d073d9cfbc0d56a8c266f5ea415276e32",
+    "sourceMlDsaRingSha256": "66e9a41c90496503e84ff35c2dae6219d2e35ef54acaaba78c3fd1d9666ac7d4",
+    "sourceMlDsaSignRingSha256": "b28938d767121a82de40c43363560761656243ee872a1ebe3eab8b6f80e6e3a1",
+    "sourceMlDsaVerifySha256": "72eff3a94c958c9c580a74b5a99c38f0554cd278d4427a1982236e2d1d7ef53b",
+    "sourceMlDsaSha256": "a74a023e4dbbf379d9d8ab1d23889ddc3176803bf83549468d3d2f5e6efd56cf",
+    "libraryCallableInterfaceDigest": "9d9acf6cfe55deba",
+    "libraryMlirSha256": "9d19d236c5cd9a7a026bc21d0de4f322755f248849f8f08c0a751ffd05a000b1",
+    "executableCallableInterfaceDigest": "638b889037f249a8",
+    "executableBinarySha256": "a47c3d0d60f9d81f65d64a2d55d4358133bcb00930e1185d969c0ad190ad93c0",
+    "rocqSourceMd5": "43c334f2745946200bce5d60fedb433b",
+    "rocqGlobMd5": "ac789b68eff41ab174ea4c5febd9c6f9"
+  },
+  "clefProofKernel": {
+    "schema": "clef.dossier.v1",
+    "package": "Fidelity.Cryptography.Signature@0.2.0",
+    "callableInterfaceDigest": "9d9acf6cfe55deba",
+    "fnCount": 447,
+    "obligationsTotal": 1743,
+    "obligationsStatic": 913,
+    "obligationsPending": 830,
+    "obligationsViolated": 0,
+    "contractsTotal": 355,
+    "contractsProved": 355,
+    "contractsT2": 311,
+    "contractsT3": 0,
+    "contractsT4": 44,
+    "contractsRefuted": 0,
+    "contractsUnsettled": 0,
+    "externAssumptions": 0,
+    "admissionVerdict": "admitted_with_open_assumptions",
+    "compilerOpenCount": 15
+  },
+  "rocqAuditor": {
+    "logicalPrefix": "MlDsaProofs",
+    "module": "MlDsaProofs.MlDsaDossier",
+    "sourcePath": "proofs/rocq/mldsa/MlDsaDossier.v",
+    "theoremsProved": 5,
+    "theoremsClosedUnderGlobalContext": 5,
+    "axiomsCount": 0,
+    "admittedCount": 0,
+    "rocqchkVerified": true,
+    "fsharpDataRocqVerified": true,
+    "tablesCrossCheckedAgainstClef": 5
+  },
+  "guarantees": [
+    {
+      "clefSymbol": "MlDsaRing.toCanonical / centerCoeff / nttForward / nttInverse / multiplyNtts (zetas[0..255], Q=8380417, F_INV_256=8347681)",
+      "clefProofKernelLemma": "toCanonical / centerCoeff ensure \u002B mldsa_canonical_and_center_ranges \u002B mldsa_barrett_q8380417_capacity \u002B Modular.barrettReduceStepVerified \u002B Modular.ct_barrett_mul_raw \u002B ct_mldsa_to_canonical / ct_mldsa_center_coeff",
+      "rocqTheorem": "mldsa_q8380417_root_and_inv / mldsa_ntt_intt_invertible_256",
+      "tierScope": "T2 production toCanonical/centerCoeff range ensure \u002B T2 arithmetic model of q=8380417 Barrett capacity (\u003C2^48) \u0026 tail reduction \u002B T4a CT on production toCanonical/centerCoeff \u0026 Modular.barrettMulRaw \u002B Rocq full 8-layer 256-point INTT(NTT(f))=f over Z_8380417[X]/(X^256\u002B1) \u002B 256-entry Clef/Rocq zetas equality"
+    },
+    {
+      "clefSymbol": "MlDsaSignRing.power2RoundR1 / power2RoundR0 / power2RoundPoly",
+      "clefProofKernelLemma": "power2RoundR1 / power2RoundR0 require/ensure/prove (called by production power2RoundPoly) \u002B mldsa_power2round_range_and_identity \u002B ct_mldsa_power2round_r1 / ct_mldsa_power2round_r0",
+      "rocqTheorem": "mldsa_power2round_exact",
+      "tierScope": "T2 production Euclidean \u003E\u003E\u003E 13 range \u0026 identity on power2RoundR1/R0 invoked directly by production power2RoundPoly (discharged via toCanonical) \u002B T4a CT \u002B ELF zero-branch scalar \u0026 1-jump loop gate \u002B Rocq exact Power2Round identity"
+    },
+    {
+      "clefSymbol": "MlDsaRing.highBits88 / highBits32 / lowBits88 / lowBits32 / useHint88 / useHint32 \u002B MlDsaSignRing.makeHintScalar",
+      "clefProofKernelLemma": "highBits88 / highBits32 / useHint88 / useHint32 / makeHintScalar ensure \u002B mldsa_decompose_lowbits_ranges \u002B ct_mldsa_high_bits_88 / ct_mldsa_high_bits_32 / ct_mldsa_low_bits_88 / ct_mldsa_low_bits_32 / ct_mldsa_use_hint_88 / ct_mldsa_use_hint_32 / ct_mldsa_make_hint_scalar",
+      "rocqTheorem": "mldsa_usehint_makehint_recovery",
+      "tierScope": "T2 production range ensure on highBits88/32 (0..43, 0..15), useHint88/32 (0..43, 0..15), makeHintScalar (0..1) \u002B T4a CT on all 7 scalars \u002B ELF zero-branch/zero-idiv \u002B Rocq universal UseHint(MakeHint(z,r),r)=HighBits((r\u002Bz) mod q) for gamma2 in {95232, 261888}"
+    },
+    {
+      "clefSymbol": "VerifyContracts.mlDsaParamsOf \u002B MlDsa.signCore / MlDsaVerify.verifyCore",
+      "clefProofKernelLemma": "mlDsaParamsOf ensure (beta=tau*eta, gamma1-beta\u003E0, gamma2-beta\u003E0, 0\u003Comega\u003C=80, 8192*L\u003C65536)",
+      "rocqTheorem": "mldsa_params_and_rejection_bounds",
+      "tierScope": "T2 production FIPS 204 parameter/norm/hint/nonce safety \u002B Rocq ML-DSA-44/65/87 parameter \u0026 rejection bounds \u002B full NIST ACVP FIPS 204 \u0026 Noble differential suite"
+    }
+  ],
+  "checks": {
+    "liveSuiteLabel": "MlDsaAcvpSuite (NIST ACVP FIPS 204 \u002B @noble/post-quantum 0.8.0 \u002B ELF CT disassembly)",
+    "liveChecksPassed": 1140,
+    "rocqTheoremsClosed": 5,
+    "tablesCrossChecked": 5,
+    "liveNotes": [
+      "Native Clef MlDsaTests built-in suite (\u002B standalone Signature.Verify build): 107 passed, 0 failed",
+      "Official NIST ACVP FIPS 204 corpus (75/75 keyGen \u002B 360/360 sigGen \u002B 180/180 sigVer = 615/615; plus 34/34 native-hash HashML-DSA ACVP vectors)",
+      "Live native negative controls on mutated ACVP ML-DSA-65 vectors (flipped cTilde, non-canonical hint, out-of-bound z norm, short pk, 256B ctx, malformed sk eta): 6/6 passed",
+      "Machine-code constant-time ELF gate (objdump): 124/124 symbols across Keccak\u002BMlDsaRing\u002BMlDsaSignRing\u002BMlDsaVerify\u002BMlDsa\u002BModular(runtime) zero-div/idiv (0 setup-helper calls), 16/16 scalar kernels zero-branch, 23/23 isolated secret-touching loops exact loop-bound jumps only (\u002B 2 gate negative controls)",
+      "Ring differential (#48 attribution): 123/123 matched bit-for-bit -- verbatim @noble/post-quantum 0.8.0 src/ml-dsa.ts __tests (NTT/INTT/MultiplyNTTs/Power2Round/HighBits\u002Bw1Pack/LowBitsSub/UseHint) \u002B harness transcription of Noble ml-dsa.ts over verbatim @noble/hashes 2.5.0 SHAKE (ExpandA/ExpandS/ExpandMask/SampleInBall/MakeHint/t1\u002Bt0\u002Beta\u002Bz\u002Bhint codecs)",
+      "Cross-interop vs @noble/post-quantum 0.8.0 (ML-DSA-44/65/87 x 3 trials: keygen \u002B pure/extMu/HashML-DSA sign \u002B bidirectional verify): 90/90 matched"
+    ]
+  },
+  "falsified": [
+    {
+      "id": "LIVE-MLDSA-MALFORMED-ACVP",
+      "category": "Live native FIPS 204 malformed-input \u0026 ELF CT negative controls",
+      "expectedGate": "SignatureInvalid / MalformedSignature / MalformedPublicKey / InvalidContextLength / MalformedSecretKey \u002B objdump CT gate",
+      "observedOutcome": "Live native negative controls on mutated ACVP ML-DSA-65 vectors (flipped cTilde, non-canonical hint, out-of-bound z norm, short pk, 256B ctx, malformed sk eta): 6/6 passed; Machine-code constant-time ELF gate (objdump): 124/124 symbols across Keccak\u002BMlDsaRing\u002BMlDsaSignRing\u002BMlDsaVerify\u002BMlDsa\u002BModular(runtime) zero-div/idiv (0 setup-helper calls), 16/16 scalar kernels zero-branch, 23/23 isolated secret-touching loops exact loop-bound jumps only (\u002B 2 gate negative controls)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLDSA-PARAMS-BETA",
+      "category": "Real-source production VerifyContracts.mlDsaParamsOf beta = tau*eta violation",
+      "expectedGate": "CCS8482 [PostconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/VerifyContracts.clef\u0027 with CCS8482 [PostconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLDSA-TO-CANONICAL",
+      "category": "Real-source production MlDsaRing.toCanonical (called by nttForward \u0026 power2RoundPoly) upper-bound off-by-one",
+      "expectedGate": "CCS8482 [PostconditionRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/MlDsaRing.clef\u0027 with CCS8482 [PostconditionRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLDSA-POWER2ROUND-R0",
+      "category": "Real-source production MlDsaSignRing.power2RoundR0 (called by production power2RoundPoly) rounding overflow violation",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/MlDsaSignRing.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLDSA-CT-HIGHBITS88",
+      "category": "Real-source production MlDsaRing.highBits88 Tier 4a secret branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/MlDsaRing.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLDSA-CT-MAKEHINT",
+      "category": "Real-source production MlDsaSignRing.makeHintScalar Tier 4a secret branch injection",
+      "expectedGate": "CCS8482 [ContractRefuted]",
+      "observedOutcome": "Rejected real source mutation \u0027Signature/MlDsaSignRing.clef\u0027 with CCS8482 [ContractRefuted] (exit=1)",
+      "rejected": true
+    },
+    {
+      "id": "MUT-MLDSA-RECEIPT-TAMPER",
+      "category": "Fail-closed dossier reconciler \u0026 FSharp.Data.Rocq GlobStaleForSource",
+      "expectedGate": "reconcileCommittedDossierFiles \u002B GlobStaleForSource",
+      "observedOutcome": "Rejected mutated .v vs stale .glob (GlobStaleForSource), missing dossier file, and 1-byte tampered JSON/MD files through the production reconciler.",
+      "rejected": true
+    }
+  ],
+  "restsOn": [
+    {
+      "id": "REST-MLDSA-MLWE-MSIS",
+      "category": "Cryptographic assumption",
+      "statement": "Module-LWE and Module-SIS hardness over Z_8380417[X]/(X^256\u002B1) for ML-DSA-44/65/87 (NIST FIPS 204)."
+    },
+    {
+      "id": "REST-MLDSA-SHAKE-ROM",
+      "category": "Cryptographic assumption",
+      "statement": "SHAKE128 (ExpandA) and SHAKE256 (H, ExpandS, ExpandMask, SampleInBall) modeled as random oracles in the Fiat-Shamir with Aborts construction."
+    },
+    {
+      "id": "REST-MLDSA-TARGET-CT",
+      "category": "Hardware/ISA contract",
+      "statement": "Target CPU integer multiply, shift, bitwise ops, and fixed-index loads execute in constant time; zero div/idiv and exact scalar/loop branch budgets verified on compiled ELF binary."
+    },
+    {
+      "id": "REST-MLDSA-TOOLCHAIN",
+      "category": "Verified toolchain",
+      "statement": "Clef ProofKernel (clef.dossier.v1, 355/355 contracts proved, 0 violated, 43/43 audited), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier."
+    }
+  ],
+  "compilerOpen": [
+    {
+      "function": "readWord",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= offset, offset \u002B 3 \u003C input.Length"
+    },
+    {
+      "function": "readWordBE",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C buf.Length"
+    },
+    {
+      "function": "writeWordBE",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C dst.Length"
+    },
+    {
+      "function": "finalizeState",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= pos, pos \u003C block.Length"
+    },
+    {
+      "function": "loadU32Le",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C src.Length"
+    },
+    {
+      "function": "readLe32",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C buf.Length"
+    },
+    {
+      "function": "copySlice",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "copyViewToArr",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "copyArrToView",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "readWord32BE",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= off, off \u002B 3 \u003C b.Length"
+    },
+    {
+      "function": "shakeAbsorb3AndSqueeze",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= inpOff, inpOff \u002B inpLen \u003C= inp.Length"
+    },
+    {
+      "function": "copyArrToView",
+      "kind": "conditional_bounds",
+      "reason": "",
+      "restsOn": "0 \u003C= srcOff, srcOff \u002B len \u003C= src.Length, 0 \u003C= dstOff, dstOff \u002B len \u003C= dst.Length"
+    },
+    {
+      "function": "build",
+      "kind": "extern_ffi",
+      "reason": "",
+      "abi": "js_extern",
+      "restsOn": "foreign_abi_contract"
+    },
+    {
+      "function": "absorbOne",
+      "kind": "extern_ffi",
+      "reason": "",
+      "abi": "js_extern",
+      "restsOn": "foreign_abi_contract"
+    },
+    {
+      "function": "writeU64BE",
+      "kind": "extern_ffi",
+      "reason": "",
+      "abi": "js_extern",
+      "restsOn": "foreign_abi_contract"
+    }
+  ],
+  "open": [
+    {
+      "id": "OPEN-CLUTCH-PRHL-MLDSA",
+      "category": "Tier 4b Clutch/Approxis probabilistic game-theory",
+      "statement": "Formal Fiat-Shamir with Aborts EUF-CMA reduction, probabilistic rejection-sampling transcript indistinguishability (separating public abort count from secret s1/s2/t0), and rejection-loop termination tail in Clutch/Approxis (CRYPTO-ADL-10) consuming discharged T2/T4a/Rocq lemmas as mode-shift hypotheses."
+    },
+    {
+      "id": "OPEN-MLDSA-T2-LOWBITS-RECIPROCAL",
+      "category": "Tier 2 Clef ProofKernel lowBits exact reciprocal range",
+      "statement": "Prove exact [-gamma2, gamma2] postconditions directly on production MlDsaRing.lowBits88/lowBits32 from the shift-reciprocal multipliers in cvc5 and link production NTT calls to a verified q=8380417 Barrett contract once array-element range tracking lands (Rocq MlDsaDossier.v proves the FIPS 204 mod_pm Decompose model; production lowBits88/32 are differentially verified against @noble/post-quantum 0.8.0 and NIST ACVP FIPS 204; production toCanonical, centerCoeff, highBits88/32, useHint88/32, makeHintScalar, power2RoundR1/R0, and mlDsaParamsOf are already T2-proved in cvc5)."
+    },
+    {
+      "id": "OPEN-HASH-ARRBOUNDS-83",
+      "category": "Tier 2 transitive Hash ArrBounds",
+      "statement": "Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Fidelity.Cryptography.Hash (tracked in Fidelity.Cryptography#83, M1)."
+    },
+    {
+      "id": "OPEN-SIG-ARRBOUNDS-84",
+      "category": "Tier 2 Signature loop ArrBounds",
+      "statement": "Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Fidelity.Cryptography#84, M4)."
+    }
+  ]
+}

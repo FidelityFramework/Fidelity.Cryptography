@@ -116,13 +116,16 @@ module SlhDsaCore : gradeZero =
             i <- i + 1
 
     let adrsBytesOf (p: SlhDsaParams) : int =
+        ensure fun r -> r = 22 || r = 32
         if p.IsCompressedAdrs then 22 else 32
 
     let setLayer (p: SlhDsaParams) (adrs: int array) (layer: int) : unit =
+        require (adrs.Length >= 32)
         let off = if p.IsCompressedAdrs then 0 else 3
         adrs.[off] <- layer &&& 255
 
     let setTree (p: SlhDsaParams) (adrs: int array) (treeHi: int) (treeLo: int) : unit =
+        require (adrs.Length >= 32)
         let off = if p.IsCompressedAdrs then 1 else 8
         adrs.[off] <- (treeHi >>> 24) &&& 255
         adrs.[off + 1] <- (treeHi >>> 16) &&& 255
@@ -134,10 +137,12 @@ module SlhDsaCore : gradeZero =
         adrs.[off + 7] <- treeLo &&& 255
 
     let setType (p: SlhDsaParams) (adrs: int array) (t: int) : unit =
+        require (adrs.Length >= 32)
         let off = if p.IsCompressedAdrs then 9 else 19
         adrs.[off] <- t &&& 255
 
     let setKeypair (p: SlhDsaParams) (adrs: int array) (kp: int) : unit =
+        require (adrs.Length >= 32)
         let off1 = if p.IsCompressedAdrs then 13 else 23
         adrs.[off1] <- kp &&& 255
         if p.TreeHeight > 8 then
@@ -145,13 +150,16 @@ module SlhDsaCore : gradeZero =
             adrs.[off2] <- (kp >>> 8) &&& 255
 
     let setChain (p: SlhDsaParams) (adrs: int array) (chain: int) : unit =
+        require (adrs.Length >= 32)
         let off = if p.IsCompressedAdrs then 17 else 27
         adrs.[off] <- chain &&& 255
 
     let setTreeHeight (p: SlhDsaParams) (adrs: int array) (h: int) : unit =
+        require (adrs.Length >= 32)
         setChain p adrs h
 
     let setIndex (p: SlhDsaParams) (adrs: int array) (idx: int) : unit =
+        require (adrs.Length >= 32)
         let off = if p.IsCompressedAdrs then 18 else 28
         adrs.[off] <- (idx >>> 24) &&& 255
         adrs.[off + 1] <- (idx >>> 16) &&& 255
@@ -159,14 +167,17 @@ module SlhDsaCore : gradeZero =
         adrs.[off + 3] <- idx &&& 255
 
     let setHashAddr (p: SlhDsaParams) (adrs: int array) (h: int) : unit =
+        require (adrs.Length >= 32)
         let off = if p.IsCompressedAdrs then 21 else 31
         adrs.[off] <- h &&& 255
 
     let copySubtree (p: SlhDsaParams) (dst: int array) (src: int array) : unit =
+        require (dst.Length >= 32 && src.Length >= 32)
         let subLen = if p.IsCompressedAdrs then 9 else 16
         copySlice dst 0 src 0 subLen
 
     let copyKeypairAddr (p: SlhDsaParams) (dst: int array) (src: int array) : unit =
+        require (dst.Length >= 32 && src.Length >= 32)
         copySubtree p dst src
         let off1 = if p.IsCompressedAdrs then 13 else 23
         dst.[off1] <- src.[off1]
@@ -195,6 +206,8 @@ module SlhDsaCore : gradeZero =
           2428436474; 2756734187; 3204031479; 3329325298 ]
 
     let rotr32 (v: int) (c: int) : int =
+        require (0 <= c && c < 32)
+        ensure fun r -> 0 <= r && r <= 4294967295
         ((v >>> c) ||| (v <<< (32 - c))) &&& MASK32
 
     let readWord32BE (b: int array) (off: int) : int =
@@ -659,6 +672,7 @@ module SlhDsaCore : gradeZero =
             Sha512.writeDigestWords hHi hLo dst dstOff ctx.NWords
 
     let forsLeafInto (ctx: SlhContext) (adrs: int array) (dst: int array) (dstOff: int) : unit =
+        require (adrs.Length >= 32)
         setType ctx.Params adrs ADRS_FORSPRF
         prfInto ctx adrs ctx.ChainBuf 0
         setType ctx.Params adrs ADRS_FORSTREE
@@ -673,6 +687,7 @@ module SlhDsaCore : gradeZero =
         (sigOut: View<int>)
         (sigOff: int)
         (sigStep: int) : unit =
+        require (adrs.Length >= 32)
         let p = ctx.Params
         let n = p.N
         setHashAddr p adrs 0
@@ -698,6 +713,7 @@ module SlhDsaCore : gradeZero =
         (startStep: int)
         (pkOut: int array)
         (pkOff: int) : unit =
+        require (adrs.Length >= 32)
         let p = ctx.Params
         let n = p.N
         copyViewToArr ctx.ChainBuf 0 sigIn sigOff n
@@ -933,6 +949,7 @@ module SlhDsaCore : gradeZero =
         (buf2N: int array)
         (outRoot: int array)
         (outOff: int) : unit =
+        require (adrs.Length >= 32)
         let p = ctx.Params
         let n = p.N
         if (leafIdx0 &&& 1) <> 0 then
@@ -989,7 +1006,9 @@ module SlhDsaCore : gradeZero =
     // Authoritative runtime heap/stack measurements come from glibc memusage with baseline subtraction in SlhDsaAcvpSuite.
     let scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate =
         let p = slhDsaParamsOf param
-        let adrsB = adrsBytesOf p
+        // ADRS scratch buffers are allocated at fixed 32 elements across all sets so require (adrs.Length >= 32)
+        // discharges statically while hashing uses ctx.AdrsBytes (22 for SHA2, 32 for SHAKE).
+        let adrsB = 32
         // createContext allocates all arrays unconditionally across all families:
         // PkSeed(n) + SkSeed(n) + ShakeState(200) + ShakeFast(120) + Sha256(208) + Sha512(320) + ChainBuf(n) + TmpDigest64(64)
         let ctxElems = 3 * p.N + 912
@@ -1007,3 +1026,9 @@ module SlhDsaCore : gradeZero =
             SignScratchBytes = sgElems <<< 3
             VerifyScratchBytes = vrElems <<< 3
         }
+
+    // Erasable Tier 4a ProofKernel CT obligations directly over production SLH-DSA core kernels (#17).
+    prove ct_slhdsa_rotr32 (v1: int) (v2: int) (c: int) =
+        require (0 <= c && c < 32 && 0 <= v1 && v1 <= 4294967295 && 0 <= v2 && v2 <= 4294967295)
+        let _ = (Trace.of (rotr32 v1 c), Trace.of (rotr32 v2 c)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()

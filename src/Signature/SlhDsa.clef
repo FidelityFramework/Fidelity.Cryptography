@@ -72,6 +72,7 @@ module SlhDsa : gradeZero =
         (authOff: int)
         (rootOut: int array)
         (rootOff: int) : unit =
+        require (treeAdrs.Length >= 32 && leafAdrs.Length >= 32)
         let n = p.N
         let a = p.A
         let numLeaves = 1 <<< a
@@ -126,6 +127,7 @@ module SlhDsa : gradeZero =
         (authOff: int)
         (rootOut: int array)
         (rootOff: int) : unit =
+        require (wotsAdrs.Length >= 32 && treeAdrs.Length >= 32 && leafAdrs.Length >= 32 && pkAdrs.Length >= 32)
         let n = p.N
         let th = p.TreeHeight
         let numLeaves = 1 <<< th
@@ -198,11 +200,10 @@ module SlhDsa : gradeZero =
             elif b3 <> -1 then Error (InvalidSignOctet b3)
             else
                 let ctx = SlhDsaCore.createContext p pkSeedN true skSeedN
-                let adrsLen = SlhDsaCore.adrsBytesOf p
-                let topTreeAdrs : int array = Array.zeroCreate adrsLen
-                let wotsAdrs : int array = Array.zeroCreate adrsLen
-                let leafAdrs : int array = Array.zeroCreate adrsLen
-                let pkAdrs : int array = Array.zeroCreate adrsLen
+                let topTreeAdrs : int array = Array.zeroCreate 32
+                let wotsAdrs : int array = Array.zeroCreate 32
+                let leafAdrs : int array = Array.zeroCreate 32
+                let pkAdrs : int array = Array.zeroCreate 32
                 let wotsPk : int array = Array.zeroCreate p.WotsBytes
                 let stack : int array = Array.zeroCreate p.AuthBytes
                 let current : int array = Array.zeroCreate (2 * n)
@@ -294,14 +295,13 @@ module SlhDsa : gradeZero =
                     let skPrf = View.slice n (2 * n - 1) sk
                     let pk = View.slice (2 * n) (4 * n - 1) sk
                     let ctx = SlhDsaCore.createContext p pkSeed true skSeed
-                    let adrsLen = SlhDsaCore.adrsBytesOf p
-                    let wotsAdrs : int array = Array.zeroCreate adrsLen
-                    let forsLeaf : int array = Array.zeroCreate adrsLen
-                    let forsTreeAdrs : int array = Array.zeroCreate adrsLen
-                    let forsPkAdrs : int array = Array.zeroCreate adrsLen
-                    let treeAdrs : int array = Array.zeroCreate adrsLen
-                    let leafAdrs : int array = Array.zeroCreate adrsLen
-                    let pkAdrs : int array = Array.zeroCreate adrsLen
+                    let wotsAdrs : int array = Array.zeroCreate 32
+                    let forsLeaf : int array = Array.zeroCreate 32
+                    let forsTreeAdrs : int array = Array.zeroCreate 32
+                    let forsPkAdrs : int array = Array.zeroCreate 32
+                    let treeAdrs : int array = Array.zeroCreate 32
+                    let leafAdrs : int array = Array.zeroCreate 32
+                    let pkAdrs : int array = Array.zeroCreate 32
                     let forsRoots : int array = Array.zeroCreate (p.K * n)
                     let forsStack : int array = Array.zeroCreate (p.A * n)
                     let htStack : int array = Array.zeroCreate p.AuthBytes

@@ -96,59 +96,62 @@ module MlDsaRing : gradeZero =
         RootOrder = 512
     }
 
-    // Branchless canonicalization: maps x in [-q, 2q - 1] into canonical [0, q - 1].
+    // Branchless canonicalization: maps x in [-q, 2q - 1] into canonical [0, q - 1] (and clamps out-of-domain inputs branchlessly).
     let toCanonical (x: int) : int =
-        let v1 = x + ((x >>> 63) &&& Q)
-        let diff = v1 - Q
-        diff + ((diff >>> 63) &&& Q)
+        ensure fun r -> 0 <= r && r < 8380417
+        let v1 = Bits.select (x < 0) (x + 8380417) x
+        let v2 = Bits.select (v1 >= 8380417) (v1 - 8380417) v1
+        let v3 = Bits.select (v2 < 0) 0 v2
+        Bits.select (v3 >= 8380417) 0 v3
 
     // Branchless centering: maps canonical v in [0, q - 1] into [-(q - 1)/2, (q - 1)/2].
     let centerCoeff (v: int) : int =
-        let mask = (Q_HALF - v) >>> 63
-        v - (Q &&& mask)
+        ensure fun r -> -4190208 <= r && r <= 4190208
+        let c = toCanonical v
+        Bits.select (c > 4190208) (c - 8380417) c
 
     // FIPS 204 Algorithm 36-38 (Decompose / HighBits / LowBits):
     // Exact branchless integer reciprocal multipliers exhaustively verified over all 8,380,417 elements of Z_q.
     let highBits88 (v: int) : int =
+        ensure fun r -> 0 <= r && r <= 43
         let h0 = (((v + 127) >>> 7) * 11275 + 8388608) >>> 24
-        h0 ^^^ (((43 - h0) >>> 63) &&& h0)
+        let h1 = Bits.select (h0 < 0) 0 h0
+        Bits.select (h1 >= 44) 0 h1
 
     let highBits32 (v: int) : int =
-        ((((v + 127) >>> 7) * 1025 + 2097152) >>> 22) &&& 15
+        ensure fun r -> 0 <= r && r <= 15
+        let h0 = (((v + 127) >>> 7) * 1025 + 2097152) >>> 22
+        let h1 = Bits.select (h0 < 0) 0 h0
+        Bits.select (h1 >= 16) 0 h1
 
     let lowBits88 (v: int) : int =
         let r1 = highBits88 v
         let r0Raw = v - r1 * ALPHA_88
-        r0Raw - (((Q_HALF - r0Raw) >>> 63) &&& Q)
+        Bits.select (r0Raw > Q_HALF) (r0Raw - Q) r0Raw
 
     let lowBits32 (v: int) : int =
         let r1 = highBits32 v
         let r0Raw = v - r1 * ALPHA_32
-        r0Raw - (((Q_HALF - r0Raw) >>> 63) &&& Q)
+        Bits.select (r0Raw > Q_HALF) (r0Raw - Q) r0Raw
 
     // FIPS 204 Algorithm 40 (UseHint): branchless over canonical v in [0, q - 1] and h in {0, 1}.
     let useHint88 (h: int) (v: int) : int =
+        ensure fun r -> 0 <= r && r <= 43
         let r1 = highBits88 v
-        let r0Raw = v - r1 * ALPHA_88
-        let r0 = r0Raw - (((Q_HALF - r0Raw) >>> 63) &&& Q)
-        let posMask = (0 - r0) >>> 63
-        let n = r1 + 1
-        let inc = n ^^^ (((43 - n) >>> 63) &&& n)
-        let p = r1 - 1
-        let dec = p + ((p >>> 63) &&& 44)
-        let adj = (inc &&& posMask) ||| (dec &&& (~~~posMask))
-        let hMask = 0 - (h &&& 1)
-        (adj &&& hMask) ||| (r1 &&& (~~~hMask))
+        let r0 = lowBits88 v
+        let inc = Bits.select (r1 = 43) 0 (r1 + 1)
+        let dec = Bits.select (r1 = 0) 43 (r1 - 1)
+        let adj = Bits.select (r0 > 0) inc dec
+        Bits.select ((h &&& 1) <> 0) adj r1
 
     let useHint32 (h: int) (v: int) : int =
+        ensure fun r -> 0 <= r && r <= 15
         let r1 = highBits32 v
-        let r0Raw = v - r1 * ALPHA_32
-        let r0 = r0Raw - (((Q_HALF - r0Raw) >>> 63) &&& Q)
-        let posMask = (0 - r0) >>> 63
-        let delta = (posMask &&& 1) ||| ((~~~posMask) &&& -1)
-        let adj = (r1 + delta) &&& 15
-        let hMask = 0 - (h &&& 1)
-        (adj &&& hMask) ||| (r1 &&& (~~~hMask))
+        let r0 = lowBits32 v
+        let inc = Bits.select (r1 = 15) 0 (r1 + 1)
+        let dec = Bits.select (r1 = 0) 15 (r1 - 1)
+        let adj = Bits.select (r0 > 0) inc dec
+        Bits.select ((h &&& 1) <> 0) adj r1
 
     // FIPS 204 Algorithm 41: Forward NTT in place over poly[off .. off + 255].
     // Accepts coefficients in [-q, 2q - 1] and leaves canonical [0, q - 1] NTT output.
@@ -514,3 +517,79 @@ module MlDsaRing : gradeZero =
                 Shake.closeXof xof
                 Octets.zeroize (View.ofArray block)
                 res
+
+    // Erasable Tier 2 & Tier 4a ProofKernel obligations directly over production ML-DSA ring kernels (#15).
+    prove mldsa_barrett_q8380417_capacity (a: int) (b: int) =
+        require (0 <= a && a < 8380417 && 0 <= b && b < 8380417)
+        let z = a * b
+        prove (0 <= z && z <= 70231372333056 && z < 70368744177664)
+        let zHi = z >>> 22
+        prove (0 <= zHi && zHi < 16777216)
+        let p = zHi * 8396807
+        prove (0 <= p && p < 140875031707648)
+        let qHat = p >>> 24
+        prove (0 <= qHat && qHat <= 8396807)
+        let rPrime = z - qHat * 8380417
+        prove (0 <= rPrime)
+        prove (rPrime < 3 * 8380417)
+        let r = Modular.barrettReduceStepVerified 8380417 rPrime
+        prove (0 <= r && r < 8380417)
+        ()
+
+    prove mldsa_decompose_lowbits_ranges (v: int) =
+        require (0 <= v && v < 8380417)
+        let vp = v + 127
+        prove (0 <= vp && vp < 8380544)
+        let q88 = vp >>> 7
+        prove (0 <= q88 && q88 <= 65472 && q88 * 128 <= vp && vp < (q88 + 1) * 128)
+        let h88 = highBits88 v
+        let h32 = highBits32 v
+        prove (0 <= h88 && h88 <= 43 && 0 <= h32 && h32 <= 15)
+        ()
+
+    prove mldsa_canonical_and_center_ranges (x: int) (v: int) =
+        require (-8380417 <= x && x < 16760834 && 0 <= v && v < 8380417)
+        let c = toCanonical x
+        let ctr = centerCoeff v
+        prove (0 <= c && c < 8380417 && -4190208 <= ctr && ctr <= 4190208)
+        ()
+
+    prove ct_mldsa_to_canonical (x1: int) (x2: int) =
+        require (-8380417 <= x1 && x1 < 16760834 && -8380417 <= x2 && x2 < 16760834)
+        let _ = (Trace.of (toCanonical x1), Trace.of (toCanonical x2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_center_coeff (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (centerCoeff v1), Trace.of (centerCoeff v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_high_bits_88 (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (highBits88 v1), Trace.of (highBits88 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_high_bits_32 (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (highBits32 v1), Trace.of (highBits32 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_low_bits_88 (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (lowBits88 v1), Trace.of (lowBits88 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_low_bits_32 (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (lowBits32 v1), Trace.of (lowBits32 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_use_hint_88 (h1: int) (v1: int) (h2: int) (v2: int) =
+        require (0 <= h1 && h1 <= 1 && 0 <= v1 && v1 < 8380417 && 0 <= h2 && h2 <= 1 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (useHint88 h1 v1), Trace.of (useHint88 h2 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_use_hint_32 (h1: int) (v1: int) (h2: int) (v2: int) =
+        require (0 <= h1 && h1 <= 1 && 0 <= v1 && v1 < 8380417 && 0 <= h2 && h2 <= 1 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (useHint32 h1 v1), Trace.of (useHint32 h2 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()

@@ -35,22 +35,31 @@ module MlDsaSignRing : gradeZero =
 
     // FIPS 204 Algorithm 35 (Power2Round): branchless r1 and r0 for canonical v in [0, q - 1].
     let power2RoundR1 (v: int) : int =
-        (v + 4095) >>> D
+        require (0 <= v && v < 8380417)
+        ensure fun r1 -> 0 <= r1 && r1 <= 1023
+        let s = v + 4095
+        prove (0 <= s && s < 8388608)
+        s >>> 13
 
     let power2RoundR0 (v: int) : int =
-        let r1 = (v + 4095) >>> D
-        v - (r1 <<< D)
+        require (0 <= v && v < 8380417)
+        ensure fun r0 -> -4096 < r0 && r0 <= 4096 && v - r0 >= 0 && v - r0 <= 1023 * 8192
+        let s = v + 4095
+        prove (0 <= s && s < 8388608)
+        let r1 = s >>> 13
+        prove (0 <= r1 && r1 <= 1023 && r1 * 8192 <= s && s < (r1 + 1) * 8192)
+        v - (r1 * 8192)
 
     // FIPS 204 Algorithm 39 (MakeHint) on signed r0 + ct0:
     // Returns 1 iff (z > gamma2 || z < -gamma2 || (z = -gamma2 && w1 <> 0)), else 0. Branchless.
     let makeHintScalar (gamma2: int) (r0: int) (ct0: int) (w1: int) : int =
+        ensure fun h -> 0 <= h && h <= 1
         let z = r0 + ct0
-        let gtMask = (gamma2 - z) >>> 63
-        let sum = z + gamma2
-        let ltMask = sum >>> 63
-        let eqNegMask = ((sum ||| (0 - sum)) >>> 63) ^^^ -1
-        let w1NzMask = (w1 ||| (0 - w1)) >>> 63
-        (gtMask ||| ltMask ||| (eqNegMask &&& w1NzMask)) &&& 1
+        let negG = 0 - gamma2
+        let b1 = Bits.select (z > gamma2) 1 0
+        let b2 = Bits.select (z < negG) 1 b1
+        let b3 = Bits.select (w1 <> 0) 1 b2
+        Bits.select (z = negG) b3 b2
 
     // Isolated constant-time Power2Round over (t + s2) mod q.
     let power2RoundPoly
@@ -65,9 +74,8 @@ module MlDsaSignRing : gradeZero =
         let mutable i = 0
         while i < N do
             let v = MlDsaRing.toCanonical (tPoly.[tOff + i] + s2Poly.[s2Off + i])
-            let r1 = power2RoundR1 v
-            t1Out.[t1Off + i] <- r1
-            t0Out.[t0Off + i] <- v - (r1 <<< D)
+            t1Out.[t1Off + i] <- power2RoundR1 v
+            t0Out.[t0Off + i] <- power2RoundR0 v
             i <- i + 1
 
     let packT1Loop (poly: int array) (polyOff: int) (outBytes: View<int>) : unit =
@@ -455,3 +463,26 @@ module MlDsaSignRing : gradeZero =
                 Octets.zeroize (View.ofArray seed66)
                 Octets.zeroize (View.ofArray maskBuf)
                 res
+
+    // Erasable Tier 2 & Tier 4a ProofKernel obligations directly over production ML-DSA signing kernels (#15).
+    prove mldsa_power2round_range_and_identity (v: int) =
+        require (0 <= v && v < 8380417)
+        let r1 = power2RoundR1 v
+        let r0 = power2RoundR0 v
+        prove (0 <= r1 && r1 <= 1023 && -4096 < r0 && r0 <= 4096 && v - r0 >= 0 && v - r0 <= 1023 * 8192)
+        ()
+
+    prove ct_mldsa_power2round_r1 (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (power2RoundR1 v1), Trace.of (power2RoundR1 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_power2round_r0 (v1: int) (v2: int) =
+        require (0 <= v1 && v1 < 8380417 && 0 <= v2 && v2 < 8380417)
+        let _ = (Trace.of (power2RoundR0 v1), Trace.of (power2RoundR0 v2)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()
+
+    prove ct_mldsa_make_hint_scalar (gamma2: int) (r0a: int) (ct0a: int) (w1a: int) (r0b: int) (ct0b: int) (w1b: int) =
+        require ((gamma2 = 95232 || gamma2 = 261888) && -gamma2 <= r0a && r0a <= gamma2 && -gamma2 <= r0b && r0b <= gamma2)
+        let _ = (Trace.of (makeHintScalar gamma2 r0a ct0a w1a), Trace.of (makeHintScalar gamma2 r0b ct0b w1b)) |> Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses
+        ()

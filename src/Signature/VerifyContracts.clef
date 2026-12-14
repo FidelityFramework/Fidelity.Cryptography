@@ -68,6 +68,14 @@ type MlDsaRingError =
 
 // Exact FIPS 204 Table 1 and Table 2 parameters for ML-DSA-44, ML-DSA-65, and ML-DSA-87.
 let mlDsaParamsOf (param: MlDsaParameterSet) : MlDsaParams =
+    ensure fun p ->
+        p.Beta = p.Tau * p.Eta
+        && p.Gamma1 - p.Beta > 0
+        && p.Gamma2 - p.Beta > 0
+        && p.Omega > 0 && p.Omega <= 80
+        && p.K >= 4 && p.K <= 8
+        && p.L >= 4 && p.L <= 7
+        && 8192 * p.L < 65536
     match param with
     | MlDsa44Param -> {
         ParameterSet = MlDsa44Param
@@ -185,6 +193,13 @@ type SlhDsaParams = {
 // Exact FIPS 205 Table 2 parameters for all 12 SHA2 and SHAKE 128/192/256 s/f parameter sets.
 let slhDsaParamsOf (param: SlhDsaParameterSet) : SlhDsaParams =
     let build (ps: SlhDsaParameterSet) (fam: SlhDsaHashFamily) (n: int) (h: int) (d: int) (th: int) (a: int) (k: int) (mdB: int) (treeBits: int) (treeB: int) (leafB: int) (secBits: int) : SlhDsaParams =
+        require (
+            (n = 16 || n = 24 || n = 32)
+            && h = d * th
+            && th >= 3 && th <= 9
+            && k * a <= 8 * mdB
+            && treeBits + th = h
+        )
         let isComp =
             match fam with
             | SlhHashShake -> false
@@ -192,6 +207,7 @@ let slhDsaParamsOf (param: SlhDsaParameterSet) : SlhDsaParams =
         let wotsLen1 = n * 2
         let wotsLen2 = 3
         let wotsLen = wotsLen1 + wotsLen2
+        prove (wotsLen = 2 * n + 3 && wotsLen1 = 2 * n && 15 * wotsLen1 < 4096)
         let wotsBytes = wotsLen * n
         let authBytes = th * n
         let forsBytes = k * (a + 1) * n
