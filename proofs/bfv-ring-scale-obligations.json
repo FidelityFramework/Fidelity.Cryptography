@@ -30,7 +30,7 @@
       "id": "BFV-RING-OBL-02",
       "tier": "Tier2-cvc5",
       "state": "Open",
-      "statement": "BfvRing.validateAccumulatorBound rejects every (degreeN, boundA, boundB) whose exact product exceeds 2^62 without overflowing signed 64-bit arithmetic."
+      "statement": "BfvRing.validateAccumulatorBound accepts (degreeN, boundA, boundB) iff N is a valid power of two and N * boundA * boundB <= 2^62 (exact division-free condition, zero false rejections and zero signed 64-bit overflow)."
     },
     {
       "id": "BFV-SCALE-OBL-03",

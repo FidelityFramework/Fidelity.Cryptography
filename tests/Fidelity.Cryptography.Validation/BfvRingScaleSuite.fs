@@ -108,6 +108,7 @@ let private bigLiftedBfvScaleRound (tieId: int) (t: BigInteger) (q: BigInteger) 
 // Mnemonic-column-anchored ELF gates (never match hex bytes or comments!).
 let private divInstrRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(i?div[lqwb]?)(?:\s|$)", RegexOptions.Compiled)
 let private fpInstrRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(f[a-z0-9]+|(?:v?(?:add|sub|mul|div|sqrt|cvt|comi|ucomi|max|min|mov)[ps][sd]))(?:\s|$)", RegexOptions.Compiled)
+let private condJumpRx = Regex(@"^\s*[0-9a-f]+:\t[0-9a-f ]+\t(j(?!mp\b)[a-z0-9]+)(?:\s|$)", RegexOptions.Compiled)
 let private fnHeaderRx = Regex(@"^[0-9a-f]+\s+<([^>]+)>:$", RegexOptions.Compiled)
 
 let private parseDisassemblyFunctions (disasmText: string) : Map<string, string array> =
@@ -135,6 +136,9 @@ let private hasHardwareDivision (lines: string array) : string option =
 
 let private hasFloatingPoint (lines: string array) : string option =
     lines |> Array.tryFind (fun l -> fpInstrRx.IsMatch(l))
+
+let private countConditionalJumps (lines: string array) : int =
+    lines |> Array.filter (fun l -> condJumpRx.IsMatch(l)) |> Array.length
 
 let private verifyElfGates
     (binaryPath: string)
@@ -186,12 +190,17 @@ let private verifyElfGates
                     | None -> zeroFpPass <- zeroFpPass + 1; record true ""
                     | Some hit -> record false $"Floating-point instruction in {sym}: {hit.Trim()}"
 
-        // Exact Octets.zeroize call-count gate across scratch-bearing BFV ring/scale kernels
+        // Exact Octets.zeroize call-count gate across ALL 9 scratch-bearing BFV ring/scale kernels (#66 item 5)
         let zeroizeExactRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(octetsZeroizeSym)}>", RegexOptions.Compiled)
         let zeroizeChecks = [
+            ("BfvRing", "polyAddModQInto", 1)
+            ("BfvRing", "polySubModQInto", 1)
             ("BfvRing", "negacyclicMulExactInto", 1)
             ("BfvRing", "negacyclicMulModQInto", 4)
+            ("BfvRing", "negacyclicMulModQConstantTimeInto", 1)
+            ("BfvScale", "bigMulByScalarInto", 1)
             ("BfvScale", "bigScaleRoundModQ", 2)
+            ("BfvScale", "scaleRoundExactScalar", 1)
             ("BfvScale", "liftedBfvMulScaleRoundInto", 7)
         ]
         let mutable zPass = 0
@@ -205,11 +214,46 @@ let private verifyElfGates
                 record ok $"Zeroization gate: {modName}.{fnName} ({sym}) has {cnt} calls to {octetsZeroizeSym} (expected exact {expCnt})."
             | _ -> record false $"Zeroization gate: symbol '{modName}.{fnName}' missing from BfvRingScaleTests ELF."
 
+        // Constant-time branch-freedom ELF gate covering BOTH helper kernels AND every secret-operand entry point (#64):
+        //   - ctSubIfGe / ctAddIfNeg: 0 conditional jumps (pure sar-mask arithmetic).
+        //   - mulModQConstantTime: exact 1 conditional jump (public k < qBits loop exit only).
+        //   - polyAddModQInto / polySubModQInto: exact 11 conditional jumps (public parameter/length guards + public loop bounds only; inlined ctSubIfGe/ctAddIfNeg emit 0 branches).
+        //   - negacyclicMulModQConstantTimeInto: exact 13 conditional jumps (public parameter/length guards + public i/j/sumIdx < degreeN bounds only; 0 secret-dependent branches).
+        let ctBranchChecks = [
+            ("BfvRing", "ctSubIfGe", 0)
+            ("BfvRing", "ctAddIfNeg", 0)
+            ("BfvRing", "mulModQConstantTime", 1)
+            ("BfvRing", "polyAddModQInto", 11)
+            ("BfvRing", "polySubModQInto", 11)
+            ("BfvRing", "negacyclicMulModQConstantTimeInto", 13)
+        ]
+        let checkCtBudget (lines: string array) (expectedJumps: int) =
+            countConditionalJumps lines = expectedJumps
+        let mutable ctPass = 0
+        for (modName, fnName, expectedJumps) in ctBranchChecks do
+            match modPrefixes.TryGetValue(modName) with
+            | true, pfx when funcs.ContainsKey(pfx + fnName) ->
+                let sym = pfx + fnName
+                let cnt = countConditionalJumps funcs.[sym]
+                let ok = checkCtBudget funcs.[sym] expectedJumps
+                if ok then ctPass <- ctPass + 1
+                record ok $"Constant-time branch gate (#64): {modName}.{fnName} ({sym}) has {cnt} conditional jumps (expected exact {expectedJumps})."
+            | _ -> record false $"Constant-time branch gate (#64): symbol '{modName}.{fnName}' missing from BfvRingScaleTests ELF."
+
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeFp = [| "  2080e0:\tf2 0f 59 c1          \tmulsd  %xmm1,%xmm0" |]
+        let fakeSecretBranchLine = "  204a48:\t75 0c                \tjne    204a56"
+        let ctEntrySelfCheck =
+            match modPrefixes.TryGetValue("BfvRing") with
+            | true, pfx when funcs.ContainsKey(pfx + "negacyclicMulModQConstantTimeInto") ->
+                let realLines = funcs.[pfx + "negacyclicMulModQConstantTimeInto"]
+                let mutatedLines = Array.append realLines [| fakeSecretBranchLine |]
+                checkCtBudget realLines 13 && not (checkCtBudget mutatedLines 13)
+            | _ -> false
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate self-check failed to catch synthetic idiv."
         record (hasFloatingPoint fakeFp).IsSome "ELF gate self-check failed to catch synthetic mulsd."
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across BfvRing+BfvScale 0 div/idiv, {zeroFpPass}/{totalSyms} 0 FP; exact Octets.zeroize counts {zPass}/{zeroizeChecks.Length} matched + 2 gate self-checks")
+        record ctEntrySelfCheck "ELF gate self-check failed to catch synthetic secret-dependent jne appended to negacyclicMulModQConstantTimeInto."
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across BfvRing+BfvScale 0 div/idiv, {zeroFpPass}/{totalSyms} 0 FP; exact Octets.zeroize counts {zPass}/{zeroizeChecks.Length}; CT branch-freedom {ctPass}/{ctBranchChecks.Length} (helpers + 3 secret entry points) + 3 gate self-checks")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -263,8 +307,8 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 else
                     let np = Int32.Parse(m.Groups.[1].Value)
                     let nf = Int32.Parse(m.Groups.[2].Value)
-                    let ok = r.ExitCode = 0 && nf = 0 && np = 20
-                    record ok $"Native BfvRingScaleTests failed (exit={r.ExitCode}, passed={np}, failed={nf}, expected exact 20): {r.StdErr}"
+                    let ok = r.ExitCode = 0 && nf = 0 && np = 25
+                    record ok $"Native BfvRingScaleTests failed (exit={r.ExitCode}, passed={np}, failed={nf}, expected exact 25): {r.StdErr}"
                     notes.Add($"Native BfvRingScaleTests built-in suite (negacyclic fold, accumulator bounds, decode-margin fixture, lifted 7-limb scale/round, CRYPTO-ADL-13): {np} passed, {nf} failed")
 
             // 3. Independent .NET BigInteger exact mathematical differential oracle:
@@ -287,18 +331,32 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 negExpected.Add($"OK:{expCsv}")
                 negLabels.Add($"neg-exact N={n}")
 
-            //    3b. Mod-q negacyclic multiplication across small (173), 30-bit (1073741789), and 54-bit (2^54 - 33) moduli!
+            //    3b. Mod-q negacyclic multiplication (public AND constant-time secret-operand #64) across small (173), 30-bit (1073741789), and 54-bit (2^54 - 33) moduli!
             for (n, q) in [ (8, 173L); (16, 1073741789L); (8, 18014398509481951L); (16, 18014398509481951L) ] do
                 let a = Array.init n (fun _ -> rng.NextInt64(0L, q))
                 let b = Array.init n (fun _ -> rng.NextInt64(0L, q))
                 let qBig = BigInteger(q)
                 let refRaw = bigNegacyclicMul (a |> Array.map BigInteger) (b |> Array.map BigInteger)
                 let refMod = refRaw |> Array.map (fun x -> bigModCanon x qBig)
+                let expStr = $"OK:{String.Join(',', refMod |> Array.map string)}"
                 negSpecs.Add($"neg-modq:{n}:{q}:{String.Join(',', a)}:{String.Join(',', b)}")
-                negExpected.Add($"OK:{String.Join(',', refMod |> Array.map string)}")
+                negExpected.Add(expStr)
                 negLabels.Add($"neg-modq N={n} q={q}")
+                negSpecs.Add($"neg-modq-ct:{n}:{q}:{String.Join(',', a)}:{String.Join(',', b)}")
+                negExpected.Add(expStr)
+                negLabels.Add($"neg-modq-ct N={n} q={q}")
 
-            //    3c. Exhaustive decode-margin sweep on HelloFHE fixture (t=17, q=173, m in [0..16], v in [-8..8]) + even-q ties
+            //    3b-ii. Constant-time negacyclic multiply with ternary secret {0, 1, q-1} (#64)
+            for (n, q) in [ (16, 1073741789L); (16, 18014398509481951L) ] do
+                let pub = Array.init n (fun _ -> rng.NextInt64(0L, q))
+                let tern = Array.init n (fun _ -> match rng.Next(0, 3) with 0 -> 0L | 1 -> 1L | _ -> q - 1L)
+                let qBig = BigInteger(q)
+                let refMod = bigNegacyclicMul (pub |> Array.map BigInteger) (tern |> Array.map BigInteger) |> Array.map (fun x -> bigModCanon x qBig)
+                negSpecs.Add($"neg-modq-ct:{n}:{q}:{String.Join(',', pub)}:{String.Join(',', tern)}")
+                negExpected.Add($"OK:{String.Join(',', refMod |> Array.map string)}")
+                negLabels.Add($"neg-modq-ct-ternary N={n} q={q}")
+
+            //    3c. Decode-margin sweep on HelloFHE fixture (t=17, q=173, sampled m in [0; 1; 6; 11; 16], v in [-8..8]) + even-q ties (#66 item 6)
             let decodeSpecs = ResizeArray<string>()
             let decodeExpected = ResizeArray<string>()
             let decodeLabels = ResizeArray<string>()
@@ -368,6 +426,16 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 liftExpected.Add($"OK:{String.Join(',', refLifted |> Array.map string)}")
                 liftLabels.Add($"lifted-mul tie={tieId} N={n} t={t} q={q}")
             record (prematureDisagreements = liftConfigs.Length) $"Non-vacuity check: expected all {liftConfigs.Length} lifted-mul cases to distinguish premature mod-q reduction (only {prematureDisagreements} distinguished)."
+
+            //    3d-ii. Deterministic lifted-mul exact half-way tie cases (#63: q=170, t=17, 2*rem = q across even/odd quotients and both signs)
+            for tieId in [ 0; 1; 2 ] do
+                for b0 in [ 5L; 15L; 25L; 165L; 155L; 145L ] do
+                    let a = [| 1L; 0L; 0L; 0L |]
+                    let b = [| b0; 0L; 0L; 0L |]
+                    let refLifted = bigLiftedBfvScaleRound tieId 17I 170I (a |> Array.map BigInteger) (b |> Array.map BigInteger)
+                    liftSpecs.Add($"lifted-mul:{tieId}:4:17:170:{String.Join(',', a)}:{String.Join(',', b)}")
+                    liftExpected.Add($"OK:{String.Join(',', refLifted |> Array.map string)}")
+                    liftLabels.Add($"lifted-mul-tie tie={tieId} q=170 t=17 b0={b0}")
 
             let allSpecs = Seq.concat [ negSpecs; decodeSpecs; liftSpecs ] |> Seq.toList
             let allExpected = Seq.concat [ negExpected; decodeExpected; liftExpected ] |> Seq.toArray

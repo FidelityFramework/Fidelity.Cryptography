@@ -139,9 +139,33 @@ let runBuiltInSuite () : int =
     let rBigQ = BfvRing.negacyclicMulModQInto 4 bigQ (View.asReadOnly (View.ofArray bigA)) (View.asReadOnly (View.ofArray bigB)) (View.ofArray bigOut)
     checkTest st (isOkUnit rBigQ && arraysEqual bigOut bigExp) "BfvRing: large 54-bit modulus q=2^54-33 negacyclicMulModQInto exact without 64-bit overflow"
 
-    // Accumulator bound N * boundA * boundB exact checks & narrowed-accumulator / overflow rejection
+    // Constant-time secret-operand negacyclic multiply (#64): matches negacyclicMulModQInto across small q=173, 54-bit q, and ternary secret {0, 1, q-1}
+    let ctOutSmall : int array = Array.zeroCreate 4
+    let rCtSmall = BfvRing.negacyclicMulModQConstantTimeInto 4 173 (View.asReadOnly (View.ofArray a4)) (View.asReadOnly (View.ofArray b4)) (View.ofArray ctOutSmall)
+    let ctOutBig : int array = Array.zeroCreate 4
+    let rCtBig = BfvRing.negacyclicMulModQConstantTimeInto 4 bigQ (View.asReadOnly (View.ofArray bigA)) (View.asReadOnly (View.ofArray bigB)) (View.ofArray ctOutBig)
+    checkTest st (isOkUnit rCtSmall && arraysEqual ctOutSmall expMod173 && isOkUnit rCtBig && arraysEqual ctOutBig bigExp) "BfvRing (#64): negacyclicMulModQConstantTimeInto matches exact mod-q product on q=173 and 54-bit q=2^54-33"
+
+    // Constant-time multiply with ternary secret {0, 1, q-1, 0}: (1 + 2X + 3X^2 + 4X^3) * (X - X^2) mod (X^4 + 1)
+    //   * X   = [-4, 1, 2, 3]
+    //   * X^2 = [-3, -4, 1, 2]
+    //   diff  = [-1, 5, 1, 1] -> mod 173 = [172, 5, 1, 1]
+    let ternSec : int array = [ 0; 1; 172; 0 ]
+    let ternExp : int array = [ 172; 5; 1; 1 ]
+    let ternOut : int array = Array.zeroCreate 4
+    let rTern = BfvRing.negacyclicMulModQConstantTimeInto 4 173 (View.asReadOnly (View.ofArray a4)) (View.asReadOnly (View.ofArray ternSec)) (View.ofArray ternOut)
+    checkTest st (isOkUnit rTern && arraysEqual ternOut ternExp) "BfvRing (#64): negacyclicMulModQConstantTimeInto exact on ternary secret {0, 1, q-1}"
+
+    // Exact accumulator bound N * boundA * boundB <= 2^62 boundary checks (#66 items 1-2: zero false rejection, zero overflow)
     let accOk = match BfvRing.validateAccumulatorBound 8192 1000000 1000000 with Ok v -> v = 8192000000000000 | Error _ -> false
     checkTest st accOk "BfvRing: validateAccumulatorBound(8192, 10^6, 10^6) == 8192 * 10^12 <= 2^62"
+
+    let accExactPow60 = match BfvRing.validateAccumulatorBound 1 1073741824 1073741824 with Ok v -> v = 1152921504606846976 | Error _ -> false
+    let accExactPow62 = match BfvRing.validateAccumulatorBound 1 2147483648 2147483648 with Ok v -> v = 4611686018427387904 | Error _ -> false
+    let accOverByOne = match BfvRing.validateAccumulatorBound 1 2147483648 2147483649 with Error AccumulatorBoundExceeded -> true | _ -> false
+    let accN8192Exact = match BfvRing.validateAccumulatorBound 8192 16777216 33554432 with Ok v -> v = 4611686018427387904 | Error _ -> false
+    let accN8192Over = match BfvRing.validateAccumulatorBound 8192 16777217 33554432 with Error AccumulatorBoundExceeded -> true | _ -> false
+    checkTest st (accExactPow60 && accExactPow62 && accOverByOne && accN8192Exact && accN8192Over) "BfvRing (#66): validateAccumulatorBound exact at 2^60 and 2^62 boundaries (N=1 and N=8192) with zero false rejections"
 
     let accOverflow = match BfvRing.validateAccumulatorBound 8192 1073741824 1073741824 with Error AccumulatorBoundExceeded -> true | _ -> false
     checkTest st accOverflow "BfvRing Falsified: N=8192, B=2^30 (N*B*B = 2^73 > 2^62) rejected with AccumulatorBoundExceeded"
@@ -152,9 +176,10 @@ let runBuiltInSuite () : int =
     // Narrowed coefficient bound rejected with CoefficientBoundExceeded
     checkTest st (isErrTag (BfvRing.negacyclicMulExactInto 4 3 8 (View.asReadOnly (View.ofArray a4)) (View.asReadOnly (View.ofArray b4)) (View.ofArray out4)) "CoefficientBoundExceeded") "BfvRing Falsified: |a[3]|=4 > boundA=3 rejected with CoefficientBoundExceeded"
 
-    // Non-canonical input in mod-q multiply rejected
+    // Non-canonical input in mod-q and constant-time mod-q multiply rejected
     let badCanon : int array = [ 173; 0; 0; 0 ]
     checkTest st (isErrTag (BfvRing.negacyclicMulModQInto 4 173 (View.asReadOnly (View.ofArray badCanon)) (View.asReadOnly (View.ofArray b4)) (View.ofArray outMod4)) "NonCanonicalCoefficient") "BfvRing Falsified: coefficient 173 >= q rejected with NonCanonicalCoefficient"
+    checkTest st (isErrTag (BfvRing.negacyclicMulModQConstantTimeInto 4 173 (View.asReadOnly (View.ofArray badCanon)) (View.asReadOnly (View.ofArray b4)) (View.ofArray outMod4)) "NonCanonicalCoefficient") "BfvRing Falsified (#64): constant-time multiply rejects coefficient 173 >= q with NonCanonicalCoefficient"
 
     // -------------------------------------------------------------------------
     // 2. HelloFHE Decode-Margin Arithmetic Fixture (t=17, q=173, Delta=10, rho=3, m=6, v=2)
@@ -234,6 +259,35 @@ let runBuiltInSuite () : int =
         | Error _ -> -1
     checkTest st (isOkUnit rSq54 && dec36 = 36) "BfvScale: 54-bit modulus q=2^54-33, t=65537 lifted (Delta*6)*(Delta*6) decodes cleanly to 36 (104-bit intermediate!)"
 
+    // Deterministic lifted-mul half-way tie-rule discriminator (#63): q=170, t=17, a=[1,0,0,0], b=[5|15|165|155, 0, 0, 0]
+    // Forces exact 2*rem = q across +0.5 (even quot), +1.5 (odd quot), -0.5 (even quot), -1.5 (odd quot) for all 3 tie rules!
+    let tieA : int array = [ 1; 0; 0; 0 ]
+    let tieBp05 : int array = [ 5; 0; 0; 0 ]
+    let tieBp15 : int array = [ 15; 0; 0; 0 ]
+    let tieBm05 : int array = [ 165; 0; 0; 0 ]
+    let tieBm15 : int array = [ 155; 0; 0; 0 ]
+    let tieOut : int array = Array.zeroCreate 4
+    let evalTie (rule: BfvRoundingTieRule) (bArr: int array) : int =
+        match BfvScale.liftedBfvMulScaleRoundInto rule 4 17 170 (View.asReadOnly (View.ofArray tieA)) (View.asReadOnly (View.ofArray bArr)) (View.ofArray tieOut) with
+        | Ok () -> tieOut.[0]
+        | Error _ -> -1
+    let liftedTieAwayOk =
+        evalTie RoundHalfAwayFromZero tieBp05 = 1
+        && evalTie RoundHalfAwayFromZero tieBp15 = 2
+        && evalTie RoundHalfAwayFromZero tieBm05 = 169
+        && evalTie RoundHalfAwayFromZero tieBm15 = 168
+    let liftedTieEvenOk =
+        evalTie RoundHalfToEven tieBp05 = 0
+        && evalTie RoundHalfToEven tieBp15 = 2
+        && evalTie RoundHalfToEven tieBm05 = 0
+        && evalTie RoundHalfToEven tieBm15 = 168
+    let liftedTieUpOk =
+        evalTie RoundHalfUp tieBp05 = 1
+        && evalTie RoundHalfUp tieBp15 = 2
+        && evalTie RoundHalfUp tieBm05 = 0
+        && evalTie RoundHalfUp tieBm15 = 169
+    checkTest st (liftedTieAwayOk && liftedTieEvenOk && liftedTieUpOk) "BfvScale (#63): liftedBfvMulScaleRoundInto exact half-way ties (+0.5,+1.5,-0.5,-1.5) across all 3 tie rules"
+
     // -------------------------------------------------------------------------
     // 4. CRYPTO-ADL-13 / FHE-ADL-01 Evaluation (N=8192, t=65537, IACR 2024/463)
     // -------------------------------------------------------------------------
@@ -310,6 +364,15 @@ let evalSpec (spec: string) : int =
             let b = parseCsvInts bytes (colons.[3] + 1) len n
             let out : int array = Array.zeroCreate n
             match BfvRing.negacyclicMulModQInto n q (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out) with
+            | Ok () -> let s = joinIntsCsv out in Console.writeln $"OK:{s}"; 0
+            | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "neg-modq-ct" && cCount = 4 then
+            let n = parseSignedDecimal bytes (colons.[0] + 1) colons.[1]
+            let q = parseSignedDecimal bytes (colons.[1] + 1) colons.[2]
+            let a = parseCsvInts bytes (colons.[2] + 1) colons.[3] n
+            let b = parseCsvInts bytes (colons.[3] + 1) len n
+            let out : int array = Array.zeroCreate n
+            match BfvRing.negacyclicMulModQConstantTimeInto n q (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out) with
             | Ok () -> let s = joinIntsCsv out in Console.writeln $"OK:{s}"; 0
             | Error e -> let tg = bfvErrTag e in Console.writeln $"ERR:{tg}"; 0
         elif sliceEqualsAscii bytes 0 opEnd "decode-fx" && cCount = 5 then
