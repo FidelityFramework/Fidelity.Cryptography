@@ -357,12 +357,13 @@ let private verifyElfGates
             | _ -> ""
         record (octetsZeroizeSym <> "") "ELF gate: Octets.zeroize symbol (anchored via constantTimeEqual) missing from SymmetricMbsTests ELF."
 
-        // 1. Scan 100% of HmacSha256, HkdfSha256, ChaCha20Poly1305, Aes256Gcm, Drbg symbols for ZERO div/idiv.
+        // 1. Scan 100% of HmacSha256, HkdfSha256, ChaCha20Poly1305, Aes256Gcm, MbsSealing, Drbg symbols for ZERO div/idiv.
         let fullScanModules = [
             ("HmacSha256", "computeCore")
             ("HkdfSha256", "expandWithDomainInto")
             ("ChaCha20Poly1305", "polyFinishIntoArray")
             ("Aes256Gcm", "bitsliceSboxInPlace")
+            ("MbsSealing", "step4AtomicCommit")
             ("Drbg", "blockCipherDf48")
         ]
         let modPrefixes = Collections.Generic.Dictionary<string, string>()
@@ -420,6 +421,12 @@ let private verifyElfGates
             ("Aes256Gcm", "aes256EncryptBlockInto", 6)
             ("Aes256Gcm", "sealInto", 5)
             ("Aes256Gcm", "openInto", 5)
+            ("MbsSealing", "zeroizeSlice", 1)
+            ("MbsSealing", "openEnvelopeWithTrustedIdentityInto", 2)
+            ("MbsSealing", "recoverStoreAfterRestart", 3)
+            ("MbsSealing", "step1RekeyResealInactiveSlots", 2)
+            ("MbsSealing", "step2RekeyAtomicCommit", 2)
+            ("MbsSealing", "zeroizeStore", 5)
             ("Drbg", "hmacDrbgZeroize", 2)
             ("Drbg", "ctrDrbgZeroize", 2)
         ]
@@ -442,7 +449,7 @@ let private verifyElfGates
         record (indexedMemLoadRx.IsMatch(fakeIntArrayTableLoad.[0])) "ELF gate negative control failed to catch synthetic Clef 64-bit int-array lookup mov (%rdx,%rax,8),%rdx."
         record (condJumpRx.IsMatch(fakeCondJump.[0])) "ELF gate negative control failed to catch synthetic conditional branch jne."
 
-        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+Drbg 0 div/idiv; bitsliceSboxInPlace 0 indexed-loads & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 3 gate self-checks")
+        notes.Add($"Machine-code ELF gate (objdump): {zeroDivPass}/{totalSyms} symbols across Sha256+HmacSha256+HkdfSha256+ChaCha20Poly1305+Aes256Gcm+MbsSealing+Drbg 0 div/idiv; bitsliceSboxInPlace 0 indexed-loads & 0 cond-branches={sboxCtOk}; exact Octets.zeroize call counts {zeroizePass}/{zeroizeChecks.Length} matched + 3 gate self-checks")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -727,6 +734,64 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                         match runNobleDifferential repoRoot binaryPath record notes with
                         | Error err -> record false err
                         | Ok () -> ()
+
+                        // 9b. Byte-interoperable MBS canonical envelope check vs .NET System.Security.Cryptography.AesGcm (#30)
+                        let mbsInteropCases = [
+                            (100, 1, "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f", "")
+                            (200, 7, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "00112233445566778899aabbccddeeff")
+                            (500, 42, "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf", "4d42532d63616e6f6e6963616c2d656e76656c6f70652d627974652d696e7465726f702d76312d746573742d343762")
+                            (999, 65537, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", String.replicate 128 "ab")
+                        ]
+                        let mbsSpecs =
+                            mbsInteropCases |> List.map (fun (sid, ep, kHex, ptHex) -> $"mbs-seal:{sid}:{ep}:{kHex}:{ptHex}")
+                        match evalManyChunked binaryPath repoRoot mbsSpecs with
+                        | Error err -> record false $"MBS interop eval failed: {err}"
+                        | Ok mbsOuts ->
+                            let putU64Be (dst: byte[]) (off: int) (v: uint64) =
+                                for k = 0 to 7 do dst.[off + k] <- byte ((v >>> (56 - 8 * k)) &&& 0xffUL)
+                            let mutable mbsInteropPass = 0
+                            for idx = 0 to mbsInteropCases.Length - 1 do
+                                let (sid, ep, kHex, ptHex) = mbsInteropCases.[idx]
+                                let line = mbsOuts.[idx]
+                                let parts = line.Split(':')
+                                if parts.Length = 4 && parts.[0] = "OK" then
+                                    let recId = uint64 (Int64.Parse(parts.[1]))
+                                    let gen = uint64 (Int64.Parse(parts.[2]))
+                                    let envBytes = Convert.FromHexString(parts.[3])
+                                    let keyBytes = Convert.FromHexString(kHex)
+                                    let ptBytes = Convert.FromHexString(ptHex)
+                                    if envBytes.Length = ptBytes.Length + 34 && envBytes.[0] = 1uy && envBytes.[1] = 1uy then
+                                        let hdrEpoch =
+                                            (uint32 envBytes.[2] <<< 24) ||| (uint32 envBytes.[3] <<< 16)
+                                            ||| (uint32 envBytes.[4] <<< 8) ||| uint32 envBytes.[5]
+                                        let nonce12 = envBytes.[6..17]
+                                        let ctBytes = if ptBytes.Length = 0 then Array.empty else envBytes.[18 .. 18 + ptBytes.Length - 1]
+                                        let tagBytes = envBytes.[18 + ptBytes.Length .. 33 + ptBytes.Length]
+                                        let aad34 = Array.zeroCreate<byte> 34
+                                        aad34.[0] <- 1uy
+                                        aad34.[1] <- 1uy
+                                        putU64Be aad34 2 (uint64 sid)
+                                        putU64Be aad34 10 recId
+                                        putU64Be aad34 18 gen
+                                        putU64Be aad34 26 (uint64 ep)
+                                        use gcm = new AesGcm(keyBytes, 16)
+                                        let refCt = Array.zeroCreate<byte> ptBytes.Length
+                                        let refTag = Array.zeroCreate<byte> 16
+                                        gcm.Encrypt(nonce12, ptBytes, refCt, refTag, aad34)
+                                        let decPt = Array.zeroCreate<byte> ptBytes.Length
+                                        gcm.Decrypt(nonce12, ctBytes, tagBytes, decPt, aad34)
+                                        let exactMatch =
+                                            hdrEpoch = uint32 ep
+                                            && ctBytes = refCt
+                                            && tagBytes = refTag
+                                            && decPt = ptBytes
+                                        if exactMatch then mbsInteropPass <- mbsInteropPass + 1
+                                        record exactMatch $"MBS canonical envelope byte-interop mismatch on case #{idx} (store={sid}, epoch={ep})."
+                                    else
+                                        record false $"MBS canonical envelope header/length invalid on case #{idx}: len={envBytes.Length}."
+                                else
+                                    record false $"MBS interop unexpected output on case #{idx}: '{line}'"
+                            notes.Add($"MBS canonical AES-256-GCM envelope byte-interoperability vs .NET AesGcm (0B, 16B, 47B, 128B payloads): {mbsInteropPass}/{mbsInteropCases.Length} exact matches")
 
                         // 10. Honest FSharp.Data.Rocq Substantiation Dossier obligation scaffolds check
                         let dossiers = [

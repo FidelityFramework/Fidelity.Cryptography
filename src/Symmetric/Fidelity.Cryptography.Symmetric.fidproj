@@ -17,5 +17,6 @@ output = "fidelity_cryptography_symmetric"
 output_kind = "library"
 sources = [
     "ChaCha20Poly1305.clef",
-    "Aes256Gcm.clef"
+    "Aes256Gcm.clef",
+    "MbsSealing.clef"
 ]

@@ -1,0 +1,918 @@
+///{ First-party Pure-NTU Clef Modular Blob Storage (MBS) Sealing Store & 5-Step Durable Commit (#30).
+     Implements Key-Custody-Entropy-and-Sealing & clef-lang-spec/spec/modular-blob-storage.md:
+       - Fixed-slot, copy-on-write double-buffered storage provisioned at creation (zero dynamic slot growth).
+       - Opaque store-issued MbsHandle and MbsPendingWrite tokens (signature-sealed, gradeZero).
+       - Canonical AES-256-GCM versioned envelope with trusted-store AAD (storeId, recordId, generation, epoch)
+         sourced exclusively from trusted store index metadata (never attacker-supplied header fields).
+       - Strict 5-step durable write sequence:
+           Step 1: Durably reserve an unused nonce range under the current key epoch (enforcing rekey margin).
+           Step 2: Seal the new record into volatile private staging storage.
+           Step 3: Write the sealed envelope to the inactive copy-on-write slot and wipe private staging.
+           Step 4: Atomically commit the new active slot index, generation, and epoch.
+           Step 5: Reclaim (zeroize) the prior slot buffer.
+       - Crash / power-cut recovery at every step boundary (Steps 1-5), discarding all unused reserved nonces
+         via durable high-water mark, preserving committed state on pre-commit cuts, and completing Step 5
+         reclamation on post-commit cuts.
+       - Explicit epoch rekeying before nonce exhaustion (re-sealing occupied records, wiping old key & slots).
+       - Authentication-before-release on open with deterministic staging erasure on every path.
+     Zero hardware division, zero floating point, zero exceptions, zero fallbacks.
+}///
+module Fidelity.Cryptography.Symmetric.MbsSealing
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+
+type MbsWritePhase =
+    | PhaseInitialized
+    | Phase1NonceReserved
+    | Phase2SealedPrivate
+    | Phase3InactiveSlotDurable
+    | Phase4Committed
+    | Phase5Reclaimed
+    | PhaseAborted
+
+type MbsStoreConfig = {
+    StoreId: int
+    SlotCount: int
+    MaxPlaintextBytes: int
+    InitialKeyEpoch: int
+    LastDurableEpoch: int
+    MaxInvocationsPerEpoch: int
+    RekeyReserveMargin: int
+}
+
+type MbsStoreSnapshot = {
+    StoreId: int
+    SlotCount: int
+    MaxPlaintextBytes: int
+    KeyEpoch: int
+    HighestAttemptedEpoch: int
+    DurableHighWaterMark: int
+    MaxInvocations: int
+    RekeyReserveMargin: int
+    RemainingBeforeRekey: int
+    CommittedWriteCount: int
+    ActiveRecordCount: int
+    HasPendingWrite: bool
+}
+
+type MbsSlotSnapshot = {
+    RecordId: int
+    Generation: int
+    KeyEpoch: int
+    PlaintextLength: int
+    ActiveBuf: int
+    InactiveBufDirty: bool
+    Occupied: bool
+}
+
+signature
+    type MbsStore
+    type MbsHandle
+    type MbsPendingWrite
+    type MbsPendingRekey
+
+    val createStore (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError>
+    val snapshotStore (store: MbsStore) : MbsStoreSnapshot
+    val snapshotSlot (store: MbsStore) (handle: MbsHandle) : Result<MbsSlotSnapshot, CryptoError>
+    val handleRecordId (handle: MbsHandle) : int
+
+    val allocateRecordHandle (store: MbsStore) : Result<MbsHandle, CryptoError>
+    val beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError>
+    val writePhaseOf (tx: MbsPendingWrite) : MbsWritePhase
+    val step1ReserveNonceRange (store: MbsStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError>
+    val step2SealIntoPrivateBuffer (store: MbsStore) (tx: MbsPendingWrite) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val step3WriteInactiveSlot (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
+    val step4AtomicCommit (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
+    val step5ReclaimPriorSlot (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
+    val abortPendingWrite (store: MbsStore) (tx: MbsPendingWrite) : unit
+
+    val putRecord (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val openRecordInto (store: MbsStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val evictRecord (store: MbsStore) (handle: MbsHandle) : Result<unit, CryptoError>
+
+    val recoverStoreAfterRestart (store: MbsStore) (resumedKeyEpoch: int) (resumedKey32: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val beginRekey (store: MbsStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<MbsPendingRekey, CryptoError>
+    val step1RekeyResealInactiveSlots (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError>
+    val step2RekeyAtomicCommit (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError>
+    val abortPendingRekey (store: MbsStore) (rk: MbsPendingRekey) : unit
+    val rekeyStore (store: MbsStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val readCommittedEnvelopeInto (store: MbsStore) (handle: MbsHandle) (outEnvelope: View<int>) : Result<int, CryptoError>
+    val openExternalEnvelopeAgainstSlotInto (store: MbsStore) (handle: MbsHandle) (candidateEnvelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val isPrivateStagingClear (store: MbsStore) : bool
+    val isInactiveSlotClear (store: MbsStore) (handle: MbsHandle) : Result<bool, CryptoError>
+    val zeroizeStore (store: MbsStore) : unit
+end
+
+module MbsSealing : gradeZero =
+    let literal KEY_LEN = 32
+    let literal MBS_OVERHEAD = 34
+    let literal MAX_SLOTS = 256
+    let literal MAX_PLAINTEXT_CAP = 65536
+    let literal W32 = 4294967295
+
+    type MbsStore = {
+        StoreId: int
+        SlotCount: int
+        MaxPlaintextBytes: int
+        MaxEnvelopeBytes: int
+        MaxInvocations: int
+        RekeyReserveMargin: int
+        SealingKey32: int array
+        PrivateStagingBuf: int array
+        OpenStagingBuf: int array
+        SlotBufA: int array
+        SlotBufB: int array
+        SlotAllocated: int array
+        SlotOccupied: int array
+        SlotRecordId: int array
+        SlotGeneration: int array
+        SlotKeyEpoch: int array
+        SlotPlaintextLen: int array
+        SlotActiveBuf: int array
+        SlotActiveLen: int array
+        SlotInactiveLen: int array
+        SlotNeedsReclaim: int array
+        mutable KeyEpoch: int
+        mutable HighestAttemptedEpoch: int
+        mutable DurableHighWaterMark: int
+        mutable Budget: MbsEpochNonceBudget
+        mutable CommittedWriteCount: int
+        mutable NextRecordId: int
+        mutable HasActiveTx: bool
+        mutable ActiveTxId: int
+        mutable NextTxId: int
+        mutable Zeroized: bool
+    }
+
+    type MbsHandle = {
+        StoreId: int
+        SlotIndex: int
+        RecordId: int
+    }
+
+    type MbsPendingWrite = {
+        StoreId: int
+        TxId: int
+        SlotIndex: int
+        RecordId: int
+        TargetGeneration: int
+        TargetBuf: int
+        TargetKeyEpoch: int
+        PlaintextLen: int
+        EnvelopeLen: int
+        mutable Phase: MbsWritePhase
+        mutable ReservedRange: Option<MbsNonceRange>
+    }
+
+    type MbsPendingRekey = {
+        StoreId: int
+        TxId: int
+        NewKeyEpoch: int
+        NewKey32: int array
+        NewBudget: MbsEpochNonceBudget
+        RekeyRange: MbsNonceRange
+        mutable Resealed: bool
+        mutable Completed: bool
+    }
+
+    let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyArrToArr (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+    let zeroizeSlice (arr: int array) (offset: int) (len: int) : unit =
+        if len > 0 then
+            Octets.zeroize (View.slice offset (offset + len - 1) (View.ofArray arr))
+
+    let slotBufferOf (store: MbsStore) (bufSel: int) : int array =
+        if bufSel = 0 then store.SlotBufA else store.SlotBufB
+
+    let validateHandle (store: MbsStore) (handle: MbsHandle) : Result<int, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        elif handle.StoreId <> store.StoreId then
+            Error InvalidPublicInput
+        elif handle.SlotIndex < 0 || handle.SlotIndex >= store.SlotCount then
+            Error InvalidPublicInput
+        elif store.SlotAllocated.[handle.SlotIndex] = 0 || store.SlotRecordId.[handle.SlotIndex] <> handle.RecordId then
+            Error StaleKeyReference
+        else
+            Ok handle.SlotIndex
+
+    let validateTx (store: MbsStore) (tx: MbsPendingWrite) (expectedPhase: MbsWritePhase) : Result<unit, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        elif tx.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> tx.TxId then
+            Error StaleKeyReference
+        elif tx.Phase <> expectedPhase then
+            Error InvalidPublicInput
+        else
+            Ok ()
+
+    let createStore (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError> =
+        if View.length initialKey32 <> KEY_LEN then
+            Error InvalidLength
+        elif cfg.StoreId < 0
+             || cfg.SlotCount <= 0 || cfg.SlotCount > MAX_SLOTS
+             || cfg.MaxPlaintextBytes <= 0 || cfg.MaxPlaintextBytes > MAX_PLAINTEXT_CAP
+             || cfg.RekeyReserveMargin <= 0 || cfg.RekeyReserveMargin >= cfg.MaxInvocationsPerEpoch then
+            Error InvalidPublicInput
+        else
+            let badKey = Octets.findInvalidOctet initialKey32
+            if badKey <> -1 then
+                Error (InvalidOctet badKey)
+            else
+                match Aes256Gcm.createMbsNonceBudget cfg.InitialKeyEpoch cfg.LastDurableEpoch cfg.MaxInvocationsPerEpoch with
+                | Error e -> Error e
+                | Ok budget ->
+                    let maxEnv = cfg.MaxPlaintextBytes + MBS_OVERHEAD
+                    let totalSlotBytes = cfg.SlotCount * maxEnv
+                    let keyArr : int array = Array.zeroCreate KEY_LEN
+                    copyRoToArr keyArr 0 initialKey32 0 KEY_LEN
+                    Ok {
+                        StoreId = cfg.StoreId
+                        SlotCount = cfg.SlotCount
+                        MaxPlaintextBytes = cfg.MaxPlaintextBytes
+                        MaxEnvelopeBytes = maxEnv
+                        MaxInvocations = cfg.MaxInvocationsPerEpoch
+                        RekeyReserveMargin = cfg.RekeyReserveMargin
+                        SealingKey32 = keyArr
+                        PrivateStagingBuf = Array.zeroCreate maxEnv
+                        OpenStagingBuf = Array.zeroCreate cfg.MaxPlaintextBytes
+                        SlotBufA = Array.zeroCreate totalSlotBytes
+                        SlotBufB = Array.zeroCreate totalSlotBytes
+                        SlotAllocated = Array.zeroCreate cfg.SlotCount
+                        SlotOccupied = Array.zeroCreate cfg.SlotCount
+                        SlotRecordId = Array.zeroCreate cfg.SlotCount
+                        SlotGeneration = Array.zeroCreate cfg.SlotCount
+                        SlotKeyEpoch = Array.zeroCreate cfg.SlotCount
+                        SlotPlaintextLen = Array.zeroCreate cfg.SlotCount
+                        SlotActiveBuf = Array.zeroCreate cfg.SlotCount
+                        SlotActiveLen = Array.zeroCreate cfg.SlotCount
+                        SlotInactiveLen = Array.zeroCreate cfg.SlotCount
+                        SlotNeedsReclaim = Array.zeroCreate cfg.SlotCount
+                        KeyEpoch = cfg.InitialKeyEpoch
+                        HighestAttemptedEpoch = cfg.InitialKeyEpoch
+                        DurableHighWaterMark = 0
+                        Budget = budget
+                        CommittedWriteCount = 0
+                        NextRecordId = 1
+                        HasActiveTx = false
+                        ActiveTxId = 0
+                        NextTxId = 1
+                        Zeroized = false
+                    }
+
+    let snapshotStore (store: MbsStore) : MbsStoreSnapshot =
+        let mutable activeCount = 0
+        let mutable i = 0
+        while i < store.SlotCount do
+            if store.SlotOccupied.[i] <> 0 then
+                activeCount <- activeCount + 1
+            i <- i + 1
+        let remTotal = Aes256Gcm.remainingMbsNonces store.Budget
+        let remBeforeRekey =
+            if remTotal > store.RekeyReserveMargin then remTotal - store.RekeyReserveMargin
+            else 0
+        {
+            StoreId = store.StoreId
+            SlotCount = store.SlotCount
+            MaxPlaintextBytes = store.MaxPlaintextBytes
+            KeyEpoch = store.KeyEpoch
+            HighestAttemptedEpoch = store.HighestAttemptedEpoch
+            DurableHighWaterMark = store.DurableHighWaterMark
+            MaxInvocations = store.MaxInvocations
+            RekeyReserveMargin = store.RekeyReserveMargin
+            RemainingBeforeRekey = remBeforeRekey
+            CommittedWriteCount = store.CommittedWriteCount
+            ActiveRecordCount = activeCount
+            HasPendingWrite = store.HasActiveTx
+        }
+
+    let snapshotSlot (store: MbsStore) (handle: MbsHandle) : Result<MbsSlotSnapshot, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            Ok {
+                RecordId = store.SlotRecordId.[idx]
+                Generation = store.SlotGeneration.[idx]
+                KeyEpoch = store.SlotKeyEpoch.[idx]
+                PlaintextLength = store.SlotPlaintextLen.[idx]
+                ActiveBuf = store.SlotActiveBuf.[idx]
+                InactiveBufDirty = store.SlotInactiveLen.[idx] <> 0 || store.SlotNeedsReclaim.[idx] <> 0
+                Occupied = store.SlotOccupied.[idx] <> 0
+            }
+
+    let handleRecordId (handle: MbsHandle) : int =
+        handle.RecordId
+
+    let allocateRecordHandle (store: MbsStore) : Result<MbsHandle, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        else
+            let mutable freeIdx = -1
+            let mutable i = 0
+            while i < store.SlotCount && freeIdx = -1 do
+                if store.SlotAllocated.[i] = 0 then
+                    freeIdx <- i
+                i <- i + 1
+            if freeIdx = -1 then
+                Error ResourceExhausted
+            else
+                let recId = store.NextRecordId
+                store.NextRecordId <- recId + 1
+                store.SlotAllocated.[freeIdx] <- 1
+                store.SlotOccupied.[freeIdx] <- 0
+                store.SlotRecordId.[freeIdx] <- recId
+                store.SlotActiveBuf.[freeIdx] <- 0
+                store.SlotActiveLen.[freeIdx] <- 0
+                store.SlotInactiveLen.[freeIdx] <- 0
+                store.SlotNeedsReclaim.[freeIdx] <- 0
+                store.SlotPlaintextLen.[freeIdx] <- 0
+                store.SlotKeyEpoch.[freeIdx] <- store.KeyEpoch
+                Ok { StoreId = store.StoreId; SlotIndex = freeIdx; RecordId = recId }
+
+    let beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            if store.HasActiveTx then
+                Error ResourceExhausted
+            elif plaintextLen < 0 then
+                Error InvalidLength
+            elif plaintextLen > store.MaxPlaintextBytes then
+                Error ResourceExhausted
+            else
+                let txId = store.NextTxId
+                store.NextTxId <- txId + 1
+                store.HasActiveTx <- true
+                store.ActiveTxId <- txId
+                let targetBuf = 1 - store.SlotActiveBuf.[idx]
+                let targetGen = store.SlotGeneration.[idx] + 1
+                Ok {
+                    StoreId = store.StoreId
+                    TxId = txId
+                    SlotIndex = idx
+                    RecordId = store.SlotRecordId.[idx]
+                    TargetGeneration = targetGen
+                    TargetBuf = targetBuf
+                    TargetKeyEpoch = store.KeyEpoch
+                    PlaintextLen = plaintextLen
+                    EnvelopeLen = plaintextLen + MBS_OVERHEAD
+                    Phase = PhaseInitialized
+                    ReservedRange = None
+                }
+
+    let writePhaseOf (tx: MbsPendingWrite) : MbsWritePhase =
+        tx.Phase
+
+    let abortPendingWrite (store: MbsStore) (tx: MbsPendingWrite) : unit =
+        if tx.StoreId = store.StoreId && store.HasActiveTx && store.ActiveTxId = tx.TxId then
+            Octets.zeroize (View.ofArray store.PrivateStagingBuf)
+            // If Step 3 wrote an uncommitted inactive buffer (and Step 4 has NOT committed), erase it.
+            if tx.Phase = Phase3InactiveSlotDurable then
+                let targetArr = slotBufferOf store tx.TargetBuf
+                zeroizeSlice targetArr (tx.SlotIndex * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+                store.SlotInactiveLen.[tx.SlotIndex] <- 0
+            elif tx.Phase = Phase4Committed then
+                // Step 4 already committed; complete Step 5 prior-slot reclamation rather than leaving stale ciphertext behind.
+                let priorBuf = 1 - store.SlotActiveBuf.[tx.SlotIndex]
+                let priorArr = slotBufferOf store priorBuf
+                zeroizeSlice priorArr (tx.SlotIndex * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+                store.SlotInactiveLen.[tx.SlotIndex] <- 0
+                store.SlotNeedsReclaim.[tx.SlotIndex] <- 0
+            tx.Phase <- PhaseAborted
+            tx.ReservedRange <- None
+            store.HasActiveTx <- false
+            store.ActiveTxId <- 0
+
+    // Step 1: Durably reserve an unused nonce range under the current key epoch, forcing rekey before exhaustion.
+    let step1ReserveNonceRange (store: MbsStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError> =
+        match validateTx store tx PhaseInitialized with
+        | Error e -> Error e
+        | Ok () ->
+            if reservationCount <= 0 then
+                abortPendingWrite store tx
+                Error InvalidPublicInput
+            else
+                let remTotal = Aes256Gcm.remainingMbsNonces store.Budget
+                // Strictly force rekeying BEFORE reaching exhaustion (reserve margin > 0).
+                if remTotal < reservationCount || (remTotal - reservationCount) < store.RekeyReserveMargin then
+                    abortPendingWrite store tx
+                    Error ExhaustedRandomness
+                else
+                    match Aes256Gcm.reserveMbsNonceRange store.Budget reservationCount with
+                    | Error e ->
+                        abortPendingWrite store tx
+                        Error e
+                    | Ok rng ->
+                        // Durable high-water mark advances BEFORE any nonce in the range is used.
+                        store.DurableHighWaterMark <- Aes256Gcm.currentMbsHighWaterMark store.Budget
+                        tx.ReservedRange <- Some rng
+                        tx.Phase <- Phase1NonceReserved
+                        Ok ()
+
+    // Step 2: Seal record into volatile private staging buffer using trusted-store AAD (never touching slots yet).
+    let step2SealIntoPrivateBuffer (store: MbsStore) (tx: MbsPendingWrite) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match validateTx store tx Phase1NonceReserved with
+        | Error e -> Error e
+        | Ok () ->
+            if View.length plaintext <> tx.PlaintextLen then
+                abortPendingWrite store tx
+                Error InvalidLength
+            else
+                match tx.ReservedRange with
+                | None ->
+                    abortPendingWrite store tx
+                    Error StaleKeyReference
+                | Some rng ->
+                    Octets.zeroize (View.ofArray store.PrivateStagingBuf)
+                    let id : MbsRecordIdentity = {
+                        StoreId = store.StoreId
+                        RecordId = tx.RecordId
+                        Generation = tx.TargetGeneration
+                        KeyEpoch = tx.TargetKeyEpoch
+                    }
+                    let envSlice = View.slice 0 (tx.EnvelopeLen - 1) (View.ofArray store.PrivateStagingBuf)
+                    let sealRes = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray store.SealingKey32)) rng id plaintext envSlice
+                    match sealRes with
+                    | Error e ->
+                        abortPendingWrite store tx
+                        Error e
+                    | Ok () ->
+                        tx.Phase <- Phase2SealedPrivate
+                        Ok ()
+
+    // Step 3: Write sealed envelope to the inactive slot and deterministically wipe volatile private staging.
+    let step3WriteInactiveSlot (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
+        match validateTx store tx Phase2SealedPrivate with
+        | Error e -> Error e
+        | Ok () ->
+            let slotOff = tx.SlotIndex * store.MaxEnvelopeBytes
+            let targetArr = slotBufferOf store tx.TargetBuf
+            zeroizeSlice targetArr slotOff store.MaxEnvelopeBytes
+            copyArrToArr targetArr slotOff store.PrivateStagingBuf 0 tx.EnvelopeLen
+            store.SlotInactiveLen.[tx.SlotIndex] <- tx.EnvelopeLen
+            Octets.zeroize (View.ofArray store.PrivateStagingBuf)
+            tx.Phase <- Phase3InactiveSlotDurable
+            Ok ()
+
+    // Step 4: Atomically commit the new active slot index, generation, plaintext length, and key epoch.
+    let step4AtomicCommit (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
+        match validateTx store tx Phase3InactiveSlotDurable with
+        | Error e -> Error e
+        | Ok () ->
+            let idx = tx.SlotIndex
+            let prevLen = store.SlotActiveLen.[idx]
+            store.SlotActiveBuf.[idx] <- tx.TargetBuf
+            store.SlotActiveLen.[idx] <- tx.EnvelopeLen
+            store.SlotInactiveLen.[idx] <- prevLen
+            store.SlotGeneration.[idx] <- tx.TargetGeneration
+            store.SlotKeyEpoch.[idx] <- tx.TargetKeyEpoch
+            store.SlotPlaintextLen.[idx] <- tx.PlaintextLen
+            store.SlotOccupied.[idx] <- 1
+            store.SlotNeedsReclaim.[idx] <- 1
+            store.CommittedWriteCount <- store.CommittedWriteCount + 1
+            tx.Phase <- Phase4Committed
+            Ok ()
+
+    // Step 5: Reclaim (zeroize) the prior committed slot buffer only AFTER Step 4 commit recoverability.
+    let step5ReclaimPriorSlot (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
+        match validateTx store tx Phase4Committed with
+        | Error e -> Error e
+        | Ok () ->
+            let idx = tx.SlotIndex
+            let priorBuf = 1 - store.SlotActiveBuf.[idx]
+            let priorArr = slotBufferOf store priorBuf
+            zeroizeSlice priorArr (idx * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+            store.SlotInactiveLen.[idx] <- 0
+            store.SlotNeedsReclaim.[idx] <- 0
+            tx.ReservedRange <- None
+            tx.Phase <- Phase5Reclaimed
+            store.HasActiveTx <- false
+            store.ActiveTxId <- 0
+            Ok ()
+
+    let putRecord (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match beginWrite store handle (View.length plaintext) with
+        | Error e -> Error e
+        | Ok tx ->
+            match step1ReserveNonceRange store tx reservationCount with
+            | Error e -> Error e
+            | Ok () ->
+                match step2SealIntoPrivateBuffer store tx plaintext with
+                | Error e -> Error e
+                | Ok () ->
+                    match step3WriteInactiveSlot store tx with
+                    | Error e -> Error e
+                    | Ok () ->
+                        match step4AtomicCommit store tx with
+                        | Error e -> Error e
+                        | Ok () ->
+                            step5ReclaimPriorSlot store tx
+
+    // Internal authentication-before-release unseal into volatile private staging first; zeroizes staging on ALL paths.
+    let openEnvelopeWithTrustedIdentityInto
+        (store: MbsStore)
+        (id: MbsRecordIdentity)
+        (expectedPtLen: int)
+        (candidateEnvelope: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length outPlaintext
+        if ptLen <> expectedPtLen then
+            Error InvalidLength
+        else
+            let envLen = View.length candidateEnvelope
+            if envLen < MBS_OVERHEAD || envLen - MBS_OVERHEAD <> ptLen then
+                Error InvalidLength
+            else
+                Octets.zeroize (View.ofArray store.OpenStagingBuf)
+                let openRes : Result<unit, CryptoError> =
+                    if ptLen = 0 then
+                        let emptyOut : int array = Array.zeroCreate 0
+                        Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) id candidateEnvelope (View.ofArray emptyOut)
+                    else
+                        let stageSlice = View.slice 0 (ptLen - 1) (View.ofArray store.OpenStagingBuf)
+                        match Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) id candidateEnvelope stageSlice with
+                        | Error e -> Error e
+                        | Ok () ->
+                            // Authentication succeeded: release plaintext from dedicated open staging into caller output.
+                            copyArrToView outPlaintext 0 store.OpenStagingBuf 0 ptLen
+                            Ok ()
+                // Deterministically erase dedicated open staging buffer on BOTH success and failure (never touching write PrivateStagingBuf)!
+                Octets.zeroize (View.ofArray store.OpenStagingBuf)
+                openRes
+
+    // Open a committed record, binding AAD strictly from trusted store metadata (never envelope header identity).
+    let openRecordInto (store: MbsStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            if store.SlotOccupied.[idx] = 0 then
+                Error StaleKeyReference
+            else
+                let actBuf = slotBufferOf store store.SlotActiveBuf.[idx]
+                let actOff = idx * store.MaxEnvelopeBytes
+                let actLen = store.SlotActiveLen.[idx]
+                let envView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) (View.ofArray actBuf))
+                let id : MbsRecordIdentity = {
+                    StoreId = store.StoreId
+                    RecordId = store.SlotRecordId.[idx]
+                    Generation = store.SlotGeneration.[idx]
+                    KeyEpoch = store.SlotKeyEpoch.[idx]
+                }
+                openEnvelopeWithTrustedIdentityInto store id store.SlotPlaintextLen.[idx] envView outPlaintext
+
+    let evictRecord (store: MbsStore) (handle: MbsHandle) : Result<unit, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            if store.HasActiveTx then
+                Error ResourceExhausted
+            else
+                let slotOff = idx * store.MaxEnvelopeBytes
+                zeroizeSlice store.SlotBufA slotOff store.MaxEnvelopeBytes
+                zeroizeSlice store.SlotBufB slotOff store.MaxEnvelopeBytes
+                store.SlotAllocated.[idx] <- 0
+                store.SlotOccupied.[idx] <- 0
+                store.SlotRecordId.[idx] <- 0
+                store.SlotActiveLen.[idx] <- 0
+                store.SlotInactiveLen.[idx] <- 0
+                store.SlotNeedsReclaim.[idx] <- 0
+                store.SlotPlaintextLen.[idx] <- 0
+                // Retain SlotGeneration monotonically so a later record in this physical slot never replays an old generation.
+                Ok ()
+
+    // Power-cut / crash recovery at any step boundary (Steps 1-5):
+    //   - Wipes volatile PrivateStagingBuf.
+    //   - Discards ALL unused reserved nonces by resuming from DurableHighWaterMark (refusing epoch rollback).
+    //   - Erases uncommitted inactive slots (pre-Step 4 crash) OR completes Step 5 reclamation (post-Step 4 crash).
+    let recoverStoreAfterRestart (store: MbsStore) (resumedKeyEpoch: int) (resumedKey32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        elif View.length resumedKey32 <> KEY_LEN then
+            Error InvalidLength
+        else
+            let badKey = Octets.findInvalidOctet resumedKey32
+            if badKey <> -1 then
+                Error (InvalidOctet badKey)
+            else
+                // Always wipe both volatile private staging buffers on restart.
+                Octets.zeroize (View.ofArray store.PrivateStagingBuf)
+                Octets.zeroize (View.ofArray store.OpenStagingBuf)
+                // Refuse advancing epoch during restart recovery if occupied records still belong to the prior epoch
+                // (must recover current epoch first and migrate records via rekeyStore).
+                let mutable hasOccupied = false
+                let mutable checkI = 0
+                while checkI < store.SlotCount do
+                    if store.SlotOccupied.[checkI] <> 0 then hasOccupied <- true
+                    checkI <- checkI + 1
+                if resumedKeyEpoch > store.KeyEpoch && hasOccupied then
+                    Error StaleKeyReference
+                elif resumedKeyEpoch > store.KeyEpoch && resumedKeyEpoch <= store.HighestAttemptedEpoch then
+                    Error StaleKeyReference
+                else
+                    // If recovering at the same epoch after a reservation (DurableHighWaterMark > 0), resume strictly from HWM.
+                    // If DurableHighWaterMark = 0 at the same epoch, refuse silent counter-0 restart (Key-Custody / #53).
+                    let nextHwm =
+                        if resumedKeyEpoch > store.KeyEpoch then 0
+                        else store.DurableHighWaterMark
+                    match Aes256Gcm.resumeMbsNonceBudget resumedKeyEpoch store.KeyEpoch nextHwm store.MaxInvocations with
+                    | Error e -> Error e
+                    | Ok resumedBudget ->
+                        // Install resumed key and budget, discard any dangling volatile transaction, clean all inactive slots.
+                        // HighestAttemptedEpoch is preserved monotonically so an aborted rekey epoch can never be reused!
+                        Octets.zeroize (View.ofArray store.SealingKey32)
+                        copyRoToArr store.SealingKey32 0 resumedKey32 0 KEY_LEN
+                        store.KeyEpoch <- resumedKeyEpoch
+                        if resumedKeyEpoch > store.HighestAttemptedEpoch then
+                            store.HighestAttemptedEpoch <- resumedKeyEpoch
+                        store.DurableHighWaterMark <- Aes256Gcm.currentMbsHighWaterMark resumedBudget
+                        store.Budget <- resumedBudget
+                        store.HasActiveTx <- false
+                        store.ActiveTxId <- 0
+                        let mutable i = 0
+                        while i < store.SlotCount do
+                            let inactiveSel = 1 - store.SlotActiveBuf.[i]
+                            let inactiveArr = slotBufferOf store inactiveSel
+                            zeroizeSlice inactiveArr (i * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+                            store.SlotInactiveLen.[i] <- 0
+                            store.SlotNeedsReclaim.[i] <- 0
+                            i <- i + 1
+                        Ok ()
+
+    // Step-wise epoch rekeying before nonce exhaustion (#30, #53):
+    //   beginRekey: durably reserves HighestAttemptedEpoch = newKeyEpoch BEFORE any encryption under newKeyEpoch,
+    //               so a power cut between re-sealing inactive slots and commit can NEVER reuse newKeyEpoch||0.
+    //   step1RekeyResealInactiveSlots: decrypts each occupied slot under old key and seals under newKey32 into inactive slot.
+    //   step2RekeyAtomicCommit: atomically switches key, epoch, budget, and active slots, wiping old key & prior slots.
+    let beginRekey (store: MbsStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<MbsPendingRekey, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        elif store.HasActiveTx then
+            Error ResourceExhausted
+        elif View.length newKey32 <> KEY_LEN then
+            Error InvalidLength
+        elif newKeyEpoch < 0 || newKeyEpoch > W32 then
+            Error InvalidPublicInput
+        elif newKeyEpoch <= store.KeyEpoch || newKeyEpoch <= store.HighestAttemptedEpoch then
+            Error StaleKeyReference
+        else
+            let badKey = Octets.findInvalidOctet newKey32
+            if badKey <> -1 then
+                Error (InvalidOctet badKey)
+            else
+                let mutable occCount = 0
+                let mutable i = 0
+                while i < store.SlotCount do
+                    if store.SlotOccupied.[i] <> 0 then
+                        occCount <- occCount + 1
+                    i <- i + 1
+                let neededNonces = if occCount > 0 then occCount else 1
+                if neededNonces + store.RekeyReserveMargin > store.MaxInvocations then
+                    Error ExhaustedRandomness
+                else
+                    match Aes256Gcm.createMbsNonceBudget newKeyEpoch store.HighestAttemptedEpoch store.MaxInvocations with
+                    | Error e -> Error e
+                    | Ok newBudget ->
+                        match Aes256Gcm.reserveMbsNonceRange newBudget neededNonces with
+                        | Error e -> Error e
+                        | Ok rekeyRange ->
+                            // Durably advance HighestAttemptedEpoch BEFORE sealing a single byte under newKeyEpoch!
+                            store.HighestAttemptedEpoch <- newKeyEpoch
+                            let txId = store.NextTxId
+                            store.NextTxId <- txId + 1
+                            store.HasActiveTx <- true
+                            store.ActiveTxId <- txId
+                            let keyCopy : int array = Array.zeroCreate KEY_LEN
+                            copyRoToArr keyCopy 0 newKey32 0 KEY_LEN
+                            Ok {
+                                StoreId = store.StoreId
+                                TxId = txId
+                                NewKeyEpoch = newKeyEpoch
+                                NewKey32 = keyCopy
+                                NewBudget = newBudget
+                                RekeyRange = rekeyRange
+                                Resealed = false
+                                Completed = false
+                            }
+
+    let step1RekeyResealInactiveSlots (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        elif rk.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> rk.TxId || rk.Completed then
+            Error StaleKeyReference
+        elif rk.Resealed then
+            Error InvalidPublicInput
+        else
+            let mutable hasErr = false
+            let mutable firstErr = DeviceFault
+            let ptScratch : int array = Array.zeroCreate store.MaxPlaintextBytes
+            let mutable i = 0
+            while i < store.SlotCount && not hasErr do
+                if store.SlotOccupied.[i] <> 0 then
+                    let ptLen = store.SlotPlaintextLen.[i]
+                    let actOff = i * store.MaxEnvelopeBytes
+                    let actLen = store.SlotActiveLen.[i]
+                    let actArr = slotBufferOf store store.SlotActiveBuf.[i]
+                    let actView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) (View.ofArray actArr))
+                    let oldId : MbsRecordIdentity = {
+                        StoreId = store.StoreId
+                        RecordId = store.SlotRecordId.[i]
+                        Generation = store.SlotGeneration.[i]
+                        KeyEpoch = store.SlotKeyEpoch.[i]
+                    }
+                    let openRes : Result<unit, CryptoError> =
+                        if ptLen = 0 then
+                            let emptyOut : int array = Array.zeroCreate 0
+                            Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) oldId actView (View.ofArray emptyOut)
+                        else
+                            let ptSlice = View.slice 0 (ptLen - 1) (View.ofArray ptScratch)
+                            Aes256Gcm.openMbsEnvelopeInto (View.asReadOnly (View.ofArray store.SealingKey32)) oldId actView ptSlice
+                    match openRes with
+                    | Error e ->
+                        hasErr <- true
+                        firstErr <- e
+                    | Ok () ->
+                        let newId : MbsRecordIdentity = {
+                            StoreId = store.StoreId
+                            RecordId = store.SlotRecordId.[i]
+                            Generation = store.SlotGeneration.[i] + 1
+                            KeyEpoch = rk.NewKeyEpoch
+                        }
+                        let envLen = ptLen + MBS_OVERHEAD
+                        let targetSel = 1 - store.SlotActiveBuf.[i]
+                        let targetArr = slotBufferOf store targetSel
+                        zeroizeSlice targetArr actOff store.MaxEnvelopeBytes
+                        let envOut = View.slice actOff (actOff + envLen - 1) (View.ofArray targetArr)
+                        let emptyPt : int array = Array.zeroCreate 0
+                        let ptRo =
+                            if ptLen = 0 then
+                                View.asReadOnly (View.ofArray emptyPt)
+                            else
+                                View.asReadOnly (View.slice 0 (ptLen - 1) (View.ofArray ptScratch))
+                        match Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray rk.NewKey32)) rk.RekeyRange newId ptRo envOut with
+                        | Error e ->
+                            hasErr <- true
+                            firstErr <- e
+                        | Ok () ->
+                            store.SlotInactiveLen.[i] <- envLen
+                    Octets.zeroize (View.ofArray ptScratch)
+                i <- i + 1
+            if hasErr then
+                Octets.zeroize (View.ofArray rk.NewKey32)
+                i <- 0
+                while i < store.SlotCount do
+                    let inactiveSel = 1 - store.SlotActiveBuf.[i]
+                    let inactiveArr = slotBufferOf store inactiveSel
+                    zeroizeSlice inactiveArr (i * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+                    store.SlotInactiveLen.[i] <- 0
+                    i <- i + 1
+                rk.Completed <- true
+                store.HasActiveTx <- false
+                store.ActiveTxId <- 0
+                Error firstErr
+            else
+                rk.Resealed <- true
+                Ok ()
+
+    let step2RekeyAtomicCommit (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
+        if store.Zeroized then
+            Error UnavailableCapability
+        elif rk.StoreId <> store.StoreId || not store.HasActiveTx || store.ActiveTxId <> rk.TxId || rk.Completed then
+            Error StaleKeyReference
+        elif not rk.Resealed then
+            Error InvalidPublicInput
+        else
+            Octets.zeroize (View.ofArray store.SealingKey32)
+            copyArrToArr store.SealingKey32 0 rk.NewKey32 0 KEY_LEN
+            Octets.zeroize (View.ofArray rk.NewKey32)
+            store.KeyEpoch <- rk.NewKeyEpoch
+            store.Budget <- rk.NewBudget
+            store.DurableHighWaterMark <- Aes256Gcm.currentMbsHighWaterMark rk.NewBudget
+            let mutable i = 0
+            while i < store.SlotCount do
+                if store.SlotOccupied.[i] <> 0 then
+                    let oldSel = store.SlotActiveBuf.[i]
+                    let newSel = 1 - oldSel
+                    let newLen = store.SlotInactiveLen.[i]
+                    store.SlotActiveBuf.[i] <- newSel
+                    store.SlotActiveLen.[i] <- newLen
+                    store.SlotGeneration.[i] <- store.SlotGeneration.[i] + 1
+                    store.SlotKeyEpoch.[i] <- rk.NewKeyEpoch
+                    store.SlotInactiveLen.[i] <- 0
+                    store.SlotNeedsReclaim.[i] <- 0
+                    let oldArr = slotBufferOf store oldSel
+                    zeroizeSlice oldArr (i * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+                i <- i + 1
+            rk.Completed <- true
+            store.HasActiveTx <- false
+            store.ActiveTxId <- 0
+            Ok ()
+
+    let abortPendingRekey (store: MbsStore) (rk: MbsPendingRekey) : unit =
+        if rk.StoreId = store.StoreId && store.HasActiveTx && store.ActiveTxId = rk.TxId && not rk.Completed then
+            Octets.zeroize (View.ofArray rk.NewKey32)
+            let mutable i = 0
+            while i < store.SlotCount do
+                let inactiveSel = 1 - store.SlotActiveBuf.[i]
+                let inactiveArr = slotBufferOf store inactiveSel
+                zeroizeSlice inactiveArr (i * store.MaxEnvelopeBytes) store.MaxEnvelopeBytes
+                store.SlotInactiveLen.[i] <- 0
+                i <- i + 1
+            rk.Completed <- true
+            store.HasActiveTx <- false
+            store.ActiveTxId <- 0
+
+    let rekeyStore (store: MbsStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match beginRekey store newKeyEpoch newKey32 with
+        | Error e -> Error e
+        | Ok rk ->
+            match step1RekeyResealInactiveSlots store rk with
+            | Error e -> Error e
+            | Ok () -> step2RekeyAtomicCommit store rk
+
+    let readCommittedEnvelopeInto (store: MbsStore) (handle: MbsHandle) (outEnvelope: View<int>) : Result<int, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            if store.SlotOccupied.[idx] = 0 then
+                Error StaleKeyReference
+            else
+                let actLen = store.SlotActiveLen.[idx]
+                if View.length outEnvelope < actLen then
+                    Error InvalidLength
+                else
+                    let actArr = slotBufferOf store store.SlotActiveBuf.[idx]
+                    copyArrToView outEnvelope 0 actArr (idx * store.MaxEnvelopeBytes) actLen
+                    Ok actLen
+
+    let openExternalEnvelopeAgainstSlotInto
+        (store: MbsStore)
+        (handle: MbsHandle)
+        (candidateEnvelope: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            if store.SlotOccupied.[idx] = 0 then
+                Error StaleKeyReference
+            else
+                let id : MbsRecordIdentity = {
+                    StoreId = store.StoreId
+                    RecordId = store.SlotRecordId.[idx]
+                    Generation = store.SlotGeneration.[idx]
+                    KeyEpoch = store.SlotKeyEpoch.[idx]
+                }
+                openEnvelopeWithTrustedIdentityInto store id store.SlotPlaintextLen.[idx] candidateEnvelope outPlaintext
+
+    let isPrivateStagingClear (store: MbsStore) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < store.PrivateStagingBuf.Length && ok do
+            if store.PrivateStagingBuf.[i] <> 0 then ok <- false
+            i <- i + 1
+        i <- 0
+        while i < store.OpenStagingBuf.Length && ok do
+            if store.OpenStagingBuf.[i] <> 0 then ok <- false
+            i <- i + 1
+        ok
+
+    let isInactiveSlotClear (store: MbsStore) (handle: MbsHandle) : Result<bool, CryptoError> =
+        match validateHandle store handle with
+        | Error e -> Error e
+        | Ok idx ->
+            let inactiveArr = slotBufferOf store (1 - store.SlotActiveBuf.[idx])
+            let slotOff = idx * store.MaxEnvelopeBytes
+            let mutable ok = true
+            let mutable i = 0
+            while i < store.MaxEnvelopeBytes && ok do
+                if inactiveArr.[slotOff + i] <> 0 then ok <- false
+                i <- i + 1
+            Ok ok
+
+    let zeroizeStore (store: MbsStore) : unit =
+        Octets.zeroize (View.ofArray store.SealingKey32)
+        Octets.zeroize (View.ofArray store.PrivateStagingBuf)
+        Octets.zeroize (View.ofArray store.OpenStagingBuf)
+        Octets.zeroize (View.ofArray store.SlotBufA)
+        Octets.zeroize (View.ofArray store.SlotBufB)
+        store.HasActiveTx <- false
+        store.ActiveTxId <- 0
+        store.Zeroized <- true

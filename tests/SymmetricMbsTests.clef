@@ -7,6 +7,7 @@ open Fidelity.Cryptography.Mac.HmacSha256
 open Fidelity.Cryptography.Kdf.HkdfSha256
 open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
 open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Symmetric.MbsSealing
 open Fidelity.Cryptography.Random.Drbg
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
@@ -291,8 +292,19 @@ let runBuiltInSuite () : int =
     let g18TagExp = hexToBytes "a44a8266ee1c8eb0c8b5d4cf5ae9f19a"
     checkTest st (isOkUnit (Aes256Gcm.sealInto (View.asReadOnly (View.ofArray g16Key)) (View.asReadOnly (View.ofArray g18Iv)) (View.asReadOnly (View.ofArray g16Aad)) (View.asReadOnly (View.ofArray g16Pt)) (View.ofArray g16Ct) (View.ofArray g16Tag)) && arraysEqual g16Ct g18CtExp && arraysEqual g16Tag g18TagExp) "AES-256-GCM: NIST SP 800-38D TC18 (60B non-96-bit IV) exact match"
 
-    // MBS Canonical Sealing Envelope + Nonce Budget Exhaustion + Slot-Swap + Stale Epoch
-    match Aes256Gcm.createMbsNonceBudget 7 2 with
+    // MBS Canonical Sealing Envelope + Nonce Budget Exhaustion + Slot-Swap + Stale Epoch (#27, #53)
+    let createSameEpochRefused =
+        match Aes256Gcm.createMbsNonceBudget 7 7 100 with
+        | Error StaleKeyReference -> true
+        | _ -> false
+    checkTest st createSameEpochRefused "MBS Falsified (#53): createMbsNonceBudget at same epoch (7 <= 7) refused with StaleKeyReference"
+    let createRollbackEpochRefused =
+        match Aes256Gcm.createMbsNonceBudget 6 7 100 with
+        | Error StaleKeyReference -> true
+        | _ -> false
+    checkTest st createRollbackEpochRefused "MBS Falsified (#53): createMbsNonceBudget at lower epoch (6 <= 7) refused with StaleKeyReference"
+
+    match Aes256Gcm.createMbsNonceBudget 7 6 2 with
     | Error _ -> checkTest st false "MBS: createMbsNonceBudget failed"
     | Ok budget ->
         let id1 : MbsRecordIdentity = { StoreId = 100; RecordId = 42; Generation = 1; KeyEpoch = 7 }
@@ -341,15 +353,278 @@ let runBuiltInSuite () : int =
             | Ok rng5 ->
                 let hwm1 = Aes256Gcm.currentMbsHighWaterMark rBudget
                 let n0 : int array = Array.zeroCreate 12
+                let n1 : int array = Array.zeroCreate 12
+                let n2 : int array = Array.zeroCreate 12
+                let n3 : int array = Array.zeroCreate 12
                 let n4 : int array = Array.zeroCreate 12
-                let r0 = Aes256Gcm.formatMbsNonceFromRangeInto rng5 0 (View.ofArray n0)
-                let r4 = Aes256Gcm.formatMbsNonceFromRangeInto rng5 4 (View.ofArray n4)
-                let n4Valid = isOkUnit r4 && n4.[11] = 14
-                let rOob = Aes256Gcm.formatMbsNonceFromRangeInto rng5 5 (View.ofArray n4)
-                hwm0 = 10 && rng5.StartCounter = 10 && rng5.EndExclusive = 15 && hwm1 = 15
-                && isOkUnit r0 && n0.[11] = 10 && n4Valid
-                && (match rOob with Error InvalidPublicInput -> true | _ -> false) && allEqualByte n4 0
-    checkTest st resumedOk "MBS (#46): durable high-water-mark resume discards [0..9], reserves range [10..15), formats nonces, and rejects out-of-range offset"
+                let nOver : int array = Array.zeroCreate 12
+                fillByte nOver 255
+                let r0 = Aes256Gcm.consumeMbsNonceFromRangeInto rng5 (View.ofArray n0)
+                let r1 = Aes256Gcm.consumeMbsNonceFromRangeInto rng5 (View.ofArray n1)
+                let r2 = Aes256Gcm.consumeMbsNonceFromRangeInto rng5 (View.ofArray n2)
+                let r3 = Aes256Gcm.consumeMbsNonceFromRangeInto rng5 (View.ofArray n3)
+                let r4 = Aes256Gcm.consumeMbsNonceFromRangeInto rng5 (View.ofArray n4)
+                let remAfter5 = Aes256Gcm.mbsNonceRangeRemaining rng5
+                let rOob = Aes256Gcm.consumeMbsNonceFromRangeInto rng5 (View.ofArray nOver)
+                hwm0 = 10
+                && Aes256Gcm.mbsNonceRangeEpoch rng5 = 7
+                && Aes256Gcm.mbsNonceRangeStart rng5 = 10
+                && Aes256Gcm.mbsNonceRangeEndExclusive rng5 = 15
+                && hwm1 = 15
+                && isOkUnit r0 && n0.[11] = 10
+                && isOkUnit r1 && n1.[11] = 11
+                && isOkUnit r2 && n2.[11] = 12
+                && isOkUnit r3 && n3.[11] = 13
+                && isOkUnit r4 && n4.[11] = 14
+                && remAfter5 = 0
+                && isExhaustedCrypto rOob && allEqualByte nOver 0
+    checkTest st resumedOk "MBS (#46, #53): durable high-water-mark resume discards [0..9], reserves opaque range [10..15), consumes each nonce at most once, and fails closed on exhaustion"
+
+    // -------------------------------------------------------------------------
+    // 4b. MBS 5-Step Atomic Commit, Power-Cut Recovery (Steps 1-5), Rekeying & Falsified Controls (#30)
+    // -------------------------------------------------------------------------
+    let mbsKey1 = hexToBytes "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+    let mbsKey2 = hexToBytes "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+    let badCfg : MbsStoreConfig = {
+        StoreId = 500; SlotCount = 2; MaxPlaintextBytes = 128
+        InitialKeyEpoch = 1; LastDurableEpoch = 1; MaxInvocationsPerEpoch = 30; RekeyReserveMargin = 4
+    }
+    let badCreateRefused =
+        match MbsSealing.createStore badCfg (View.asReadOnly (View.ofArray mbsKey1)) with
+        | Error StaleKeyReference -> true
+        | _ -> false
+    checkTest st badCreateRefused "MBS Store (#30, #53): createStore refuses InitialKeyEpoch <= LastDurableEpoch with StaleKeyReference"
+
+    let cfg : MbsStoreConfig = {
+        StoreId = 500; SlotCount = 2; MaxPlaintextBytes = 128
+        InitialKeyEpoch = 1; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 24; RekeyReserveMargin = 4
+    }
+    match MbsSealing.createStore cfg (View.asReadOnly (View.ofArray mbsKey1)) with
+    | Error _ -> checkTest st false "MBS Store (#30): createStore failed"
+    | Ok store ->
+        match MbsSealing.allocateRecordHandle store, MbsSealing.allocateRecordHandle store with
+        | Ok h0, Ok h1 ->
+            // Fixed-slot capacity enforced (SlotCount = 2 -> 3rd allocation fails with ResourceExhausted)
+            let fullRefused =
+                match MbsSealing.allocateRecordHandle store with
+                | Error ResourceExhausted -> true
+                | _ -> false
+            checkTest st fullRefused "MBS Store (#30): fixed-slot exhaustion fails closed with ResourceExhausted"
+
+            let ptV1 = String.toBytes "cred-slot0-gen1-secret"
+            let ptSlot1 = String.toBytes "cred-slot1-gen1-secret"
+            let ptV2 = String.toBytes "cred-slot0-gen2-updated!!"
+            let ptV3 = String.toBytes "cred-slot0-gen3-final"
+
+            // Initial committed writes on both slots + 0-byte payload round-trip check
+            let rPut0 = MbsSealing.putRecord store h0 1 (View.asReadOnly (View.ofArray ptV1))
+            let rPut1 = MbsSealing.putRecord store h1 1 (View.asReadOnly (View.ofArray ptSlot1))
+            let readV1 : int array = Array.zeroCreate ptV1.Length
+            let rOpen0 = MbsSealing.openRecordInto store h0 (View.ofArray readV1)
+            let inactClear0 = match MbsSealing.isInactiveSlotClear store h0 with Ok true -> true | _ -> false
+            checkTest st (isOkUnit rPut0 && isOkUnit rPut1 && isOkUnit rOpen0 && arraysEqual readV1 ptV1 && MbsSealing.isPrivateStagingClear store && inactClear0) "MBS Store (#30): 5-step putRecord + openRecordInto round-trip with clean staging & reclaimed prior slot"
+
+            // Capture committed Gen 1 envelope of Slot 0 and run POSITIVE control through openExternalEnvelopeAgainstSlotInto!
+            let staleEnvGen1 : int array = Array.zeroCreate (ptV1.Length + 34)
+            let capLen1 = match MbsSealing.readCommittedEnvelopeInto store h0 (View.ofArray staleEnvGen1) with Ok n -> n | Error _ -> -1
+            let posExtOut : int array = Array.zeroCreate ptV1.Length
+            let rPosExt = MbsSealing.openExternalEnvelopeAgainstSlotInto store h0 (View.asReadOnly (View.ofArray staleEnvGen1)) (View.ofArray posExtOut)
+            checkTest st (capLen1 = ptV1.Length + 34 && isOkUnit rPosExt && arraysEqual posExtOut ptV1 && MbsSealing.isPrivateStagingClear store) "MBS Store (#30): positive control openExternalEnvelopeAgainstSlotInto decrypts authentic current envelope cleanly"
+
+            // Falsified #1: Slot-swap (Slot 0 committed envelope presented to Slot 1) -> AuthenticationFailed, untouched sentinel, clean staging
+            let swapOut : int array = Array.zeroCreate ptSlot1.Length
+            fillByte swapOut 165
+            let rSwap = MbsSealing.openExternalEnvelopeAgainstSlotInto store h1 (View.asReadOnly (View.ofArray staleEnvGen1)) (View.ofArray swapOut)
+            checkTest st (isAuthFailed rSwap && allEqualByte swapOut 165 && MbsSealing.isPrivateStagingClear store) "MBS Falsified (#30): slot-swap rejected with AuthenticationFailed, sentinel untouched, staging cleared"
+
+            // Falsified #2: Truncated envelope -> InvalidLength, untouched sentinel
+            let truncEnv : int array = Array.zeroCreate (staleEnvGen1.Length - 1)
+            let mutable ti = 0
+            while ti < truncEnv.Length do truncEnv.[ti] <- staleEnvGen1.[ti]; ti <- ti + 1
+            fillByte readV1 180
+            let rTrunc = MbsSealing.openExternalEnvelopeAgainstSlotInto store h0 (View.asReadOnly (View.ofArray truncEnv)) (View.ofArray readV1)
+            checkTest st (isInvalidLen rTrunc && allEqualByte readV1 180 && MbsSealing.isPrivateStagingClear store) "MBS Falsified (#30): truncated envelope rejected with InvalidLength, sentinel untouched"
+
+            // Falsified #3: Altered header version / ciphertext / tag -> AuthenticationFailed
+            let badTagEnv : int array = Array.zeroCreate staleEnvGen1.Length
+            ti <- 0
+            while ti < staleEnvGen1.Length do badTagEnv.[ti] <- staleEnvGen1.[ti]; ti <- ti + 1
+            badTagEnv.[badTagEnv.Length - 1] <- badTagEnv.[badTagEnv.Length - 1] ^^^ 1
+            fillByte readV1 195
+            let rBadTag = MbsSealing.openExternalEnvelopeAgainstSlotInto store h0 (View.asReadOnly (View.ofArray badTagEnv)) (View.ofArray readV1)
+            checkTest st (isAuthFailed rBadTag && allEqualByte readV1 195 && MbsSealing.isPrivateStagingClear store) "MBS Falsified (#30): tampered tag rejected with AuthenticationFailed, sentinel untouched, staging cleared"
+
+            // Falsified #4: Out-of-order step invocation (Step 3 without Step 1/2) -> InvalidPublicInput
+            let outOfOrderRefused =
+                match MbsSealing.beginWrite store h0 ptV2.Length with
+                | Error _ -> false
+                | Ok txBad ->
+                    let rSkip = MbsSealing.step3WriteInactiveSlot store txBad
+                    MbsSealing.abortPendingWrite store txBad
+                    match rSkip with Error InvalidPublicInput -> true | _ -> false
+            checkTest st outOfOrderRefused "MBS Falsified (#30): skipping Step 1/2 to Step 3 refused with InvalidPublicInput"
+
+            // Power-cut boundary #1: Crash AFTER Step 1 (reserved 3 nonces; HWM advances 2 -> 5; unused nonces discarded!)
+            let cutStep1Ok =
+                match MbsSealing.beginWrite store h0 ptV2.Length with
+                | Error _ -> false
+                | Ok tx1 ->
+                    let r1 = MbsSealing.step1ReserveNonceRange store tx1 3
+                    let rRec = MbsSealing.recoverStoreAfterRestart store 1 (View.asReadOnly (View.ofArray mbsKey1))
+                    let snap1 = MbsSealing.snapshotStore store
+                    let chk : int array = Array.zeroCreate ptV1.Length
+                    let rOp = MbsSealing.openRecordInto store h0 (View.ofArray chk)
+                    isOkUnit r1 && isOkUnit rRec && snap1.DurableHighWaterMark = 5 && not snap1.HasPendingWrite && isOkUnit rOp && arraysEqual chk ptV1
+            checkTest st cutStep1Ok "MBS Power-Cut Step 1 (#30): crash after nonce reservation discards 3 unused nonces (HWM=5) and preserves Gen 1"
+
+            // Power-cut boundary #2: Crash AFTER Step 2 (sealed into volatile private staging; recovery wipes staging & discards remaining nonces!)
+            let cutStep2Ok =
+                match MbsSealing.beginWrite store h0 ptV2.Length with
+                | Error _ -> false
+                | Ok tx2 ->
+                    let r1 = MbsSealing.step1ReserveNonceRange store tx2 3
+                    let r2 = MbsSealing.step2SealIntoPrivateBuffer store tx2 (View.asReadOnly (View.ofArray ptV2))
+                    let rRec = MbsSealing.recoverStoreAfterRestart store 1 (View.asReadOnly (View.ofArray mbsKey1))
+                    let snap2 = MbsSealing.snapshotStore store
+                    let chk : int array = Array.zeroCreate ptV1.Length
+                    let rOp = MbsSealing.openRecordInto store h0 (View.ofArray chk)
+                    isOkUnit r1 && isOkUnit r2 && isOkUnit rRec && snap2.DurableHighWaterMark = 8 && MbsSealing.isPrivateStagingClear store && isOkUnit rOp && arraysEqual chk ptV1
+            checkTest st cutStep2Ok "MBS Power-Cut Step 2 (#30): crash after private-buffer seal wipes volatile staging, discards unused nonces (HWM=8), and preserves Gen 1"
+
+            // Power-cut boundary #3: Crash AFTER Step 3 (inactive slot written, atomic commit NOT yet run -> recovery erases inactive slot & preserves Gen 1!)
+            let cutStep3Ok =
+                match MbsSealing.beginWrite store h0 ptV2.Length with
+                | Error _ -> false
+                | Ok tx3 ->
+                    let r1 = MbsSealing.step1ReserveNonceRange store tx3 2
+                    let r2 = MbsSealing.step2SealIntoPrivateBuffer store tx3 (View.asReadOnly (View.ofArray ptV2))
+                    let r3 = MbsSealing.step3WriteInactiveSlot store tx3
+                    let rRec = MbsSealing.recoverStoreAfterRestart store 1 (View.asReadOnly (View.ofArray mbsKey1))
+                    let snap3 = MbsSealing.snapshotStore store
+                    let chk : int array = Array.zeroCreate ptV1.Length
+                    let rOp = MbsSealing.openRecordInto store h0 (View.ofArray chk)
+                    let inactClr = match MbsSealing.isInactiveSlotClear store h0 with Ok true -> true | _ -> false
+                    isOkUnit r1 && isOkUnit r2 && isOkUnit r3 && isOkUnit rRec && snap3.DurableHighWaterMark = 10 && inactClr && isOkUnit rOp && arraysEqual chk ptV1
+            checkTest st cutStep3Ok "MBS Power-Cut Step 3 (#30): crash before atomic commit erases uncommitted inactive slot, advances HWM=10, and preserves Gen 1"
+
+            // Power-cut boundary #4: Crash AFTER Step 4 (atomic commit persisted, Step 5 reclamation NOT yet run -> recovery preserves Gen 2 AND completes Step 5 reclamation!)
+            let cutStep4Ok =
+                match MbsSealing.beginWrite store h0 ptV2.Length with
+                | Error _ -> false
+                | Ok tx4 ->
+                    let r1 = MbsSealing.step1ReserveNonceRange store tx4 2
+                    let r2 = MbsSealing.step2SealIntoPrivateBuffer store tx4 (View.asReadOnly (View.ofArray ptV2))
+                    let r3 = MbsSealing.step3WriteInactiveSlot store tx4
+                    let r4 = MbsSealing.step4AtomicCommit store tx4
+                    let rRec = MbsSealing.recoverStoreAfterRestart store 1 (View.asReadOnly (View.ofArray mbsKey1))
+                    let snap4 = MbsSealing.snapshotStore store
+                    let chk2 : int array = Array.zeroCreate ptV2.Length
+                    let rOp = MbsSealing.openRecordInto store h0 (View.ofArray chk2)
+                    let inactClr = match MbsSealing.isInactiveSlotClear store h0 with Ok true -> true | _ -> false
+                    let genNow = match MbsSealing.snapshotSlot store h0 with Ok ss -> ss.Generation | Error _ -> -1
+                    isOkUnit r1 && isOkUnit r2 && isOkUnit r3 && isOkUnit r4 && isOkUnit rRec && snap4.DurableHighWaterMark = 12 && genNow = 2 && inactClr && isOkUnit rOp && arraysEqual chk2 ptV2
+            checkTest st cutStep4Ok "MBS Power-Cut Step 4 (#30): crash after atomic commit preserves Gen 2, completes Step 5 prior-slot zeroization, and advances HWM=12"
+
+            // Falsified #5: Valid-but-stale ciphertext (Gen 1 valid envelope under same key/epoch replayed against Gen 2!) -> AuthenticationFailed
+            // Note: ptV1.Length <> ptV2.Length, so let's also test SAME-length valid-but-stale replay on Slot 1!
+            let ptSlot1V2 = String.toBytes "cred-slot1-gen2-secret"
+            let staleSlot1Env : int array = Array.zeroCreate (ptSlot1.Length + 34)
+            let _ = MbsSealing.readCommittedEnvelopeInto store h1 (View.ofArray staleSlot1Env)
+            let rPut1V2 = MbsSealing.putRecord store h1 2 (View.asReadOnly (View.ofArray ptSlot1V2))
+            fillByte swapOut 210
+            let rStaleReplay = MbsSealing.openExternalEnvelopeAgainstSlotInto store h1 (View.asReadOnly (View.ofArray staleSlot1Env)) (View.ofArray swapOut)
+            checkTest st (isOkUnit rPut1V2 && isAuthFailed rStaleReplay && allEqualByte swapOut 210 && MbsSealing.isPrivateStagingClear store) "MBS Falsified (#30): valid-but-stale Gen 1 ciphertext (same key/epoch/length!) rejected against Gen 2 with AuthenticationFailed"
+
+            // Power-cut boundary #5: Full 5-step completion + interleaved openRecordInto/openExternalEnvelopeAgainstSlotInto between Step 2 & Step 3!
+            // Proves open's dedicated OpenStagingBuf never clobbers an in-flight Step 2 sealed envelope in PrivateStagingBuf!
+            let cutStep5Ok =
+                match MbsSealing.beginWrite store h0 ptV3.Length with
+                | Error _ -> false
+                | Ok tx5 ->
+                    let r1 = MbsSealing.step1ReserveNonceRange store tx5 4
+                    let r2 = MbsSealing.step2SealIntoPrivateBuffer store tx5 (View.asReadOnly (View.ofArray ptV3))
+                    // Interleave BOTH openRecordInto AND openExternalEnvelopeAgainstSlotInto on Slot 1 while Slot 0 is sealed in PrivateStagingBuf!
+                    let midRead1 : int array = Array.zeroCreate ptSlot1V2.Length
+                    let rMidOpen = MbsSealing.openRecordInto store h1 (View.ofArray midRead1)
+                    let midEnv1 : int array = Array.zeroCreate (ptSlot1V2.Length + 34)
+                    let _ = MbsSealing.readCommittedEnvelopeInto store h1 (View.ofArray midEnv1)
+                    let midExt1 : int array = Array.zeroCreate ptSlot1V2.Length
+                    let rMidExt = MbsSealing.openExternalEnvelopeAgainstSlotInto store h1 (View.asReadOnly (View.ofArray midEnv1)) (View.ofArray midExt1)
+                    let r3 = MbsSealing.step3WriteInactiveSlot store tx5
+                    let r4 = MbsSealing.step4AtomicCommit store tx5
+                    let r5 = MbsSealing.step5ReclaimPriorSlot store tx5
+                    let rRec = MbsSealing.recoverStoreAfterRestart store 1 (View.asReadOnly (View.ofArray mbsKey1))
+                    let snap5 = MbsSealing.snapshotStore store
+                    let chk3 : int array = Array.zeroCreate ptV3.Length
+                    let rOp = MbsSealing.openRecordInto store h0 (View.ofArray chk3)
+                    isOkUnit r1 && isOkUnit r2
+                    && isOkUnit rMidOpen && arraysEqual midRead1 ptSlot1V2
+                    && isOkUnit rMidExt && arraysEqual midExt1 ptSlot1V2
+                    && isOkUnit r3 && isOkUnit r4 && isOkUnit r5
+                    && isOkUnit rRec && snap5.DurableHighWaterMark = 18 && snap5.RemainingBeforeRekey = 2
+                    && isOkUnit rOp && arraysEqual chk3 ptV3 && MbsSealing.isPrivateStagingClear store
+            checkTest st cutStep5Ok "MBS Power-Cut Step 5 + Interleaved Open (#30): opening Slot 1 between Step 2 & Step 3 never clobbers Slot 0's sealed write; post-reclamation restart preserves Gen 3"
+
+            // Forced rekey BEFORE exhaustion: requesting 3 nonces when RemainingBeforeRekey = 2 fails closed with ExhaustedRandomness!
+            let rForceRekey = MbsSealing.putRecord store h0 3 (View.asReadOnly (View.ofArray ptV3))
+            checkTest st (isExhaustedCrypto rForceRekey) "MBS Rekey Gate (#30): reservation crossing RekeyReserveMargin fails closed with ExhaustedRandomness before exhaustion"
+
+            // Falsified #6: Store-level epoch rollback on restart recovery (0 < 1) -> StaleKeyReference
+            checkTest st (isStaleKey (MbsSealing.recoverStoreAfterRestart store 0 (View.asReadOnly (View.ofArray mbsKey1)))) "MBS Falsified (#30): recoverStoreAfterRestart at lower epoch (0 < 1) refused with StaleKeyReference"
+
+            // Falsified #7: Rekey rollback (epoch 1 <= 1) refused with StaleKeyReference
+            checkTest st (isStaleKey (MbsSealing.rekeyStore store 1 (View.asReadOnly (View.ofArray mbsKey2)))) "MBS Falsified (#30): rekeyStore at same epoch (1 <= 1) refused with StaleKeyReference"
+
+            // Power-cut DURING rekeying (after inactive slots are re-sealed under Epoch 2, BEFORE atomic commit):
+            //   1. Recovery at Epoch 1 wipes uncommitted Epoch 2 inactive slots and preserves Epoch 1 records.
+            //   2. HighestAttemptedEpoch stays 2, so retrying rekey at Epoch 2 FAILS CLOSED with StaleKeyReference (zero 2||0 nonce reuse!).
+            let cutDuringRekeyOk =
+                match MbsSealing.beginRekey store 2 (View.asReadOnly (View.ofArray mbsKey2)) with
+                | Error _ -> false
+                | Ok rkCut ->
+                    let rReseal = MbsSealing.step1RekeyResealInactiveSlots store rkCut
+                    // Simulate power cut before step2RekeyAtomicCommit!
+                    let rRec = MbsSealing.recoverStoreAfterRestart store 1 (View.asReadOnly (View.ofArray mbsKey1))
+                    let snapCut = MbsSealing.snapshotStore store
+                    let chkStill1 : int array = Array.zeroCreate ptV3.Length
+                    let rOp1 = MbsSealing.openRecordInto store h0 (View.ofArray chkStill1)
+                    let inactClr = match MbsSealing.isInactiveSlotClear store h0 with Ok true -> true | _ -> false
+                    let rRetrySameEpoch = MbsSealing.rekeyStore store 2 (View.asReadOnly (View.ofArray mbsKey2))
+                    isOkUnit rReseal && isOkUnit rRec && snapCut.KeyEpoch = 1 && snapCut.HighestAttemptedEpoch = 2
+                    && not snapCut.HasPendingWrite && inactClr && isOkUnit rOp1 && arraysEqual chkStill1 ptV3
+                    && isStaleKey rRetrySameEpoch
+            checkTest st cutDuringRekeyOk "MBS Power-Cut Rekey (#30, #53): crash mid-rekey preserves Epoch 1, wipes uncommitted slots, and refuses Epoch 2 retry (zero nonce reuse)"
+
+            // Valid rekey to Epoch 3 (strictly > HighestAttemptedEpoch = 2): re-seals both occupied slots, wipes old key & old slots, resets budget, rejects old-epoch envelope!
+            let oldEpochEnv : int array = Array.zeroCreate (ptV3.Length + 34)
+            let _ = MbsSealing.readCommittedEnvelopeInto store h0 (View.ofArray oldEpochEnv)
+            let rRekey = MbsSealing.rekeyStore store 3 (View.asReadOnly (View.ofArray mbsKey2))
+            let snapRk = MbsSealing.snapshotStore store
+            let chkRk0 : int array = Array.zeroCreate ptV3.Length
+            let chkRk1 : int array = Array.zeroCreate ptSlot1V2.Length
+            let rOpRk0 = MbsSealing.openRecordInto store h0 (View.ofArray chkRk0)
+            let rOpRk1 = MbsSealing.openRecordInto store h1 (View.ofArray chkRk1)
+            let rOldEnvAfterRk = MbsSealing.openExternalEnvelopeAgainstSlotInto store h0 (View.asReadOnly (View.ofArray oldEpochEnv)) (View.ofArray chkRk0)
+            let inactRk0 = match MbsSealing.isInactiveSlotClear store h0 with Ok true -> true | _ -> false
+            checkTest st (isOkUnit rRekey && snapRk.KeyEpoch = 3 && snapRk.HighestAttemptedEpoch = 3 && snapRk.DurableHighWaterMark = 2 && isOkUnit rOpRk0 && arraysEqual chkRk0 ptV3 && isOkUnit rOpRk1 && arraysEqual chkRk1 ptSlot1V2 && isStaleKey rOldEnvAfterRk && inactRk0) "MBS Rekey (#30): rekeyStore to Epoch 3 re-seals all records, resets budget, wipes prior slots, and rejects Epoch 1 envelope with StaleKeyReference"
+
+            // Eviction + stale handle rejection
+            let rEvict = MbsSealing.evictRecord store h1
+            let rStaleHandle = MbsSealing.openRecordInto store h1 (View.ofArray chkRk1)
+            checkTest st (isOkUnit rEvict && isStaleKey rStaleHandle) "MBS Evict (#30): evicted handle fails closed with StaleKeyReference"
+
+            // Zero-byte record round-trip on re-allocated slot + zeroizeStore
+            match MbsSealing.allocateRecordHandle store with
+            | Error _ -> checkTest st false "MBS Store (#30): re-allocation after evict failed"
+            | Ok h2 ->
+                let rPutEmpty = MbsSealing.putRecord store h2 1 emptyView
+                let emptyOut : int array = Array.zeroCreate 0
+                let rOpenEmpty = MbsSealing.openRecordInto store h2 (View.ofArray emptyOut)
+                checkTest st (isOkUnit rPutEmpty && isOkUnit rOpenEmpty && MbsSealing.handleRecordId h2 > MbsSealing.handleRecordId h1) "MBS Store (#30): 0-byte record round-trip on reclaimed slot with strictly monotonic RecordId"
+                MbsSealing.zeroizeStore store
+                let zRefused = match MbsSealing.openRecordInto store h0 (View.ofArray chkRk0) with Error UnavailableCapability -> true | _ -> false
+                checkTest st zRefused "MBS Store (#30): zeroizeStore closes store with UnavailableCapability"
+        | _ -> checkTest st false "MBS Store (#30): allocateRecordHandle failed"
 
     // HKDF-SHA256 alias safety (#46 item 6): outOkm overlapping prk32 across 2 blocks (64B) matches non-aliased output
     let hkAliasPrk = hexToBytes "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
@@ -678,6 +953,35 @@ let evalSpec (spec: string) : int =
                     else
                         Console.writeln "ERR:gen"
                         0
+        elif sliceEqualsAscii bytes 0 opEnd "mbs-seal" && cCount = 4 then
+            let storeId = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
+            let epoch = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let key = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let pt = hexSliceToBytes bytes (colons.[3] + 1) len
+            let cfg : MbsStoreConfig = {
+                StoreId = storeId; SlotCount = 2; MaxPlaintextBytes = 256
+                InitialKeyEpoch = epoch; LastDurableEpoch = -1; MaxInvocationsPerEpoch = 16; RekeyReserveMargin = 2
+            }
+            match MbsSealing.createStore cfg (View.asReadOnly (View.ofArray key)) with
+            | Error e -> let tg = cryptoErrTag e in Console.writeln $"ERR:{tg}"; 0
+            | Ok st ->
+                match MbsSealing.allocateRecordHandle st with
+                | Error e -> let tg = cryptoErrTag e in Console.writeln $"ERR:{tg}"; 0
+                | Ok h ->
+                    match MbsSealing.putRecord st h 1 (View.asReadOnly (View.ofArray pt)) with
+                    | Error e -> let tg = cryptoErrTag e in Console.writeln $"ERR:{tg}"; 0
+                    | Ok () ->
+                        let env : int array = Array.zeroCreate (pt.Length + 34)
+                        match MbsSealing.readCommittedEnvelopeInto st h (View.ofArray env), MbsSealing.snapshotSlot st h with
+                        | Ok _, Ok ss ->
+                            let eh = bytesToHex env
+                            MbsSealing.zeroizeStore st
+                            Console.writeln $"OK:{ss.RecordId}:{ss.Generation}:{eh}"
+                            0
+                        | _ ->
+                            MbsSealing.zeroizeStore st
+                            Console.writeln "ERR:read"
+                            0
         else
             Console.ewriteln "ERR:unknown-op"
             2

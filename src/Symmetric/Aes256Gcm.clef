@@ -19,24 +19,26 @@ type MbsRecordIdentity = {
     KeyEpoch: int
 }
 
-type MbsNonceRange = {
-    KeyEpoch: int
-    StartCounter: int
-    EndExclusive: int
-}
-
 signature
     type MbsEpochNonceBudget
+    type MbsNonceRange
     val aes256EncryptBlockInto (key32: ReadOnlyView<int>) (block16: ReadOnlyView<int>) (outBlock16: View<int>) : Result<unit, CryptoError>
     val sealInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
     val openInto (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
-    val createMbsNonceBudget (keyEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError>
+    val createMbsNonceBudget (keyEpoch: int) (lastDurableEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError>
     val resumeMbsNonceBudget (keyEpoch: int) (previousEpoch: int) (durableHighWaterMark: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError>
+    val currentMbsEpoch (budget: MbsEpochNonceBudget) : int
     val currentMbsHighWaterMark (budget: MbsEpochNonceBudget) : int
+    val remainingMbsNonces (budget: MbsEpochNonceBudget) : int
     val reserveMbsNonceRange (budget: MbsEpochNonceBudget) (count: int) : Result<MbsNonceRange, CryptoError>
-    val formatMbsNonceFromRangeInto (range: MbsNonceRange) (offsetInRange: int) (outNonce12: View<int>) : Result<unit, CryptoError>
+    val mbsNonceRangeEpoch (range: MbsNonceRange) : int
+    val mbsNonceRangeStart (range: MbsNonceRange) : int
+    val mbsNonceRangeEndExclusive (range: MbsNonceRange) : int
+    val mbsNonceRangeRemaining (range: MbsNonceRange) : int
+    val consumeMbsNonceFromRangeInto (range: MbsNonceRange) (outNonce12: View<int>) : Result<unit, CryptoError>
     val reserveMbsNonceInto (budget: MbsEpochNonceBudget) (outNonce12: View<int>) : Result<unit, CryptoError>
     val buildMbsTrustedAadInto (id: MbsRecordIdentity) (outAad34: View<int>) : Result<unit, CryptoError>
+    val sealMbsEnvelopeWithRangeInto (key32: ReadOnlyView<int>) (range: MbsNonceRange) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
     val sealMbsEnvelopeInto (key32: ReadOnlyView<int>) (budget: MbsEpochNonceBudget) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError>
     val openMbsEnvelopeInto (key32: ReadOnlyView<int>) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
 end
@@ -62,6 +64,13 @@ module Aes256Gcm : gradeZero =
         KeyEpoch: int
         MaxInvocations: int
         mutable IssuedCount: int
+    }
+
+    type MbsNonceRange = {
+        KeyEpoch: int
+        StartCounter: int
+        EndExclusive: int
+        mutable NextCounter: int
     }
 
     let rconTable : int array = [ 1; 2; 4; 8; 16; 32; 64 ]
@@ -691,10 +700,14 @@ module Aes256Gcm : gradeZero =
                 Octets.zeroize (View.ofArray computedTag)
                 if tagOk then Ok () else Error AuthenticationFailed
 
-    // MBS Epoch Nonce Budget & Durable High-Water-Mark Resume (Key-Custody-Entropy-and-Sealing, #46 item 1).
-    let createMbsNonceBudget (keyEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError> =
-        if keyEpoch < 0 || keyEpoch > W32 || maxInvocations <= 0 || maxInvocations > MAX_MBS_INVOCATIONS then
+    // MBS Epoch Nonce Budget & Durable High-Water-Mark Resume (Key-Custody-Entropy-and-Sealing, #46, #53).
+    // Requires lastDurableEpoch (-1 strictly for genesis creation); refuses keyEpoch <= lastDurableEpoch
+    // with StaleKeyReference so a restarted process can NEVER silently recreate an active epoch at counter 0.
+    let createMbsNonceBudget (keyEpoch: int) (lastDurableEpoch: int) (maxInvocations: int) : Result<MbsEpochNonceBudget, CryptoError> =
+        if keyEpoch < 0 || keyEpoch > W32 || lastDurableEpoch < -1 || lastDurableEpoch > W32 || maxInvocations <= 0 || maxInvocations > MAX_MBS_INVOCATIONS then
             Error InvalidPublicInput
+        elif keyEpoch <= lastDurableEpoch then
+            Error StaleKeyReference
         else
             Ok { KeyEpoch = keyEpoch; MaxInvocations = maxInvocations; IssuedCount = 0 }
 
@@ -716,8 +729,15 @@ module Aes256Gcm : gradeZero =
         else
             Ok { KeyEpoch = keyEpoch; MaxInvocations = maxInvocations; IssuedCount = durableHighWaterMark }
 
+    let currentMbsEpoch (budget: MbsEpochNonceBudget) : int =
+        budget.KeyEpoch
+
     let currentMbsHighWaterMark (budget: MbsEpochNonceBudget) : int =
         budget.IssuedCount
+
+    let remainingMbsNonces (budget: MbsEpochNonceBudget) : int =
+        if budget.IssuedCount >= budget.MaxInvocations then 0
+        else budget.MaxInvocations - budget.IssuedCount
 
     // Atomically reserve a contiguous range [StartCounter, EndExclusive) of nonces so the MBS/Platform owner
     // can durably persist EndExclusive as the new high-water mark before issuing any nonce in the range.
@@ -730,16 +750,31 @@ module Aes256Gcm : gradeZero =
             let startCtr = budget.IssuedCount
             let endExcl = startCtr + count
             budget.IssuedCount <- endExcl
-            Ok { KeyEpoch = budget.KeyEpoch; StartCounter = startCtr; EndExclusive = endExcl }
+            Ok { KeyEpoch = budget.KeyEpoch; StartCounter = startCtr; EndExclusive = endExcl; NextCounter = startCtr }
 
-    let formatMbsNonceFromRangeInto (range: MbsNonceRange) (offsetInRange: int) (outNonce12: View<int>) : Result<unit, CryptoError> =
+    let mbsNonceRangeEpoch (range: MbsNonceRange) : int =
+        range.KeyEpoch
+
+    let mbsNonceRangeStart (range: MbsNonceRange) : int =
+        range.StartCounter
+
+    let mbsNonceRangeEndExclusive (range: MbsNonceRange) : int =
+        range.EndExclusive
+
+    let mbsNonceRangeRemaining (range: MbsNonceRange) : int =
+        if range.NextCounter >= range.EndExclusive then 0
+        else range.EndExclusive - range.NextCounter
+
+    // Monotonically consume one unique nonce from an authentic reserved MbsNonceRange (each counter issued at most once).
+    let consumeMbsNonceFromRangeInto (range: MbsNonceRange) (outNonce12: View<int>) : Result<unit, CryptoError> =
         if View.length outNonce12 <> MBS_NONCE_LEN then
             Error InvalidLength
-        elif range.KeyEpoch < 0 || range.KeyEpoch > W32 || range.StartCounter < 0 || range.EndExclusive <= range.StartCounter || offsetInRange < 0 || range.StartCounter + offsetInRange >= range.EndExclusive then
+        elif range.NextCounter < range.StartCounter || range.NextCounter >= range.EndExclusive then
             Octets.zeroize outNonce12
-            Error InvalidPublicInput
+            Error ExhaustedRandomness
         else
-            let ctr = range.StartCounter + offsetInRange
+            let ctr = range.NextCounter
+            range.NextCounter <- ctr + 1
             let buf : int array = Array.zeroCreate 12
             storeU32BeArray buf 0 range.KeyEpoch
             storeU64BeArray buf 4 ctr
@@ -788,6 +823,56 @@ module Aes256Gcm : gradeZero =
                 i <- i + 1
             Ok ()
 
+    // Shared canonical envelope sealing over an already-allocated 12-byte nonce.
+    let sealMbsEnvelopeWithNonceInto (key32: ReadOnlyView<int>) (nonceArr: int array) (id: MbsRecordIdentity) (aadArr: int array) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length plaintext
+        let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) outEnvelope
+        let sealRes =
+            if ptLen = 0 then
+                let emptyCt : int array = Array.zeroCreate 0
+                sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext (View.ofArray emptyCt) tagView
+            else
+                let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
+                sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext ctView tagView
+        match sealRes with
+        | Error err ->
+            Octets.zeroize outEnvelope
+            Error err
+        | Ok () ->
+            let epochBuf : int array = Array.zeroCreate 4
+            storeU32BeArray epochBuf 0 id.KeyEpoch
+            outEnvelope.[0] <- MBS_VERSION
+            outEnvelope.[1] <- MBS_SUITE_AES256_GCM
+            outEnvelope.[2] <- epochBuf.[0]
+            outEnvelope.[3] <- epochBuf.[1]
+            outEnvelope.[4] <- epochBuf.[2]
+            outEnvelope.[5] <- epochBuf.[3]
+            let mutable i = 0
+            while i < MBS_NONCE_LEN do
+                outEnvelope.[6 + i] <- nonceArr.[i]
+                i <- i + 1
+            Ok ()
+
+    // Canonical MBS envelope consuming one nonce from a pre-reserved opaque MbsNonceRange (#30, #53).
+    let sealMbsEnvelopeWithRangeInto (key32: ReadOnlyView<int>) (range: MbsNonceRange) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length plaintext
+        if View.length outEnvelope <> ptLen + MBS_OVERHEAD then
+            Error InvalidLength
+        elif range.KeyEpoch <> id.KeyEpoch then
+            Error StaleKeyReference
+        else
+            let aadArr : int array = Array.zeroCreate MBS_AAD_LEN
+            match buildMbsTrustedAadInto id (View.ofArray aadArr) with
+            | Error err -> Error err
+            | Ok () ->
+                let nonceArr : int array = Array.zeroCreate MBS_NONCE_LEN
+                match consumeMbsNonceFromRangeInto range (View.ofArray nonceArr) with
+                | Error err ->
+                    Octets.zeroize outEnvelope
+                    Error err
+                | Ok () ->
+                    sealMbsEnvelopeWithNonceInto key32 nonceArr id aadArr plaintext outEnvelope
+
     // Canonical MBS envelope: version(1) || suite(1) || epoch_u32_be(4) || nonce(12) || ciphertext(N) || tag(16).
     let sealMbsEnvelopeInto (key32: ReadOnlyView<int>) (budget: MbsEpochNonceBudget) (id: MbsRecordIdentity) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
         let ptLen = View.length plaintext
@@ -806,32 +891,7 @@ module Aes256Gcm : gradeZero =
                     Octets.zeroize outEnvelope
                     Error err
                 | Ok () ->
-                    let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) outEnvelope
-                    let sealRes =
-                        if ptLen = 0 then
-                            let emptyCt : int array = Array.zeroCreate 0
-                            sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext (View.ofArray emptyCt) tagView
-                        else
-                            let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
-                            sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext ctView tagView
-                    match sealRes with
-                    | Error err ->
-                        Octets.zeroize outEnvelope
-                        Error err
-                    | Ok () ->
-                        let epochBuf : int array = Array.zeroCreate 4
-                        storeU32BeArray epochBuf 0 id.KeyEpoch
-                        outEnvelope.[0] <- MBS_VERSION
-                        outEnvelope.[1] <- MBS_SUITE_AES256_GCM
-                        outEnvelope.[2] <- epochBuf.[0]
-                        outEnvelope.[3] <- epochBuf.[1]
-                        outEnvelope.[4] <- epochBuf.[2]
-                        outEnvelope.[5] <- epochBuf.[3]
-                        let mutable i = 0
-                        while i < MBS_NONCE_LEN do
-                            outEnvelope.[6 + i] <- nonceArr.[i]
-                            i <- i + 1
-                        Ok ()
+                    sealMbsEnvelopeWithNonceInto key32 nonceArr id aadArr plaintext outEnvelope
 
     // Open canonical MBS envelope, enforcing version/suite/epoch against trusted store identity BEFORE release.
     let openMbsEnvelopeInto (key32: ReadOnlyView<int>) (id: MbsRecordIdentity) (envelope: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError> =
