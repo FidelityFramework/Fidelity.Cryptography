@@ -893,6 +893,28 @@
           "localPath": null
         }
       ]
+    },
+    {
+      "id": "lattice-safe-falcon-rs-ipd-kats",
+      "category": "AuthoritativeKat",
+      "standard": "FIPS-206-IPD-KAT",
+      "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
+      "repositoryUrl": "https://github.com/lattice-safe/falcon-rs",
+      "commitSha": "4ac07dd884818e3af568bcc7bc0012b9b4da6329",
+      "releaseTag": "falcon-rs-0.4.0-ipd-kats",
+      "license": "MIT",
+      "auditReference": "Upstream lattice-safe/falcon-rs FIPS 206 IPD API vectors extracted from pornin/c-fn-dsa @ 1b858880 (raw, sha256/sha512/sha3-256/sha3-512 pre-hash, and external-mu for FN-DSA-512 & FN-DSA-1024, #50)",
+      "errataDisposition": "fips206-pre-final-c-fn-dsa-api-vectors-kat",
+      "usagePolicy": "ReadOnlySpecCrossCheck",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "tests/fixtures/c-fn-dsa/api_vectors.txt",
+          "bytes": 240853,
+          "sha256": "6bedb513b962694ae0b4ef071697583a10263de81b6dfc8b47c5f19bfc6b24eb",
+          "localPath": null
+        }
+      ]
     }
   ]
 }

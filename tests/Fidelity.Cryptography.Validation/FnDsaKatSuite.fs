@@ -498,9 +498,11 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
             Path.Combine(repoRoot, "artifacts/upstream-cache/falcon-sign-nist-kat-r3/d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47/KAT/falcon512-KAT.rsp")
         let nistR3Kat1024Path =
             Path.Combine(repoRoot, "artifacts/upstream-cache/falcon-sign-nist-kat-r3/d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47/KAT/falcon1024-KAT.rsp")
+        let ipdApiVectorsPath =
+            Path.Combine(repoRoot, "artifacts/upstream-cache/lattice-safe-falcon-rs-ipd-kats/4ac07dd884818e3af568bcc7bc0012b9b4da6329/tests/fixtures/c-fn-dsa/api_vectors.txt")
 
-        if not (File.Exists(cFnDsaTestPath)) || not (File.Exists(fxpSignKatPath)) || not (File.Exists(nistR3Kat512Path)) || not (File.Exists(nistR3Kat1024Path)) then
-            Error "Required SHA-256-verified pornin/c-fn-dsa, fxp-falcon-py, or official NIST Falcon Round-3 KAT.rsp files missing from cache."
+        if not (File.Exists(cFnDsaTestPath)) || not (File.Exists(fxpSignKatPath)) || not (File.Exists(nistR3Kat512Path)) || not (File.Exists(nistR3Kat1024Path)) || not (File.Exists(ipdApiVectorsPath)) then
+            Error "Required SHA-256-verified pornin/c-fn-dsa, fxp-falcon-py, lattice-safe/falcon-rs IPD api_vectors.txt, or official NIST Falcon Round-3 KAT.rsp files missing from cache."
         else
             // 2. Compile BOTH standalone verify-only Signature.Verify library and verify-only FnDsaTests binary.
             let binaryPath = Path.Combine(repoRoot, "tests/build/Fidelity.Cryptography.FnDsaTests")
@@ -661,6 +663,87 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                     notes.Add($"FIPS 206 / c-fn-dsa pre-hash mu OID differential across all 9 NIST hashes (incl. SHA-384, SHA-512/256, SHA3-384): {phPass}/{allPreHashOids.Length} matched bit-for-bit")
                             | _ ->
                                 record false "Failed to parse KAT_512/1024 arrays from pinned test_fndsa.c."
+
+                            // 4c. Pinned lattice-safe/falcon-rs FIPS 206 IPD API vectors (extracted from pornin/c-fn-dsa @ 1b858880, #50):
+                            //     ALL 26 vectors (14 FN-DSA-512 + 12 FN-DSA-1024: raw, sha256/sha512/sha3-256/sha3-512 positive pre-hash signatures, extmu)
+                            //     + OID-leaf-swap & pre-hash tamper negatives asserting SignatureInvalid (OK:invalid).
+                            let apiLines =
+                                File.ReadAllLines(ipdApiVectorsPath)
+                                |> Array.filter (fun l -> not (String.IsNullOrWhiteSpace(l)) && not (l.StartsWith("#")))
+                            record (apiLines.Length = 26) $"Expected 26 pinned IPD API vectors in api_vectors.txt, found {apiLines.Length}."
+                            let apiPosSpecs = ResizeArray<string>()
+                            let apiPosExpected = ResizeArray<string>()
+                            let apiPosLabels = ResizeArray<string>()
+                            let apiNegSpecs = ResizeArray<string * string * string>()
+                            let mutable preHashPosCount = 0
+                            for rowIdx = 0 to apiLines.Length - 1 do
+                                let cols = apiLines.[rowIdx].Split('|')
+                                if cols.Length <> 10 then
+                                    record false $"api_vectors.txt row {rowIdx}: expected 10 columns, got {cols.Length}."
+                                else
+                                    let logn = Int32.Parse(cols.[0])
+                                    let pStr = if logn = 9 then "512" else "1024"
+                                    let ctxHex = cols.[2].ToLowerInvariant()
+                                    let mode = cols.[3]
+                                    let msgHex = cols.[4].ToLowerInvariant()
+                                    let vkHex = cols.[7].ToLowerInvariant()
+                                    let muHex = cols.[8].ToLowerInvariant()
+                                    let sigHex = cols.[9].ToLowerInvariant()
+                                    let msgBytes = Convert.FromHexString(msgHex)
+                                    match mode with
+                                    | "raw" ->
+                                        apiPosSpecs.Add($"ipd-verify:{pStr}:{vkHex}:{msgHex}:{ctxHex}:{sigHex}")
+                                        apiPosExpected.Add("OK:valid")
+                                        apiPosLabels.Add($"ipd-api-{pStr}-raw-row{rowIdx}")
+                                        let expHvkHex = bytesToHex (Shake256.HashData(Convert.FromHexString(vkHex), 64))
+                                        apiPosSpecs.Add($"ipd-mu:{pStr}:{vkHex}:{msgHex}:{ctxHex}")
+                                        apiPosExpected.Add($"OK:{expHvkHex}:{muHex}")
+                                        apiPosLabels.Add($"ipd-api-{pStr}-raw-mu-row{rowIdx}")
+                                    | "extmu" ->
+                                        apiPosSpecs.Add($"ipd-extmu:{pStr}:{vkHex}:{muHex}:{sigHex}")
+                                        apiPosExpected.Add("OK:valid")
+                                        apiPosLabels.Add($"ipd-api-{pStr}-extmu-row{rowIdx}")
+                                    | "sha256" | "sha512" | "sha3_256" | "sha3_512" ->
+                                        let algName, digHex, swapAlg =
+                                            match mode with
+                                            | "sha256" -> "sha256", bytesToHex (SHA256.HashData(msgBytes)), "sha3-256"
+                                            | "sha512" -> "sha512", bytesToHex (SHA512.HashData(msgBytes)), "sha3-512"
+                                            | "sha3_256" -> "sha3-256", bytesToHex (SHA3_256.HashData(msgBytes)), "sha256"
+                                            | _ -> "sha3-512", bytesToHex (SHA3_512.HashData(msgBytes)), "sha512"
+                                        preHashPosCount <- preHashPosCount + 1
+                                        apiPosSpecs.Add($"ipd-prehash:{pStr}:{algName}:{vkHex}:{digHex}:{ctxHex}:{sigHex}")
+                                        apiPosExpected.Add("OK:valid")
+                                        apiPosLabels.Add($"ipd-api-{pStr}-prehash-{algName}-row{rowIdx}")
+                                        apiPosSpecs.Add($"ipd-prehash-mu:{pStr}:{algName}:{vkHex}:{digHex}:{ctxHex}")
+                                        apiPosExpected.Add($"OK:{muHex}")
+                                        apiPosLabels.Add($"ipd-api-{pStr}-prehash-mu-{algName}-row{rowIdx}")
+                                        // OID-leaf tamper negative (#50): verify same-length digest under swapped OID leaf -> SignatureInvalid!
+                                        if ctxHex <> "" && (mode = "sha256" || mode = "sha512") then
+                                            apiNegSpecs.Add(($"ipd-prehash:{pStr}:{swapAlg}:{vkHex}:{digHex}:{ctxHex}:{sigHex}", "OK:invalid", $"ipd-api-{pStr}-oid-leaf-swap-{algName}-to-{swapAlg}"))
+                                            // Also flip 1 byte in digest on pre-hash signature -> SignatureInvalid!
+                                            let digB = Convert.FromHexString(digHex)
+                                            digB.[0] <- digB.[0] ^^^ 1uy
+                                            apiNegSpecs.Add(($"ipd-prehash:{pStr}:{algName}:{vkHex}:{bytesToHex digB}:{ctxHex}:{sigHex}", "OK:invalid", $"ipd-api-{pStr}-prehash-digest-flip-{algName}"))
+                                    | other ->
+                                        record false $"Unexpected mode '{other}' in api_vectors.txt row {rowIdx}."
+
+                            match evalManyChunked binaryPath repoRoot (Seq.toList apiPosSpecs),
+                                  evalManyChunked binaryPath repoRoot (apiNegSpecs |> Seq.map (fun (s, _, _) -> s) |> Seq.toList) with
+                            | Error err, _ -> record false err
+                            | _, Error err -> record false err
+                            | Ok apiPosOut, Ok apiNegOut ->
+                                let mutable apiPosPass = 0
+                                for i = 0 to apiPosLabels.Count - 1 do
+                                    let ok = apiPosOut.[i] = apiPosExpected.[i]
+                                    if ok then apiPosPass <- apiPosPass + 1
+                                    record ok $"{apiPosLabels.[i]}: expected '{apiPosExpected.[i]}', got '{apiPosOut.[i]}'"
+                                let mutable apiNegPass = 0
+                                for i = 0 to apiNegSpecs.Count - 1 do
+                                    let (_, exp, lbl) = apiNegSpecs.[i]
+                                    let ok = apiNegOut.[i] = exp
+                                    if ok then apiNegPass <- apiNegPass + 1
+                                    record ok $"IPD pre-hash neg '{lbl}': expected '{exp}', got '{apiNegOut.[i]}'"
+                                notes.Add($"Pinned lattice-safe/falcon-rs FIPS 206 IPD API vectors (26 vectors incl. {preHashPosCount} positive pre-hash signatures across FN-DSA-512/1024 + mu cross-checks): {apiPosPass}/{apiPosLabels.Count} passed; OID-leaf-swap & digest-flip SignatureInvalid negatives: {apiNegPass}/{apiNegSpecs.Count} passed")
 
                             // 5a. Official NIST Round-3 Falcon KAT.rsp byte-for-byte verification (ALL 100 Falcon-512 + ALL 99 padded-fit Falcon-1024 + count=82 over-cap negative, #45 item 1)
                             let parseNistRsp (rspPath: string) (expectedLogN: int) (expectedPkLen: int) (expectedPaddedSigLen: int) : Result<(int * string * string * string) list * (int * string * string * string) list, string> =

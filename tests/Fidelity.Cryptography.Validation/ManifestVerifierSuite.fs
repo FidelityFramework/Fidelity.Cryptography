@@ -96,6 +96,7 @@ let private admittedErrataTags : Map<string, string> =
         ("falcon-sign-nist-kat-r3", "fips206-pre-final-falcon-r3-nist-kat-archive")
         ("blake2-reference-kat", "rfc7693-blake2s-official-reference-kat")
         ("wireguard-go-kdf", "wireguard-go-noise-ikpsk2-kdf3-oracle")
+        ("lattice-safe-falcon-rs-ipd-kats", "fips206-pre-final-c-fn-dsa-api-vectors-kat")
     ]
 
 /// Authoritative per-corpus categories (#37 item 4): prevents bypassing ACVP header scans or Noble package.json checks
@@ -120,6 +121,7 @@ let private admittedCategories : Map<string, string> =
         ("falcon-sign-nist-kat-r3", "AuthoritativeKatArchive")
         ("blake2-reference-kat", "AuthoritativeKat")
         ("wireguard-go-kdf", "DifferentialOracle")
+        ("lattice-safe-falcon-rs-ipd-kats", "AuthoritativeKat")
     ]
 
 let private requiredCorpusIds =

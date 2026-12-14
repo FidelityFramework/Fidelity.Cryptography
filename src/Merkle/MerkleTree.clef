@@ -52,6 +52,7 @@ type CoveringSubtrees = {
 }
 
 type WalletAnchorAlgorithm =
+    | AnchorMlDsa44
     | AnchorMlDsa65
     | AnchorFnDsa512Ipd
 
@@ -237,6 +238,48 @@ signature
         (leafPayload: ReadOnlyView<int>)
         (inclusionProofFlat: ReadOnlyView<int>)
         (checkpointSig: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    // IETF PLANTS MTC draft-05 §5.3.1 CosignedMessage & raw RFC 9162 standalone certificate verification (#57):
+    //   - label = "subtree/v1\n\0" (12B), cosigner_name<1..255>, timestamp(u64), log_origin<1..255>,
+    //     start(u64), end(u64), subtree_hash(32B).
+    //   - Verifies standalone certificates against ANY valid cosigned subtree [start, end) using raw RFC 9162 0x00/0x01 hashing.
+    val plantsCosignedMessageLength (cosignerNameLen: int) (logOriginLen: int) : Result<int, CryptoError>
+
+    val encodePlantsCosignedMessageInto
+        (cosignerName: ReadOnlyView<int>)
+        (timestamp: int)
+        (logOrigin: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (subtreeHash32: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<unit, CryptoError>
+
+    val verifyPlantsCosignedMessageBytes
+        (expectedCosignerName: ReadOnlyView<int>)
+        (expectedLogOrigin: ReadOnlyView<int>)
+        (expectedStart: int)
+        (expectedEnd: int)
+        (expectedSubtreeHash32: ReadOnlyView<int>)
+        (cosignerAlg: WalletAnchorAlgorithm)
+        (cosignerPk: ReadOnlyView<int>)
+        (presentedCosignedMsg: ReadOnlyView<int>)
+        (cosignerSig: ReadOnlyView<int>) : Result<unit, CryptoError>
+
+    val verifyPlantsStandaloneCertificate
+        (presentedDomain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (expectedCosignerName: ReadOnlyView<int>)
+        (expectedLogOrigin: ReadOnlyView<int>)
+        (cosignerAlg: WalletAnchorAlgorithm)
+        (cosignerPk: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (inclusionProofFlat: ReadOnlyView<int>)
+        (presentedCosignedMsg: ReadOnlyView<int>)
+        (cosignerSig: ReadOnlyView<int>) : Result<unit, CryptoError>
 end
 
 module MerkleTree : gradeZero =
@@ -244,13 +287,23 @@ module MerkleTree : gradeZero =
     let literal W32 = 4294967295
     let literal HARD_MAX_PROOF_NODES = 64
     let literal HARD_MAX_LEAF_BYTES = 65536
-    let literal MAX_TREE_SIZE = 1073741824
+    // WebPKI-scale bounded tree-size cap: 2^48 (281,474,976,710,656 entries; #57).
+    // Keeps all shifts <= 48 (strictly below 64-bit signed int overflow) and bitCeil <= 48 iterations.
+    let literal MAX_TREE_SIZE = 281474976710656
     let literal TRANSCRIPT_LEN = 154
+    let literal PLANTS_LABEL_LEN = 12
+    // Bounded retained landmark ring (8 slots = 256 B roots) for fixed-RAM MCU wallets (e.g. EK-RA6M5);
+    // evicting oldest entries beyond 8 fails closed with StaleKeyReference (zero silent acceptance).
+    let literal MAX_RETAINED_LANDMARKS = 8
 
     // ASCII "fidelity.merkle.trust-update.v1" (31 bytes) for PQ anchor signature domain separation.
     let trustUpdateCtx : int array =
         [ 102; 105; 100; 101; 108; 105; 116; 121; 46; 109; 101; 114; 107; 108; 101; 46
           116; 114; 117; 115; 116; 45; 117; 112; 100; 97; 116; 101; 46; 118; 49 ]
+
+    // IETF PLANTS MTC draft-05 §5.3.1 fixed 12-byte CosignedMessage label: "subtree/v1\n\0".
+    let plantsCosignedLabel : int array =
+        [ 115; 117; 98; 116; 114; 101; 101; 47; 118; 49; 10; 0 ]
 
     type WalletTrustState = {
         Domain: MerkleProtocolDomain
@@ -263,6 +316,11 @@ module MerkleTree : gradeZero =
         CosignerPk: int array
         CurrentRoot32: int array
         ActiveLandmarkRoot32: int array
+        RetainedLandmarkIds: int array
+        RetainedLandmarkStarts: int array
+        RetainedLandmarkEnds: int array
+        RetainedLandmarkRootsFlat: int array
+        mutable RetainedLandmarkCount: int
         mutable CurrentEpoch: int
         mutable CurrentTreeSize: int
         mutable ActiveLandmarkId: int
@@ -319,7 +377,7 @@ module MerkleTree : gradeZero =
         dst.[off + 7] <- v &&& 255
 
     // Zero-div exact power-of-2 bit ceiling for 1 <= x <= MAX_TREE_SIZE: smallest 2^k >= x.
-    // Bounded by MAX_TREE_SIZE (2^30) so left-shift can never overflow signed 32-bit or 64-bit int.
+    // Bounded by MAX_TREE_SIZE (2^48) so left-shift can never overflow signed 64-bit int (<= 48 iterations).
     let bitCeil (x: int) : int =
         let mutable p = 1
         while p < x && p < MAX_TREE_SIZE do
@@ -1084,6 +1142,7 @@ module MerkleTree : gradeZero =
 
     let expectedAnchorPkLen (alg: WalletAnchorAlgorithm) : int =
         match alg with
+        | AnchorMlDsa44 -> (mlDsaParamsOf MlDsa44Param).PublicKeyBytes
         | AnchorMlDsa65 -> (mlDsaParamsOf MlDsa65Param).PublicKeyBytes
         | AnchorFnDsa512Ipd -> (fnDsaParamsOf FnDsa512Param).PublicKeyBytes
 
@@ -1091,6 +1150,7 @@ module MerkleTree : gradeZero =
         let ctxView = View.asReadOnly (View.ofArray trustUpdateCtx)
         let outcome =
             match alg with
+            | AnchorMlDsa44 -> MlDsaVerify.verifyPure MlDsa44Param pk transcript ctxView sigBytes
             | AnchorMlDsa65 -> MlDsaVerify.verifyPure MlDsa65Param pk transcript ctxView sigBytes
             | AnchorFnDsa512Ipd -> FnDsaVerify.verifyIpd FnDsa512Param pk transcript ctxView sigBytes
         match outcome with
@@ -1154,10 +1214,18 @@ module MerkleTree : gradeZero =
                         let pkArr : int array = Array.zeroCreate expPkLen
                         let rootArr : int array = Array.zeroCreate HASH_LEN
                         let lRootArr : int array = Array.zeroCreate HASH_LEN
+                        let retIds : int array = Array.zeroCreate MAX_RETAINED_LANDMARKS
+                        let retStarts : int array = Array.zeroCreate MAX_RETAINED_LANDMARKS
+                        let retEnds : int array = Array.zeroCreate MAX_RETAINED_LANDMARKS
+                        let retRoots : int array = Array.zeroCreate (MAX_RETAINED_LANDMARKS * HASH_LEN)
                         copyRoToArr logArr 0 logId32 0 HASH_LEN
                         copyRoToArr pkArr 0 primaryAnchorPk 0 expPkLen
                         copyRoToArr rootArr 0 initialRoot32 0 HASH_LEN
                         copyRoToArr lRootArr 0 landmarkRoot32 0 HASH_LEN
+                        retIds.[0] <- initialLandmarkId
+                        retStarts.[0] <- landmarkStart
+                        retEnds.[0] <- landmarkEnd
+                        copyRoToArr retRoots 0 landmarkRoot32 0 HASH_LEN
                         Ok {
                             Domain = domain
                             HashSuite = suite
@@ -1169,6 +1237,11 @@ module MerkleTree : gradeZero =
                             CosignerPk = cosPkArr
                             CurrentRoot32 = rootArr
                             ActiveLandmarkRoot32 = lRootArr
+                            RetainedLandmarkIds = retIds
+                            RetainedLandmarkStarts = retStarts
+                            RetainedLandmarkEnds = retEnds
+                            RetainedLandmarkRootsFlat = retRoots
+                            RetainedLandmarkCount = 1
                             CurrentEpoch = initialEpoch
                             CurrentTreeSize = initialTreeSize
                             ActiveLandmarkId = initialLandmarkId
@@ -1280,6 +1353,37 @@ module MerkleTree : gradeZero =
                                 // Atomic state transition: all authentication, monotonicity, and consistency proofs succeeded.
                                 copyRoToArr state.CurrentRoot32 0 newRoot32 0 HASH_LEN
                                 copyRoToArr state.ActiveLandmarkRoot32 0 newLandmarkRoot32 0 HASH_LEN
+                                // Retain all accepted landmarks in [newMinAcceptedLandmarkId, newLandmarkId] (up to MAX_RETAINED_LANDMARKS, #57).
+                                let mutable writeIdx = 0
+                                let mutable readIdx = 0
+                                let mutable alreadyPresent = false
+                                while readIdx < state.RetainedLandmarkCount do
+                                    let lid = state.RetainedLandmarkIds.[readIdx]
+                                    if lid >= newMinAcceptedLandmarkId then
+                                        if lid = newLandmarkId then alreadyPresent <- true
+                                        if writeIdx <> readIdx then
+                                            state.RetainedLandmarkIds.[writeIdx] <- lid
+                                            state.RetainedLandmarkStarts.[writeIdx] <- state.RetainedLandmarkStarts.[readIdx]
+                                            state.RetainedLandmarkEnds.[writeIdx] <- state.RetainedLandmarkEnds.[readIdx]
+                                            copyArrToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) state.RetainedLandmarkRootsFlat (readIdx <<< 5) HASH_LEN
+                                        writeIdx <- writeIdx + 1
+                                    readIdx <- readIdx + 1
+                                if not alreadyPresent then
+                                    if writeIdx = MAX_RETAINED_LANDMARKS then
+                                        let mutable sh = 1
+                                        while sh < MAX_RETAINED_LANDMARKS do
+                                            state.RetainedLandmarkIds.[sh - 1] <- state.RetainedLandmarkIds.[sh]
+                                            state.RetainedLandmarkStarts.[sh - 1] <- state.RetainedLandmarkStarts.[sh]
+                                            state.RetainedLandmarkEnds.[sh - 1] <- state.RetainedLandmarkEnds.[sh]
+                                            copyArrToArr state.RetainedLandmarkRootsFlat ((sh - 1) <<< 5) state.RetainedLandmarkRootsFlat (sh <<< 5) HASH_LEN
+                                            sh <- sh + 1
+                                        writeIdx <- MAX_RETAINED_LANDMARKS - 1
+                                    state.RetainedLandmarkIds.[writeIdx] <- newLandmarkId
+                                    state.RetainedLandmarkStarts.[writeIdx] <- newLandmarkStart
+                                    state.RetainedLandmarkEnds.[writeIdx] <- newLandmarkEnd
+                                    copyRoToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) newLandmarkRoot32 0 HASH_LEN
+                                    writeIdx <- writeIdx + 1
+                                state.RetainedLandmarkCount <- writeIdx
                                 state.CurrentEpoch <- newEpoch
                                 state.CurrentTreeSize <- newTreeSize
                                 state.ActiveLandmarkId <- newLandmarkId
@@ -1288,8 +1392,9 @@ module MerkleTree : gradeZero =
                                 state.LandmarkEnd <- newLandmarkEnd
                                 Ok ()
 
-    // Landmark-relative (signatureless) presentation verification (PLANTS MTC draft-05 §6.4 / §8.2):
-    // Enforces strict domain, hash suite, log ID, and non-stale landmark policy (never silently downgrading!).
+    // Landmark-relative (signatureless) presentation verification (PLANTS MTC draft-05 §6.4 / §8.2, #57):
+    // Enforces strict domain, hash suite, log ID, and non-stale landmark policy across all retained accepted landmarks
+    // in [MinAcceptedLandmarkId, ActiveLandmarkId] (never silently downgrading below MinAcceptedLandmarkId!).
     let verifyLandmarkRelativePresentation
         (state: WalletTrustState)
         (budget: MerkleProofBudget)
@@ -1306,21 +1411,32 @@ module MerkleTree : gradeZero =
              || hashSuiteId presentedSuite <> hashSuiteId state.HashSuite
              || not (Octets.constantTimeEqual presentedLogId32 (View.asReadOnly (View.ofArray state.LogId32))) then
             Error InvalidPublicInput
-        elif presentedLandmarkId < state.MinAcceptedLandmarkId || presentedLandmarkId <> state.ActiveLandmarkId then
-            // Stale or mismatched landmark MUST fail closed with StaleKeyReference (zero silent downgrade).
+        elif presentedLandmarkId < state.MinAcceptedLandmarkId || presentedLandmarkId > state.ActiveLandmarkId then
+            // Stale or future landmark MUST fail closed with StaleKeyReference (zero silent downgrade).
             Error StaleKeyReference
         else
-            verifyDomainSubtreeInclusion
-                state.Domain
-                state.HashSuite
-                (View.asReadOnly (View.ofArray state.LogId32))
-                budget
-                state.LandmarkStart
-                state.LandmarkEnd
-                entryIndex
-                leafPayload
-                inclusionProofFlat
-                (View.asReadOnly (View.ofArray state.ActiveLandmarkRoot32))
+            let mutable foundIdx = -1
+            let mutable li = 0
+            while li < state.RetainedLandmarkCount && foundIdx = -1 do
+                if state.RetainedLandmarkIds.[li] = presentedLandmarkId then
+                    foundIdx <- li
+                li <- li + 1
+            if foundIdx = -1 then
+                Error StaleKeyReference
+            else
+                let rootOff = foundIdx <<< 5
+                let lmkRootView = View.asReadOnly (View.slice rootOff (rootOff + HASH_LEN - 1) (View.ofArray state.RetainedLandmarkRootsFlat))
+                verifyDomainSubtreeInclusion
+                    state.Domain
+                    state.HashSuite
+                    (View.asReadOnly (View.ofArray state.LogId32))
+                    budget
+                    state.RetainedLandmarkStarts.[foundIdx]
+                    state.RetainedLandmarkEnds.[foundIdx]
+                    entryIndex
+                    leafPayload
+                    inclusionProofFlat
+                    lmkRootView
 
     // Standalone presentation verification: verifies PQ checkpoint signature + full-tree inclusion proof against CurrentRoot32.
     let verifyStandalonePresentation
@@ -1361,3 +1477,228 @@ module MerkleTree : gradeZero =
                         leafPayload
                         inclusionProofFlat
                         rootView
+
+    // =========================================================================
+    // IETF PLANTS MTC draft-05 §5.3.1 CosignedMessage & Standalone Interop (#57)
+    // =========================================================================
+
+    let loadU64BeNonNeg (src: ReadOnlyView<int>) (off: int) : Result<int, CryptoError> =
+        let b0 = src.[off]
+        if b0 >= 128 then
+            Error InvalidPublicInput
+        else
+            let v =
+                (b0 <<< 56)
+                ||| (src.[off + 1] <<< 48)
+                ||| (src.[off + 2] <<< 40)
+                ||| (src.[off + 3] <<< 32)
+                ||| (src.[off + 4] <<< 24)
+                ||| (src.[off + 5] <<< 16)
+                ||| (src.[off + 6] <<< 8)
+                ||| src.[off + 7]
+            Ok v
+
+    let verifyPlantsCosignerSig (alg: WalletAnchorAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : bool =
+        let emptyCtx : int array = Array.zeroCreate 0
+        let ctxView = View.asReadOnly (View.ofArray emptyCtx)
+        let outcome =
+            match alg with
+            | AnchorMlDsa44 -> MlDsaVerify.verifyPure MlDsa44Param pk msg ctxView sigBytes
+            | AnchorMlDsa65 -> MlDsaVerify.verifyPure MlDsa65Param pk msg ctxView sigBytes
+            | AnchorFnDsa512Ipd -> FnDsaVerify.verifyIpd FnDsa512Param pk msg ctxView sigBytes
+        match outcome with
+        | SignatureValid -> true
+        | _ -> false
+
+    let plantsCosignedMessageLength (cosignerNameLen: int) (logOriginLen: int) : Result<int, CryptoError> =
+        if cosignerNameLen < 1 || cosignerNameLen > 255 || logOriginLen < 1 || logOriginLen > 255 then
+            Error InvalidPublicInput
+        else
+            // 12 (label) + 1 + cosignerNameLen + 8 (timestamp) + 1 + logOriginLen + 8 (start) + 8 (end) + 32 (subtree_hash)
+            Ok (70 + cosignerNameLen + logOriginLen)
+
+    // Exact PLANTS draft-05 §5.3.1 TLS-presentation-language CosignedMessage encoder.
+    // Enforces §5.3.1: if timestamp is non-zero, start MUST be 0 (for standalone certificates, timestamp MUST be 0 per §6.2).
+    let encodePlantsCosignedMessageInto
+        (cosignerName: ReadOnlyView<int>)
+        (timestamp: int)
+        (logOrigin: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (subtreeHash32: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<unit, CryptoError> =
+        let cLen = View.length cosignerName
+        let oLen = View.length logOrigin
+        if View.length subtreeHash32 <> HASH_LEN then
+            Error InvalidLength
+        elif cLen < 1 || cLen > 255 || oLen < 1 || oLen > 255 || timestamp < 0 || (timestamp <> 0 && startIdx <> 0) || not (isValidSubtree startIdx endIdx) then
+            Error InvalidPublicInput
+        elif View.length outMsg <> 70 + cLen + oLen then
+            Error InvalidLength
+        else
+            let badC = Octets.findInvalidOctet cosignerName
+            let badO = Octets.findInvalidOctet logOrigin
+            let badH = Octets.findInvalidOctet subtreeHash32
+            if badC <> -1 then Error (InvalidOctet badC)
+            elif badO <> -1 then Error (InvalidOctet badO)
+            elif badH <> -1 then Error (InvalidOctet badH)
+            else
+                let total = 70 + cLen + oLen
+                let buf : int array = Array.zeroCreate total
+                let mutable pos = 0
+                let mutable i = 0
+                while i < PLANTS_LABEL_LEN do
+                    buf.[pos] <- plantsCosignedLabel.[i]
+                    pos <- pos + 1
+                    i <- i + 1
+                buf.[pos] <- cLen
+                pos <- pos + 1
+                copyRoToArr buf pos cosignerName 0 cLen
+                pos <- pos + cLen
+                storeU64Be buf pos timestamp
+                pos <- pos + 8
+                buf.[pos] <- oLen
+                pos <- pos + 1
+                copyRoToArr buf pos logOrigin 0 oLen
+                pos <- pos + oLen
+                storeU64Be buf pos startIdx
+                pos <- pos + 8
+                storeU64Be buf pos endIdx
+                pos <- pos + 8
+                copyRoToArr buf pos subtreeHash32 0 HASH_LEN
+                copyArrToView outMsg 0 buf 0 total
+                Ok ()
+
+    // Parse and verify a wire-encoded PLANTS draft-05 §5.3.1 CosignedMessage + PQ cosigner signature.
+    // Fails closed with InvalidPublicInput on wrong label, wrong cosigner_name, wrong log_origin, or invalid/swapped [start, end),
+    // and AuthenticationFailed on subtree_hash mismatch or invalid cosigner signature.
+    let verifyPlantsCosignedMessageBytes
+        (expectedCosignerName: ReadOnlyView<int>)
+        (expectedLogOrigin: ReadOnlyView<int>)
+        (expectedStart: int)
+        (expectedEnd: int)
+        (expectedSubtreeHash32: ReadOnlyView<int>)
+        (cosignerAlg: WalletAnchorAlgorithm)
+        (cosignerPk: ReadOnlyView<int>)
+        (presentedCosignedMsg: ReadOnlyView<int>)
+        (cosignerSig: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        let expCLen = View.length expectedCosignerName
+        let expOLen = View.length expectedLogOrigin
+        let expPkLen = expectedAnchorPkLen cosignerAlg
+        let msgLen = View.length presentedCosignedMsg
+        if View.length expectedSubtreeHash32 <> HASH_LEN || View.length cosignerPk <> expPkLen then
+            Error InvalidLength
+        elif expCLen < 1 || expCLen > 255 || expOLen < 1 || expOLen > 255 || not (isValidSubtree expectedStart expectedEnd) then
+            Error InvalidPublicInput
+        elif msgLen < 72 then
+            Error InvalidLength
+        else
+            let badMsg = Octets.findInvalidOctet presentedCosignedMsg
+            let badPk = Octets.findInvalidOctet cosignerPk
+            let badH = Octets.findInvalidOctet expectedSubtreeHash32
+            if badMsg <> -1 then Error (InvalidOctet badMsg)
+            elif badPk <> -1 then Error (InvalidOctet badPk)
+            elif badH <> -1 then Error (InvalidOctet badH)
+            else
+                // 1. Check exact 12-byte label = "subtree/v1\n\0"
+                let labelView = View.slice 0 (PLANTS_LABEL_LEN - 1) presentedCosignedMsg
+                if not (Octets.constantTimeEqual labelView (View.asReadOnly (View.ofArray plantsCosignedLabel))) then
+                    Error InvalidPublicInput
+                else
+                    // 2. Parse cosigner_name<1..255>, timestamp(8), log_origin<1..255>, start(8), end(8), subtree_hash(32)
+                    let cLen = presentedCosignedMsg.[PLANTS_LABEL_LEN]
+                    let tsOff = PLANTS_LABEL_LEN + 1 + cLen
+                    if cLen < 1 || tsOff + 9 > msgLen then
+                        Error InvalidPublicInput
+                    else
+                        let oLenOff = tsOff + 8
+                        let oLen = presentedCosignedMsg.[oLenOff]
+                        let startOff = oLenOff + 1 + oLen
+                        let endOff = startOff + 8
+                        let hashOff = endOff + 8
+                        if oLen < 1 || hashOff + HASH_LEN <> msgLen then
+                            Error InvalidPublicInput
+                        else
+                            let cView = View.slice (PLANTS_LABEL_LEN + 1) (tsOff - 1) presentedCosignedMsg
+                            let oView = View.slice (oLenOff + 1) (startOff - 1) presentedCosignedMsg
+                            if cLen <> expCLen || oLen <> expOLen
+                               || not (Octets.constantTimeEqual cView expectedCosignerName)
+                               || not (Octets.constantTimeEqual oView expectedLogOrigin) then
+                                Error InvalidPublicInput
+                            else
+                                match loadU64BeNonNeg presentedCosignedMsg tsOff,
+                                      loadU64BeNonNeg presentedCosignedMsg startOff,
+                                      loadU64BeNonNeg presentedCosignedMsg endOff with
+                                | Ok ts, Ok msgStart, Ok msgEnd ->
+                                    // PLANTS draft-05 §6.2 & §7 step 12.2: certificate subtree signature timestamp MUST be 0
+                                    // (refusing non-zero timestamps prevents checkpoint-signature confusion!).
+                                    if ts <> 0 || not (isValidSubtree msgStart msgEnd) || msgStart <> expectedStart || msgEnd <> expectedEnd then
+                                        Error InvalidPublicInput
+                                    else
+                                        let hView = View.slice hashOff (hashOff + HASH_LEN - 1) presentedCosignedMsg
+                                        if not (Octets.constantTimeEqual hView expectedSubtreeHash32) then
+                                            Error AuthenticationFailed
+                                        elif not (verifyPlantsCosignerSig cosignerAlg cosignerPk presentedCosignedMsg cosignerSig) then
+                                            Error AuthenticationFailed
+                                        else
+                                            Ok ()
+                                | _ -> Error InvalidPublicInput
+
+    // Verify a WebPKI PLANTS draft-05 standalone certificate against an arbitrary cosigned subtree [startIdx, endIdx)
+    // using raw RFC 9162 §7.2 hashing H(0x00 || leaf) / H(0x01 || L || R) and §5.3.1 CosignedMessage (#57).
+    let verifyPlantsStandaloneCertificate
+        (presentedDomain: MerkleProtocolDomain)
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (expectedCosignerName: ReadOnlyView<int>)
+        (expectedLogOrigin: ReadOnlyView<int>)
+        (cosignerAlg: WalletAnchorAlgorithm)
+        (cosignerPk: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (inclusionProofFlat: ReadOnlyView<int>)
+        (presentedCosignedMsg: ReadOnlyView<int>)
+        (cosignerSig: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if domainFormatId presentedDomain <> domainFormatId PlantsMtcStandalone then
+            Error InvalidPublicInput
+        elif not (isValidSubtree startIdx endIdx) then
+            Error InvalidPublicInput
+        else
+            let entryHash : int array = Array.zeroCreate HASH_LEN
+            let computedRoot : int array = Array.zeroCreate HASH_LEN
+            match hashRawLeafInto suite leafPayload (View.ofArray entryHash) with
+            | Error e ->
+                Octets.zeroize (View.ofArray entryHash)
+                Error e
+            | Ok () ->
+                let incRes =
+                    evaluateRawSubtreeInclusionInto
+                        suite
+                        budget
+                        startIdx
+                        endIdx
+                        entryIndex
+                        (View.asReadOnly (View.ofArray entryHash))
+                        inclusionProofFlat
+                        (View.ofArray computedRoot)
+                Octets.zeroize (View.ofArray entryHash)
+                match incRes with
+                | Error e ->
+                    Octets.zeroize (View.ofArray computedRoot)
+                    Error e
+                | Ok () ->
+                    let verRes =
+                        verifyPlantsCosignedMessageBytes
+                            expectedCosignerName
+                            expectedLogOrigin
+                            startIdx
+                            endIdx
+                            (View.asReadOnly (View.ofArray computedRoot))
+                            cosignerAlg
+                            cosignerPk
+                            presentedCosignedMsg
+                            cosignerSig
+                    Octets.zeroize (View.ofArray computedRoot)
+                    verRes

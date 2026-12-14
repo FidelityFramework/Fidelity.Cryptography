@@ -56,7 +56,7 @@ module Drbg : gradeZero =
     //   Claimed conservative min-entropy H = 4 bits/octet, false-positive bound alpha = 2^-20:
     //     - RCT cutoff: C = 1 + ceil(-log2(alpha) / H) = 1 + ceil(20 / 4) = 6.
     //     - APT window: W = 32 octets (matches MIN_ENTROPY_BYTES), cutoff C = 13
-    //       (for p = 2^-H = 1/16, P(1 + Bin(31, 1/16) >= 13) ~ 2^-21.8 < 2^-20).
+    //       (for p = 2^-H = 1/16, P(1 + Bin(31, 1/16) >= 13) = P(Bin(31, 1/16) >= 12) ~ 2^-22.55 < 2^-20).
     //   Raw noise-source continuous SP 800-90B tests remain at the Fidelity.Platform boundary
     //   and are attested via EntropySourceHealth in *GenerateCheckedInto.
     let literal ENTROPY_RCT_CUTOFF = 6

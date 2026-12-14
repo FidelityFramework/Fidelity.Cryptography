@@ -428,6 +428,98 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                             record (consOut.[i] = "OK") $"Appendix C.3 native verifyRawSubtreeConsistency #{i} failed: {consOut.[i]}"
                         notes.Add($"Official IETF PLANTS draft-05 Appendix C.2/C.3 verified through native Clef verifiers: C.2={c2Hash = expC2} ({incOk}/{incOut.Length} replayed), C.3={c3Hash = expC3} ({consOk}/{consOut.Length} replayed)")
 
+                    // 4b. Independent .NET PLANTS draft-05 §5.3.1 CosignedMessage & standalone certificate interop (#57):
+                    //     Builds CosignedMessage byte-for-byte in .NET per §5.3.1 ("subtree/v1\n\0" || cosigner_name<1..255> || timestamp(u64) || log_origin<1..255> || start(u64) || end(u64) || subtree_hash(32))
+                    //     over raw RFC 9162 subtree [4, 8) (entry 6, payload = byte 6), signs with ML-DSA-65, verifies exact encoding agreement + standalone cert verification + exact-reason negative controls!
+                    let u64Be (v: uint64) : byte array =
+                        [| for k = 7 downto 0 do yield byte ((v >>> (k * 8)) &&& 0xffUL) |]
+                    let buildDotNetCosignedMsg (labelBytes: byte array) (cosName: byte array) (ts: uint64) (logOrig: byte array) (s: uint64) (e: uint64) (subHash: byte array) : byte array =
+                        Array.concat [
+                            labelBytes
+                            [| byte cosName.Length |]; cosName
+                            u64Be ts
+                            [| byte logOrig.Length |]; logOrig
+                            u64Be s; u64Be e
+                            subHash
+                        ]
+                    let plantsLabel = Encoding.ASCII.GetBytes("subtree/v1\n\000")
+                    let cosNameBytes = Encoding.ASCII.GetBytes("oid/1.3.6.1.4.1.32473.1")
+                    let logOrigBytes = Encoding.ASCII.GetBytes("oid/1.3.6.1.4.1.32473.2")
+                    let wrongLogOrigBytes = Encoding.ASCII.GetBytes("oid/1.3.6.1.4.1.32473.9")
+                    let sub48Hash = mth 4 8
+                    let sub08Hash = mth 0 8
+                    let prf48_6 = PlantsAppendixCRef.inclusionProof mth 4 8 6
+                    let prf48_6Hex = String.Concat(prf48_6 |> List.map bytesToHex)
+                    let prf08_6 = PlantsAppendixCRef.inclusionProof mth 0 8 6
+                    let prf08_6Hex = String.Concat(prf08_6 |> List.map bytesToHex)
+                    let leaf6PayHex = bytesToHex [| 6uy |]
+                    let leaf7PayHex = bytesToHex [| 7uy |]
+                    // PLANTS draft-05 §6.2 & §7 step 12.2: certificate subtree signature timestamp MUST be 0.
+                    let cosTs = 0UL
+                    let dotNetCosMsg = buildDotNetCosignedMsg plantsLabel cosNameBytes cosTs logOrigBytes 4UL 8UL sub48Hash
+                    let dotNetCosMsgHex = bytesToHex dotNetCosMsg
+                    // Valid §5.3.1 timestamped checkpoint (timestamp != 0, start = 0, end = 8) -- MUST be rejected as a standalone certificate signature (§6.2)!
+                    let dotNetCkptMsg = buildDotNetCosignedMsg plantsLabel cosNameBytes 1797200000UL logOrigBytes 0UL 8UL sub08Hash
+                    let dotNetCkptMsgHex = bytesToHex dotNetCkptMsg
+                    let cosNameHex = bytesToHex cosNameBytes
+                    let logOrigHex = bytesToHex logOrigBytes
+                    let wrongLogOrigHex = bytesToHex wrongLogOrigBytes
+                    let seedHex = "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001"
+                    let rndHex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                    match evalManyChunked binaryPath repoRoot [
+                            $"plants-encode:{cosNameHex}:{cosTs}:{logOrigHex}:4:8:{bytesToHex sub48Hash}"
+                            $"plants-encode:{cosNameHex}:1797200000:{logOrigHex}:4:8:{bytesToHex sub48Hash}"
+                            $"plants-encode:{cosNameHex}:1797200000:{logOrigHex}:0:8:{bytesToHex sub08Hash}"
+                            $"plants-sign:{seedHex}:{rndHex}:{dotNetCosMsgHex}"
+                            $"plants-sign:{seedHex}:{rndHex}:{dotNetCkptMsgHex}"
+                          ] with
+                    | Error err -> record false $"PLANTS §5.3.1 encode/sign failed: {err}"
+                    | Ok encSignOut ->
+                        let encExact = encSignOut.[0] = $"OK:{dotNetCosMsgHex}"
+                        let encBadTsRefused = encSignOut.[1] = "ERR:InvalidPublicInput"
+                        let encCkptExact = encSignOut.[2] = $"OK:{dotNetCkptMsgHex}"
+                        record encExact $"PLANTS §5.3.1 CosignedMessage (ts=0) byte-for-byte mismatch: got '{encSignOut.[0]}', expected 'OK:{dotNetCosMsgHex}'"
+                        record encBadTsRefused $"PLANTS §5.3.1 encoder failed to refuse nonzero timestamp with start=4: got '{encSignOut.[1]}'"
+                        record encCkptExact $"PLANTS §5.3.1 checkpoint encoder (ts!=0, start=0) mismatch: got '{encSignOut.[2]}'"
+                        let sigParts = encSignOut.[3].Split(':')
+                        let ckptSigParts = encSignOut.[4].Split(':')
+                        if sigParts.Length <> 3 || sigParts.[0] <> "OK" || ckptSigParts.Length <> 3 || ckptSigParts.[0] <> "OK" then
+                            record false $"PLANTS §5.3.1 cosigner sign unexpected output: '{encSignOut.[3]}' / '{encSignOut.[4]}'"
+                        else
+                            let cosPkHex = sigParts.[1]
+                            let cosSigHex = sigParts.[2]
+                            let ckptSigHex = ckptSigParts.[2]
+                            let wrongLabelBytes = Encoding.ASCII.GetBytes("subtree/v2\n\000")
+                            let badLabelMsgHex = bytesToHex (buildDotNetCosignedMsg wrongLabelBytes cosNameBytes cosTs logOrigBytes 4UL 8UL sub48Hash)
+                            let swappedRangeMsgHex = bytesToHex (buildDotNetCosignedMsg plantsLabel cosNameBytes cosTs logOrigBytes 8UL 4UL sub48Hash)
+                            let nonZeroTsSub48MsgHex = bytesToHex (buildDotNetCosignedMsg plantsLabel cosNameBytes 1797200000UL logOrigBytes 4UL 8UL sub48Hash)
+                            let sigB = Convert.FromHexString(cosSigHex)
+                            sigB.[0] <- sigB.[0] ^^^ 1uy
+                            let badSigHex = bytesToHex sigB
+                            let plantsCases = [
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{cosSigHex}", "OK", "plants-standalone-valid-ts0")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:0:8:6:{leaf6PayHex}:{prf08_6Hex}:{dotNetCkptMsgHex}:{ckptSigHex}", "ERR:InvalidPublicInput", "plants-nonzero-ts-checkpoint-replayed-as-cert")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{nonZeroTsSub48MsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-nonzero-ts-with-nonzero-start")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{badLabelMsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-wrong-label")
+                                ($"plants-standalone:16:{cosNameHex}:{wrongLogOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-wrong-log-origin")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{swappedRangeMsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-swapped-start-end-in-msg")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:8:4:6:{leaf6PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-swapped-start-end-arg")
+                                ($"plants-standalone:32:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-cross-domain-keystation-swap")
+                                ($"plants-standalone:17:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{cosSigHex}", "ERR:InvalidPublicInput", "plants-cross-domain-landmark-swap")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf6PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{badSigHex}", "ERR:AuthenticationFailed", "plants-tampered-cosigner-sig")
+                                ($"plants-standalone:16:{cosNameHex}:{logOrigHex}:{cosPkHex}:4:8:6:{leaf7PayHex}:{prf48_6Hex}:{dotNetCosMsgHex}:{cosSigHex}", "ERR:AuthenticationFailed", "plants-tampered-leaf-payload")
+                            ]
+                            match evalManyChunked binaryPath repoRoot (plantsCases |> List.map (fun (s, _, _) -> s)) with
+                            | Error err -> record false $"PLANTS §5.3.1 standalone verification batch failed: {err}"
+                            | Ok pOut ->
+                                let mutable pPass = 0
+                                for i = 0 to plantsCases.Length - 1 do
+                                    let (_, exp, lbl) = plantsCases.[i]
+                                    let ok = pOut.[i] = exp
+                                    if ok then pPass <- pPass + 1
+                                    record ok $"PLANTS §5.3.1 '{lbl}': expected '{exp}', got '{pOut.[i]}'"
+                                notes.Add($"IETF PLANTS draft-05 §5.3.1/§6.2 CosignedMessage byte-for-byte (ts=0) & standalone cert interop (raw RFC 9162 subtree [4,8) + nonzero-ts checkpoint replay / wrong-label / wrong-log_origin / swapped-range / cross-domain / bad-sig / bad-leaf exact-reason controls, #57): encodeExact={encExact}, {pPass}/{plantsCases.Length} passed")
+
                     // 5. Honest FSharp.Data.Rocq obligation scaffold check
                     let dosPath = Path.Combine(repoRoot, "proofs/merkle-obligations.json")
                     if File.Exists(dosPath) then

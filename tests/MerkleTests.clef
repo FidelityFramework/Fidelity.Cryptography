@@ -271,12 +271,20 @@ let runBuiltInSuite () : int =
     let logIdA = hexToBytes "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
     let logIdB = hexToBytes "ff02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 
-    // 1. Subtree alignment & covering-subtree checks (PLANTS draft-05 §4.1 & §4.5.1)
-    checkTest st (MerkleTree.isValidSubtree 0 1 && MerkleTree.isValidSubtree 0 9 && MerkleTree.isValidSubtree 4 8 && MerkleTree.isValidSubtree 8 13 && MerkleTree.isValidSubtree 8 12) "Subtree §4.1: valid power-of-two and non-power-of-two subtrees accepted"
-    checkTest st ((not (MerkleTree.isValidSubtree 0 0)) && (not (MerkleTree.isValidSubtree 3 5)) && (not (MerkleTree.isValidSubtree 2 5)) && (not (MerkleTree.isValidSubtree 4 9)) && (not (MerkleTree.isValidSubtree (-1) 4)) && (not (MerkleTree.isValidSubtree 0 1073741825)) && (not (MerkleTree.isValidSubtree 0 4611686018427387905))) "Subtree §4.1: unaligned/empty/negative/over-MAX_TREE_SIZE (2^30+1, 2^62+1) intervals rejected without non-termination"
+    // 1. Subtree alignment & covering-subtree checks (PLANTS draft-05 §4.1 & §4.5.1, raised MAX_TREE_SIZE = 2^48, #57)
+    checkTest st (MerkleTree.isValidSubtree 0 1 && MerkleTree.isValidSubtree 0 9 && MerkleTree.isValidSubtree 4 8 && MerkleTree.isValidSubtree 8 13 && MerkleTree.isValidSubtree 8 12 && MerkleTree.isValidSubtree 0 281474976710656 && MerkleTree.isValidSubtree 140737488355328 281474976710656) "Subtree §4.1 (#57): valid power-of-two, non-power-of-two, and WebPKI-scale 2^48 subtrees accepted"
+    checkTest st ((not (MerkleTree.isValidSubtree 0 0)) && (not (MerkleTree.isValidSubtree 3 5)) && (not (MerkleTree.isValidSubtree 2 5)) && (not (MerkleTree.isValidSubtree 4 9)) && (not (MerkleTree.isValidSubtree (-1) 4)) && (not (MerkleTree.isValidSubtree 0 281474976710657)) && (not (MerkleTree.isValidSubtree 0 4611686018427387905))) "Subtree §4.1 (#57): unaligned/empty/negative/over-MAX_TREE_SIZE (2^48+1, 2^62+1) intervals rejected without non-termination"
     let emptyProof : int array = Array.zeroCreate 0
     let zero32 : int array = Array.zeroCreate 32
-    checkTest st (isErrTag (MerkleTree.verifyRawSubtreeInclusion MerkleSha256 budget 0 4611686018427387905 0 (View.asReadOnly (View.ofArray zero32)) (View.asReadOnly (View.ofArray emptyProof)) (View.asReadOnly (View.ofArray zero32))) "InvalidPublicInput") "Falsified DoS: verifyRawSubtreeInclusion with endIdx = 2^62+1 terminates immediately with InvalidPublicInput"
+    let cov2p48 =
+        match MerkleTree.selectCoveringSubtrees 1 281474976710656 with
+        | Ok c -> (not c.IsSingle) && c.LeftStart = 0 && c.LeftEnd = 140737488355328 && c.RightStart = 140737488355328 && c.RightEnd = 281474976710656
+        | Error _ -> false
+    let over2p48Refused =
+        match MerkleTree.selectCoveringSubtrees 0 281474976710657 with
+        | Error InvalidPublicInput -> true
+        | _ -> false
+    checkTest st (cov2p48 && over2p48Refused && isErrTag (MerkleTree.verifyRawSubtreeInclusion MerkleSha256 budget 0 281474976710657 0 (View.asReadOnly (View.ofArray zero32)) (View.asReadOnly (View.ofArray emptyProof)) (View.asReadOnly (View.ofArray zero32))) "InvalidPublicInput" && isErrTag (MerkleTree.verifyRawSubtreeInclusion MerkleSha256 budget 0 4611686018427387905 0 (View.asReadOnly (View.ofArray zero32)) (View.asReadOnly (View.ofArray emptyProof)) (View.asReadOnly (View.ofArray zero32))) "InvalidPublicInput") "Bounded termination (#57): MAX_TREE_SIZE=2^48 covering succeeds and 2^48+1 / 2^62+1 terminate immediately with InvalidPublicInput"
     let cov79 =
         match MerkleTree.selectCoveringSubtrees 7 9 with
         | Ok c -> (not c.IsSingle) && c.LeftStart = 7 && c.LeftEnd = 8 && c.RightStart = 8 && c.RightEnd = 9
@@ -582,6 +590,74 @@ let runBuiltInSuite () : int =
         checkTest st (isOkUnit (MerkleTree.verifyStandalonePresentation wallet budget KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 8 (View.asReadOnly (View.ofArray pay8)) (View.asReadOnly (View.ofArray stdInc8)) (View.asReadOnly (View.ofArray mlSig2)))) "Standalone presentation: valid leaf 8 + ML-DSA-65 checkpoint signature verified"
         checkTest st (isErrTag (MerkleTree.verifyStandalonePresentation wallet budget KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 8 (View.asReadOnly (View.ofArray pay8)) (View.asReadOnly (View.ofArray stdInc8)) (View.asReadOnly (View.ofArray badMlSig))) "AuthenticationFailed") "Falsified standalone presentation: tampered checkpoint signature rejected with AuthenticationFailed"
 
+    // 6 (#57 item 4): Multi-landmark retention in [MinAcceptedLandmarkId, ActiveLandmarkId]
+    //    Install epoch 2 with newLandmarkId=2, minAcceptedLandmarkId=1 -> BOTH landmark 1 [0,4) AND landmark 2 [4,8) verify!
+    //    Then install epoch 3 raising minAcceptedLandmarkId=2 -> landmark 1 refused with StaleKeyReference while landmark 2 still verifies!
+    match MerkleTree.createWalletTrustState
+            KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) budget
+            AnchorMlDsa65 (View.asReadOnly (View.ofArray mlPk))
+            None
+            1 5 (View.asReadOnly (View.ofArray ksRoot5))
+            1 1 0 4 (View.asReadOnly (View.ofArray ksLmk1Root))
+            (View.asReadOnly (View.ofArray bootLmkPrf)) with
+    | Error _ -> checkTest st false "Multi-landmark (#57): createWalletTrustState failed"
+    | Ok multiWallet ->
+        let trMulti2 : int array = Array.zeroCreate 154
+        let _ = MerkleTree.encodeCheckpointTranscriptInto KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 2 9 2 1 4 8 (View.asReadOnly (View.ofArray ksRoot9)) (View.asReadOnly (View.ofArray ksLmk2Root)) (View.ofArray trMulti2)
+        let sigMulti2 : int array = Array.zeroCreate mlP.SignatureBytes
+        let _ = MlDsa.signPureInternal MlDsa65Param (View.asReadOnly (View.ofArray mlSk)) (View.asReadOnly (View.ofArray trMulti2)) (View.asReadOnly (View.ofArray trustCtx)) (View.asReadOnly (View.ofArray mlRnd)) (View.ofArray sigMulti2)
+        let pfxMulti = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 9 0 5
+        let lmkMulti = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 9 4 8
+        let rUpd2 = MerkleTree.verifyAndApplyTrustUpdate multiWallet budget 2 9 (View.asReadOnly (View.ofArray ksRoot9)) 2 1 4 8 (View.asReadOnly (View.ofArray ksLmk2Root)) (View.asReadOnly (View.ofArray pfxMulti)) (View.asReadOnly (View.ofArray lmkMulti)) (View.asReadOnly (View.ofArray sigMulti2)) None
+        let lmk1Inc2 = buildInclusionProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 0 4 2
+        let pay2 = makeLeafPayload 2
+        let lmk2Inc6 = buildInclusionProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 4 8 6
+        let pay6b = makeLeafPayload 6
+        let rPres1AtEp2 = MerkleTree.verifyLandmarkRelativePresentation multiWallet budget KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 1 2 (View.asReadOnly (View.ofArray pay2)) (View.asReadOnly (View.ofArray lmk1Inc2))
+        let rPres2AtEp2 = MerkleTree.verifyLandmarkRelativePresentation multiWallet budget KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 2 6 (View.asReadOnly (View.ofArray pay6b)) (View.asReadOnly (View.ofArray lmk2Inc6))
+        // Now epoch 3 raises minAcceptedLandmarkId from 1 -> 2 (pruning landmark 1!)
+        let trMulti3 : int array = Array.zeroCreate 154
+        let _ = MerkleTree.encodeCheckpointTranscriptInto KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 3 9 2 2 4 8 (View.asReadOnly (View.ofArray ksRoot9)) (View.asReadOnly (View.ofArray ksLmk2Root)) (View.ofArray trMulti3)
+        let sigMulti3 : int array = Array.zeroCreate mlP.SignatureBytes
+        let _ = MlDsa.signPureInternal MlDsa65Param (View.asReadOnly (View.ofArray mlSk)) (View.asReadOnly (View.ofArray trMulti3)) (View.asReadOnly (View.ofArray trustCtx)) (View.asReadOnly (View.ofArray mlRnd)) (View.ofArray sigMulti3)
+        let rUpd3 = MerkleTree.verifyAndApplyTrustUpdate multiWallet budget 3 9 (View.asReadOnly (View.ofArray ksRoot9)) 2 2 4 8 (View.asReadOnly (View.ofArray ksLmk2Root)) (View.asReadOnly (View.ofArray emptyBootPrf)) (View.asReadOnly (View.ofArray lmkMulti)) (View.asReadOnly (View.ofArray sigMulti3)) None
+        let rPres1Pruned = MerkleTree.verifyLandmarkRelativePresentation multiWallet budget KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 1 2 (View.asReadOnly (View.ofArray pay2)) (View.asReadOnly (View.ofArray lmk1Inc2))
+        let rPres2StillOk = MerkleTree.verifyLandmarkRelativePresentation multiWallet budget KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 2 6 (View.asReadOnly (View.ofArray pay6b)) (View.asReadOnly (View.ofArray lmk2Inc6))
+        checkTest st (isOkUnit rUpd2 && isOkUnit rPres1AtEp2 && isOkUnit rPres2AtEp2 && isOkUnit rUpd3 && isErrTag rPres1Pruned "StaleKeyReference" && isOkUnit rPres2StillOk) "Multi-landmark retention (#57): accepts retained landmark 1 & active landmark 2 in [1, 2], then prunes landmark 1 with StaleKeyReference when minAccepted rises to 2"
+
+    // 7 (#57 items 1 & 2): Native PLANTS draft-05 §5.3.1 CosignedMessage + standalone certificate over arbitrary subtree [4, 8)
+    let rawLeaves9 : int array = Array.zeroCreate (9 * 32)
+    let mutable ri = 0
+    while ri < 9 do
+        let lp = makeLeafPayload ri
+        let lh : int array = Array.zeroCreate 32
+        let _ = MerkleTree.hashRawLeafInto MerkleSha256 (View.asReadOnly (View.ofArray lp)) (View.ofArray lh)
+        copyRange rawLeaves9 (ri <<< 5) lh 0 32
+        ri <- ri + 1
+    let plantsSub48Root : int array = Array.zeroCreate 32
+    let _ = MerkleTree.computeSubtreeHashFromLeavesInto MerkleSha256 (View.asReadOnly (View.ofArray rawLeaves9)) 4 8 (View.ofArray plantsSub48Root)
+    let plantsCosName = String.toBytes "oid/1.3.6.1.4.1.32473.1"
+    let plantsLogOrig = String.toBytes "oid/1.3.6.1.4.1.32473.2"
+    let plantsMsgLen = match MerkleTree.plantsCosignedMessageLength plantsCosName.Length plantsLogOrig.Length with Ok n -> n | Error _ -> 0
+    let plantsCosMsg : int array = Array.zeroCreate plantsMsgLen
+    // PLANTS draft-05 §6.2 & §7 step 12.2: certificate subtree signature MUST use timestamp = 0;
+    // §5.3.1 forbids non-zero timestamp when start <> 0.
+    let rBadEncTs = MerkleTree.encodePlantsCosignedMessageInto (View.asReadOnly (View.ofArray plantsCosName)) 1797200000 (View.asReadOnly (View.ofArray plantsLogOrig)) 4 8 (View.asReadOnly (View.ofArray plantsSub48Root)) (View.ofArray plantsCosMsg)
+    let rEncCos = MerkleTree.encodePlantsCosignedMessageInto (View.asReadOnly (View.ofArray plantsCosName)) 0 (View.asReadOnly (View.ofArray plantsLogOrig)) 4 8 (View.asReadOnly (View.ofArray plantsSub48Root)) (View.ofArray plantsCosMsg)
+    let emptyCtx0 : int array = Array.zeroCreate 0
+    let plantsCosSig : int array = Array.zeroCreate mlP.SignatureBytes
+    let _ = MlDsa.signPureInternal MlDsa65Param (View.asReadOnly (View.ofArray mlSk)) (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray mlRnd)) (View.ofArray plantsCosSig)
+    let plantsInc6 = buildInclusionProof false PlantsMtcStandalone MerkleSha256 logIdA rawLeaves9 4 8 6
+    let plantsPay6 = makeLeafPayload 6
+    let rPlantsPos =
+        MerkleTree.verifyPlantsStandaloneCertificate
+            PlantsMtcStandalone MerkleSha256 budget
+            (View.asReadOnly (View.ofArray plantsCosName)) (View.asReadOnly (View.ofArray plantsLogOrig))
+            AnchorMlDsa65 (View.asReadOnly (View.ofArray mlPk))
+            4 8 6 (View.asReadOnly (View.ofArray plantsPay6)) (View.asReadOnly (View.ofArray plantsInc6))
+            (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray plantsCosSig))
+    checkTest st (isErrTag rBadEncTs "InvalidPublicInput" && isOkUnit rEncCos && isOkUnit rPlantsPos) "PLANTS draft-05 §5.3.1/§6.2 (#57): encoder refuses nonzero ts with start<>0, and standalone cert with ts=0 over [4, 8) verifies"
+
     let passed = st.[0]
     let failed = st.[1]
     Console.writeln $"MerkleTests summary: passed={passed} failed={failed}"
@@ -629,16 +705,19 @@ let runAppendixC4 () : int =
         endIdx <- endIdx + 1
     0
 
-// Batch CLI evaluator for IETF PLANTS draft-05 Appendix C.2/C.3 cross-verification through native Clef verifiers:
+// Batch CLI evaluator for IETF PLANTS draft-05 Appendix C.2/C.3 & §5.3.1 CosignedMessage cross-verification:
 //   raw-inc:<start>:<end>:<entryIdx>:<entryHashHex>:<proofHex>:<expectedRootHex>
 //   raw-cons:<treeSize>:<start>:<end>:<proofHex>:<subtreeHashHex>:<fullRootHex>
+//   plants-sign:<seedHex>:<rndHex>:<msgHex> -> prints OK:<pkHex>:<sigHex> (ML-DSA-65 empty-ctx cosigner for harness)
+//   plants-encode:<cosNameHex>:<ts>:<logOrigHex>:<start>:<end>:<subHashHex> -> prints OK:<cosignedMsgHex>
+//   plants-standalone:<domainTag>:<cosNameHex>:<logOrigHex>:<pkHex>:<start>:<end>:<entryIdx>:<leafHex>:<proofHex>:<cosMsgHex>:<sigHex>
 let evalSpec (spec: string) : int =
     let bytes = String.toBytes spec
     let len = bytes.Length
-    let colons : int array = Array.zeroCreate 10
+    let colons : int array = Array.zeroCreate 16
     let mutable cCount = 0
     let mutable idx = 0
-    while idx < len && cCount < 10 do
+    while idx < len && cCount < 16 do
         if bytes.[idx] = 58 then
             colons.[cCount] <- idx
             cCount <- cCount + 1
@@ -667,6 +746,55 @@ let evalSpec (spec: string) : int =
             let subH = hexSliceToBytes bytes (colons.[4] + 1) colons.[5]
             let fullH = hexSliceToBytes bytes (colons.[5] + 1) len
             match MerkleTree.verifyRawSubtreeConsistency MerkleSha256 budget n s e (View.asReadOnly (View.ofArray prf)) (View.asReadOnly (View.ofArray subH)) (View.asReadOnly (View.ofArray fullH)) with
+            | Ok () -> Console.writeln "OK"; 0
+            | Error err -> let t = cryptoErrTag err in Console.writeln $"ERR:{t}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "plants-sign" && cCount = 3 then
+            let seed = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let rnd = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let msg = hexSliceToBytes bytes (colons.[2] + 1) len
+            let mp = mlDsaParamsOf MlDsa65Param
+            let pk : int array = Array.zeroCreate mp.PublicKeyBytes
+            let sk : int array = Array.zeroCreate mp.SecretKeyBytes
+            let sigOut : int array = Array.zeroCreate mp.SignatureBytes
+            let emptyCtx : int array = Array.zeroCreate 0
+            let _ = MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk)
+            let _ = MlDsa.signPureInternal MlDsa65Param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray rnd)) (View.ofArray sigOut)
+            let pkH = bytesToHex pk
+            let sigH = bytesToHex sigOut
+            Console.writeln $"OK:{pkH}:{sigH}"
+            0
+        elif sliceEqualsAscii bytes 0 opEnd "plants-encode" && cCount = 6 then
+            let cosName = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
+            let ts = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
+            let logOrig = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let s = parseIntDecimal bytes (colons.[3] + 1) colons.[4]
+            let e = parseIntDecimal bytes (colons.[4] + 1) colons.[5]
+            let subH = hexSliceToBytes bytes (colons.[5] + 1) len
+            match MerkleTree.plantsCosignedMessageLength cosName.Length logOrig.Length with
+            | Error err -> let t = cryptoErrTag err in Console.writeln $"ERR:{t}"; 0
+            | Ok outLen ->
+                let outBuf : int array = Array.zeroCreate outLen
+                match MerkleTree.encodePlantsCosignedMessageInto (View.asReadOnly (View.ofArray cosName)) ts (View.asReadOnly (View.ofArray logOrig)) s e (View.asReadOnly (View.ofArray subH)) (View.ofArray outBuf) with
+                | Ok () -> let h = bytesToHex outBuf in Console.writeln $"OK:{h}"; 0
+                | Error err -> let t = cryptoErrTag err in Console.writeln $"ERR:{t}"; 0
+        elif sliceEqualsAscii bytes 0 opEnd "plants-standalone" && cCount = 11 then
+            let domTag = parseIntDecimal bytes (colons.[0] + 1) colons.[1]
+            let dom =
+                if domTag = 16 then PlantsMtcStandalone
+                elif domTag = 17 then PlantsMtcLandmarkRelative
+                elif domTag = 32 then KeyStationDelegationLog
+                else CertificateTransparency
+            let cosName = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
+            let logOrig = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let pk = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let s = parseIntDecimal bytes (colons.[4] + 1) colons.[5]
+            let e = parseIntDecimal bytes (colons.[5] + 1) colons.[6]
+            let ei = parseIntDecimal bytes (colons.[6] + 1) colons.[7]
+            let leafPay = hexSliceToBytes bytes (colons.[7] + 1) colons.[8]
+            let prf = hexSliceToBytes bytes (colons.[8] + 1) colons.[9]
+            let cosMsg = hexSliceToBytes bytes (colons.[9] + 1) colons.[10]
+            let cosSig = hexSliceToBytes bytes (colons.[10] + 1) len
+            match MerkleTree.verifyPlantsStandaloneCertificate dom MerkleSha256 budget (View.asReadOnly (View.ofArray cosName)) (View.asReadOnly (View.ofArray logOrig)) AnchorMlDsa65 (View.asReadOnly (View.ofArray pk)) s e ei (View.asReadOnly (View.ofArray leafPay)) (View.asReadOnly (View.ofArray prf)) (View.asReadOnly (View.ofArray cosMsg)) (View.asReadOnly (View.ofArray cosSig)) with
             | Ok () -> Console.writeln "OK"; 0
             | Error err -> let t = cryptoErrTag err in Console.writeln $"ERR:{t}"; 0
         else
