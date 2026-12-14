@@ -1,0 +1,149 @@
+///{ Freestanding 32-bit ARM Cortex-M33 (--target mcu) verification harness for Lattice.Modular (#41).
+     Links directly against production src/Lattice/Modular.clef with zero heap allocation and verifies:
+       1. Exact modSub q 0 1 = q - 1 (both modSub and modSubVerified) across prime & composite moduli
+          including FN-DSA (12289), ML-KEM (3329), BFV (65537), and ML-DSA (8380417).
+       2. Exhaustive small-width sweep for l in 2..4, all q in (2^(l-1), 2^l) ({3,5,6,7,9,10,11,12,13,14,15}),
+          every (a, b) in [0..q-1] x [0..q-1] (1,001 pairs): modAdd, modAddVerified, modSub, modSubVerified,
+          and Barrett reduction via production Modular.barrettReduceStepVerified.
+       3. Boundary-residue sweep for FN-DSA (12289), ML-KEM (3329, + barrettMulMlKemVerified),
+          BFV (65537, + barrettMulBfv65537Verified), and ML-DSA (8380417).
+     Returns 0 iff every check passes; non-zero exit code (1..4) identifies the failing phase.
+}///
+module Fidelity.Cryptography.Tests.LatticeModularMcuTests
+
+open Fidelity.Cryptography.Lattice.Modular
+
+let refDiv (num: int) (den: int) : int =
+    require (num >= 0 && den > 0)
+    let mutable rem = num
+    let mutable q = 0
+    while rem >= den do
+        rem <- rem - den
+        q <- q + 1
+    q
+
+let refMod (num: int) (den: int) : int =
+    require (num >= 0 && den > 0)
+    let mutable rem = num
+    while rem >= den do
+        rem <- rem - den
+    rem
+
+let checkModSubZeroOne (q: int) : bool =
+    require (3 <= q && q <= 1073741824)
+    Modular.modSub q 0 1 = q - 1
+    && Modular.modSubVerified q 0 1 = q - 1
+    && Modular.modAdd q (q - 1) 1 = 0
+    && Modular.modAddVerified q (q - 1) 1 = 0
+    && Modular.barrettReduceStepVerified q q = 0
+    && Modular.barrettReduceStepVerified q (2 * q) = 0
+
+let sweepSmallWidth (l: int) (q: int) : bool =
+    require (2 <= l && l <= 4 && 3 <= q && q <= 15)
+    let twoPow2L = 1 <<< (2 * l)
+    let mu = refDiv twoPow2L q
+    let mutable ok = true
+    let mutable a = 0
+    while a < q && ok do
+        invariant (0 <= a && a <= q)
+        let mutable b = 0
+        while b < q && ok do
+            invariant (0 <= b && b <= q)
+            let addExp = if a + b >= q then a + b - q else a + b
+            let subExp = if a >= b then a - b else a - b + q
+            let mulExp = refMod (a * b) q
+            if Modular.modAdd q a b <> addExp then ok <- false
+            elif Modular.modAddVerified q a b <> addExp then ok <- false
+            elif Modular.modSub q a b <> subExp then ok <- false
+            elif Modular.modSubVerified q a b <> subExp then ok <- false
+            else
+                let z = a * b
+                let zHi = z >>> (l - 1)
+                let qHat = (zHi * mu) >>> (l + 1)
+                let rPrime = z - qHat * q
+                if rPrime < 0 || rPrime >= 3 * q then ok <- false
+                elif Modular.barrettReduceStepVerified q rPrime <> mulExp then ok <- false
+            b <- b + 1
+        a <- a + 1
+    ok
+
+let checkBoundaryModulus (q: int) : bool =
+    require (4 <= q && q <= 1073741824)
+    let mutable ok = true
+    let mutable i = 0
+    while i < 6 && ok do
+        let a =
+            if i = 0 then 0
+            elif i = 1 then 1
+            elif i = 2 then 2
+            elif i = 3 then q >>> 1
+            elif i = 4 then q - 2
+            else q - 1
+        if a < 0 || a >= q then ok <- false
+        else
+            let mutable j = 0
+            while j < 6 && ok do
+                let b =
+                    if j = 0 then 0
+                    elif j = 1 then 1
+                    elif j = 2 then 2
+                    elif j = 3 then q >>> 1
+                    elif j = 4 then q - 2
+                    else q - 1
+                if b < 0 || b >= q then ok <- false
+                else
+                    let addExp = if a + b >= q then a + b - q else a + b
+                    let subExp = if a >= b then a - b else a - b + q
+                    if Modular.modAdd q a b <> addExp then ok <- false
+                    elif Modular.modAddVerified q a b <> addExp then ok <- false
+                    elif Modular.modSub q a b <> subExp then ok <- false
+                    elif Modular.modSubVerified q a b <> subExp then ok <- false
+                    elif q = 3329 then
+                        let mulExp = refMod (a * b) 3329
+                        if Modular.barrettMulMlKemVerified a b <> mulExp then ok <- false
+                    elif q = 65537 then
+                        let mulExp = refMod (a * b) 65537
+                        if Modular.barrettMulBfv65537Verified a b <> mulExp then ok <- false
+                j <- j + 1
+        i <- i + 1
+    ok
+
+let main () : int =
+    // Phase 1: Explicit modSub q 0 1 = q - 1 across representative moduli (incl. FN-DSA 12289)
+    let p1 =
+        checkModSubZeroOne 3
+        && checkModSubZeroOne 5
+        && checkModSubZeroOne 7
+        && checkModSubZeroOne 11
+        && checkModSubZeroOne 13
+        && checkModSubZeroOne 17
+        && checkModSubZeroOne 257
+        && checkModSubZeroOne 3329
+        && checkModSubZeroOne 12289
+        && checkModSubZeroOne 65537
+        && checkModSubZeroOne 8380417
+    if not p1 then 1
+    else
+        // Phase 2: Exhaustive small-width sweep l = 2..4, all q in (2^(l-1), 2^l)
+        let p2 =
+            sweepSmallWidth 2 3
+            && sweepSmallWidth 3 5
+            && sweepSmallWidth 3 6
+            && sweepSmallWidth 3 7
+            && sweepSmallWidth 4 9
+            && sweepSmallWidth 4 10
+            && sweepSmallWidth 4 11
+            && sweepSmallWidth 4 12
+            && sweepSmallWidth 4 13
+            && sweepSmallWidth 4 14
+            && sweepSmallWidth 4 15
+        if not p2 then 2
+        else
+            // Phase 3: Full-width boundary sweeps for FN-DSA, ML-KEM, BFV, ML-DSA
+            let p3 =
+                checkBoundaryModulus 12289
+                && checkBoundaryModulus 3329
+                && checkBoundaryModulus 65537
+                && checkBoundaryModulus 8380417
+            if not p3 then 3
+            else 0

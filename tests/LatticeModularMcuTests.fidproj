@@ -1,0 +1,17 @@
+[package]
+name = "Fidelity.Cryptography.LatticeModularMcuTests"
+version = "0.2.0"
+description = "Freestanding 32-bit ARM Cortex-M33 (--target mcu) verification harness for Lattice Modular arithmetic (#41, CRYPTO-ADL-15)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 32
+
+[dependencies]
+Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.LatticeModularMcuTests.o"
+sources = ["LatticeModularMcuTests.clef"]

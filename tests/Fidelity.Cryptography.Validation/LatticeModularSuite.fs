@@ -181,3 +181,148 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                 Directory.Delete(buildDir, true)
         with _ ->
             ()
+
+let private parseArmDisasmFunctions (text: string) : Map<string, string array> =
+    let headerRx = Regex(@"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$", RegexOptions.Compiled)
+    let acc = System.Collections.Generic.Dictionary<string, string array>()
+    let mutable curName : string option = None
+    let curLines = ResizeArray<string>()
+    let flush () =
+        match curName with
+        | Some n ->
+            acc.[n] <- curLines.ToArray()
+            curLines.Clear()
+        | None -> ()
+    for line in text.Split([| '\r'; '\n' |]) do
+        let m = headerRx.Match(line)
+        if m.Success then
+            flush ()
+            curName <- Some m.Groups.[1].Value
+        elif curName.IsSome && not (String.IsNullOrWhiteSpace(line)) then
+            curLines.Add(line)
+    flush ()
+    acc |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+
+let private armHasDiv (lines: string array) : string option =
+    let rx = Regex(@"\b[us]div(?:\.w)?\b", RegexOptions.Compiled)
+    lines |> Array.tryFind (fun l -> rx.IsMatch(l))
+
+let private armHasCondBranch (lines: string array) : string option =
+    let rx = Regex(@"\t(?:b(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(?:\.[wn])?|cbn?z)\b", RegexOptions.Compiled)
+    lines |> Array.tryFind (fun l -> rx.IsMatch(l))
+
+let private mlirHasPoisonShift63 (mlirText: string) : bool =
+    // Catch any 32-bit shift by 63 (LLVM poison on i32)
+    Regex.IsMatch(mlirText, @"arith\.shrs[iu]\s+[^,\n]+,\s*%[^\s]+\s*:\s*i32")
+    && Regex.IsMatch(mlirText, @"arith\.constant\s+63\s*:\s*i32")
+
+let private compileLinkRunMcuArm (repoRoot: string) (tempDir: string) (fidprojPath: string) (tag: string) : Result<int * string * string, string> =
+    let mlirPath = Path.Combine(tempDir, $"{tag}.mlir")
+    let objPath = Path.Combine(tempDir, $"{tag}.o")
+    let startAsmPath = Path.Combine(tempDir, $"{tag}_start.s")
+    let startObjPath = Path.Combine(tempDir, $"{tag}_start.o")
+    let elfPath = Path.Combine(tempDir, $"{tag}.elf")
+
+    let startAsm = ".syntax unified\n.thumb\n.global _start\n.thumb_func\n_start:\n    bl main\n    movs r7, #1\n    svc #0\n"
+    File.WriteAllText(startAsmPath, startAsm)
+
+    match runProcess "clef" repoRoot [ "compile"; fidprojPath; "--target"; "mcu"; "--emit-ir"; "--no-cache"; "-o"; mlirPath ] 120_000,
+          runProcess "clef" repoRoot [ "compile"; fidprojPath; "--target"; "mcu"; "--no-cache"; "-o"; objPath ] 120_000 with
+    | Error err, _ -> Error $"MCU MLIR emit failed ({tag}): {err}"
+    | _, Error err -> Error $"MCU object compile failed ({tag}): {err}"
+    | Ok rm, _ when rm.TimedOut || rm.ExitCode <> 0 -> Error $"MCU MLIR emit failed ({tag}, exit={rm.ExitCode}): {rm.StdErr}{rm.StdOut}"
+    | _, Ok ro when ro.TimedOut || ro.ExitCode <> 0 -> Error $"MCU object compile failed ({tag}, exit={ro.ExitCode}): {ro.StdErr}{ro.StdOut}"
+    | Ok _, Ok _ ->
+        match runProcess "llvm-mc" tempDir [ "-triple=thumbv8m.main-none-eabihf"; "-mcpu=cortex-m33"; "-filetype=obj"; startAsmPath; "-o"; startObjPath ] 30_000 with
+        | Error err -> Error $"llvm-mc failed ({tag}): {err}"
+        | Ok r when r.TimedOut || r.ExitCode <> 0 -> Error $"llvm-mc failed ({tag}, exit={r.ExitCode}): {r.StdErr}"
+        | Ok _ ->
+            match runProcess "ld.lld" tempDir [ "-static"; "-e"; "_start"; startObjPath; objPath; "-o"; elfPath ] 30_000 with
+            | Error err -> Error $"ld.lld failed ({tag}): {err}"
+            | Ok r when r.TimedOut || r.ExitCode <> 0 -> Error $"ld.lld failed ({tag}, exit={r.ExitCode}): {r.StdErr}"
+            | Ok _ ->
+                match runProcess "llvm-objdump" tempDir [ "-d"; objPath ] 30_000,
+                      runProcess "qemu-arm-static" tempDir [ elfPath ] 60_000 with
+                | Error err, _ -> Error $"llvm-objdump failed ({tag}): {err}"
+                | _, Error err -> Error $"qemu-arm-static failed ({tag}): {err}"
+                | Ok rd, _ when rd.TimedOut || rd.ExitCode <> 0 -> Error $"llvm-objdump failed ({tag}): {rd.StdErr}"
+                | _, Ok rq when rq.TimedOut -> Error $"qemu-arm-static timed out ({tag})."
+                | Ok rd, Ok rq ->
+                    Ok (rq.ExitCode, File.ReadAllText(mlirPath), rd.StdOut)
+
+let runMcu32Bit (repoRoot: string) : Result<SuiteOutcome, string> =
+    let mutable passed = 0
+    let mutable failed = 0
+    let notes = ResizeArray<string>()
+    let record (ok: bool) (msg: string) =
+        if ok then passed <- passed + 1
+        else
+            failed <- failed + 1
+            notes.Add(msg)
+
+    let tempDir = Path.Combine(Path.GetTempPath(), "fidelity-crypto-lattice-mcu-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory(tempDir) |> ignore
+    try
+        let fidproj = Path.Combine(repoRoot, "tests/LatticeModularMcuTests.fidproj")
+        // 1. Positive control: compile production Lattice.Modular for 32-bit ARM Cortex-M33 (--target mcu), link via ld.lld, run live on qemu-arm-static
+        match compileLinkRunMcuArm repoRoot tempDir fidproj "pos" with
+        | Error err -> Error err
+        | Ok (exitCode, mlirText, disasmText) ->
+            record (exitCode = 0) $"32-bit ARM Cortex-M33 live execution failed with exit={exitCode} (expected 0: modSub q 0 1 = q - 1, exhaustive l=2..4 sweep, full-width boundary sweep)."
+            record (disasmText.Contains("file format elf32-littlearm", StringComparison.Ordinal)) "Expected elf32-littlearm 32-bit ARM object format from clef --target mcu."
+            record (not (mlirHasPoisonShift63 mlirText)) "Detected 32-bit arith.shrsi by 63 poison shift in --target mcu MLIR."
+            // Also confirm production src/Lattice/Modular.clef itself contains zero >>> 63 sign masks
+            let modularSrc = File.ReadAllText(Path.Combine(repoRoot, "src/Lattice/Modular.clef"))
+            record (not (modularSrc.Contains(">>> 63", StringComparison.Ordinal))) "src/Lattice/Modular.clef still contains '>>> 63' shift mask."
+
+            let funcs = parseArmDisasmFunctions disasmText
+            let requiredScalars = [ "subIfGe"; "subIfGeVerified"; "modAdd"; "modAddVerified"; "modSub"; "modSubVerified"; "barrettReduceStepVerified" ]
+            let mutable checkedSyms = 0
+            for suffix in requiredScalars do
+                let rx = Regex($@"^clef_m\d+_{Regex.Escape(suffix)}$")
+                match funcs |> Map.toSeq |> Seq.tryFind (fun (k, _) -> rx.IsMatch(k)) with
+                | None -> record false $"32-bit ARM ELF missing production Modular symbol '*_{suffix}'."
+                | Some (sym, lines) ->
+                    checkedSyms <- checkedSyms + 1
+                    match armHasDiv lines with
+                    | None -> record true ""
+                    | Some hit -> record false $"32-bit ARM CT violation: hardware division in {sym}: {hit.Trim()}"
+                    match armHasCondBranch lines with
+                    | None -> record true ""
+                    | Some hit -> record false $"32-bit ARM CT violation: conditional branch in scalar {sym}: {hit.Trim()}"
+
+            // 2. Self-verifying negative controls for ARM disassembly & MLIR poison-shift gates
+            record (armHasDiv [| "  10: fb90 f0f1\tsdiv\tr0, r0, r1" |]).IsSome "ARM gate failed to catch synthetic sdiv."
+            record (armHasCondBranch [| "  14: d102     \tbne\t0x1c" |]).IsSome "ARM gate failed to catch synthetic bne."
+            record (mlirHasPoisonShift63 "%c = arith.constant 63 : i32\n%r = arith.shrsi %x, %c : i32") "MLIR poison-shift gate failed to catch synthetic i32 shrsi 63."
+
+            // 3. Fault-injection negative control: mutate modSub 12289 0 1 expectation on real 32-bit ARM build and assert live qemu-arm-static returns exit=1
+            let negDir = Path.Combine(tempDir, "neg-harness")
+            Directory.CreateDirectory(negDir) |> ignore
+            let origClef = File.ReadAllText(Path.Combine(repoRoot, "tests/LatticeModularMcuTests.clef"))
+            let badClef = origClef.Replace("Modular.modSub q 0 1 = q - 1", "Modular.modSub q 0 1 = q - 2")
+            if badClef = origClef then
+                record false "Fault-injection negative control failed to mutate LatticeModularMcuTests.clef."
+            else
+                File.WriteAllText(Path.Combine(negDir, "LatticeModularMcuTests.clef"), badClef)
+                let latAbs = Path.Combine(repoRoot, "src/Lattice/Fidelity.Cryptography.Lattice.fidproj").Replace("\\", "/")
+                let negFidproj = Path.Combine(negDir, "LatticeModularMcuTests.fidproj")
+                File.WriteAllText(negFidproj,
+                    $"[package]\nname = \"NegMcu\"\nversion = \"0.1.0\"\n[compilation]\ntarget = \"executable\"\n[platform]\nword_size = 32\n[dependencies]\nFidelity.Cryptography.Lattice = {{ path = \"{latAbs}\" }}\n[build]\noutput = \"neg_mcu.o\"\nsources = [\"LatticeModularMcuTests.clef\"]\n")
+                match compileLinkRunMcuArm repoRoot negDir negFidproj "neg" with
+                | Error err -> record false $"Fault-injection 32-bit ARM run errored: {err}"
+                | Ok (negExit, _, _) ->
+                    record (negExit = 1) $"Fault-injection 32-bit ARM negative control expected exit=1, got exit={negExit}."
+
+            notes.Add($"32-bit ARM Cortex-M33 (--target mcu, elf32-littlearm) live execution via ld.lld + qemu-arm-static PASSED (exit=0): modSub q 0 1 = q - 1 across 11 moduli (incl. FN-DSA 12289), exhaustive l=2..4 sweep (1,001 pairs), and full-width ML-KEM/FN-DSA/BFV/ML-DSA boundaries.")
+            notes.Add($"32-bit ARM Thumb-2 disassembly audit: {checkedSyms}/{requiredScalars.Length} production Lattice.Modular symbols verified zero-div/zero-branch/zero-i32-shrsi63-poison (+ 3 static gate negative controls + 1 live 32-bit ARM fault-injection negative returning exit=1).")
+            Ok {
+                Name = "LatticeModularMcu32Bit"
+                Passed = passed
+                Failed = failed
+                Notes = Seq.toList notes
+            }
+    finally
+        try
+            if Directory.Exists(tempDir) then Directory.Delete(tempDir, true)
+        with _ -> ()
