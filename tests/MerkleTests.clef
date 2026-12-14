@@ -658,6 +658,46 @@ let runBuiltInSuite () : int =
             (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray plantsCosSig))
     checkTest st (isErrTag rBadEncTs "InvalidPublicInput" && isOkUnit rEncCos && isOkUnit rPlantsPos) "PLANTS draft-05 §5.3.1/§6.2 (#57): encoder refuses nonzero ts with start<>0, and standalone cert with ts=0 over [4, 8) verifies"
 
+    // 7b (#73): PLANTS §5.3.1 CosignedMessage (ts = 0) with AnchorMlDsa44 positive + exact-reason negatives
+    let ml44P = mlDsaParamsOf MlDsa44Param
+    let ml44Seed : int array = Array.zeroCreate 32
+    let mutable si44 = 0
+    while si44 < 32 do
+        ml44Seed.[si44] <- ((si44 * 29 + 73) &&& 255)
+        si44 <- si44 + 1
+    let ml44Pk : int array = Array.zeroCreate ml44P.PublicKeyBytes
+    let ml44Sk : int array = Array.zeroCreate ml44P.SecretKeyBytes
+    let ml44Sig : int array = Array.zeroCreate ml44P.SignatureBytes
+    let rKg44 = MlDsa.keygenInternal MlDsa44Param (View.asReadOnly (View.ofArray ml44Seed)) (View.ofArray ml44Pk) (View.ofArray ml44Sk)
+    let rSign44 = MlDsa.signPureInternal MlDsa44Param (View.asReadOnly (View.ofArray ml44Sk)) (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray mlRnd)) (View.ofArray ml44Sig)
+    let rPlants44Pos =
+        MerkleTree.verifyPlantsStandaloneCertificate
+            PlantsMtcStandalone MerkleSha256 budget
+            (View.asReadOnly (View.ofArray plantsCosName)) (View.asReadOnly (View.ofArray plantsLogOrig))
+            AnchorMlDsa44 (View.asReadOnly (View.ofArray ml44Pk))
+            4 8 6 (View.asReadOnly (View.ofArray plantsPay6)) (View.asReadOnly (View.ofArray plantsInc6))
+            (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray ml44Sig))
+    let rPlants44WrongPkLen =
+        MerkleTree.verifyPlantsStandaloneCertificate
+            PlantsMtcStandalone MerkleSha256 budget
+            (View.asReadOnly (View.ofArray plantsCosName)) (View.asReadOnly (View.ofArray plantsLogOrig))
+            AnchorMlDsa44 (View.asReadOnly (View.ofArray mlPk))
+            4 8 6 (View.asReadOnly (View.ofArray plantsPay6)) (View.asReadOnly (View.ofArray plantsInc6))
+            (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray ml44Sig))
+    let badMl44Sig : int array = Array.zeroCreate ml44P.SignatureBytes
+    copyRange badMl44Sig 0 ml44Sig 0 ml44P.SignatureBytes
+    badMl44Sig.[0] <- badMl44Sig.[0] ^^^ 1
+    let rPlants44BadSig =
+        MerkleTree.verifyPlantsStandaloneCertificate
+            PlantsMtcStandalone MerkleSha256 budget
+            (View.asReadOnly (View.ofArray plantsCosName)) (View.asReadOnly (View.ofArray plantsLogOrig))
+            AnchorMlDsa44 (View.asReadOnly (View.ofArray ml44Pk))
+            4 8 6 (View.asReadOnly (View.ofArray plantsPay6)) (View.asReadOnly (View.ofArray plantsInc6))
+            (View.asReadOnly (View.ofArray plantsCosMsg)) (View.asReadOnly (View.ofArray badMl44Sig))
+    let rKg44Ok = match rKg44 with Ok () -> true | Error _ -> false
+    let rSign44Ok = match rSign44 with Ok () -> true | Error _ -> false
+    checkTest st (rKg44Ok && rSign44Ok && isOkUnit rPlants44Pos && isErrTag rPlants44WrongPkLen "InvalidLength" && isErrTag rPlants44BadSig "AuthenticationFailed") "PLANTS AnchorMlDsa44 (#73): ts=0 ML-DSA-44 standalone cert verifies; ML-DSA-65 pk refused with InvalidLength; tampered sig refused with AuthenticationFailed"
+
     let passed = st.[0]
     let failed = st.[1]
     Console.writeln $"MerkleTests summary: passed={passed} failed={failed}"
