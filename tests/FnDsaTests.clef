@@ -129,8 +129,11 @@ let parseParam (code: int) : FnDsaParameterSet =
 
 let parseHashAlg (bytes: int array) (s: int) (e: int) : HashAlgorithm =
     if sliceEqualsAscii bytes s e "sha256" then Sha256
+    elif sliceEqualsAscii bytes s e "sha384" then Sha384
     elif sliceEqualsAscii bytes s e "sha512" then Sha512
+    elif sliceEqualsAscii bytes s e "sha512-256" then Sha512_256
     elif sliceEqualsAscii bytes s e "sha3-256" then Sha3_256
+    elif sliceEqualsAscii bytes s e "sha3-384" then Sha3_384
     elif sliceEqualsAscii bytes s e "sha3-512" then Sha3_512
     elif sliceEqualsAscii bytes s e "shake128" then Shake128
     elif sliceEqualsAscii bytes s e "shake256" then Shake256
@@ -489,11 +492,20 @@ let runAlgebraicBoundaryChecks
     let ctx1 : int array = [ 65 ]
     checkTest st (isBadCtx (FnDsaVerify.verify param FalconRound3 (View.asReadOnly (View.ofArray pkR3Exact)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx1)) (View.asReadOnly (View.ofArray sigR3)))) $"{label} Round-3: non-empty ctx rejected with InvalidContextLength"
 
-    // 10. PreHash mode validation (unsupported hash & wrong digest length -> VerifyUnavailable)
+    // 10. PreHash mode validation (all 9 FIPS 206 OIDs admitted incl. SHA-384 / SHA-512-256 / SHA3-384; unsupported/wrong length -> VerifyUnavailable) (#45)
     let digest32 : int array = Array.zeroCreate 32
     let digest31 : int array = Array.zeroCreate 31
-    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Blake3 (View.asReadOnly (View.ofArray digest32)) (View.asReadOnly (View.ofArray (Array.zeroCreate 0))) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: unsupported hash algorithm rejected with VerifyUnavailable"
-    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha256 (View.asReadOnly (View.ofArray digest31)) (View.asReadOnly (View.ofArray (Array.zeroCreate 0))) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: wrong SHA-256 digest length (31) rejected with VerifyUnavailable"
+    let digest48 : int array = Array.zeroCreate 48
+    let digest47 : int array = Array.zeroCreate 47
+    let emptyCtx0 : int array = Array.zeroCreate 0
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Blake3 (View.asReadOnly (View.ofArray digest32)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: unsupported hash algorithm rejected with VerifyUnavailable"
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha256 (View.asReadOnly (View.ofArray digest31)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: wrong SHA-256 digest length (31) rejected with VerifyUnavailable"
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha384 (View.asReadOnly (View.ofArray digest47)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: wrong SHA-384 digest length (47) rejected with VerifyUnavailable"
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha512_256 (View.asReadOnly (View.ofArray digest31)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: wrong SHA-512/256 digest length (31) rejected with VerifyUnavailable"
+    checkTest st (isUnavail (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha3_384 (View.asReadOnly (View.ofArray digest47)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: wrong SHA3-384 digest length (47) rejected with VerifyUnavailable"
+    checkTest st (isInvalid (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha384 (View.asReadOnly (View.ofArray digest48)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: admitted SHA-384 (48B) reaches algebraic verify (SignatureInvalid, not VerifyUnavailable)"
+    checkTest st (isInvalid (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha512_256 (View.asReadOnly (View.ofArray digest32)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: admitted SHA-512/256 (32B) reaches algebraic verify (SignatureInvalid, not VerifyUnavailable)"
+    checkTest st (isInvalid (FnDsaVerify.verifyIpdPreHash param (View.asReadOnly (View.ofArray pkIpdExact)) Sha3_384 (View.asReadOnly (View.ofArray digest48)) (View.asReadOnly (View.ofArray emptyCtx0)) (View.asReadOnly (View.ofArray sigIpd)))) $"{label} IPD PreHash: admitted SHA3-384 (48B) reaches algebraic verify (SignatureInvalid, not VerifyUnavailable)"
 
     // 11. Out-of-range octet check (256 / -1)
     let badOctPk : int array = Array.zeroCreate p.PublicKeyBytes
@@ -578,6 +590,28 @@ let evalSpec (spec: string) : int =
                     let hvkHex = bytesToHex hvk
                     let muHex = bytesToHex mu
                     Console.writeln $"OK:{hvkHex}:{muHex}"
+                    0
+        elif sliceEqualsAscii bytes 0 opEnd "ipd-prehash-mu" && cCount = 5 then
+            let hashAlg = parseHashAlg bytes (colons.[1] + 1) colons.[2]
+            let pk = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
+            let digest = hexSliceToBytes bytes (colons.[3] + 1) colons.[4]
+            let ctx = hexSliceToBytes bytes (colons.[4] + 1) len
+            let hvk : int array = Array.zeroCreate 64
+            let r1 = FnDsaVerify.computeHashedPublicKey param (View.asReadOnly (View.ofArray pk)) (View.ofArray hvk)
+            if not (isValid r1) then
+                let tag = outcomeToTag r1
+                Console.writeln $"ERR:{tag}"
+                0
+            else
+                let mu : int array = Array.zeroCreate 64
+                let r2 = FnDsaVerify.computeMuIpd (View.asReadOnly (View.ofArray hvk)) (View.asReadOnly (View.ofArray ctx)) (PreHashSignature hashAlg) (View.asReadOnly (View.ofArray digest)) (View.ofArray mu)
+                if not (isValid r2) then
+                    let tag = outcomeToTag r2
+                    Console.writeln $"ERR:{tag}"
+                    0
+                else
+                    let muHex = bytesToHex mu
+                    Console.writeln $"OK:{muHex}"
                     0
         elif sliceEqualsAscii bytes 0 opEnd "r3-verify" && cCount = 4 then
             let pk = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]

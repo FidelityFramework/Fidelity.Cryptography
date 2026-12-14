@@ -401,9 +401,12 @@ module FnDsaVerify : gradeZero =
             if j >= dLen then
                 ok <- false
             else
-                acc <- (acc <<< 8) ||| sig.[j]
+                // Mask acc to its live accLen bits (< 8) before shifting so acc stays bounded in [0, 2^15 - 1] (#45).
+                let liveMask = (1 <<< accLen) - 1
+                acc <- ((acc &&& liveMask) <<< 8) ||| sig.[j]
                 j <- j + 1
                 let b8 = (acc >>> accLen) &&& 255
+                acc <- acc &&& liveMask
                 let signBit = (b8 >>> 7) &&& 1
                 let low7 = b8 &&& 127
                 let mutable high = 0
@@ -413,12 +416,13 @@ module FnDsaVerify : gradeZero =
                         if j >= dLen then
                             ok <- false
                         else
-                            acc <- (acc <<< 8) ||| sig.[j]
+                            acc <- sig.[j]
                             j <- j + 1
                             accLen <- 8
                     if ok then
                         accLen <- accLen - 1
                         let bit = (acc >>> accLen) &&& 1
+                        acc <- acc &&& ((1 <<< accLen) - 1)
                         if bit = 1 then
                             foundOne <- true
                         else
@@ -608,8 +612,11 @@ module FnDsaVerify : gradeZero =
     let preHashOidLeafAndDigestLen (hashAlg: HashAlgorithm) : Option<int * int> =
         match hashAlg with
         | Sha256 -> Some (1, 32)
+        | Sha384 -> Some (2, 48)
         | Sha512 -> Some (3, 64)
+        | Sha512_256 -> Some (6, 32)
         | Sha3_256 -> Some (8, 32)
+        | Sha3_384 -> Some (9, 48)
         | Sha3_512 -> Some (10, 64)
         | Shake128 -> Some (11, 32)
         | Shake256 -> Some (12, 64)
@@ -735,9 +742,8 @@ module FnDsaVerify : gradeZero =
                     norm <- p.SqNormBound + 1
                 else
                     norm <- next
-            // Map signed v in [-2047, 2047] to canonical [0, q - 1] branchlessly.
-            let negMask = v >>> 63
-            work.[i] <- v + (FN_Q &&& negMask)
+            // Map signed public s2[i] in [-2047, 2047] to canonical [0, q - 1] (word-size-agnostic, #45).
+            work.[i] <- if v < 0 then v + FN_Q else v
             i <- i + 1
         nttForwardArray p.LogN n b gm work
         let mutable k = 0
@@ -749,9 +755,8 @@ module FnDsaVerify : gradeZero =
         let mutable m = 0
         while m < n do
             let diff = Modular.modSub FN_Q c.[m] work.[m]
-            // Center canonical [0, 12288] to [-6144, 6144]: subtract q if diff > 6144.
-            let gtMask = (FN_HALF_Q - diff) >>> 63
-            let s1m = diff - (FN_Q &&& gtMask)
+            // Center public canonical [0, 12288] to [-6144, 6144] (word-size-agnostic, #45).
+            let s1m = if diff > FN_HALF_Q then diff - FN_Q else diff
             if enforceBInfIpd then
                 if s1m > FN_B_INF_IPD || s1m < (0 - FN_B_INF_IPD) then
                     bInfOk <- false

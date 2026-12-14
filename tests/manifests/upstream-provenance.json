@@ -722,6 +722,34 @@
           "localPath": null
         }
       ]
+    },
+    {
+      "id": "falcon-sign-nist-kat-r3",
+      "category": "AuthoritativeKatArchive",
+      "standard": "FIPS-206-FalconR3-KAT",
+      "algorithms": ["FN-DSA-512", "FN-DSA-1024"],
+      "repositoryUrl": "https://falcon-sign.info/falcon-round3.zip",
+      "commitSha": "d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47",
+      "releaseTag": "falcon-r3-nist-kat-2020-10",
+      "license": "MIT",
+      "auditReference": "Official Falcon NIST submission KAT archive (falcon-sign.info) pinning falcon512-KAT.rsp and falcon1024-KAT.rsp byte-for-byte per CRYPTO-ADL-14 (#45)",
+      "errataDisposition": "fips206-pre-final-falcon-r3-nist-kat-archive",
+      "usagePolicy": "AuthoritativeKat",
+      "forbidsCOrJsirBinding": true,
+      "pinnedFiles": [
+        {
+          "path": "KAT/falcon512-KAT.rsp",
+          "bytes": 1250115,
+          "sha256": "dd75c946fdedef4ec46a2bee7e10c65c9126f1a839b9ced6921fd45f7354b5cd",
+          "localPath": null
+        },
+        {
+          "path": "KAT/falcon1024-KAT.rsp",
+          "bytes": 1757286,
+          "sha256": "036a0bf5260573cec44977284dfef756cd1143db9961b981bd1fb55828acb20d",
+          "localPath": null
+        }
+      ]
     }
   ]
 }

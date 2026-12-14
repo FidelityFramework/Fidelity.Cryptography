@@ -2,6 +2,7 @@ module Fidelity.Cryptography.Validation.ManifestVerifierSuite
 
 open System
 open System.IO
+open System.IO.Compression
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text.Json
@@ -87,6 +88,7 @@ let private admittedErrataTags : Map<string, string> =
         ("fixed-point-fndsa-fxp-falcon-py", "fips206-pre-final-fixed-point-read-only-oracle")
         ("fixed-point-fndsa-fixed-point-c", "fips206-pre-final-fixed-point-read-only-oracle")
         ("pornin-c-fn-dsa", "fips206-pre-final-wire-format-crosscheck-only")
+        ("falcon-sign-nist-kat-r3", "fips206-pre-final-falcon-r3-nist-kat-archive")
     ]
 
 let private requiredCorpusIds =
@@ -208,6 +210,48 @@ let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (p
     | None ->
         if File.Exists(diskPath) then
             verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
+        elif entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) then
+            try
+                let resp = httpClient.GetAsync(entry.RepositoryUrl).GetAwaiter().GetResult()
+                if not resp.IsSuccessStatusCode then
+                    Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, $"HTTP {int resp.StatusCode} {resp.ReasonPhrase}"))
+                else
+                    let zipBytes = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                    let zipSha = computeBytesSha256 zipBytes
+                    if not (String.Equals(zipSha, entry.CommitSha, StringComparison.Ordinal)) then
+                        Error (DigestMismatch(entry.RepositoryUrl, entry.CommitSha, zipSha))
+                    else
+                        use ms = new MemoryStream(zipBytes)
+                        use archive = new ZipArchive(ms, ZipArchiveMode.Read)
+                        let memberOpt =
+                            archive.Entries
+                            |> Seq.tryFind (fun e ->
+                                String.Equals(e.FullName, pf.Path, StringComparison.Ordinal)
+                                || e.FullName.EndsWith("/" + pf.Path, StringComparison.Ordinal))
+                        match memberOpt with
+                        | None -> Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, $"Archive member '{pf.Path}' not found."))
+                        | Some zEntry ->
+                            use es = zEntry.Open()
+                            use outMs = new MemoryStream()
+                            es.CopyTo(outMs)
+                            let bytes = outMs.ToArray()
+                            if int64 bytes.Length <> pf.Bytes then
+                                Error (ByteLengthMismatch(pf.Path, pf.Bytes, int64 bytes.Length))
+                            else
+                                let actualSha = computeBytesSha256 bytes
+                                if not (String.Equals(actualSha, pf.Sha256, StringComparison.Ordinal)) then
+                                    Error (DigestMismatch(pf.Path, pf.Sha256, actualSha))
+                                else
+                                    match Option.ofObj (Path.GetDirectoryName(diskPath)) with
+                                    | Some parentDir when not (String.IsNullOrEmpty(parentDir)) ->
+                                        Directory.CreateDirectory(parentDir) |> ignore
+                                    | _ -> ()
+                                    let tmpFile = diskPath + $".tmp-{Guid.NewGuid():N}"
+                                    File.WriteAllBytes(tmpFile, bytes)
+                                    File.Move(tmpFile, diskPath, true)
+                                    verifyLocalFile diskPath pf.Bytes pf.Sha256 |> Result.map (fun () -> diskPath)
+            with ex ->
+                Error (UpstreamFetchFailed(entry.Id, entry.RepositoryUrl, ex.Message))
         else
             match deriveRawGitHubUrl entry pf.Path with
             | Error e -> Error e
@@ -237,7 +281,9 @@ let private ensureAndVerifyPinnedFile (repoRoot: string) (entry: CorpusEntry) (p
                     Error (UpstreamFetchFailed(entry.Id, rawUrl, ex.Message))
 
 let private validateCorpusMetadata (policy: ManifestPolicy) (legacyTokens: string list) (entry: CorpusEntry) : Result<unit, ManifestError> =
-    if not (hex40Regex.IsMatch(entry.CommitSha)) then
+    let isArchiveZip = entry.RepositoryUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+    let shaOk = if isArchiveZip then hex64Regex.IsMatch(entry.CommitSha) else hex40Regex.IsMatch(entry.CommitSha)
+    if not shaOk then
         Error (InvalidCommitSha(entry.Id, entry.CommitSha))
     elif String.IsNullOrWhiteSpace(entry.License) || String.IsNullOrWhiteSpace(entry.AuditReference) then
         Error (MissingLicenseOrAudit entry.Id)

@@ -296,16 +296,55 @@ let private verifyElfGates
                 let m = Regex.Match(sym, @"^(clef_m\d+_)")
                 if m.Success then Some m.Groups.[1].Value else None
 
-        // 1. Verify-only sub-package boundary check (CRYPTO-ADL-11, CRYPTO-ADL-15):
-        //    ZERO signing/keygen symbols linked into FnDsaTests ELF!
-        let forbiddenSignMarkers = [ "keygenInternal"; "signInternal"; "signPure"; "signPreHash"; "MlDsa_"; "SlhDsa_"; "SignContracts" ]
+        // 1. Verify-only sub-package boundary check (CRYPTO-ADL-11, CRYPTO-ADL-15, #45 item 4):
+        //    Check real compiled Clef symbol suffixes AND verify zero signing/keygen module prefixes are linked.
+        let forbiddenSignSuffixes = [
+            "keygenInternal"; "keygenWithRandom"; "signInternal"; "signCore"
+            "signPure"; "signPureInternal"; "signPureWithRandom"
+            "signPreHash"; "signPreHashInternal"; "signPreHashWithRandom"
+            "cosignKeyStationEndorsement"; "cosignKeyStationEndorsementWithRandom"
+            "expandMask"; "expandPolyEta"; "packT0"; "packEta"; "packZ"; "packHints"; "power2RoundPoly"
+        ]
         let leakedSignSyms =
             funcs
             |> Map.toSeq
             |> Seq.map fst
-            |> Seq.filter (fun sym -> forbiddenSignMarkers |> List.exists (fun mk -> sym.Contains(mk)))
+            |> Seq.filter (fun sym ->
+                forbiddenSignSuffixes |> List.exists (fun sfx -> sym.EndsWith("_" + sfx, StringComparison.Ordinal)))
             |> Seq.toList
         record (List.isEmpty leakedSignSyms) $"Verify-only boundary violation: signing/keygen symbols linked into FnDsaTests ELF: {String.Join(',', leakedSignSyms)}"
+
+        // Also inspect EVERY clef_mN_ module prefix present in FnDsaTests ELF and assert it matches an expected verify-only module anchor.
+        let modulePrefixRx = Regex(@"^(clef_m\d+_)", RegexOptions.Compiled)
+        let allLinkedPrefixes =
+            funcs
+            |> Map.toSeq
+            |> Seq.choose (fun (sym, _) ->
+                let m = modulePrefixRx.Match(sym)
+                if m.Success then Some m.Groups.[1].Value else None)
+            |> Seq.distinct
+            |> Set.ofSeq
+        let allowedAnchors = [
+            "constantTimeEqual"   // Octets
+            "mlKemBarrett"        // Modular (or barrettReduceRaw)
+            "barrettReduceRaw"    // Modular
+            "permuteInPlace"      // Keccak
+            "verifyAlgebraicCore" // FnDsaVerify
+            "fnDsaParamsOf"       // VerifyContracts
+            "compressBlock"       // Sha512 (if linked)
+            "hashInto"            // Sha256 (if linked)
+        ]
+        let knownVerifyPrefixes =
+            allowedAnchors
+            |> List.choose extractModulePrefix
+            |> Set.ofList
+        // Any remaining clef_mN_ prefix must only contain VerifyContracts/FnDsaTests/Core helper symbols (never signing modules).
+        let unexpectedPrefixes =
+            Set.difference allLinkedPrefixes knownVerifyPrefixes
+            |> Set.filter (fun pfx ->
+                let syms = funcs |> Map.toSeq |> Seq.map fst |> Seq.filter (fun k -> k.StartsWith(pfx)) |> Seq.toList
+                syms |> List.exists (fun s -> s.Contains("sign") || s.Contains("Sign") || s.Contains("keygen") || s.Contains("Keygen")))
+        record (Set.isEmpty unexpectedPrefixes) $"Verify-only boundary violation: unexpected signing module prefixes in FnDsaTests ELF: {String.Join(',', unexpectedPrefixes)}"
 
         // 2. Scan 100% of FnDsaVerify and Keccak symbols for ZERO hardware div/idiv AND ZERO floating-point instructions!
         let fullScanModules = [
@@ -370,33 +409,50 @@ let private verifyElfGates
             record (List.isEmpty callsForbidden) $"FnDsaVerify unexpectedly calls setup-only Modular helper: {callsForbidden}"
         | None -> ()
 
-        // 4. Exact Keccak.zeroize call-count gate in FnDsaVerify functions (FI-3 discipline: exact equality, never loose >=).
-        let zeroizeCallRx = Regex(@"\tcallq?\s+.*<clef_m\d+_zeroize>", RegexOptions.Compiled)
-        let checkExactZeroize (fnName: string) (expectedCalls: int) =
+        // 4. Exact Keccak.zeroize call-count gate in FnDsaVerify functions (#45 item 4: anchored strictly to Keccak's module prefix via permuteInPlace).
+        let keccakZeroizeSym =
+            match extractModulePrefix "permuteInPlace" with
+            | Some pfx when funcs.ContainsKey(pfx + "zeroize") -> pfx + "zeroize"
+            | _ -> ""
+        record (keccakZeroizeSym <> "") "Zeroization gate: Keccak.zeroize symbol (anchored via permuteInPlace) missing from FnDsaTests ELF."
+        let zeroizeCallRx = Regex($@"\tcallq?\s+.*<{Regex.Escape(keccakZeroizeSym)}>", RegexOptions.Compiled)
+        let zeroizeTargets = [
+            ("hashToPointCore", 3)
+            ("computeHashedPublicKeyIntoArray", 2)
+            ("computeMuIpdIntoArray", 2)
+        ]
+        let measuredZeroize = ResizeArray<string>()
+        let mutable zeroizePass = 0
+        for (fnName, expectedCalls) in zeroizeTargets do
             match findSymbol fnName with
-            | None -> record false $"Zeroization gate: symbol '*_{fnName}' missing from FnDsaTests ELF."
+            | None ->
+                measuredZeroize.Add("missing")
+                record false $"Zeroization gate: symbol '*_{fnName}' missing from FnDsaTests ELF."
             | Some (sym, lines) ->
                 let cnt = lines |> Array.filter (fun l -> zeroizeCallRx.IsMatch(l)) |> Array.length
-                record (cnt = expectedCalls) $"Zeroization gate: {sym} has {cnt} Keccak.zeroize calls (expected exact {expectedCalls})."
-        checkExactZeroize "hashToPointCore" 3
-        checkExactZeroize "computeHashedPublicKeyIntoArray" 2
-        checkExactZeroize "computeMuIpdIntoArray" 2
+                measuredZeroize.Add(string cnt)
+                let ok = keccakZeroizeSym <> "" && cnt = expectedCalls
+                if ok then zeroizePass <- zeroizePass + 1
+                record ok $"Zeroization gate: {sym} has {cnt} calls to {keccakZeroizeSym} (expected exact {expectedCalls})."
 
-        // 5. Self-verifying controls for div/idiv and floating-point detectors.
+        // 5. Self-verifying controls for div/idiv, floating-point, and Keccak-prefix zeroize detectors.
         let fakeDiv = [| "  2080d6:\t48 f7 fe             \tidiv   %rsi" |]
         let fakeFpSse = [| "  2080e0:\tf2 0f 59 c1          \tmulsd  %xmm1,%xmm0" |]
         let fakeFpX87 = [| "  2080e8:\tdd 00                \tfldl   (%rax)" |]
         let fakeFpMov = [| "  2080ec:\tf2 0f 10 c1          \tmovsd  %xmm1,%xmm0" |]
         let legitInt = [| "  205d70:\t48 81 ec b8 00 00 00 \tsub    $0xb8,%rsp" |]
         let legitZero = [| "  20621d:\tc5 f8 57 c0          \tvxorps %xmm0,%xmm0,%xmm0" |]
+        let fakeWrongModuleZeroize = [| "  208100:\te8 00 00 00 00       \tcall   201000 <clef_m999_zeroize>" |]
         record (hasHardwareDivision fakeDiv).IsSome "ELF gate negative control failed to catch synthetic idiv."
         record (hasFloatingPoint fakeFpSse).IsSome "ELF gate negative control failed to catch synthetic mulsd/%xmm."
         record (hasFloatingPoint fakeFpX87).IsSome "ELF gate negative control failed to catch synthetic x87 fldl."
         record (hasFloatingPoint fakeFpMov).IsSome "ELF gate negative control failed to catch synthetic movsd %xmm1,%xmm0."
         record (hasFloatingPoint legitInt).IsNone "ELF gate positive control falsely flagged integer sub."
         record (hasFloatingPoint legitZero).IsNone "ELF gate positive control falsely flagged LLVM zero-fill vxorps %xmm0,%xmm0,%xmm0."
+        record (not (zeroizeCallRx.IsMatch(fakeWrongModuleZeroize.[0]))) "ELF gate negative control falsely matched non-Keccak clef_m999_zeroize."
 
-        notes.Add($"Machine-code ELF gate (objdump): verify-only boundary 0 signing/keygen symbols; {fnDsaZeroDiv}/{fnDsaSyms} FnDsaVerify + {keccakZeroDiv}/{keccakSyms} Keccak + {modPass}/{runtimeModSyms.Length} Modular symbols 0 div/idiv; {fnDsaZeroFp}/{fnDsaSyms} FnDsaVerify + {modPass}/{runtimeModSyms.Length} Modular symbols 0 FP/non-zero-fill SIMD instructions; exact Keccak.zeroize counts verified (3/2/2) + 6 gate self-checks")
+        let zeroizeSummary = String.Join("/", measuredZeroize)
+        notes.Add($"Machine-code ELF gate (objdump): verify-only boundary {leakedSignSyms.Length} leaked signing symbols ({allLinkedPrefixes.Count} linked clef_mN prefixes); {fnDsaZeroDiv}/{fnDsaSyms} FnDsaVerify + {keccakZeroDiv}/{keccakSyms} Keccak + {modPass}/{runtimeModSyms.Length} Modular symbols 0 div/idiv; {fnDsaZeroFp}/{fnDsaSyms} FnDsaVerify + {modPass}/{runtimeModSyms.Length} Modular symbols 0 FP/non-zero-fill SIMD instructions; exact {keccakZeroizeSym} counts {zeroizePass}/{zeroizeTargets.Length} ({zeroizeSummary}) + 7 gate self-checks")
         Ok ()
 
 let run (repoRoot: string) : Result<SuiteOutcome, string> =
@@ -419,9 +475,13 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
             Path.Combine(repoRoot, "artifacts/upstream-cache/pornin-c-fn-dsa/1b858880dcac091b5e5f84f0e4d8617c35ba1392/test_fndsa.c")
         let fxpSignKatPath =
             Path.Combine(repoRoot, "artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/scripts/sign_KAT.py")
+        let nistR3Kat512Path =
+            Path.Combine(repoRoot, "artifacts/upstream-cache/falcon-sign-nist-kat-r3/d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47/KAT/falcon512-KAT.rsp")
+        let nistR3Kat1024Path =
+            Path.Combine(repoRoot, "artifacts/upstream-cache/falcon-sign-nist-kat-r3/d625407dbda9e5835f610aaeba1147e029988a6610e0107dfd292033138e1d47/KAT/falcon1024-KAT.rsp")
 
-        if not (File.Exists(cFnDsaTestPath)) || not (File.Exists(fxpSignKatPath)) then
-            Error "Required SHA-256-verified pornin/c-fn-dsa test_fndsa.c or fxp-falcon-py scripts/sign_KAT.py missing from cache."
+        if not (File.Exists(cFnDsaTestPath)) || not (File.Exists(fxpSignKatPath)) || not (File.Exists(nistR3Kat512Path)) || not (File.Exists(nistR3Kat1024Path)) then
+            Error "Required SHA-256-verified pornin/c-fn-dsa, fxp-falcon-py, or official NIST Falcon Round-3 KAT.rsp files missing from cache."
         else
             // 2. Compile BOTH standalone verify-only Signature.Verify library and verify-only FnDsaTests binary.
             let binaryPath = Path.Combine(repoRoot, "tests/build/Fidelity.Cryptography.FnDsaTests")
@@ -547,8 +607,159 @@ let run (repoRoot: string) : Result<SuiteOutcome, string> =
                                         if ok then negPass <- negPass + 1
                                         record ok $"c-fn-dsa neg '{lbl}': expected '{exp}', got '{act}'"
                                     notes.Add($"Pinned pornin/c-fn-dsa Falsified negative controls (header/nonce/body/padding/pk/msg/ctx/pre-hash domain-sep/cross-profile): {negPass}/{ipdNegSpecs.Length} passed")
+
+                                // 4b. Differential check of computeMuIpd across ALL 9 FIPS 206 / fndsa.h pre-hash OIDs (#45 item 5)
+                                let allPreHashOids : (string * byte * int) list = [
+                                    ("sha256", 0x01uy, 32)
+                                    ("sha384", 0x02uy, 48)
+                                    ("sha512", 0x03uy, 64)
+                                    ("sha512-256", 0x06uy, 32)
+                                    ("sha3-256", 0x08uy, 32)
+                                    ("sha3-384", 0x09uy, 48)
+                                    ("sha3-512", 0x0auy, 64)
+                                    ("shake128", 0x0buy, 32)
+                                    ("shake256", 0x0cuy, 64)
+                                ]
+                                let nistOidPfx = [| 0x06uy; 0x09uy; 0x60uy; 0x86uy; 0x48uy; 0x01uy; 0x65uy; 0x03uy; 0x04uy; 0x02uy |]
+                                let hvk512Bytes = Shake256.HashData(vk512, 64)
+                                let phMuSpecs = ResizeArray<string>()
+                                let phMuExpected = ResizeArray<string>()
+                                for (algName, oidLeaf, digLen) in allPreHashOids do
+                                    let dig = Array.init digLen (fun idx -> byte ((idx * 37 + int oidLeaf * 13) &&& 0xff))
+                                    let muIn = Array.concat [ hvk512Bytes; [| 1uy; byte ctxBytes.Length |]; ctxBytes; nistOidPfx; [| oidLeaf |]; dig ]
+                                    let expMuHex = bytesToHex (Shake256.HashData(muIn, 64))
+                                    phMuSpecs.Add($"ipd-prehash-mu:512:{algName}:{vk512Hex}:{bytesToHex dig}:{ctxHex}")
+                                    phMuExpected.Add(expMuHex)
+                                match evalManyChunked binaryPath repoRoot (Seq.toList phMuSpecs) with
+                                | Error err -> record false err
+                                | Ok phOut ->
+                                    let mutable phPass = 0
+                                    for i = 0 to allPreHashOids.Length - 1 do
+                                        let (algName, _, _) = allPreHashOids.[i]
+                                        let ok = phOut.[i] = $"OK:{phMuExpected.[i]}"
+                                        if ok then phPass <- phPass + 1
+                                        record ok $"FIPS 206 pre-hash mu differential ({algName}): expected OK:{phMuExpected.[i]}, got {phOut.[i]}"
+                                    notes.Add($"FIPS 206 / c-fn-dsa pre-hash mu OID differential across all 9 NIST hashes (incl. SHA-384, SHA-512/256, SHA3-384): {phPass}/{allPreHashOids.Length} matched bit-for-bit")
                             | _ ->
                                 record false "Failed to parse KAT_512/1024 arrays from pinned test_fndsa.c."
+
+                            // 5a. Official NIST Round-3 Falcon KAT.rsp byte-for-byte verification (ALL 100 Falcon-512 + ALL 99 padded-fit Falcon-1024 + count=82 over-cap negative, #45 item 1)
+                            let parseNistRsp (rspPath: string) (expectedLogN: int) (expectedPkLen: int) (expectedPaddedSigLen: int) : Result<(int * string * string * string) list * (int * string * string * string) list, string> =
+                                let lines = File.ReadAllLines(rspPath)
+                                let vectors = ResizeArray<int * string * string * string>()
+                                let overCap = ResizeArray<int * string * string * string>()
+                                let mutable curCount = -1
+                                let mutable curMlen = -1
+                                let mutable curMsg = ""
+                                let mutable curPk = ""
+                                let mutable curSmlen = -1
+                                let mutable curSm = ""
+                                let mutable parseErr : string option = None
+                                let flushVector () =
+                                    if curCount >= 0 && parseErr.IsNone then
+                                        let pkBytes = Convert.FromHexString(curPk)
+                                        let msgBytes = Convert.FromHexString(curMsg)
+                                        let smBytes = Convert.FromHexString(curSm)
+                                        if pkBytes.Length <> expectedPkLen || int pkBytes.[0] <> expectedLogN then
+                                            parseErr <- Some $"KAT count={curCount}: unexpected pk length {pkBytes.Length} or header 0x{pkBytes.[0]:x2}"
+                                        elif msgBytes.Length <> curMlen || smBytes.Length <> curSmlen || smBytes.Length < 42 + curMlen + 2 then
+                                            parseErr <- Some $"KAT count={curCount}: mlen/smlen mismatch"
+                                        else
+                                            let sigLen = ((int smBytes.[0]) <<< 8) ||| (int smBytes.[1])
+                                            let nonce = smBytes.[2..41]
+                                            let smMsg = smBytes.[42 .. 42 + curMlen - 1]
+                                            let rawSig = smBytes.[42 + curMlen .. 42 + curMlen + sigLen - 1]
+                                            if smBytes.Length <> 2 + 40 + curMlen + sigLen then
+                                                parseErr <- Some $"KAT count={curCount}: sm length {smBytes.Length} <> 42 + {curMlen} + {sigLen}"
+                                            elif not (Array.forall2 (=) msgBytes smMsg) then
+                                                parseErr <- Some $"KAT count={curCount}: sm embedded msg != msg field"
+                                            elif int rawSig.[0] <> (0x20 + expectedLogN) then
+                                                parseErr <- Some $"KAT count={curCount}: unexpected raw signature header 0x{rawSig.[0]:x2}"
+                                            elif 1 + 40 + (sigLen - 1) > expectedPaddedSigLen then
+                                                // NIST variable-length 0x20+logn signature exceeding padded 0x30+logn fixed wire cap (e.g. falcon1024 count=82, s2len=1240 > 1239)
+                                                let oversize = Array.zeroCreate<byte> (1 + 40 + (sigLen - 1))
+                                                oversize.[0] <- byte (0x30 + expectedLogN)
+                                                Array.blit nonce 0 oversize 1 40
+                                                Array.blit rawSig 1 oversize 41 (sigLen - 1)
+                                                overCap.Add((curCount, curPk.ToLowerInvariant(), curMsg.ToLowerInvariant(), bytesToHex oversize))
+                                            else
+                                                // Convert NIST Round-3 sm to Falcon Round-3 padded wire format (0x30+logn || nonce(40) || compressed_s2 || 0x00...)
+                                                let padded = Array.zeroCreate<byte> expectedPaddedSigLen
+                                                padded.[0] <- byte (0x30 + expectedLogN)
+                                                Array.blit nonce 0 padded 1 40
+                                                Array.blit rawSig 1 padded 41 (sigLen - 1)
+                                                // Pass pk 100% BYTE-FOR-BYTE UNMODIFIED from the official NIST .rsp file!
+                                                vectors.Add((curCount, curPk.ToLowerInvariant(), curMsg.ToLowerInvariant(), bytesToHex padded))
+                                        curCount <- -1; curMlen <- -1; curMsg <- ""; curPk <- ""; curSmlen <- -1; curSm <- ""
+                                for raw in lines do
+                                    let l = raw.Trim()
+                                    if l = "" then flushVector ()
+                                    elif l.StartsWith("count = ") then curCount <- Int32.Parse(l.Substring(8).Trim())
+                                    elif l.StartsWith("mlen = ") then curMlen <- Int32.Parse(l.Substring(7).Trim())
+                                    elif l.StartsWith("msg = ") then curMsg <- l.Substring(6).Trim()
+                                    elif l.StartsWith("pk = ") then curPk <- l.Substring(5).Trim()
+                                    elif l.StartsWith("smlen = ") then curSmlen <- Int32.Parse(l.Substring(8).Trim())
+                                    elif l.StartsWith("sm = ") then curSm <- l.Substring(5).Trim()
+                                flushVector ()
+                                match parseErr with
+                                | Some e -> Error e
+                                | None when vectors.Count + overCap.Count <> 100 -> Error $"Expected 100 total vectors in '{rspPath}', parsed {vectors.Count} fit + {overCap.Count} over-cap."
+                                | None -> Ok (Seq.toList vectors, Seq.toList overCap)
+
+                            match parseNistRsp nistR3Kat512Path 9 897 666, parseNistRsp nistR3Kat1024Path 10 1793 1280 with
+                            | Error err, _ -> record false err
+                            | _, Error err -> record false err
+                            | Ok (nist512, over512), Ok (nist1024, over1024) ->
+                                record (nist512.Length = 100 && over512.Length = 0) $"Unexpected falcon512-KAT.rsp partition: {nist512.Length} fit, {over512.Length} over-cap"
+                                record (nist1024.Length = 99 && over1024.Length = 1) $"Unexpected falcon1024-KAT.rsp partition: {nist1024.Length} fit, {over1024.Length} over-cap"
+                                let nistSpecs = ResizeArray<string>()
+                                let nistLabels = ResizeArray<string>()
+                                for (cnt, pkHex, msgHex, sigHex) in nist512 do
+                                    nistSpecs.Add($"r3-verify:512:{pkHex}:{msgHex}:{sigHex}")
+                                    nistLabels.Add($"NIST-falcon512-KAT[{cnt}]")
+                                for (cnt, pkHex, msgHex, sigHex) in nist1024 do
+                                    nistSpecs.Add($"r3-verify:1024:{pkHex}:{msgHex}:{sigHex}")
+                                    nistLabels.Add($"NIST-falcon1024-KAT[{cnt}]")
+                                match evalManyChunked binaryPath repoRoot (Seq.toList nistSpecs) with
+                                | Error err -> record false err
+                                | Ok nistActuals ->
+                                    let mutable nistPass = 0
+                                    for i = 0 to nistLabels.Count - 1 do
+                                        let ok = nistActuals.[i] = "OK:valid"
+                                        if ok then nistPass <- nistPass + 1
+                                        record ok $"{nistLabels.[i]}: expected OK:valid, got '{nistActuals.[i]}'"
+                                    notes.Add($"Official NIST Round-3 Falcon KAT.rsp byte-for-byte pk/sm verification (100/100 falcon512-KAT.rsp + 99/99 padded-fit falcon1024-KAT.rsp): {nistPass}/{nistLabels.Count} passed")
+                                // Live mutated negative controls directly on NIST Round-3 count=0 pk/sm + count=82 over-cap 1281B wire refusal
+                                let (_, pk512Hex0, msg512Hex0, sig512Hex0) = nist512.[0]
+                                let (_, pk1024Hex0, msg1024Hex0, sig1024Hex0) = nist1024.[0]
+                                let flipHexByte (hex: string) (idx: int) (mask: byte) =
+                                    let b = Convert.FromHexString(hex)
+                                    b.[idx] <- b.[idx] ^^^ mask
+                                    bytesToHex b
+                                let overCapNegs =
+                                    over1024
+                                    |> List.map (fun (cnt, pkHex, msgHex, oversizeHex) ->
+                                        ($"r3-verify:1024:{pkHex}:{msgHex}:{oversizeHex}", "OK:malformed-sig", $"nist-r3-1024-count{cnt}-over-padded-cap"))
+                                let nistNegSpecs =
+                                    [
+                                        ($"r3-verify:512:{flipHexByte pk512Hex0 0 1uy}:{msg512Hex0}:{sig512Hex0}", "OK:malformed-pk", "nist-r3-512-pk-hdr-flip")
+                                        ($"r3-verify:512:{flipHexByte pk512Hex0 100 1uy}:{msg512Hex0}:{sig512Hex0}", "NOT:OK:valid", "nist-r3-512-pk-coeff-flip")
+                                        ($"r3-verify:512:{pk512Hex0}:{msg512Hex0}:{flipHexByte sig512Hex0 100 1uy}", "NOT:OK:valid", "nist-r3-512-sig-body-flip")
+                                        ($"r3-verify:1024:{flipHexByte pk1024Hex0 0 1uy}:{msg1024Hex0}:{sig1024Hex0}", "OK:malformed-pk", "nist-r3-1024-pk-hdr-flip")
+                                        ($"r3-verify:1024:{flipHexByte pk1024Hex0 200 1uy}:{msg1024Hex0}:{sig1024Hex0}", "NOT:OK:valid", "nist-r3-1024-pk-coeff-flip")
+                                        ($"r3-verify:1024:{pk1024Hex0}:{msg1024Hex0}:{flipHexByte sig1024Hex0 200 1uy}", "NOT:OK:valid", "nist-r3-1024-sig-body-flip")
+                                    ] @ overCapNegs
+                                match evalManyChunked binaryPath repoRoot (nistNegSpecs |> List.map (fun (s, _, _) -> s)) with
+                                | Error err -> record false err
+                                | Ok nistNegOut ->
+                                    let mutable nistNegPass = 0
+                                    for i = 0 to nistNegSpecs.Length - 1 do
+                                        let (_, exp, lbl) = nistNegSpecs.[i]
+                                        let act = nistNegOut.[i]
+                                        let ok = if exp.StartsWith("NOT:") then act <> exp.Substring(4) && act.StartsWith("OK:") else act = exp
+                                        if ok then nistNegPass <- nistNegPass + 1
+                                        record ok $"NIST R3 neg '{lbl}': expected '{exp}', got '{act}'"
+                                    notes.Add($"Official NIST Round-3 KAT.rsp mutated pk/sm + count=82 over-cap Falsified negative controls: {nistNegPass}/{nistNegSpecs.Length} passed")
 
                             // 5. Pinned fxp-falcon-py Falcon Round-3 KATs: ALL 12/12 sign_KAT512 + ALL 12/12 sign_KAT1024
                             let pySrc = File.ReadAllText(fxpSignKatPath)
