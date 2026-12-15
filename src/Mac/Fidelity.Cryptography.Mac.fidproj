@@ -17,5 +17,7 @@ Fidelity.Cryptography.Hash = { path = "../Hash/Fidelity.Cryptography.Hash.fidpro
 output = "fidelity_cryptography_mac"
 output_kind = "library"
 sources = [
-    "HmacSha256.clef"
+    "HmacSha256.clef",
+    "HmacSha384.clef",
+    "HmacSha512.clef"
 ]

@@ -1,0 +1,23 @@
+[package]
+name = "Fidelity.Cryptography.Sha384HmacHkdfTests"
+version = "0.2.0"
+description = "FIPS 180-4 SHA-384, RFC 4231 HMAC-SHA384/512, RFC 5869 HKDF-SHA384/512, RFC 8446/8448 TLS 1.3 HKDF-Expand-Label, and OpenSSL 4.1.1 oracle tests (Fidelity.Cryptography#98, SafeSSL#2)"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
+Fidelity.Cryptography.Kdf = { path = "../src/Kdf/Fidelity.Cryptography.Kdf.fidproj" }
+
+[build]
+output = "Sha384HmacHkdfTests"
+output_kind = "executable"
+sources = [
+    "Sha384HmacHkdfTests.clef"
+]

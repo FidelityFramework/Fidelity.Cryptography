@@ -19,6 +19,7 @@ output_kind = "library"
 sources = [
     "Sha256.clef",
     "Sha512.clef",
+    "Sha384.clef",
     "Blake2s.clef",
     "Blake3.clef",
     "Md5.clef",

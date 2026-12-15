@@ -1,0 +1,137 @@
+///{ RFC 8446 §7.1 TLS 1.3 HKDF-Expand-Label and Derive-Secret for SHA-384
+     (TLS_AES_256_GCM_SHA384) and SHA-256 (TLS_CHACHA20_POLY1305_SHA256 / opt-in AES-128-GCM).
+     Encodes HkdfLabel = uint16(length) || opaque("tls13 " || label)<7..255> || opaque(context)<0..255>
+     with strict RFC 8446 length bounds and deterministic zeroization of label scratch buffers.
+     Signature-sealed, gradeZero (SafeSSL#2).
+}///
+module Fidelity.Cryptography.Kdf.Tls13Hkdf
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Kdf.HkdfSha384
+
+signature
+    val expandLabelSha384Into (secret48: ReadOnlyView<int>) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError>
+    val expandLabelSha256Into (secret32: ReadOnlyView<int>) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError>
+    val deriveSecretSha384Into (secret48: ReadOnlyView<int>) (label: ReadOnlyView<int>) (messages: ReadOnlyView<int>) (out48: View<int>) : Result<unit, CryptoError>
+    val deriveSecretSha256Into (secret32: ReadOnlyView<int>) (label: ReadOnlyView<int>) (messages: ReadOnlyView<int>) (out32: View<int>) : Result<unit, CryptoError>
+end
+module Tls13Hkdf : gradeZero =
+    let literal PREFIX_LEN = 6
+    let literal MAX_LABEL_LEN = 249
+    let literal MAX_CONTEXT_LEN = 255
+    let literal MAX_HKDF_LABEL_BYTES = 520
+
+    // ASCII "tls13 " = [116; 108; 115; 49; 51; 32]
+    let tls13Prefix : int array = [ 116; 108; 115; 49; 51; 32 ]
+
+    let writeHkdfLabelInto (okmLen: int) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (buf: int array) : Result<int, CryptoError> =
+        let labelLen = View.length label
+        let ctxLen = View.length context
+        if okmLen <= 0 || okmLen > 65535 || labelLen <= 0 || labelLen > MAX_LABEL_LEN || ctxLen < 0 || ctxLen > MAX_CONTEXT_LEN then
+            Error InvalidLength
+        else
+            let badLabel = Octets.findInvalidOctet label
+            let badCtx = Octets.findInvalidOctet context
+            if badLabel <> -1 then
+                Error (InvalidOctet badLabel)
+            elif badCtx <> -1 then
+                Error (InvalidOctet badCtx)
+            else
+                let fullLabelLen = PREFIX_LEN + labelLen
+                let totalLen = 2 + 1 + fullLabelLen + 1 + ctxLen
+                buf.[0] <- (okmLen >>> 8) &&& 255
+                buf.[1] <- okmLen &&& 255
+                buf.[2] <- fullLabelLen &&& 255
+                let mutable i = 0
+                while i < PREFIX_LEN do
+                    buf.[3 + i] <- tls13Prefix.[i]
+                    i <- i + 1
+                i <- 0
+                while i < labelLen do
+                    buf.[3 + PREFIX_LEN + i] <- label.[i]
+                    i <- i + 1
+                let ctxLenOff = 3 + fullLabelLen
+                buf.[ctxLenOff] <- ctxLen &&& 255
+                i <- 0
+                while i < ctxLen do
+                    buf.[ctxLenOff + 1 + i] <- context.[i]
+                    i <- i + 1
+                Ok totalLen
+
+    let expandLabelSha384Into (secret48: ReadOnlyView<int>) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError> =
+        let okmLen = View.length outOkm
+        if View.length secret48 <> 48 || okmLen <= 0 || okmLen > 12240 then
+            Octets.zeroize outOkm
+            Error InvalidLength
+        else
+            let labelBuf : int array = Array.zeroCreate MAX_HKDF_LABEL_BYTES
+            match writeHkdfLabelInto okmLen label context labelBuf with
+            | Error err ->
+                Octets.zeroize (View.ofArray labelBuf)
+                Octets.zeroize outOkm
+                Error err
+            | Ok totalLen ->
+                let res = HkdfSha384.expandInto secret48 (View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray labelBuf))) outOkm
+                Octets.zeroize (View.ofArray labelBuf)
+                res
+
+    let expandLabelSha256Into (secret32: ReadOnlyView<int>) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError> =
+        let okmLen = View.length outOkm
+        if View.length secret32 <> 32 || okmLen <= 0 || okmLen > 8160 then
+            Octets.zeroize outOkm
+            Error InvalidLength
+        else
+            let labelBuf : int array = Array.zeroCreate MAX_HKDF_LABEL_BYTES
+            match writeHkdfLabelInto okmLen label context labelBuf with
+            | Error err ->
+                Octets.zeroize (View.ofArray labelBuf)
+                Octets.zeroize outOkm
+                Error err
+            | Ok totalLen ->
+                let res = HkdfSha256.expandInto secret32 (View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray labelBuf))) outOkm
+                Octets.zeroize (View.ofArray labelBuf)
+                res
+
+    let deriveSecretSha384Into (secret48: ReadOnlyView<int>) (label: ReadOnlyView<int>) (messages: ReadOnlyView<int>) (out48: View<int>) : Result<unit, CryptoError> =
+        if View.length secret48 <> 48 || View.length out48 <> 48 then
+            Octets.zeroize out48
+            Error InvalidLength
+        else
+            let transcriptHash : int array = Array.zeroCreate 48
+            match Sha384.sha384Into messages (View.ofArray transcriptHash) with
+            | Error (InvalidOctet idx) ->
+                Octets.zeroize (View.ofArray transcriptHash)
+                Octets.zeroize out48
+                Error (InvalidOctet idx)
+            | Error _ ->
+                Octets.zeroize (View.ofArray transcriptHash)
+                Octets.zeroize out48
+                Error InvalidLength
+            | Ok () ->
+                let res = expandLabelSha384Into secret48 label (View.asReadOnly (View.ofArray transcriptHash)) out48
+                Octets.zeroize (View.ofArray transcriptHash)
+                res
+
+    let deriveSecretSha256Into (secret32: ReadOnlyView<int>) (label: ReadOnlyView<int>) (messages: ReadOnlyView<int>) (out32: View<int>) : Result<unit, CryptoError> =
+        if View.length secret32 <> 32 || View.length out32 <> 32 then
+            Octets.zeroize out32
+            Error InvalidLength
+        else
+            let transcriptHash : int array = Array.zeroCreate 32
+            match Sha256.hashViewInto messages (View.ofArray transcriptHash) with
+            | Error (InvalidOctet idx) ->
+                Octets.zeroize (View.ofArray transcriptHash)
+                Octets.zeroize out32
+                Error (InvalidOctet idx)
+            | Error _ ->
+                Octets.zeroize (View.ofArray transcriptHash)
+                Octets.zeroize out32
+                Error InvalidLength
+            | Ok () ->
+                let res = expandLabelSha256Into secret32 label (View.asReadOnly (View.ofArray transcriptHash)) out32
+                Octets.zeroize (View.ofArray transcriptHash)
+                res

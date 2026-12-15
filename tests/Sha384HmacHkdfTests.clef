@@ -1,0 +1,240 @@
+module Fidelity.Cryptography.Tests.Sha384HmacHkdfTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Mac.HmacSha384
+open Fidelity.Cryptography.Mac.HmacSha512
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Kdf.HkdfSha384
+open Fidelity.Cryptography.Kdf.HkdfSha512
+open Fidelity.Cryptography.Kdf.Tls13Hkdf
+
+let checkTest (st: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {label}"
+
+let hexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let fromHex (s: string) : int array =
+    let n = s.Length >>> 1
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        let hi = hexVal (int s.[i <<< 1])
+        let lo = hexVal (int s.[(i <<< 1) + 1])
+        out.[i] <- (hi <<< 4) ||| lo
+        i <- i + 1
+    out
+
+let asciiBytes (s: string) : int array =
+    let n = s.Length
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- int s.[i]
+        i <- i + 1
+    out
+
+let fillByte (len: int) (b: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- b
+        i <- i + 1
+    out
+
+let eqHex (actual: int array) (expectedHex: string) : bool =
+    let exp = fromHex expectedHex
+    Octets.constantTimeEqual (View.asReadOnly (View.ofArray actual)) (View.asReadOnly (View.ofArray exp))
+
+let allZero (arr: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length && ok do
+        if arr.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let st : int array = Array.zeroCreate 2
+
+    // === 1. FIPS 180-4 / OpenSSL 4.1.1 SHA-384 KATs ===
+    let d48 : int array = Array.zeroCreate 48
+    let emptyArr : int array = Array.zeroCreate 0
+    checkTest st (match Sha384.sha384Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray d48) with | Ok () -> eqHex d48 "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b" | Error _ -> false) "SHA-384 empty matches FIPS 180-4 / OpenSSL 4.1.1"
+
+    let abc = asciiBytes "abc"
+    checkTest st (match Sha384.sha384Into (View.asReadOnly (View.ofArray abc)) (View.ofArray d48) with | Ok () -> eqHex d48 "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7" | Error _ -> false) "SHA-384 'abc' matches FIPS 180-4 / OpenSSL 4.1.1"
+
+    let msg112 = asciiBytes "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    checkTest st (match Sha384.sha384Into (View.asReadOnly (View.ofArray msg112)) (View.ofArray d48) with | Ok () -> eqHex d48 "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039" | Error _ -> false) "SHA-384 112-byte multi-block matches FIPS 180-4 / OpenSSL 4.1.1"
+
+    // Multi-part SHA-384 + streaming Sha384State non-destructive snapshot
+    let pA = asciiBytes "abcdefghbcdefghicdefghijdefghijk"
+    let pB = asciiBytes "efghijklfghijklmghijklmnhijklmnoijklmnop"
+    let pC = asciiBytes "jklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    checkTest st (match Sha384.sha384ThreeInto (View.asReadOnly (View.ofArray pA)) (View.asReadOnly (View.ofArray pB)) (View.asReadOnly (View.ofArray pC)) (View.ofArray d48) with | Ok () -> eqHex d48 "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039" | Error _ -> false) "SHA-384 three-part matches one-shot"
+
+    let streamSt = Sha384.createState ()
+    let snap1 : int array = Array.zeroCreate 48
+    let snap2 : int array = Array.zeroCreate 48
+    let expectedA : int array = Array.zeroCreate 48
+    checkTest st (match Sha384.sha384Into (View.asReadOnly (View.ofArray pA)) (View.ofArray expectedA) with | Ok () -> true | Error _ -> false) "SHA-384 reference pA"
+    checkTest st (match Sha384.updateState streamSt (View.asReadOnly (View.ofArray pA)) with | Ok () -> true | Error _ -> false) "Sha384State update pA"
+    checkTest st (match Sha384.snapshotDigestInto streamSt (View.ofArray snap1) with | Ok () -> Octets.constantTimeEqual (View.asReadOnly (View.ofArray snap1)) (View.asReadOnly (View.ofArray expectedA)) | Error _ -> false) "Sha384State non-destructive snapshot after pA matches one-shot"
+    checkTest st (match Sha384.updateState streamSt (View.asReadOnly (View.ofArray pB)) with | Ok () -> true | Error _ -> false) "Sha384State continue after snapshot with pB"
+    checkTest st (match Sha384.updateState streamSt (View.asReadOnly (View.ofArray pC)) with | Ok () -> true | Error _ -> false) "Sha384State continue with pC"
+    checkTest st (match Sha384.snapshotDigestInto streamSt (View.ofArray snap2) with | Ok () -> eqHex snap2 "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039" | Error _ -> false) "Sha384State final snapshot matches full 112-byte KAT"
+    Sha384.zeroizeState streamSt
+
+    // Streaming Sha512State non-destructive snapshot + continued absorption
+    let st512 = Sha512.createState ()
+    let snap512A : int array = Array.zeroCreate 64
+    let snap512Full : int array = Array.zeroCreate 64
+    let ref512A : int array = Array.zeroCreate 64
+    checkTest st (match Sha512.sha512Into (View.asReadOnly (View.ofArray pA)) (View.ofArray ref512A) with | Ok () -> true | Error _ -> false) "SHA-512 reference pA"
+    checkTest st (match Sha512.updateState st512 (View.asReadOnly (View.ofArray pA)) with | Ok () -> true | Error _ -> false) "Sha512State update pA"
+    checkTest st (match Sha512.snapshotDigestInto st512 (View.ofArray snap512A) with | Ok () -> Octets.constantTimeEqual (View.asReadOnly (View.ofArray snap512A)) (View.asReadOnly (View.ofArray ref512A)) | Error _ -> false) "Sha512State non-destructive snapshot after pA matches one-shot"
+    checkTest st (match Sha512.updateState st512 (View.asReadOnly (View.ofArray pB)) with | Ok () -> true | Error _ -> false) "Sha512State continue with pB"
+    checkTest st (match Sha512.updateState st512 (View.asReadOnly (View.ofArray pC)) with | Ok () -> true | Error _ -> false) "Sha512State continue with pC"
+    checkTest st (match Sha512.snapshotDigestInto st512 (View.ofArray snap512Full) with | Ok () -> eqHex snap512Full "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909" | Error _ -> false) "Sha512State final snapshot matches OpenSSL 4.1.1 112-byte KAT"
+    Sha512.zeroizeState st512
+
+    // SHA-384 negative controls (invalid digest len -> zeroizes out, short initState array, invalid octet -> zeroizes out)
+    let badOut47 = fillByte 47 0xBB
+    checkTest st (match Sha384.sha384Into (View.asReadOnly (View.ofArray abc)) (View.ofArray badOut47) with | Error InvalidDigestLength -> allZero badOut47 | _ -> false) "SHA-384 rejects 47-byte output AND zeroizes caller buffer"
+    let shortArr = fillByte 7 0xAA
+    let okArr8 = fillByte 8 0xBB
+    checkTest st (match Sha384.initState shortArr okArr8 with | Error InvalidDigestLength -> allZero shortArr && allZero okArr8 | _ -> false) "SHA-384 initState rejects short array (< 8) AND zeroizes both"
+    let badIn : int array = [ 65; 256; 66 ]
+    let dirty48 = fillByte 48 0xAA
+    checkTest st (match Sha384.sha384Into (View.asReadOnly (View.ofArray badIn)) (View.ofArray dirty48) with | Error (InvalidOctet 1) -> allZero dirty48 | _ -> false) "SHA-384 rejects octet 256 and zeroizes destination"
+
+    // === 2. Complete RFC 4231 (TC1..TC4, TC6, TC7) / OpenSSL 4.1.1 HMAC-SHA384 & HMAC-SHA512 KATs ===
+    let key20 = fillByte 20 0x0b
+    let hiThere = asciiBytes "Hi There"
+    let mac48 : int array = Array.zeroCreate 48
+    let mac64 : int array = Array.zeroCreate 64
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray hiThere)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6" | Error _ -> false) "HMAC-SHA384 RFC 4231 TC1 matches OpenSSL 4.1.1"
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray hiThere)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854" | Error _ -> false) "HMAC-SHA512 RFC 4231 TC1 matches OpenSSL 4.1.1"
+
+    let keyJefe = asciiBytes "Jefe"
+    let msgJefe = asciiBytes "what do ya want for nothing?"
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray keyJefe)) (View.asReadOnly (View.ofArray msgJefe)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649" | Error _ -> false) "HMAC-SHA384 RFC 4231 TC2 matches OpenSSL 4.1.1"
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray keyJefe)) (View.asReadOnly (View.ofArray msgJefe)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737" | Error _ -> false) "HMAC-SHA512 RFC 4231 TC2 matches OpenSSL 4.1.1"
+
+    let keyTc3 = fillByte 20 0xaa
+    let msgTc3 = fillByte 50 0xdd
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray keyTc3)) (View.asReadOnly (View.ofArray msgTc3)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27" | Error _ -> false) "HMAC-SHA384 RFC 4231 TC3 matches OpenSSL 4.1.1"
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray keyTc3)) (View.asReadOnly (View.ofArray msgTc3)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb" | Error _ -> false) "HMAC-SHA512 RFC 4231 TC3 matches OpenSSL 4.1.1"
+
+    let keyTc4 = fromHex "0102030405060708090a0b0c0d0e0f10111213141516171819"
+    let msgTc4 = fillByte 50 0xcd
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray keyTc4)) (View.asReadOnly (View.ofArray msgTc4)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb" | Error _ -> false) "HMAC-SHA384 RFC 4231 TC4 matches OpenSSL 4.1.1"
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray keyTc4)) (View.asReadOnly (View.ofArray msgTc4)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd" | Error _ -> false) "HMAC-SHA512 RFC 4231 TC4 matches OpenSSL 4.1.1"
+
+    // RFC 4231 TC6 & TC7: 131-byte key (> 128-byte block -> hash key first)
+    let key131 = fillByte 131 0xaa
+    let tc6Msg = asciiBytes "Test Using Larger Than Block-Size Key - Hash Key First"
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc6Msg)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952" | Error _ -> false) "HMAC-SHA384 RFC 4231 TC6 (131-byte key) matches OpenSSL 4.1.1"
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc6Msg)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598" | Error _ -> false) "HMAC-SHA512 RFC 4231 TC6 (131-byte key) matches OpenSSL 4.1.1"
+
+    let tc7Msg = asciiBytes "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc7Msg)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e" | Error _ -> false) "HMAC-SHA384 RFC 4231 TC7 (>block key & data) matches OpenSSL 4.1.1"
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc7Msg)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58" | Error _ -> false) "HMAC-SHA512 RFC 4231 TC7 (>block key & data) matches OpenSSL 4.1.1"
+
+    // Wrong-length destination zeroization negative controls for HMAC
+    let badMac47 = fillByte 47 0xEE
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray hiThere)) (View.ofArray badMac47) with | Error InvalidLength -> allZero badMac47 | _ -> false) "HMAC-SHA384 rejects 47-byte output AND zeroizes caller buffer"
+    let badMac63 = fillByte 63 0xEE
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray hiThere)) (View.ofArray badMac63) with | Error InvalidLength -> allZero badMac63 | _ -> false) "HMAC-SHA512 rejects 63-byte output AND zeroizes caller buffer"
+
+    // Constant-time verify positive & 1-bit flip negative controls (against TC7)
+    checkTest st (match HmacSha384.verify (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc7Msg)) (View.asReadOnly (View.ofArray mac48)) with | Ok true -> true | _ -> false) "HMAC-SHA384 verify positive"
+    mac48.[47] <- mac48.[47] ^^^ 1
+    checkTest st (match HmacSha384.verify (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc7Msg)) (View.asReadOnly (View.ofArray mac48)) with | Ok false -> true | _ -> false) "HMAC-SHA384 verify rejects 1-bit flipped tag"
+    checkTest st (match HmacSha512.verify (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc7Msg)) (View.asReadOnly (View.ofArray mac64)) with | Ok true -> true | _ -> false) "HMAC-SHA512 verify positive"
+    mac64.[0] <- mac64.[0] ^^^ 128
+    checkTest st (match HmacSha512.verify (View.asReadOnly (View.ofArray key131)) (View.asReadOnly (View.ofArray tc7Msg)) (View.asReadOnly (View.ofArray mac64)) with | Ok false -> true | _ -> false) "HMAC-SHA512 verify rejects 1-bit flipped tag"
+
+    // === 3. RFC 5869 / OpenSSL 4.1.1 HKDF-SHA384 & HKDF-SHA512 KATs ===
+    let ikm22 = fillByte 22 0x0b
+    let salt13 = fromHex "000102030405060708090a0b0c"
+    let info10 = fromHex "f0f1f2f3f4f5f6f7f8f9"
+    let okm48 : int array = Array.zeroCreate 48
+    let okm64 : int array = Array.zeroCreate 64
+    checkTest st (match HkdfSha384.deriveInto (View.asReadOnly (View.ofArray salt13)) (View.asReadOnly (View.ofArray ikm22)) (View.asReadOnly (View.ofArray info10)) (View.ofArray okm48) with | Ok () -> eqHex okm48 "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e625" | Error _ -> false) "HKDF-SHA384 explicit salt/info matches OpenSSL 4.1.1"
+    checkTest st (match HkdfSha512.deriveInto (View.asReadOnly (View.ofArray salt13)) (View.asReadOnly (View.ofArray ikm22)) (View.asReadOnly (View.ofArray info10)) (View.ofArray okm64) with | Ok () -> eqHex okm64 "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137" | Error _ -> false) "HKDF-SHA512 explicit salt/info matches OpenSSL 4.1.1"
+
+    // Multi-block OKM + empty salt
+    let okm100 : int array = Array.zeroCreate 100
+    let okm130 : int array = Array.zeroCreate 130
+    checkTest st (match HkdfSha384.deriveInto (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray ikm22)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray okm100) with | Ok () -> eqHex okm100 "c8c96e710f89b0d7990bca68bcdec8cf854062e54c73a7abc743fade9b242daacc1cea5670415b52849c97c4e787c1f2130fdaaed2efee2fd43ab373b705464ffbc36e70ca2a61a5ebf44d1bf8217df59cbe9dcf94a5a4546503e7f9c02e97b0fac5cb8f" | Error _ -> false) "HKDF-SHA384 empty salt 100-byte multi-block OKM matches OpenSSL 4.1.1"
+    checkTest st (match HkdfSha512.deriveInto (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray ikm22)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray okm130) with | Ok () -> eqHex okm130 "f5fa02b18298a72a8c23898a8703472c6eb179dc204c03425c970e3b164bf90fff22d04836d0e2343bacc4e7cb6045faaa698e0e3b3eb91331306def1db8319e8a699b5ee45ab993847dc4df75bde023692c8c0710a67a55123f10a8b2d8327f9eb138da69d5bea1e09a39ea99a341c00b2c9ee0d4ba632115aec516bb71e9227cb0" | Error _ -> false) "HKDF-SHA512 empty salt 130-byte multi-block OKM matches OpenSSL 4.1.1"
+
+    // Multi-part HMAC-SHA384 & HMAC-SHA512 equivalence controls
+    let hPart1 = asciiBytes "Hi "
+    let hPart2 = asciiBytes "Th"
+    let hPart3 = asciiBytes "er"
+    let hPart4 = asciiBytes "e"
+    checkTest st (match HmacSha384.compute4Into (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray hPart1)) (View.asReadOnly (View.ofArray hPart2)) (View.asReadOnly (View.ofArray hPart3)) (View.asReadOnly (View.ofArray hPart4)) (View.ofArray mac48) with | Ok () -> eqHex mac48 "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6" | Error _ -> false) "HMAC-SHA384 4-part matches one-shot TC1"
+    checkTest st (match HmacSha512.compute4Into (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray hPart1)) (View.asReadOnly (View.ofArray hPart2)) (View.asReadOnly (View.ofArray hPart3)) (View.asReadOnly (View.ofArray hPart4)) (View.ofArray mac64) with | Ok () -> eqHex mac64 "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854" | Error _ -> false) "HMAC-SHA512 4-part matches one-shot TC1"
+    let dirtyMac48 = fillByte 48 0xCC
+    checkTest st (match HmacSha384.computeInto (View.asReadOnly (View.ofArray badIn)) (View.asReadOnly (View.ofArray hiThere)) (View.ofArray dirtyMac48) with | Error (InvalidOctet 1) -> allZero dirtyMac48 | _ -> false) "HMAC-SHA384 rejects invalid key octet and zeroizes out"
+    let dirtyMac64 = fillByte 64 0xDD
+    checkTest st (match HmacSha512.computeInto (View.asReadOnly (View.ofArray key20)) (View.asReadOnly (View.ofArray badIn)) (View.ofArray dirtyMac64) with | Error (InvalidOctet 1) -> allZero dirtyMac64 | _ -> false) "HMAC-SHA512 rejects invalid msg octet and zeroizes out"
+
+    // Multi-block aliasing control: 100-byte outOkm overlaps prk48 in bytes [0..47], verifying T(2) and T(3) are uncorrupted
+    let multiAlias100 : int array = Array.zeroCreate 100
+    checkTest st (match HkdfSha384.extractInto (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray ikm22)) (View.slice 0 47 (View.ofArray multiAlias100)) with | Ok () -> true | Error _ -> false) "HKDF-SHA384 extract into multi-block alias buffer"
+    checkTest st (match HkdfSha384.expandInto (View.slice 0 47 (View.asReadOnly (View.ofArray multiAlias100))) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray multiAlias100) with | Ok () -> eqHex multiAlias100 "c8c96e710f89b0d7990bca68bcdec8cf854062e54c73a7abc743fade9b242daacc1cea5670415b52849c97c4e787c1f2130fdaaed2efee2fd43ab373b705464ffbc36e70ca2a61a5ebf44d1bf8217df59cbe9dcf94a5a4546503e7f9c02e97b0fac5cb8f" | Error _ -> false) "HKDF-SHA384 multi-block (100B) aliasing prk inside outOkm matches OpenSSL 4.1.1"
+
+    // HKDF negative bounds (maxLen + 1, 0-len, info > 1024, wrong-length extract destination zeroized)
+    let badPrk47 = fillByte 47 0xEE
+    checkTest st (match HkdfSha384.extractInto (View.asReadOnly (View.ofArray salt13)) (View.asReadOnly (View.ofArray ikm22)) (View.ofArray badPrk47) with | Error InvalidLength -> allZero badPrk47 | _ -> false) "HKDF-SHA384 extractInto rejects 47-byte out AND zeroizes caller buffer"
+    let badPrk63 = fillByte 63 0xEE
+    checkTest st (match HkdfSha512.extractInto (View.asReadOnly (View.ofArray salt13)) (View.asReadOnly (View.ofArray ikm22)) (View.ofArray badPrk63) with | Error InvalidLength -> allZero badPrk63 | _ -> false) "HKDF-SHA512 extractInto rejects 63-byte out AND zeroizes caller buffer"
+    let info1025 = fillByte 1025 0x42
+    let dirtyOkm48 = fillByte 48 0x77
+    checkTest st (match HkdfSha384.expandInto (View.asReadOnly (View.ofArray okm48)) (View.asReadOnly (View.ofArray info1025)) (View.ofArray dirtyOkm48) with | Error InvalidLength -> allZero dirtyOkm48 | _ -> false) "HKDF-SHA384 rejects info > 1024 (bounded staging) AND zeroizes out"
+    let tooBig384 : int array = Array.zeroCreate 12241
+    let tooBig512 : int array = Array.zeroCreate 16321
+    checkTest st (match HkdfSha384.expandInto (View.asReadOnly (View.ofArray okm48)) (View.asReadOnly (View.ofArray info10)) (View.ofArray tooBig384) with | Error InvalidLength -> true | _ -> false) "HKDF-SHA384 rejects OKM > 12240"
+    checkTest st (match HkdfSha512.expandInto (View.asReadOnly (View.ofArray okm64)) (View.asReadOnly (View.ofArray info10)) (View.ofArray tooBig512) with | Error InvalidLength -> true | _ -> false) "HKDF-SHA512 rejects OKM > 16320"
+    checkTest st (match HkdfSha384.expandInto (View.asReadOnly (View.ofArray okm48)) (View.asReadOnly (View.ofArray info10)) (View.ofArray emptyArr) with | Error InvalidLength -> true | _ -> false) "HKDF-SHA384 rejects 0-byte OKM"
+
+    // === 4. RFC 8446 §7.1 / RFC 8448 / OpenSSL 4.1.1 TLS 1.3 HKDF-Expand-Label & Derive-Secret ===
+    let zero48 : int array = Array.zeroCreate 48
+    let early384 : int array = Array.zeroCreate 48
+    let derived384 : int array = Array.zeroCreate 48
+    let lblDerived = asciiBytes "derived"
+    checkTest st (match HkdfSha384.extractInto (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray zero48)) (View.ofArray early384) with | Ok () -> eqHex early384 "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5" | Error _ -> false) "TLS 1.3 SHA-384 Early Secret matches OpenSSL 4.1.1"
+    checkTest st (match Tls13Hkdf.deriveSecretSha384Into (View.asReadOnly (View.ofArray early384)) (View.asReadOnly (View.ofArray lblDerived)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray derived384) with | Ok () -> eqHex derived384 "1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b" | Error _ -> false) "TLS 1.3 SHA-384 Derive-Secret(early, 'derived', '') matches OpenSSL 4.1.1"
+
+    let zero32 : int array = Array.zeroCreate 32
+    let early256 : int array = Array.zeroCreate 32
+    let derived256 : int array = Array.zeroCreate 32
+    checkTest st (match HkdfSha256.extractInto (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray zero32)) (View.ofArray early256) with | Ok () -> eqHex early256 "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a" | Error _ -> false) "TLS 1.3 SHA-256 Early Secret matches RFC 8448 §3 / OpenSSL 4.1.1"
+    checkTest st (match Tls13Hkdf.deriveSecretSha256Into (View.asReadOnly (View.ofArray early256)) (View.asReadOnly (View.ofArray lblDerived)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray derived256) with | Ok () -> eqHex derived256 "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba" | Error _ -> false) "TLS 1.3 SHA-256 Derive-Secret(early, 'derived', '') matches RFC 8448 §3 / OpenSSL 4.1.1"
+
+    // TLS 1.3 negative label/context bounds
+    let label250 = fillByte 250 97
+    let ctx256 = fillByte 256 0
+    let outTmp48 = fillByte 48 0x55
+    checkTest st (match Tls13Hkdf.expandLabelSha384Into (View.asReadOnly (View.ofArray early384)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray outTmp48) with | Error InvalidLength -> allZero outTmp48 | _ -> false) "TLS 1.3 Expand-Label rejects empty label and zeroizes out"
+    checkTest st (match Tls13Hkdf.expandLabelSha384Into (View.asReadOnly (View.ofArray early384)) (View.asReadOnly (View.ofArray label250)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray outTmp48) with | Error InvalidLength -> true | _ -> false) "TLS 1.3 Expand-Label rejects 250-byte label (> 249)"
+    checkTest st (match Tls13Hkdf.expandLabelSha384Into (View.asReadOnly (View.ofArray early384)) (View.asReadOnly (View.ofArray lblDerived)) (View.asReadOnly (View.ofArray ctx256)) (View.ofArray outTmp48) with | Error InvalidLength -> true | _ -> false) "TLS 1.3 Expand-Label rejects 256-byte context (> 255)"
+
+    Console.writeln $"Sha384HmacHkdfTests: {st.[0]} passed, {st.[1]} failed"
+    if st.[1] = 0 then 0 else 1

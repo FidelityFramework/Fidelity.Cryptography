@@ -18,5 +18,8 @@ Fidelity.Cryptography.Mac = { path = "../Mac/Fidelity.Cryptography.Mac.fidproj" 
 output = "fidelity_cryptography_kdf"
 output_kind = "library"
 sources = [
-    "HkdfSha256.clef"
+    "HkdfSha256.clef",
+    "HkdfSha384.clef",
+    "HkdfSha512.clef",
+    "Tls13Hkdf.clef"
 ]

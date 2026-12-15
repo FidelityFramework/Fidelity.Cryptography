@@ -1,0 +1,267 @@
+///{ Pure-NTU Clef SHA-384 (FIPS 180-4 §5.3.4 / §6.5) built over Sha512's verified
+     32-bit half-word compression core without hardware division or signed right-shift hazards.
+     Implements full carry-aware 128-bit FIPS 180-4 §5.1.2 message bit-length encoding,
+     one-/two-/three-part ReadOnlyView<int> entrypoints, an abstract sealed streaming
+     Sha384State with non-destructive snapshotDigestInto for TLS 1.3 transcripts,
+     aliasing-safe output copies, and deterministic zeroization of scratch and destination
+     buffers on every exit path.
+     Signature-sealed, gradeZero (CRYPTO-ADL-01, CRYPTO-ADL-12, SafeSSL#2).
+}///
+module Fidelity.Cryptography.Hash.Sha384
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha512
+
+signature
+    type Sha384State
+    val initState (hHi: int array) (hLo: int array) : Result<unit, HashError>
+    val sha384Into (input: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError>
+    val sha384TwoInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError>
+    val sha384ThreeInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (in3: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError>
+    val createState (u: unit) : Sha384State
+    val resetState (st: Sha384State) : unit
+    val updateState (st: Sha384State) (input: ReadOnlyView<int>) : Result<unit, HashError>
+    val snapshotDigestInto (st: Sha384State) (digest48: View<int>) : Result<unit, HashError>
+    val zeroizeState (st: Sha384State) : unit
+end
+module Sha384 : gradeZero =
+    type Sha384State = {
+        HHi: int array
+        HLo: int array
+        Block: int array
+        // Meta = [| pos; b0; b1; b2; b3 |] (128-bit unsigned byte count -> full 128-bit FIPS 180-4 §5.1.2 bit-length field)
+        Meta: int array
+    }
+
+    let literal MASK32 = 4294967295
+    let literal BLOCK_LEN = 128
+    let literal DIGEST_LEN = 48
+    let literal META_POS = 0
+    let literal META_B0 = 1
+    let literal META_B1 = 2
+    let literal META_B2 = 3
+    let literal META_B3 = 4
+
+    // FIPS 180-4 §5.3.4 SHA-384 Initial Hash Values (big-endian 64-bit split into 32-bit hi/lo):
+    let ivHi : int array =
+        [ 0xcbbb9d5d; 0x629a292a; 0x9159015a; 0x152fecd8
+          0x67332667; 0x8eb44a87; 0xdb0c2e0d; 0x47b5481d ]
+
+    let ivLo : int array =
+        [ 0xc1059ed8; 0x367cd507; 0x3070dd17; 0xf70e5939
+          0xffc00b31; 0x68581511; 0x64f98fa7; 0xbefa4fa4 ]
+
+    let initState (hHi: int array) (hLo: int array) : Result<unit, HashError> =
+        if hHi.Length < 8 || hLo.Length < 8 then
+            Octets.zeroize (View.ofArray hHi)
+            Octets.zeroize (View.ofArray hLo)
+            Error InvalidDigestLength
+        else
+            let mutable i = 0
+            while i < 8 do
+                hHi.[i] <- ivHi.[i]
+                hLo.[i] <- ivLo.[i]
+                i <- i + 1
+            Ok ()
+
+    let writeWordBE (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- (w >>> 24) &&& 255
+        dst.[off + 1] <- (w >>> 16) &&& 255
+        dst.[off + 2] <- (w >>> 8) &&& 255
+        dst.[off + 3] <- w &&& 255
+
+    let addByteCount (meta: int array) (n: int) : unit =
+        let nLo = n &&& MASK32
+        let nHi = (n >>> 32) &&& MASK32
+        let s0 = meta.[META_B0] + nLo
+        meta.[META_B0] <- s0 &&& MASK32
+        let s1 = meta.[META_B1] + nHi + (s0 >>> 32)
+        meta.[META_B1] <- s1 &&& MASK32
+        let s2 = meta.[META_B2] + (s1 >>> 32)
+        meta.[META_B2] <- s2 &&& MASK32
+        meta.[META_B3] <- (meta.[META_B3] + (s2 >>> 32)) &&& MASK32
+
+    let absorbView
+        (hHi: int array)
+        (hLo: int array)
+        (wHi: int array)
+        (wLo: int array)
+        (block: int array)
+        (meta: int array)
+        (src: ReadOnlyView<int>) : unit =
+        let n = View.length src
+        let mutable pos = meta.[META_POS]
+        let mutable i = 0
+        while i < n do
+            block.[pos] <- src.[i]
+            pos <- pos + 1
+            if pos = BLOCK_LEN then
+                Sha512.compressBlock hHi hLo wHi wLo block 0
+                pos <- 0
+            i <- i + 1
+        meta.[META_POS] <- pos
+        addByteCount meta n
+
+    let finalizeStateInto
+        (hHi: int array)
+        (hLo: int array)
+        (wHi: int array)
+        (wLo: int array)
+        (block: int array)
+        (meta: int array)
+        (digest48: View<int>) : unit =
+        let mutable p = meta.[META_POS]
+        block.[p] <- 128
+        p <- p + 1
+        if p > 112 then
+            while p < BLOCK_LEN do
+                block.[p] <- 0
+                p <- p + 1
+            Sha512.compressBlock hHi hLo wHi wLo block 0
+            p <- 0
+        while p < 112 do
+            block.[p] <- 0
+            p <- p + 1
+        // Full carry-aware FIPS 180-4 §5.1.2 128-bit bit-length = 8 * (b3*2^96 + b2*2^64 + b1*2^32 + b0) mod 2^128
+        let b0 = meta.[META_B0]
+        let b1 = meta.[META_B1]
+        let b2 = meta.[META_B2]
+        let b3 = meta.[META_B3]
+        let bitW0 = (b0 <<< 3) &&& MASK32
+        let bitW1 = ((b1 <<< 3) ||| (b0 >>> 29)) &&& MASK32
+        let bitW2 = ((b2 <<< 3) ||| (b1 >>> 29)) &&& MASK32
+        let bitW3 = ((b3 <<< 3) ||| (b2 >>> 29)) &&& MASK32
+        writeWordBE block 112 bitW3
+        writeWordBE block 116 bitW2
+        writeWordBE block 120 bitW1
+        writeWordBE block 124 bitW0
+        Sha512.compressBlock hHi hLo wHi wLo block 0
+        let outTmp : int array = Array.zeroCreate DIGEST_LEN
+        Sha512.writeDigestWords hHi hLo outTmp 0 12
+        let mutable i = 0
+        while i < DIGEST_LEN do
+            digest48.[i] <- outTmp.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray outTmp)
+
+    let sha384Core
+        (in1: ReadOnlyView<int>)
+        (in2: ReadOnlyView<int>)
+        (in3: ReadOnlyView<int>)
+        (digest48: View<int>) : Result<unit, HashError> =
+        if View.length digest48 <> DIGEST_LEN then
+            Octets.zeroize digest48
+            Error InvalidDigestLength
+        else
+            let b1 = Octets.findInvalidOctet in1
+            let b2 = Octets.findInvalidOctet in2
+            let b3 = Octets.findInvalidOctet in3
+            if b1 <> -1 then
+                Octets.zeroize digest48
+                Error (InvalidOctet b1)
+            elif b2 <> -1 then
+                Octets.zeroize digest48
+                Error (InvalidOctet b2)
+            elif b3 <> -1 then
+                Octets.zeroize digest48
+                Error (InvalidOctet b3)
+            else
+                let hHi : int array = Array.zeroCreate 8
+                let hLo : int array = Array.zeroCreate 8
+                let wHi : int array = Array.zeroCreate 80
+                let wLo : int array = Array.zeroCreate 80
+                let block : int array = Array.zeroCreate BLOCK_LEN
+                let meta : int array = Array.zeroCreate 5
+                let _ = initState hHi hLo
+                absorbView hHi hLo wHi wLo block meta in1
+                absorbView hHi hLo wHi wLo block meta in2
+                absorbView hHi hLo wHi wLo block meta in3
+                finalizeStateInto hHi hLo wHi wLo block meta digest48
+                Octets.zeroize (View.ofArray hHi)
+                Octets.zeroize (View.ofArray hLo)
+                Octets.zeroize (View.ofArray wHi)
+                Octets.zeroize (View.ofArray wLo)
+                Octets.zeroize (View.ofArray block)
+                Octets.zeroize (View.ofArray meta)
+                Ok ()
+
+    let emptyRo () : ReadOnlyView<int> =
+        let e : int array = Array.zeroCreate 0
+        View.asReadOnly (View.ofArray e)
+
+    let sha384Into (input: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError> =
+        let e = emptyRo ()
+        sha384Core input e e digest48
+
+    let sha384TwoInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError> =
+        let e = emptyRo ()
+        sha384Core in1 in2 e digest48
+
+    let sha384ThreeInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (in3: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError> =
+        sha384Core in1 in2 in3 digest48
+
+    let createState (_u: unit) : Sha384State =
+        let hHi : int array = Array.zeroCreate 8
+        let hLo : int array = Array.zeroCreate 8
+        let block : int array = Array.zeroCreate BLOCK_LEN
+        let meta : int array = Array.zeroCreate 5
+        let _ = initState hHi hLo
+        { HHi = hHi; HLo = hLo; Block = block; Meta = meta }
+
+    let resetState (st: Sha384State) : unit =
+        let _ = initState st.HHi st.HLo
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.Meta)
+
+    let updateState (st: Sha384State) (input: ReadOnlyView<int>) : Result<unit, HashError> =
+        let bad = Octets.findInvalidOctet input
+        if bad <> -1 then
+            Error (InvalidOctet bad)
+        else
+            let wHi : int array = Array.zeroCreate 80
+            let wLo : int array = Array.zeroCreate 80
+            absorbView st.HHi st.HLo wHi wLo st.Block st.Meta input
+            Octets.zeroize (View.ofArray wHi)
+            Octets.zeroize (View.ofArray wLo)
+            Ok ()
+
+    let snapshotDigestInto (st: Sha384State) (digest48: View<int>) : Result<unit, HashError> =
+        if View.length digest48 <> DIGEST_LEN then
+            Octets.zeroize digest48
+            Error InvalidDigestLength
+        else
+            let hHi : int array = Array.zeroCreate 8
+            let hLo : int array = Array.zeroCreate 8
+            let block : int array = Array.zeroCreate BLOCK_LEN
+            let meta : int array = Array.zeroCreate 5
+            let wHi : int array = Array.zeroCreate 80
+            let wLo : int array = Array.zeroCreate 80
+            let mutable i = 0
+            while i < 8 do
+                hHi.[i] <- st.HHi.[i]
+                hLo.[i] <- st.HLo.[i]
+                i <- i + 1
+            i <- 0
+            while i < 5 do
+                meta.[i] <- st.Meta.[i]
+                i <- i + 1
+            let pos = meta.[META_POS]
+            i <- 0
+            while i < pos do
+                block.[i] <- st.Block.[i]
+                i <- i + 1
+            finalizeStateInto hHi hLo wHi wLo block meta digest48
+            Octets.zeroize (View.ofArray hHi)
+            Octets.zeroize (View.ofArray hLo)
+            Octets.zeroize (View.ofArray wHi)
+            Octets.zeroize (View.ofArray wLo)
+            Octets.zeroize (View.ofArray block)
+            Octets.zeroize (View.ofArray meta)
+            Ok ()
+
+    let zeroizeState (st: Sha384State) : unit =
+        Octets.zeroize (View.ofArray st.HHi)
+        Octets.zeroize (View.ofArray st.HLo)
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.Meta)

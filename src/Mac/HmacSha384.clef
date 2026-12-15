@@ -1,0 +1,228 @@
+///{ First-party Pure-NTU Clef HMAC-SHA384 (RFC 2104 / RFC 4231, SafeSSL#2).
+     Uses 128-byte block SHA-384 over Sha512's 32-bit half-word compression core,
+     constant-time tag verification, aliasing-safe buffered output, and deterministic
+     zeroization of key blocks, pad blocks, and hash state on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Mac.HmacSha384
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Hash.Sha512
+
+signature
+    val computeInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
+    val compute2Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
+    val compute3Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (part3: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
+    val compute4Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (part3: ReadOnlyView<int>) (part4: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
+    val verify (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac48: ReadOnlyView<int>) : Result<bool, CryptoError>
+end
+module HmacSha384 : gradeZero =
+    let literal MASK32 = 4294967295
+    let literal BLOCK_LEN = 128
+    let literal DIGEST_LEN = 48
+    let literal IPAD_BYTE = 54
+    let literal OPAD_BYTE = 92
+
+    let writeWordBE (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- (w >>> 24) &&& 255
+        dst.[off + 1] <- (w >>> 16) &&& 255
+        dst.[off + 2] <- (w >>> 8) &&& 255
+        dst.[off + 3] <- w &&& 255
+
+    let addByteCount (meta: int array) (n: int) : unit =
+        let nLo = n &&& MASK32
+        let nHi = (n >>> 32) &&& MASK32
+        let s0 = meta.[1] + nLo
+        meta.[1] <- s0 &&& MASK32
+        let s1 = meta.[2] + nHi + (s0 >>> 32)
+        meta.[2] <- s1 &&& MASK32
+        let s2 = meta.[3] + (s1 >>> 32)
+        meta.[3] <- s2 &&& MASK32
+        meta.[4] <- (meta.[4] + (s2 >>> 32)) &&& MASK32
+
+    let absorbArray (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (buf: int array) (meta: int array) (src: int array) (len: int) : unit =
+        let mutable pos = meta.[0]
+        let mutable i = 0
+        while i < len do
+            buf.[pos] <- src.[i]
+            pos <- pos + 1
+            if pos = BLOCK_LEN then
+                Sha512.compressBlock hHi hLo wHi wLo buf 0
+                pos <- 0
+            i <- i + 1
+        meta.[0] <- pos
+        addByteCount meta len
+
+    let absorbView (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (buf: int array) (meta: int array) (src: ReadOnlyView<int>) : unit =
+        let n = View.length src
+        let mutable pos = meta.[0]
+        let mutable i = 0
+        while i < n do
+            buf.[pos] <- src.[i]
+            pos <- pos + 1
+            if pos = BLOCK_LEN then
+                Sha512.compressBlock hHi hLo wHi wLo buf 0
+                pos <- 0
+            i <- i + 1
+        meta.[0] <- pos
+        addByteCount meta n
+
+    let finalizeSha384Array (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (buf: int array) (meta: int array) (out48: int array) : unit =
+        let mutable pos = meta.[0]
+        buf.[pos] <- 128
+        pos <- pos + 1
+        if pos > 112 then
+            while pos < BLOCK_LEN do
+                buf.[pos] <- 0
+                pos <- pos + 1
+            Sha512.compressBlock hHi hLo wHi wLo buf 0
+            pos <- 0
+        while pos < 112 do
+            buf.[pos] <- 0
+            pos <- pos + 1
+        let b0 = meta.[1]
+        let b1 = meta.[2]
+        let b2 = meta.[3]
+        let b3 = meta.[4]
+        writeWordBE buf 112 (((b3 <<< 3) ||| (b2 >>> 29)) &&& MASK32)
+        writeWordBE buf 116 (((b2 <<< 3) ||| (b1 >>> 29)) &&& MASK32)
+        writeWordBE buf 120 (((b1 <<< 3) ||| (b0 >>> 29)) &&& MASK32)
+        writeWordBE buf 124 ((b0 <<< 3) &&& MASK32)
+        Sha512.compressBlock hHi hLo wHi wLo buf 0
+        Sha512.writeDigestWords hHi hLo out48 0 12
+
+    let computeCore
+        (key: ReadOnlyView<int>)
+        (p1: ReadOnlyView<int>)
+        (p2: ReadOnlyView<int>)
+        (p3: ReadOnlyView<int>)
+        (p4: ReadOnlyView<int>)
+        (outMac48: View<int>) : Result<unit, CryptoError> =
+        if View.length outMac48 <> DIGEST_LEN then
+            Octets.zeroize outMac48
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            let bad1 = Octets.findInvalidOctet p1
+            let bad2 = Octets.findInvalidOctet p2
+            let bad3 = Octets.findInvalidOctet p3
+            let bad4 = Octets.findInvalidOctet p4
+            if badK <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet badK)
+            elif bad1 <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet bad1)
+            elif bad2 <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet bad2)
+            elif bad3 <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet bad3)
+            elif bad4 <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet bad4)
+            else
+                let keyBlock : int array = Array.zeroCreate BLOCK_LEN
+                let padBlock : int array = Array.zeroCreate BLOCK_LEN
+                let hHi : int array = Array.zeroCreate 8
+                let hLo : int array = Array.zeroCreate 8
+                let wHi : int array = Array.zeroCreate 80
+                let wLo : int array = Array.zeroCreate 80
+                let buf : int array = Array.zeroCreate BLOCK_LEN
+                let meta : int array = Array.zeroCreate 5
+                let innerDigest : int array = Array.zeroCreate DIGEST_LEN
+                let outTmp : int array = Array.zeroCreate DIGEST_LEN
+
+                let keyLen = View.length key
+                if keyLen > BLOCK_LEN then
+                    let _ = Sha384.initState hHi hLo
+                    Octets.zeroize (View.ofArray meta)
+                    absorbView hHi hLo wHi wLo buf meta key
+                    finalizeSha384Array hHi hLo wHi wLo buf meta keyBlock
+                else
+                    let mutable ki = 0
+                    while ki < keyLen do
+                        keyBlock.[ki] <- key.[ki]
+                        ki <- ki + 1
+
+                // Inner hash: SHA-384((K0 ^ ipad) || p1 || p2 || p3 || p4)
+                let mutable i = 0
+                while i < BLOCK_LEN do
+                    padBlock.[i] <- keyBlock.[i] ^^^ IPAD_BYTE
+                    i <- i + 1
+                let _ = Sha384.initState hHi hLo
+                Octets.zeroize (View.ofArray meta)
+                absorbArray hHi hLo wHi wLo buf meta padBlock BLOCK_LEN
+                absorbView hHi hLo wHi wLo buf meta p1
+                absorbView hHi hLo wHi wLo buf meta p2
+                absorbView hHi hLo wHi wLo buf meta p3
+                absorbView hHi hLo wHi wLo buf meta p4
+                finalizeSha384Array hHi hLo wHi wLo buf meta innerDigest
+
+                // Outer hash: SHA-384((K0 ^ opad) || innerDigest)
+                i <- 0
+                while i < BLOCK_LEN do
+                    padBlock.[i] <- keyBlock.[i] ^^^ OPAD_BYTE
+                    i <- i + 1
+                let _ = Sha384.initState hHi hLo
+                Octets.zeroize (View.ofArray meta)
+                absorbArray hHi hLo wHi wLo buf meta padBlock BLOCK_LEN
+                absorbArray hHi hLo wHi wLo buf meta innerDigest DIGEST_LEN
+                finalizeSha384Array hHi hLo wHi wLo buf meta outTmp
+
+                i <- 0
+                while i < DIGEST_LEN do
+                    outMac48.[i] <- outTmp.[i]
+                    i <- i + 1
+
+                Octets.zeroize (View.ofArray keyBlock)
+                Octets.zeroize (View.ofArray padBlock)
+                Octets.zeroize (View.ofArray hHi)
+                Octets.zeroize (View.ofArray hLo)
+                Octets.zeroize (View.ofArray wHi)
+                Octets.zeroize (View.ofArray wLo)
+                Octets.zeroize (View.ofArray buf)
+                Octets.zeroize (View.ofArray meta)
+                Octets.zeroize (View.ofArray innerDigest)
+                Octets.zeroize (View.ofArray outTmp)
+                Ok ()
+
+    let emptyRo () : ReadOnlyView<int> =
+        let e : int array = Array.zeroCreate 0
+        View.asReadOnly (View.ofArray e)
+
+    let computeInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError> =
+        let e = emptyRo ()
+        computeCore key msg e e e outMac48
+
+    let compute2Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError> =
+        let e = emptyRo ()
+        computeCore key part1 part2 e e outMac48
+
+    let compute3Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (part3: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError> =
+        let e = emptyRo ()
+        computeCore key part1 part2 part3 e outMac48
+
+    let compute4Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (part3: ReadOnlyView<int>) (part4: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError> =
+        computeCore key part1 part2 part3 part4 outMac48
+
+    let verify (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac48: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        if View.length expectedMac48 <> DIGEST_LEN then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedMac48
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate DIGEST_LEN
+                match computeInto key msg (View.ofArray computed) with
+                | Error err ->
+                    Octets.zeroize (View.ofArray computed)
+                    Error err
+                | Ok () ->
+                    let eq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray computed)) expectedMac48
+                    Octets.zeroize (View.ofArray computed)
+                    Ok eq

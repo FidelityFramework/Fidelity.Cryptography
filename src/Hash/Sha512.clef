@@ -10,6 +10,7 @@ open Fidelity.Cryptography.Core.Octets
 open Fidelity.Cryptography.Hash.Sha256
 
 signature
+    type Sha512State
     val initState (hHi: int array) (hLo: int array) : unit
     val compressBlock (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (block: int array) (offset: int) : unit
     val writeDigestWords (hHi: int array) (hLo: int array) (dst: int array) (dstOff: int) (num32BitWords: int) : unit
@@ -17,8 +18,19 @@ signature
     val sha512TwoInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
     val sha512ThreeInto (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (in3: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
     val sha512WithPrehashedBlock (initHi: int array) (initLo: int array) (in1: ReadOnlyView<int>) (in2: ReadOnlyView<int>) (digest64: View<int>) : Result<unit, HashError>
+    val createState (u: unit) : Sha512State
+    val resetState (st: Sha512State) : unit
+    val updateState (st: Sha512State) (input: ReadOnlyView<int>) : Result<unit, HashError>
+    val snapshotDigestInto (st: Sha512State) (digest64: View<int>) : Result<unit, HashError>
+    val zeroizeState (st: Sha512State) : unit
 end
 module Sha512 : gradeZero =
+    type Sha512State = {
+        HHi: int array
+        HLo: int array
+        Block: int array
+        Meta: int array
+    }
     let literal MASK32 = 4294967295
 
     let ivHi : int array =
@@ -331,3 +343,104 @@ module Sha512 : gradeZero =
         (digest64: View<int>) : Result<unit, HashError> =
         let e = emptyRo ()
         sha512Core true initHi initLo in1 in2 e digest64
+
+    let addByteCount512 (meta: int array) (n: int) : unit =
+        let nLo = n &&& MASK32
+        let nHi = (n >>> 32) &&& MASK32
+        let s0 = meta.[1] + nLo
+        meta.[1] <- s0 &&& MASK32
+        let s1 = meta.[2] + nHi + (s0 >>> 32)
+        meta.[2] <- s1 &&& MASK32
+        let s2 = meta.[3] + (s1 >>> 32)
+        meta.[3] <- s2 &&& MASK32
+        meta.[4] <- (meta.[4] + (s2 >>> 32)) &&& MASK32
+
+    let createState (_u: unit) : Sha512State =
+        let hHi : int array = Array.zeroCreate 8
+        let hLo : int array = Array.zeroCreate 8
+        let block : int array = Array.zeroCreate 128
+        let meta : int array = Array.zeroCreate 5
+        initState hHi hLo
+        { HHi = hHi; HLo = hLo; Block = block; Meta = meta }
+
+    let resetState (st: Sha512State) : unit =
+        initState st.HHi st.HLo
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.Meta)
+
+    let updateState (st: Sha512State) (input: ReadOnlyView<int>) : Result<unit, HashError> =
+        let bad = Octets.findInvalidOctet input
+        if bad <> -1 then
+            Error (InvalidOctet bad)
+        else
+            let wHi : int array = Array.zeroCreate 80
+            let wLo : int array = Array.zeroCreate 80
+            let posRef : int array = Array.zeroCreate 1
+            posRef.[0] <- st.Meta.[0]
+            absorbView st.HHi st.HLo wHi wLo st.Block posRef input
+            st.Meta.[0] <- posRef.[0]
+            addByteCount512 st.Meta (View.length input)
+            Octets.zeroize (View.ofArray wHi)
+            Octets.zeroize (View.ofArray wLo)
+            Ok ()
+
+    let snapshotDigestInto (st: Sha512State) (digest64: View<int>) : Result<unit, HashError> =
+        if View.length digest64 <> 64 then
+            Octets.zeroize digest64
+            Error InvalidDigestLength
+        else
+            let hHi : int array = Array.zeroCreate 8
+            let hLo : int array = Array.zeroCreate 8
+            let block : int array = Array.zeroCreate 128
+            let wHi : int array = Array.zeroCreate 80
+            let wLo : int array = Array.zeroCreate 80
+            let mutable i = 0
+            while i < 8 do
+                hHi.[i] <- st.HHi.[i]
+                hLo.[i] <- st.HLo.[i]
+                i <- i + 1
+            let pos = st.Meta.[0]
+            i <- 0
+            while i < pos do
+                block.[i] <- st.Block.[i]
+                i <- i + 1
+            let mutable p = pos
+            block.[p] <- 128
+            p <- p + 1
+            if p > 112 then
+                while p < 128 do
+                    block.[p] <- 0
+                    p <- p + 1
+                compressBlock hHi hLo wHi wLo block 0
+                p <- 0
+            while p < 112 do
+                block.[p] <- 0
+                p <- p + 1
+            let b0 = st.Meta.[1]
+            let b1 = st.Meta.[2]
+            let b2 = st.Meta.[3]
+            let b3 = st.Meta.[4]
+            writeWordBE block 112 (((b3 <<< 3) ||| (b2 >>> 29)) &&& MASK32)
+            writeWordBE block 116 (((b2 <<< 3) ||| (b1 >>> 29)) &&& MASK32)
+            writeWordBE block 120 (((b1 <<< 3) ||| (b0 >>> 29)) &&& MASK32)
+            writeWordBE block 124 ((b0 <<< 3) &&& MASK32)
+            compressBlock hHi hLo wHi wLo block 0
+            let outTmp : int array = Array.zeroCreate 64
+            writeDigestWords hHi hLo outTmp 0 16
+            i <- 0
+            while i < 64 do
+                digest64.[i] <- outTmp.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray outTmp)
+            Octets.zeroize (View.ofArray hHi)
+            Octets.zeroize (View.ofArray hLo)
+            Octets.zeroize (View.ofArray wHi)
+            Octets.zeroize (View.ofArray wLo)
+            Octets.zeroize (View.ofArray block)
+            Ok ()
+
+    let zeroizeState (st: Sha512State) : unit =
+        Octets.zeroize (View.ofArray st.HHi)
+        Octets.zeroize (View.ofArray st.HLo)
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.Meta)
