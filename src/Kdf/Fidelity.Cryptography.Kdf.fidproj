@@ -1,7 +1,7 @@
 [package]
 name = "Fidelity.Cryptography.Kdf"
-version = "0.2.0"
-description = "First-party Pure-NTU Clef key derivation functions (HKDF-SHA256 per RFC 5869 with explicit extract/expand separation and domain context binding; CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+version = "0.3.0"
+description = "First-party Pure-NTU Clef key derivation functions (HKDF-SHA256/384/512, TLS 1.3 HKDF, floor-enforced PBKDF2-HMAC-SHA256/384/512, scrypt, and Argon2id; CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12, SafeSSL#25)"
 
 [compilation]
 target = "library"
@@ -21,5 +21,8 @@ sources = [
     "HkdfSha256.clef",
     "HkdfSha384.clef",
     "HkdfSha512.clef",
-    "Tls13Hkdf.clef"
+    "Tls13Hkdf.clef",
+    "Pbkdf2.clef",
+    "Scrypt.clef",
+    "Argon2id.clef"
 ]

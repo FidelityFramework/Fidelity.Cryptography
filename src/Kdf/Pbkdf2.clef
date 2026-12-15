@@ -1,0 +1,359 @@
+///{ First-party Pure-NTU Clef PBKDF2-HMAC-SHA256 / SHA384 / SHA512 (RFC 8018 §5.2, NIST SP 800-132, SafeSSL#25).
+     Built directly over Fidelity.Cryptography.Mac.HmacSha256/384/512 caller-owned stack key pads
+     (zero heap allocation inside the iteration loop; exact transitive malloc == free).
+     Enforces NIST SP 800-132 normative minimums (iterations >= 1000, salt >= 16 octets, dkLen >= 16 octets),
+     explicit upper resource bounds, zero SHA-1/MD5 PRFs, full input/output overlap safety via private staging,
+     and deterministic zeroization of all key/salt/chaining/output buffers on every exit and error path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Kdf.Pbkdf2
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Mac.HmacSha384
+open Fidelity.Cryptography.Mac.HmacSha512
+
+signature
+    val minIterations : int
+    val maxIterations : int
+    val minSaltLen : int
+    val maxSaltLen : int
+    val maxPasswordLen : int
+    val minDkLen : int
+    val maxDkLen : int
+    val deriveSha256Into (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (iterations: int) (outDk: View<int>) : Result<unit, CryptoError>
+    val deriveSha384Into (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (iterations: int) (outDk: View<int>) : Result<unit, CryptoError>
+    val deriveSha512Into (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (iterations: int) (outDk: View<int>) : Result<unit, CryptoError>
+end
+module Pbkdf2 : gradeZero =
+    let literal MIN_ITERATIONS = 1000
+    let literal MAX_ITERATIONS = 10000000
+    let literal MIN_SALT_LEN = 16
+    let literal MAX_SALT_LEN = 4096
+    let literal MAX_PASSWORD_LEN = 4096
+    let literal MIN_DK_LEN = 16
+    let literal MAX_DK_LEN = 4096
+
+    let minIterations : int = MIN_ITERATIONS
+    let maxIterations : int = MAX_ITERATIONS
+    let minSaltLen : int = MIN_SALT_LEN
+    let maxSaltLen : int = MAX_SALT_LEN
+    let maxPasswordLen : int = MAX_PASSWORD_LEN
+    let minDkLen : int = MIN_DK_LEN
+    let maxDkLen : int = MAX_DK_LEN
+
+    let writeBe32 (dst: int array) (v: int) : unit =
+        dst.[0] <- (v >>> 24) &&& 255
+        dst.[1] <- (v >>> 16) &&& 255
+        dst.[2] <- (v >>> 8) &&& 255
+        dst.[3] <- v &&& 255
+
+    let validateInputs
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<unit, CryptoError> =
+        let pwLen = View.length password
+        let saltLen = View.length salt
+        let dkLen = View.length outDk
+        if dkLen < MIN_DK_LEN || dkLen > MAX_DK_LEN then
+            Octets.zeroize outDk
+            Error InvalidLength
+        elif saltLen < MIN_SALT_LEN || saltLen > MAX_SALT_LEN then
+            Octets.zeroize outDk
+            Error InvalidLength
+        elif pwLen < 0 || pwLen > MAX_PASSWORD_LEN then
+            Octets.zeroize outDk
+            Error InvalidLength
+        elif iterations < MIN_ITERATIONS then
+            Octets.zeroize outDk
+            Error InvalidPublicInput
+        elif iterations > MAX_ITERATIONS then
+            Octets.zeroize outDk
+            Error ResourceExhausted
+        else
+            let badPw = Octets.findInvalidOctet password
+            let badSalt = Octets.findInvalidOctet salt
+            if badPw <> -1 then
+                Octets.zeroize outDk
+                Error (InvalidOctet badPw)
+            elif badSalt <> -1 then
+                Octets.zeroize outDk
+                Error (InvalidOctet badSalt)
+            else
+                Ok ()
+
+    let copyViewInto (src: ReadOnlyView<int>) (dst: int array) : unit =
+        let n = View.length src
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- src.[i]
+            i <- i + 1
+
+    let deriveSha256Into
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<unit, CryptoError> =
+        match validateInputs password salt iterations outDk with
+        | Error err -> Error err
+        | Ok () ->
+            let keyPads : int array = Array.zeroCreate 17
+            let keyPadsView = View.ofArray keyPads
+            match HmacSha256.initKeyPadsInto password keyPadsView with
+            | Error err ->
+                Octets.zeroize outDk
+                HmacSha256.zeroizeKeyPads keyPadsView
+                Error err
+            | Ok () ->
+                let hLen = 32
+                let dkLen = View.length outDk
+                let saltBuf : int array = Array.zeroCreate (View.length salt)
+                copyViewInto salt saltBuf
+                let saltRo = View.asReadOnly (View.ofArray saltBuf)
+                let tmpDk : int array = Array.zeroCreate dkLen
+                let ctr4 : int array = Array.zeroCreate 4
+                let ctrRo = View.asReadOnly (View.ofArray ctr4)
+                let uCur : int array = Array.zeroCreate 32
+                let uNext : int array = Array.zeroCreate 32
+                let tBuf : int array = Array.zeroCreate 32
+                let uCurRo = View.asReadOnly (View.ofArray uCur)
+                let uCurView = View.ofArray uCur
+                let uNextView = View.ofArray uNext
+
+                let nBlocks = (dkLen + hLen - 1) >>> 5
+                let mutable written = 0
+                let mutable blockIdx = 1
+                let mutable hasErr = false
+                let mutable errVal : CryptoError = DeviceFault
+
+                while blockIdx <= nBlocks && not hasErr do
+                    writeBe32 ctr4 blockIdx
+                    match HmacSha256.compute2WithPadsInto keyPadsView saltRo ctrRo uCurView with
+                    | Error err ->
+                        errVal <- err
+                        hasErr <- true
+                    | Ok () ->
+                        let mutable k = 0
+                        while k < hLen do
+                            tBuf.[k] <- uCur.[k]
+                            k <- k + 1
+                        let mutable iter = 2
+                        while iter <= iterations && not hasErr do
+                            match HmacSha256.computeWithPadsInto keyPadsView uCurRo uNextView with
+                            | Error err ->
+                                errVal <- err
+                                hasErr <- true
+                            | Ok () ->
+                                k <- 0
+                                while k < hLen do
+                                    let b = uNext.[k]
+                                    uCur.[k] <- b
+                                    tBuf.[k] <- tBuf.[k] ^^^ b
+                                    k <- k + 1
+                            iter <- iter + 1
+                        if not hasErr then
+                            let rem = dkLen - written
+                            let take = if rem < hLen then rem else hLen
+                            k <- 0
+                            while k < take do
+                                tmpDk.[written + k] <- tBuf.[k]
+                                k <- k + 1
+                            written <- written + take
+                    blockIdx <- blockIdx + 1
+
+                if not hasErr then
+                    let mutable i = 0
+                    while i < dkLen do
+                        outDk.[i] <- tmpDk.[i]
+                        i <- i + 1
+                else
+                    Octets.zeroize outDk
+
+                HmacSha256.zeroizeKeyPads keyPadsView
+                Octets.zeroize (View.ofArray saltBuf)
+                Octets.zeroize (View.ofArray tmpDk)
+                Octets.zeroize (View.ofArray ctr4)
+                Octets.zeroize (View.ofArray uCur)
+                Octets.zeroize (View.ofArray uNext)
+                Octets.zeroize (View.ofArray tBuf)
+                if hasErr then Error errVal else Ok ()
+
+    let deriveSha384Into
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<unit, CryptoError> =
+        match validateInputs password salt iterations outDk with
+        | Error err -> Error err
+        | Ok () ->
+            let keyPads : int array = Array.zeroCreate 33
+            let keyPadsView = View.ofArray keyPads
+            match HmacSha384.initKeyPadsInto password keyPadsView with
+            | Error err ->
+                Octets.zeroize outDk
+                HmacSha384.zeroizeKeyPads keyPadsView
+                Error err
+            | Ok () ->
+                let hLen = 48
+                let dkLen = View.length outDk
+                let saltBuf : int array = Array.zeroCreate (View.length salt)
+                copyViewInto salt saltBuf
+                let saltRo = View.asReadOnly (View.ofArray saltBuf)
+                let tmpDk : int array = Array.zeroCreate dkLen
+                let ctr4 : int array = Array.zeroCreate 4
+                let ctrRo = View.asReadOnly (View.ofArray ctr4)
+                let uCur : int array = Array.zeroCreate 48
+                let uNext : int array = Array.zeroCreate 48
+                let tBuf : int array = Array.zeroCreate 48
+                let uCurRo = View.asReadOnly (View.ofArray uCur)
+                let uCurView = View.ofArray uCur
+                let uNextView = View.ofArray uNext
+
+                let nBlocks = (dkLen + hLen - 1) / hLen
+                let mutable written = 0
+                let mutable blockIdx = 1
+                let mutable hasErr = false
+                let mutable errVal : CryptoError = DeviceFault
+
+                while blockIdx <= nBlocks && not hasErr do
+                    writeBe32 ctr4 blockIdx
+                    match HmacSha384.compute2WithPadsInto keyPadsView saltRo ctrRo uCurView with
+                    | Error err ->
+                        errVal <- err
+                        hasErr <- true
+                    | Ok () ->
+                        let mutable k = 0
+                        while k < hLen do
+                            tBuf.[k] <- uCur.[k]
+                            k <- k + 1
+                        let mutable iter = 2
+                        while iter <= iterations && not hasErr do
+                            match HmacSha384.computeWithPadsInto keyPadsView uCurRo uNextView with
+                            | Error err ->
+                                errVal <- err
+                                hasErr <- true
+                            | Ok () ->
+                                k <- 0
+                                while k < hLen do
+                                    let b = uNext.[k]
+                                    uCur.[k] <- b
+                                    tBuf.[k] <- tBuf.[k] ^^^ b
+                                    k <- k + 1
+                            iter <- iter + 1
+                        if not hasErr then
+                            let rem = dkLen - written
+                            let take = if rem < hLen then rem else hLen
+                            k <- 0
+                            while k < take do
+                                tmpDk.[written + k] <- tBuf.[k]
+                                k <- k + 1
+                            written <- written + take
+                    blockIdx <- blockIdx + 1
+
+                if not hasErr then
+                    let mutable i = 0
+                    while i < dkLen do
+                        outDk.[i] <- tmpDk.[i]
+                        i <- i + 1
+                else
+                    Octets.zeroize outDk
+
+                HmacSha384.zeroizeKeyPads keyPadsView
+                Octets.zeroize (View.ofArray saltBuf)
+                Octets.zeroize (View.ofArray tmpDk)
+                Octets.zeroize (View.ofArray ctr4)
+                Octets.zeroize (View.ofArray uCur)
+                Octets.zeroize (View.ofArray uNext)
+                Octets.zeroize (View.ofArray tBuf)
+                if hasErr then Error errVal else Ok ()
+
+    let deriveSha512Into
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<unit, CryptoError> =
+        match validateInputs password salt iterations outDk with
+        | Error err -> Error err
+        | Ok () ->
+            let keyPads : int array = Array.zeroCreate 33
+            let keyPadsView = View.ofArray keyPads
+            match HmacSha512.initKeyPadsInto password keyPadsView with
+            | Error err ->
+                Octets.zeroize outDk
+                HmacSha512.zeroizeKeyPads keyPadsView
+                Error err
+            | Ok () ->
+                let hLen = 64
+                let dkLen = View.length outDk
+                let saltBuf : int array = Array.zeroCreate (View.length salt)
+                copyViewInto salt saltBuf
+                let saltRo = View.asReadOnly (View.ofArray saltBuf)
+                let tmpDk : int array = Array.zeroCreate dkLen
+                let ctr4 : int array = Array.zeroCreate 4
+                let ctrRo = View.asReadOnly (View.ofArray ctr4)
+                let uCur : int array = Array.zeroCreate 64
+                let uNext : int array = Array.zeroCreate 64
+                let tBuf : int array = Array.zeroCreate 64
+                let uCurRo = View.asReadOnly (View.ofArray uCur)
+                let uCurView = View.ofArray uCur
+                let uNextView = View.ofArray uNext
+
+                let nBlocks = (dkLen + hLen - 1) >>> 6
+                let mutable written = 0
+                let mutable blockIdx = 1
+                let mutable hasErr = false
+                let mutable errVal : CryptoError = DeviceFault
+
+                while blockIdx <= nBlocks && not hasErr do
+                    writeBe32 ctr4 blockIdx
+                    match HmacSha512.compute2WithPadsInto keyPadsView saltRo ctrRo uCurView with
+                    | Error err ->
+                        errVal <- err
+                        hasErr <- true
+                    | Ok () ->
+                        let mutable k = 0
+                        while k < hLen do
+                            tBuf.[k] <- uCur.[k]
+                            k <- k + 1
+                        let mutable iter = 2
+                        while iter <= iterations && not hasErr do
+                            match HmacSha512.computeWithPadsInto keyPadsView uCurRo uNextView with
+                            | Error err ->
+                                errVal <- err
+                                hasErr <- true
+                            | Ok () ->
+                                k <- 0
+                                while k < hLen do
+                                    let b = uNext.[k]
+                                    uCur.[k] <- b
+                                    tBuf.[k] <- tBuf.[k] ^^^ b
+                                    k <- k + 1
+                            iter <- iter + 1
+                        if not hasErr then
+                            let rem = dkLen - written
+                            let take = if rem < hLen then rem else hLen
+                            k <- 0
+                            while k < take do
+                                tmpDk.[written + k] <- tBuf.[k]
+                                k <- k + 1
+                            written <- written + take
+                    blockIdx <- blockIdx + 1
+
+                if not hasErr then
+                    let mutable i = 0
+                    while i < dkLen do
+                        outDk.[i] <- tmpDk.[i]
+                        i <- i + 1
+                else
+                    Octets.zeroize outDk
+
+                HmacSha512.zeroizeKeyPads keyPadsView
+                Octets.zeroize (View.ofArray saltBuf)
+                Octets.zeroize (View.ofArray tmpDk)
+                Octets.zeroize (View.ofArray ctr4)
+                Octets.zeroize (View.ofArray uCur)
+                Octets.zeroize (View.ofArray uNext)
+                Octets.zeroize (View.ofArray tBuf)
+                if hasErr then Error errVal else Ok ()

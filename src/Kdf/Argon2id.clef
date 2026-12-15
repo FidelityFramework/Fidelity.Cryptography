@@ -1,0 +1,604 @@
+///{ First-party Pure-NTU Clef Argon2id (RFC 9106, version 0x13, type 2, SafeSSL#25).
+     Built directly over Fidelity.Cryptography.Hash.Blake2b caller-owned stack workspaces (streaming H0
+     and stack-only H') with exact 32-bit split (hi, lo) arithmetic and 16-bit limb multiplication
+     in fBlaMka and quadratic reference indexing (zero signed 64-bit overflow hazards, zero heap
+     allocation inside the memory-fill and compression loops).
+     Enforces RFC 9106 parameter invariants (lanes >= 1, iterations >= 1, memoryKiB >= 8 * lanes,
+     salt >= 8 octets, tag >= 4 octets), explicit bounded memory budgets, full input/output overlap
+     safety, and deterministic zeroization of every 1024-byte work block and scratch array on every
+     exit and error path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Kdf.Argon2id
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Blake2b
+
+signature
+    val defaultMaxMemKiB : int
+    val hardMaxMemKiB : int
+    val minSaltLen : int
+    val minTagLen : int
+    val maxTagLen : int
+    val deriveInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (memoryKiB: int)
+        (iterations: int)
+        (lanes: int)
+        (outTag: View<int>) : Result<unit, CryptoError>
+    val deriveFullInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (secret: ReadOnlyView<int>)
+        (associatedData: ReadOnlyView<int>)
+        (memoryKiB: int)
+        (iterations: int)
+        (lanes: int)
+        (maxMemKiB: int)
+        (outTag: View<int>) : Result<unit, CryptoError>
+end
+module Argon2id : gradeZero =
+    let literal W32 = 4294967295
+    let literal W16 = 65535
+    let literal ARGON2_VERSION = 19
+    let literal ARGON2_TYPE_ID = 2
+    let literal SYNC_POINTS = 4
+    let literal BLOCK_WORDS = 128
+    let literal BLOCK_BYTES = 1024
+    let literal DEFAULT_MAX_MEM_KIB = 65536
+    let literal HARD_MAX_MEM_KIB = 131072
+    let literal MAX_LANES = 16777215
+    let literal MAX_ITERATIONS = 1000000
+    let literal MIN_SALT_LEN = 8
+    let literal MAX_SALT_LEN = 4096
+    let literal MAX_PASSWORD_LEN = 4096
+    let literal MAX_SECRET_LEN = 4096
+    let literal MAX_AD_LEN = 4096
+    let literal MIN_TAG_LEN = 4
+    let literal MAX_TAG_LEN = 4096
+
+    let defaultMaxMemKiB : int = DEFAULT_MAX_MEM_KIB
+    let hardMaxMemKiB : int = HARD_MAX_MEM_KIB
+    let minSaltLen : int = MIN_SALT_LEN
+    let minTagLen : int = MIN_TAG_LEN
+    let maxTagLen : int = MAX_TAG_LEN
+
+    let storeLe32 (dst: int array) (off: int) (v: int) : unit =
+        dst.[off] <- v &&& 255
+        dst.[off + 1] <- (v >>> 8) &&& 255
+        dst.[off + 2] <- (v >>> 16) &&& 255
+        dst.[off + 3] <- (v >>> 24) &&& 255
+
+    let loadLe32 (src: int array) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    // Exact upper 32 bits of unsigned 32x32 product (a * b) >>> 32 via 16-bit limbs (zero signed 64-bit overflow).
+    let mulU32Hi (a: int) (b: int) : int =
+        let a0 = a &&& W16
+        let a1 = (a >>> 16) &&& W16
+        let b0 = b &&& W16
+        let b1 = (b >>> 16) &&& W16
+        let p0 = a0 * b0
+        let p1 = a0 * b1
+        let p2 = a1 * b0
+        let p3 = a1 * b1
+        let mid = (p0 >>> 16) + (p1 &&& W16) + (p2 &&& W16)
+        (p3 + (p1 >>> 16) + (p2 >>> 16) + (mid >>> 16)) &&& W32
+
+    // RFC 9106 §3.6: fBlaMka(x, y) = x + y + 2 * trunc32(x) * trunc32(y) mod 2^64 in split (hi, lo) halves.
+    let fBlaMkaLo (xLo: int) (yLo: int) : int =
+        let a0 = xLo &&& W16
+        let a1 = (xLo >>> 16) &&& W16
+        let b0 = yLo &&& W16
+        let b1 = (yLo >>> 16) &&& W16
+        let p0 = a0 * b0
+        let p1 = a0 * b1
+        let p2 = a1 * b0
+        let mid = (p0 >>> 16) + (p1 &&& W16) + (p2 &&& W16)
+        let prodLo = ((mid &&& W16) <<< 16) ||| (p0 &&& W16)
+        let mul2Lo = (prodLo <<< 1) &&& W32
+        (xLo + yLo + mul2Lo) &&& W32
+
+    let fBlaMkaHi (xHi: int) (xLo: int) (yHi: int) (yLo: int) : int =
+        let a0 = xLo &&& W16
+        let a1 = (xLo >>> 16) &&& W16
+        let b0 = yLo &&& W16
+        let b1 = (yLo >>> 16) &&& W16
+        let p0 = a0 * b0
+        let p1 = a0 * b1
+        let p2 = a1 * b0
+        let p3 = a1 * b1
+        let mid = (p0 >>> 16) + (p1 &&& W16) + (p2 &&& W16)
+        let prodLo = ((mid &&& W16) <<< 16) ||| (p0 &&& W16)
+        let prodHi = (p3 + (p1 >>> 16) + (p2 >>> 16) + (mid >>> 16)) &&& W32
+        let mul2Lo = (prodLo <<< 1) &&& W32
+        let mul2Hi = ((prodHi <<< 1) ||| (prodLo >>> 31)) &&& W32
+        let sumLo = xLo + yLo + mul2Lo
+        (xHi + yHi + mul2Hi + (sumLo >>> 32)) &&& W32
+
+    // RFC 9106 §3.6: Argon2 GB quarter-round over split (hi, lo) word arrays.
+    let gbMix (zHi: int array) (zLo: int array) (a: int) (b: int) (c: int) (d: int) : unit =
+        let mutable aHi = zHi.[a]
+        let mutable aLo = zLo.[a]
+        let mutable bHi = zHi.[b]
+        let mutable bLo = zLo.[b]
+        let mutable cHi = zHi.[c]
+        let mutable cLo = zLo.[c]
+        let mutable dHi = zHi.[d]
+        let mutable dLo = zLo.[d]
+
+        // a = fBlaMka(a, b); d = ROTR64(d ^ a, 32)
+        let naHi1 = fBlaMkaHi aHi aLo bHi bLo
+        let naLo1 = fBlaMkaLo aLo bLo
+        aHi <- naHi1
+        aLo <- naLo1
+        let dXHi1 = dHi ^^^ aHi
+        let dXLo1 = dLo ^^^ aLo
+        dHi <- dXLo1
+        dLo <- dXHi1
+
+        // c = fBlaMka(c, d); b = ROTR64(b ^ c, 24)
+        let ncHi1 = fBlaMkaHi cHi cLo dHi dLo
+        let ncLo1 = fBlaMkaLo cLo dLo
+        cHi <- ncHi1
+        cLo <- ncLo1
+        let bXHi1 = bHi ^^^ cHi
+        let bXLo1 = bLo ^^^ cLo
+        bHi <- ((bXHi1 >>> 24) ||| (bXLo1 <<< 8)) &&& W32
+        bLo <- ((bXLo1 >>> 24) ||| (bXHi1 <<< 8)) &&& W32
+
+        // a = fBlaMka(a, b); d = ROTR64(d ^ a, 16)
+        let naHi2 = fBlaMkaHi aHi aLo bHi bLo
+        let naLo2 = fBlaMkaLo aLo bLo
+        aHi <- naHi2
+        aLo <- naLo2
+        let dXHi2 = dHi ^^^ aHi
+        let dXLo2 = dLo ^^^ aLo
+        dHi <- ((dXHi2 >>> 16) ||| (dXLo2 <<< 16)) &&& W32
+        dLo <- ((dXLo2 >>> 16) ||| (dXHi2 <<< 16)) &&& W32
+
+        // c = fBlaMka(c, d); b = ROTR64(b ^ c, 63) = ROTL64(b ^ c, 1)
+        let ncHi2 = fBlaMkaHi cHi cLo dHi dLo
+        let ncLo2 = fBlaMkaLo cLo dLo
+        cHi <- ncHi2
+        cLo <- ncLo2
+        let bXHi2 = bHi ^^^ cHi
+        let bXLo2 = bLo ^^^ cLo
+        bHi <- ((bXHi2 <<< 1) ||| (bXLo2 >>> 31)) &&& W32
+        bLo <- ((bXLo2 <<< 1) ||| (bXHi2 >>> 31)) &&& W32
+
+        zHi.[a] <- aHi
+        zLo.[a] <- aLo
+        zHi.[b] <- bHi
+        zLo.[b] <- bLo
+        zHi.[c] <- cHi
+        zLo.[c] <- cLo
+        zHi.[d] <- dHi
+        zLo.[d] <- dLo
+
+    let permute16
+        (zHi: int array) (zLo: int array)
+        (i0: int) (i1: int) (i2: int) (i3: int)
+        (i4: int) (i5: int) (i6: int) (i7: int)
+        (i8: int) (i9: int) (i10: int) (i11: int)
+        (i12: int) (i13: int) (i14: int) (i15: int) : unit =
+        gbMix zHi zLo i0 i4 i8 i12
+        gbMix zHi zLo i1 i5 i9 i13
+        gbMix zHi zLo i2 i6 i10 i14
+        gbMix zHi zLo i3 i7 i11 i15
+        gbMix zHi zLo i0 i5 i10 i15
+        gbMix zHi zLo i1 i6 i11 i12
+        gbMix zHi zLo i2 i7 i8 i13
+        gbMix zHi zLo i3 i4 i9 i14
+
+    // RFC 9106 §3.5: Compression function G(X, Y) -> writes into dst[dstOff..] (or XORs if xorIntoDst).
+    let compressG
+        (xHi: int array) (xLo: int array) (xOff: int)
+        (yHi: int array) (yLo: int array) (yOff: int)
+        (dstHi: int array) (dstLo: int array) (dstOff: int)
+        (xorIntoDst: bool)
+        (rHi: int array) (rLo: int array)
+        (zHi: int array) (zLo: int array) : unit =
+        let mutable i = 0
+        while i < BLOCK_WORDS do
+            let rh = xHi.[xOff + i] ^^^ yHi.[yOff + i]
+            let rl = xLo.[xOff + i] ^^^ yLo.[yOff + i]
+            rHi.[i] <- rh
+            rLo.[i] <- rl
+            zHi.[i] <- rh
+            zLo.[i] <- rl
+            i <- i + 1
+
+        // Row-wise P over 8 rows of 16 words.
+        let mutable row = 0
+        while row < 8 do
+            let b = row <<< 4
+            permute16 zHi zLo
+                (b + 0) (b + 1) (b + 2) (b + 3)
+                (b + 4) (b + 5) (b + 6) (b + 7)
+                (b + 8) (b + 9) (b + 10) (b + 11)
+                (b + 12) (b + 13) (b + 14) (b + 15)
+            row <- row + 1
+
+        // Column-wise P over 8 columns of 8 pairs of consecutive words.
+        let mutable col = 0
+        while col < 8 do
+            let c = col <<< 1
+            permute16 zHi zLo
+                (c + 0) (c + 1) (c + 16) (c + 17)
+                (c + 32) (c + 33) (c + 48) (c + 49)
+                (c + 64) (c + 65) (c + 80) (c + 81)
+                (c + 96) (c + 97) (c + 112) (c + 113)
+            col <- col + 1
+
+        if xorIntoDst then
+            i <- 0
+            while i < BLOCK_WORDS do
+                dstHi.[dstOff + i] <- dstHi.[dstOff + i] ^^^ zHi.[i] ^^^ rHi.[i]
+                dstLo.[dstOff + i] <- dstLo.[dstOff + i] ^^^ zLo.[i] ^^^ rLo.[i]
+                i <- i + 1
+        else
+            i <- 0
+            while i < BLOCK_WORDS do
+                dstHi.[dstOff + i] <- zHi.[i] ^^^ rHi.[i]
+                dstLo.[dstOff + i] <- zLo.[i] ^^^ rLo.[i]
+                i <- i + 1
+
+    // RFC 9106 §3.3: Variable-length hash H'(tau, input) using stack-only Blake2b (zero malloc).
+    let hPrimeInto
+        (inputRo: ReadOnlyView<int>)
+        (outBuf: int array)
+        (tau: int)
+        (tau4: int array)
+        (vCur64: int array)
+        (vNext64: int array) : Result<unit, CryptoError> =
+        storeLe32 tau4 0 tau
+        let tau4Ro = View.asReadOnly (View.ofArray tau4)
+        if tau <= 64 then
+            let outSlice = View.slice 0 (tau - 1) (View.ofArray outBuf)
+            Blake2b.hash2StackInto tau4Ro inputRo outSlice
+        else
+            let rSteps = ((tau + 31) >>> 5) - 2
+            let vCurView = View.ofArray vCur64
+            let vCurRo = View.asReadOnly vCurView
+            let vNextView = View.ofArray vNext64
+            match Blake2b.hash2StackInto tau4Ro inputRo vCurView with
+            | Error err -> Error err
+            | Ok () ->
+                let mutable k = 0
+                while k < 32 do
+                    outBuf.[k] <- vCur64.[k]
+                    k <- k + 1
+                let mutable written = 32
+                let mutable step = 2
+                let mutable hasErr = false
+                let mutable errVal : CryptoError = DeviceFault
+                while step <= rSteps && not hasErr do
+                    match Blake2b.hashStackInto vCurRo vNextView with
+                    | Error err ->
+                        errVal <- err
+                        hasErr <- true
+                    | Ok () ->
+                        k <- 0
+                        while k < 64 do
+                            vCur64.[k] <- vNext64.[k]
+                            k <- k + 1
+                        k <- 0
+                        while k < 32 do
+                            outBuf.[written + k] <- vCur64.[k]
+                            k <- k + 1
+                        written <- written + 32
+                    step <- step + 1
+                if hasErr then
+                    Error errVal
+                else
+                    let rem = tau - written
+                    let remSlice = View.slice written (written + rem - 1) (View.ofArray outBuf)
+                    Blake2b.hashStackInto vCurRo remSlice
+
+    let loadBlockFromBytes (srcBytes: int array) (dstHi: int array) (dstLo: int array) (dstOff: int) : unit =
+        let mutable w = 0
+        while w < BLOCK_WORDS do
+            let bOff = w <<< 3
+            dstLo.[dstOff + w] <- loadLe32 srcBytes bOff
+            dstHi.[dstOff + w] <- loadLe32 srcBytes (bOff + 4)
+            w <- w + 1
+
+    let storeBlockToBytes (srcHi: int array) (srcLo: int array) (dstBytes: int array) : unit =
+        let mutable w = 0
+        while w < BLOCK_WORDS do
+            let bOff = w <<< 3
+            storeLe32 dstBytes bOff srcLo.[w]
+            storeLe32 dstBytes (bOff + 4) srcHi.[w]
+            w <- w + 1
+
+    let computeH0
+        (hdr24: int array)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (secret: ReadOnlyView<int>)
+        (associatedData: ReadOnlyView<int>)
+        (h0: int array) : Result<unit, CryptoError> =
+        Blake2b.hashArgon2H0Into (View.asReadOnly (View.ofArray hdr24)) password salt secret associatedData (View.ofArray h0)
+
+    let generateAddressBlock
+        (inBlkHi: int array) (inBlkLo: int array)
+        (zero128: int array)
+        (tmpHi: int array) (tmpLo: int array)
+        (addrHi: int array) (addrLo: int array)
+        (rHi: int array) (rLo: int array)
+        (zHi: int array) (zLo: int array)
+        (addrCtr: int) : unit =
+        inBlkLo.[6] <- addrCtr
+        inBlkHi.[6] <- 0
+        compressG zero128 zero128 0 inBlkHi inBlkLo 0 tmpHi tmpLo 0 false rHi rLo zHi zLo
+        compressG zero128 zero128 0 tmpHi tmpLo 0 addrHi addrLo 0 false rHi rLo zHi zLo
+
+    let deriveFullInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (secret: ReadOnlyView<int>)
+        (associatedData: ReadOnlyView<int>)
+        (memoryKiB: int)
+        (iterations: int)
+        (lanes: int)
+        (maxMemKiB: int)
+        (outTag: View<int>) : Result<unit, CryptoError> =
+        let pwLen = View.length password
+        let saltLen = View.length salt
+        let secLen = View.length secret
+        let adLen = View.length associatedData
+        let tagLen = View.length outTag
+        if tagLen < MIN_TAG_LEN || tagLen > MAX_TAG_LEN then
+            Octets.zeroize outTag
+            Error InvalidLength
+        elif saltLen < MIN_SALT_LEN || saltLen > MAX_SALT_LEN then
+            Octets.zeroize outTag
+            Error InvalidLength
+        elif pwLen < 0 || pwLen > MAX_PASSWORD_LEN
+          || secLen < 0 || secLen > MAX_SECRET_LEN
+          || adLen < 0 || adLen > MAX_AD_LEN then
+            Octets.zeroize outTag
+            Error InvalidLength
+        elif maxMemKiB < 8 || maxMemKiB > HARD_MAX_MEM_KIB then
+            Octets.zeroize outTag
+            Error InvalidPublicInput
+        elif lanes < 1 || lanes > MAX_LANES || iterations < 1 || iterations > MAX_ITERATIONS then
+            Octets.zeroize outTag
+            Error InvalidPublicInput
+        elif memoryKiB < 8 || lanes > (memoryKiB >>> 3) then
+            Octets.zeroize outTag
+            Error InvalidPublicInput
+        elif memoryKiB > maxMemKiB then
+            Octets.zeroize outTag
+            Error ResourceExhausted
+        else
+            let badPw = Octets.findInvalidOctet password
+            let badSalt = Octets.findInvalidOctet salt
+            let badSec = Octets.findInvalidOctet secret
+            let badAd = Octets.findInvalidOctet associatedData
+            if badPw <> -1 then
+                Octets.zeroize outTag
+                Error (InvalidOctet badPw)
+            elif badSalt <> -1 then
+                Octets.zeroize outTag
+                Error (InvalidOctet badSalt)
+            elif badSec <> -1 then
+                Octets.zeroize outTag
+                Error (InvalidOctet badSec)
+            elif badAd <> -1 then
+                Octets.zeroize outTag
+                Error (InvalidOctet badAd)
+            else
+                // Compute H0 = BLAKE2b-512(p, T, m, t, v, y, |P|, P, |S|, S, |K|, K, |X|, X).
+                let hdr24 : int array = Array.zeroCreate 24
+                let h0 : int array = Array.zeroCreate 64
+                storeLe32 hdr24 0 lanes
+                storeLe32 hdr24 4 tagLen
+                storeLe32 hdr24 8 memoryKiB
+                storeLe32 hdr24 12 iterations
+                storeLe32 hdr24 16 ARGON2_VERSION
+                storeLe32 hdr24 20 ARGON2_TYPE_ID
+
+                let h0Res = computeH0 hdr24 password salt secret associatedData h0
+
+                Octets.zeroize (View.ofArray hdr24)
+
+                match h0Res with
+                | Error err ->
+                    Octets.zeroize (View.ofArray h0)
+                    Octets.zeroize outTag
+                    Error err
+                | Ok () ->
+                    // Grid dimensions per RFC 9106 §3.2.
+                    let fourP = lanes <<< 2
+                    let segmentLen = memoryKiB / fourP
+                    let q = segmentLen <<< 2
+                    let mPrime = q * lanes
+                    let totalWords = mPrime * BLOCK_WORDS
+
+                    let memHi : int array = Array.zeroCreate totalWords
+                    let memLo : int array = Array.zeroCreate totalWords
+                    let in72 : int array = Array.zeroCreate 72
+                    let blkBytes : int array = Array.zeroCreate BLOCK_BYTES
+                    let tau4 : int array = Array.zeroCreate 4
+                    let vCur64 : int array = Array.zeroCreate 64
+                    let vNext64 : int array = Array.zeroCreate 64
+                    let rHi : int array = Array.zeroCreate BLOCK_WORDS
+                    let rLo : int array = Array.zeroCreate BLOCK_WORDS
+                    let zHi : int array = Array.zeroCreate BLOCK_WORDS
+                    let zLo : int array = Array.zeroCreate BLOCK_WORDS
+                    let zero128 : int array = Array.zeroCreate BLOCK_WORDS
+                    let inBlkHi : int array = Array.zeroCreate BLOCK_WORDS
+                    let inBlkLo : int array = Array.zeroCreate BLOCK_WORDS
+                    let tmpAddrHi : int array = Array.zeroCreate BLOCK_WORDS
+                    let tmpAddrLo : int array = Array.zeroCreate BLOCK_WORDS
+                    let addrHi : int array = Array.zeroCreate BLOCK_WORDS
+                    let addrLo : int array = Array.zeroCreate BLOCK_WORDS
+                    let cHi : int array = Array.zeroCreate BLOCK_WORDS
+                    let cLo : int array = Array.zeroCreate BLOCK_WORDS
+                    let tmpTag : int array = Array.zeroCreate tagLen
+
+                    let mutable ci = 0
+                    while ci < 64 do
+                        in72.[ci] <- h0.[ci]
+                        ci <- ci + 1
+                    let in72Ro = View.asReadOnly (View.ofArray in72)
+
+                    // Initialize B[lane][0] and B[lane][1] via H'(1024, H0 || LE32(0/1) || LE32(lane)).
+                    let mutable initOk = true
+                    let mutable errVal : CryptoError = DeviceFault
+                    let mutable lane = 0
+                    while lane < lanes && initOk do
+                        storeLe32 in72 64 0
+                        storeLe32 in72 68 lane
+                        match hPrimeInto in72Ro blkBytes BLOCK_BYTES tau4 vCur64 vNext64 with
+                        | Error err ->
+                            errVal <- err
+                            initOk <- false
+                        | Ok () ->
+                            loadBlockFromBytes blkBytes memHi memLo ((lane * q) * BLOCK_WORDS)
+                            storeLe32 in72 64 1
+                            storeLe32 in72 68 lane
+                            match hPrimeInto in72Ro blkBytes BLOCK_BYTES tau4 vCur64 vNext64 with
+                            | Error err ->
+                                errVal <- err
+                                initOk <- false
+                            | Ok () ->
+                                loadBlockFromBytes blkBytes memHi memLo ((lane * q + 1) * BLOCK_WORDS)
+                        lane <- lane + 1
+
+                    if initOk then
+                        // Main Argon2id passes (RFC 9106 §3.2 & §3.4).
+                        let mutable pass = 0
+                        while pass < iterations do
+                            let mutable slice = 0
+                            while slice < SYNC_POINTS do
+                                let dataIndependent = (pass = 0) && (slice < 2)
+                                let startIndex = if pass = 0 && slice = 0 then 2 else 0
+                                let mutable curLane = 0
+                                while curLane < lanes do
+                                    let mutable addrCtr = 0
+                                    if dataIndependent then
+                                        Octets.zeroize (View.ofArray inBlkHi)
+                                        Octets.zeroize (View.ofArray inBlkLo)
+                                        inBlkLo.[0] <- pass
+                                        inBlkLo.[1] <- curLane
+                                        inBlkLo.[2] <- slice
+                                        inBlkLo.[3] <- mPrime
+                                        inBlkLo.[4] <- iterations
+                                        inBlkLo.[5] <- ARGON2_TYPE_ID
+                                        if startIndex > 0 then
+                                            addrCtr <- addrCtr + 1
+                                            generateAddressBlock inBlkHi inBlkLo zero128 tmpAddrHi tmpAddrLo addrHi addrLo rHi rLo zHi zLo addrCtr
+
+                                    let laneBase = curLane * q
+                                    let mutable index = startIndex
+                                    while index < segmentLen do
+                                        let currOffset = slice * segmentLen + index
+                                        let prevOffset = if currOffset = 0 then q - 1 else currOffset - 1
+                                        let mutable j1 = 0
+                                        let mutable j2 = 0
+                                        if dataIndependent then
+                                            let aSlot = index &&& 127
+                                            if aSlot = 0 then
+                                                addrCtr <- addrCtr + 1
+                                                generateAddressBlock inBlkHi inBlkLo zero128 tmpAddrHi tmpAddrLo addrHi addrLo rHi rLo zHi zLo addrCtr
+                                            j1 <- addrLo.[aSlot]
+                                            j2 <- addrHi.[aSlot]
+                                        else
+                                            let prevWordBase = (laneBase + prevOffset) * BLOCK_WORDS
+                                            j1 <- memLo.[prevWordBase]
+                                            j2 <- memHi.[prevWordBase]
+
+                                        let refLane =
+                                            if pass = 0 && slice = 0 then curLane
+                                            elif lanes = 1 then 0
+                                            else j2 % lanes
+                                        let sameLane = refLane = curLane
+                                        let refAreaSize =
+                                            if pass = 0 then
+                                                if slice = 0 then index - 1
+                                                elif sameLane then slice * segmentLen + index - 1
+                                                else slice * segmentLen - (if index = 0 then 1 else 0)
+                                            else
+                                                if sameLane then q - segmentLen + index - 1
+                                                else q - segmentLen - (if index = 0 then 1 else 0)
+                                        let x = mulU32Hi j1 j1
+                                        let y = mulU32Hi refAreaSize x
+                                        let relativePos = refAreaSize - 1 - y
+                                        let startPos =
+                                            if pass = 0 then 0
+                                            elif slice = 3 then 0
+                                            else (slice + 1) * segmentLen
+                                        let rawIdx = startPos + relativePos
+                                        let refIndex = if rawIdx >= q then rawIdx - q else rawIdx
+
+                                        let prevBase = (laneBase + prevOffset) * BLOCK_WORDS
+                                        let refBase = (refLane * q + refIndex) * BLOCK_WORDS
+                                        let currBase = (laneBase + currOffset) * BLOCK_WORDS
+                                        compressG memHi memLo prevBase memHi memLo refBase memHi memLo currBase (pass > 0) rHi rLo zHi zLo
+                                        index <- index + 1
+                                    curLane <- curLane + 1
+                                slice <- slice + 1
+                            pass <- pass + 1
+
+                        // Finalize C = XOR_{l=0..p-1} B[l][q - 1], then tag = H'(T, C).
+                        let mutable l = 0
+                        while l < lanes do
+                            let lastBase = (l * q + (q - 1)) * BLOCK_WORDS
+                            let mutable w = 0
+                            while w < BLOCK_WORDS do
+                                cHi.[w] <- cHi.[w] ^^^ memHi.[lastBase + w]
+                                cLo.[w] <- cLo.[w] ^^^ memLo.[lastBase + w]
+                                w <- w + 1
+                            l <- l + 1
+                        storeBlockToBytes cHi cLo blkBytes
+                        match hPrimeInto (View.asReadOnly (View.ofArray blkBytes)) tmpTag tagLen tau4 vCur64 vNext64 with
+                        | Error err ->
+                            errVal <- err
+                            initOk <- false
+                        | Ok () ->
+                            let mutable i = 0
+                            while i < tagLen do
+                                outTag.[i] <- tmpTag.[i]
+                                i <- i + 1
+
+                    if not initOk then
+                        Octets.zeroize outTag
+
+                    Octets.zeroize (View.ofArray h0)
+                    Octets.zeroize (View.ofArray memHi)
+                    Octets.zeroize (View.ofArray memLo)
+                    Octets.zeroize (View.ofArray in72)
+                    Octets.zeroize (View.ofArray blkBytes)
+                    Octets.zeroize (View.ofArray tau4)
+                    Octets.zeroize (View.ofArray vCur64)
+                    Octets.zeroize (View.ofArray vNext64)
+                    Octets.zeroize (View.ofArray rHi)
+                    Octets.zeroize (View.ofArray rLo)
+                    Octets.zeroize (View.ofArray zHi)
+                    Octets.zeroize (View.ofArray zLo)
+                    Octets.zeroize (View.ofArray inBlkHi)
+                    Octets.zeroize (View.ofArray inBlkLo)
+                    Octets.zeroize (View.ofArray tmpAddrHi)
+                    Octets.zeroize (View.ofArray tmpAddrLo)
+                    Octets.zeroize (View.ofArray addrHi)
+                    Octets.zeroize (View.ofArray addrLo)
+                    Octets.zeroize (View.ofArray cHi)
+                    Octets.zeroize (View.ofArray cLo)
+                    Octets.zeroize (View.ofArray tmpTag)
+                    if initOk then Ok () else Error errVal
+
+    let deriveInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (memoryKiB: int)
+        (iterations: int)
+        (lanes: int)
+        (outTag: View<int>) : Result<unit, CryptoError> =
+        let empty : int array = Array.zeroCreate 0
+        let emptyRo = View.asReadOnly (View.ofArray empty)
+        deriveFullInto password salt emptyRo emptyRo memoryKiB iterations lanes DEFAULT_MAX_MEM_KIB outTag

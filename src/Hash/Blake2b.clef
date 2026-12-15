@@ -18,6 +18,9 @@ signature
     val update (st: Blake2bState) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
     val finalizeInto (st: Blake2bState) (outDigest: View<int>) : Result<unit, CryptoError>
     val zeroize (st: Blake2bState) : unit
+    val hashStackInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
+    val hash2StackInto (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
+    val hashArgon2H0Into (hdr24: ReadOnlyView<int>) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (secret: ReadOnlyView<int>) (associatedData: ReadOnlyView<int>) (outDigest64: View<int>) : Result<unit, CryptoError>
     val hashInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
     val hash256Into (msg: ReadOnlyView<int>) (outDigest32: View<int>) : Result<unit, CryptoError>
     val hash512Into (msg: ReadOnlyView<int>) (outDigest64: View<int>) : Result<unit, CryptoError>
@@ -33,6 +36,8 @@ module Blake2b : gradeZero =
     let literal BLOCK_LEN = 128
     let literal MAX_KEY_LEN = 64
     let literal MAX_DIGEST_LEN = 64
+    let literal WS_WORD_COUNT = 152
+    let literal WS_ACTIVE_SENTINEL = 1112294978
 
     // RFC 7693 §2.6 BLAKE2b IV constants (same 64-bit values as FIPS 180-4 SHA-512 IV),
     // split into nonnegative 32-bit (hi, lo) halves.
@@ -332,6 +337,299 @@ module Blake2b : gradeZero =
             Octets.zeroize (View.ofArray out64)
             zeroize st
             Ok ()
+
+    let zeroizeWs (ws152: View<int>) : unit =
+        Octets.zeroize ws152
+
+    let loadU32LeView (src: View<int>) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let addCounterWs (ws: View<int>) (inc: int) : unit =
+        let n0Lo = ws.[146] + inc
+        ws.[146] <- n0Lo &&& W32
+        let c0 = n0Lo >>> 32
+        let n0Hi = ws.[147] + c0
+        ws.[147] <- n0Hi &&& W32
+        let c1 = n0Hi >>> 32
+        if c1 <> 0 then
+            let n1Lo = ws.[148] + c1
+            ws.[148] <- n1Lo &&& W32
+            let c2 = n1Lo >>> 32
+            if c2 <> 0 then
+                ws.[149] <- (ws.[149] + c2) &&& W32
+
+    let compressWs (ws: View<int>) (isLast: bool) : unit =
+        let vHi : int array = Array.zeroCreate 16
+        let vLo : int array = Array.zeroCreate 16
+        let mHi : int array = Array.zeroCreate 16
+        let mLo : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < 8 do
+            vHi.[i] <- ws.[i]
+            vLo.[i] <- ws.[8 + i]
+            vHi.[8 + i] <- ivHi.[i]
+            vLo.[8 + i] <- ivLo.[i]
+            i <- i + 1
+        vHi.[12] <- vHi.[12] ^^^ ws.[147]
+        vLo.[12] <- vLo.[12] ^^^ ws.[146]
+        vHi.[13] <- vHi.[13] ^^^ ws.[149]
+        vLo.[13] <- vLo.[13] ^^^ ws.[148]
+        if isLast then
+            vHi.[14] <- vHi.[14] ^^^ W32
+            vLo.[14] <- vLo.[14] ^^^ W32
+        i <- 0
+        while i < 16 do
+            let off = 16 + (i <<< 3)
+            mLo.[i] <- loadU32LeView ws off
+            mHi.[i] <- loadU32LeView ws (off + 4)
+            i <- i + 1
+        let mutable r = 0
+        while r < 12 do
+            let row = if r < 10 then r else r - 10
+            let sOff = row <<< 4
+            let s0 = sigmaTable.[sOff]
+            let s1 = sigmaTable.[sOff + 1]
+            let s2 = sigmaTable.[sOff + 2]
+            let s3 = sigmaTable.[sOff + 3]
+            let s4 = sigmaTable.[sOff + 4]
+            let s5 = sigmaTable.[sOff + 5]
+            let s6 = sigmaTable.[sOff + 6]
+            let s7 = sigmaTable.[sOff + 7]
+            let s8 = sigmaTable.[sOff + 8]
+            let s9 = sigmaTable.[sOff + 9]
+            let s10 = sigmaTable.[sOff + 10]
+            let s11 = sigmaTable.[sOff + 11]
+            let s12 = sigmaTable.[sOff + 12]
+            let s13 = sigmaTable.[sOff + 13]
+            let s14 = sigmaTable.[sOff + 14]
+            let s15 = sigmaTable.[sOff + 15]
+            mixG vHi vLo 0 4 8 12 mHi.[s0] mLo.[s0] mHi.[s1] mLo.[s1]
+            mixG vHi vLo 1 5 9 13 mHi.[s2] mLo.[s2] mHi.[s3] mLo.[s3]
+            mixG vHi vLo 2 6 10 14 mHi.[s4] mLo.[s4] mHi.[s5] mLo.[s5]
+            mixG vHi vLo 3 7 11 15 mHi.[s6] mLo.[s6] mHi.[s7] mLo.[s7]
+            mixG vHi vLo 0 5 10 15 mHi.[s8] mLo.[s8] mHi.[s9] mLo.[s9]
+            mixG vHi vLo 1 6 11 12 mHi.[s10] mLo.[s10] mHi.[s11] mLo.[s11]
+            mixG vHi vLo 2 7 8 13 mHi.[s12] mLo.[s12] mHi.[s13] mLo.[s13]
+            mixG vHi vLo 3 4 9 14 mHi.[s14] mLo.[s14] mHi.[s15] mLo.[s15]
+            r <- r + 1
+        i <- 0
+        while i < 8 do
+            ws.[i] <- ws.[i] ^^^ vHi.[i] ^^^ vHi.[8 + i]
+            ws.[8 + i] <- ws.[8 + i] ^^^ vLo.[i] ^^^ vLo.[8 + i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray vHi)
+        Octets.zeroize (View.ofArray vLo)
+        Octets.zeroize (View.ofArray mHi)
+        Octets.zeroize (View.ofArray mLo)
+
+    let initWsUnkeyedInto (ws152: View<int>) (digestLen: int) : Result<unit, CryptoError> =
+        if View.length ws152 <> WS_WORD_COUNT then
+            Octets.zeroize ws152
+            Error InvalidLength
+        elif digestLen < 1 || digestLen > MAX_DIGEST_LEN then
+            Octets.zeroize ws152
+            Error InvalidLength
+        else
+            Octets.zeroize ws152
+            let mutable i = 0
+            while i < 8 do
+                ws152.[i] <- ivHi.[i]
+                ws152.[8 + i] <- ivLo.[i]
+                i <- i + 1
+            ws152.[8] <- ws152.[8] ^^^ (16842752 ||| digestLen)
+            ws152.[144] <- digestLen
+            ws152.[150] <- WS_ACTIVE_SENTINEL
+            Ok ()
+
+    let updateWs (ws152: View<int>) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if View.length ws152 <> WS_WORD_COUNT || ws152.[150] <> WS_ACTIVE_SENTINEL then
+            Octets.zeroize ws152
+            Error InvalidPublicInput
+        else
+            let badIdx = Octets.findInvalidOctet input
+            if badIdx <> -1 then
+                Octets.zeroize ws152
+                Error (InvalidOctet badIdx)
+            else
+                let n = View.length input
+                let mutable i = 0
+                while i < n do
+                    if ws152.[145] = BLOCK_LEN then
+                        addCounterWs ws152 BLOCK_LEN
+                        compressWs ws152 false
+                        let mutable z = 0
+                        while z < BLOCK_LEN do
+                            ws152.[16 + z] <- 0
+                            z <- z + 1
+                        ws152.[145] <- 0
+                    ws152.[16 + ws152.[145]] <- input.[i]
+                    ws152.[145] <- ws152.[145] + 1
+                    i <- i + 1
+                Ok ()
+
+    let finalizeWsInto (ws152: View<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        if View.length ws152 <> WS_WORD_COUNT || ws152.[150] <> WS_ACTIVE_SENTINEL then
+            Octets.zeroize outDigest
+            Octets.zeroize ws152
+            Error InvalidPublicInput
+        elif View.length outDigest <> ws152.[144] then
+            Octets.zeroize outDigest
+            Octets.zeroize ws152
+            Error InvalidLength
+        else
+            let outLen = ws152.[144]
+            addCounterWs ws152 ws152.[145]
+            let mutable i = ws152.[145]
+            while i < BLOCK_LEN do
+                ws152.[16 + i] <- 0
+                i <- i + 1
+            compressWs ws152 true
+            let out64 : int array = Array.zeroCreate 64
+            i <- 0
+            while i < 8 do
+                let off = i <<< 3
+                storeU32Le out64 off ws152.[8 + i]
+                storeU32Le out64 (off + 4) ws152.[i]
+                i <- i + 1
+            Octets.zeroize ws152
+            i <- 0
+            while i < outLen do
+                outDigest.[i] <- out64.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray out64)
+            Ok ()
+
+    let updateLen4AndBytesWs (ws152: View<int>) (len4: int array) (data: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        storeU32Le len4 0 (View.length data)
+        match updateWs ws152 (View.asReadOnly (View.ofArray len4)) with
+        | Error err -> Error err
+        | Ok () -> updateWs ws152 data
+
+    let hashArgon2H0Into
+        (hdr24: ReadOnlyView<int>)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (secret: ReadOnlyView<int>)
+        (associatedData: ReadOnlyView<int>)
+        (outDigest64: View<int>) : Result<unit, CryptoError> =
+        if View.length hdr24 <> 24 || View.length outDigest64 <> MAX_DIGEST_LEN then
+            Octets.zeroize outDigest64
+            Error InvalidLength
+        else
+            let badH = Octets.findInvalidOctet hdr24
+            let badP = Octets.findInvalidOctet password
+            let badS = Octets.findInvalidOctet salt
+            let badK = Octets.findInvalidOctet secret
+            let badA = Octets.findInvalidOctet associatedData
+            if badH <> -1 then
+                Octets.zeroize outDigest64
+                Error (InvalidOctet badH)
+            elif badP <> -1 then
+                Octets.zeroize outDigest64
+                Error (InvalidOctet badP)
+            elif badS <> -1 then
+                Octets.zeroize outDigest64
+                Error (InvalidOctet badS)
+            elif badK <> -1 then
+                Octets.zeroize outDigest64
+                Error (InvalidOctet badK)
+            elif badA <> -1 then
+                Octets.zeroize outDigest64
+                Error (InvalidOctet badA)
+            else
+                let ws : int array = Array.zeroCreate 152
+                let wsView = View.ofArray ws
+                let len4 : int array = Array.zeroCreate 4
+                let mutable hasErr = false
+                let mutable errVal : CryptoError = DeviceFault
+                match initWsUnkeyedInto wsView MAX_DIGEST_LEN with
+                | Error e ->
+                    hasErr <- true
+                    errVal <- e
+                | Ok () ->
+                    match updateWs wsView hdr24 with
+                    | Error e ->
+                        hasErr <- true
+                        errVal <- e
+                    | Ok () ->
+                        match updateLen4AndBytesWs wsView len4 password with
+                        | Error e ->
+                            hasErr <- true
+                            errVal <- e
+                        | Ok () ->
+                            match updateLen4AndBytesWs wsView len4 salt with
+                            | Error e ->
+                                hasErr <- true
+                                errVal <- e
+                            | Ok () ->
+                                match updateLen4AndBytesWs wsView len4 secret with
+                                | Error e ->
+                                    hasErr <- true
+                                    errVal <- e
+                                | Ok () ->
+                                    match updateLen4AndBytesWs wsView len4 associatedData with
+                                    | Error e ->
+                                        hasErr <- true
+                                        errVal <- e
+                                    | Ok () ->
+                                        match finalizeWsInto wsView outDigest64 with
+                                        | Error e ->
+                                            hasErr <- true
+                                            errVal <- e
+                                        | Ok () -> ()
+                Octets.zeroize (View.ofArray len4)
+                Octets.zeroize wsView
+                if hasErr then
+                    Octets.zeroize outDigest64
+                    Error errVal
+                else
+                    Ok ()
+
+    let hashStackCore (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (hasPart2: bool) (outDigest: View<int>) : Result<unit, CryptoError> =
+        let outLen = View.length outDigest
+        if outLen < 1 || outLen > MAX_DIGEST_LEN then
+            Octets.zeroize outDigest
+            Error InvalidLength
+        else
+            let bad1 = Octets.findInvalidOctet part1
+            let bad2 = if hasPart2 then Octets.findInvalidOctet part2 else -1
+            if bad1 <> -1 then
+                Octets.zeroize outDigest
+                Error (InvalidOctet bad1)
+            elif bad2 <> -1 then
+                Octets.zeroize outDigest
+                Error (InvalidOctet bad2)
+            else
+                let ws : int array = Array.zeroCreate 152
+                let wsView = View.ofArray ws
+                match initWsUnkeyedInto wsView outLen with
+                | Error err ->
+                    Octets.zeroize outDigest
+                    Octets.zeroize wsView
+                    Error err
+                | Ok () ->
+                    match updateWs wsView part1 with
+                    | Error err ->
+                        Octets.zeroize outDigest
+                        Octets.zeroize wsView
+                        Error err
+                    | Ok () ->
+                        if hasPart2 then
+                            match updateWs wsView part2 with
+                            | Error err ->
+                                Octets.zeroize outDigest
+                                Octets.zeroize wsView
+                                Error err
+                            | Ok () ->
+                                finalizeWsInto wsView outDigest
+                        else
+                            finalizeWsInto wsView outDigest
+
+    let hash2StackInto (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        hashStackCore part1 part2 true outDigest
+
+    let hashStackInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        hashStackCore msg msg false outDigest
 
     let hashInternal (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
         let outLen = View.length outDigest

@@ -12,6 +12,11 @@ open Fidelity.Cryptography.Hash.Sha384
 open Fidelity.Cryptography.Hash.Sha512
 
 signature
+    val keyPadWordCount : int
+    val initKeyPadsInto (key: ReadOnlyView<int>) (outPads33: View<int>) : Result<unit, CryptoError>
+    val computeWithPadsInto (pads33: View<int>) (msg: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
+    val compute2WithPadsInto (pads33: View<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
+    val zeroizeKeyPads (pads33: View<int>) : unit
     val computeInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
     val compute2Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
     val compute3Into (key: ReadOnlyView<int>) (part1: ReadOnlyView<int>) (part2: ReadOnlyView<int>) (part3: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError>
@@ -24,6 +29,9 @@ module HmacSha384 : gradeZero =
     let literal DIGEST_LEN = 48
     let literal IPAD_BYTE = 54
     let literal OPAD_BYTE = 92
+    let literal KEY_PAD_WORD_COUNT = 33
+    let literal PAD_ACTIVE_SENTINEL = 1213022531
+    let keyPadWordCount = KEY_PAD_WORD_COUNT
 
     let writeWordBE (dst: int array) (off: int) (w: int) : unit =
         dst.[off] <- (w >>> 24) &&& 255
@@ -189,6 +197,158 @@ module HmacSha384 : gradeZero =
                 Octets.zeroize (View.ofArray innerDigest)
                 Octets.zeroize (View.ofArray outTmp)
                 Ok ()
+
+    let zeroizeKeyPads (pads33: View<int>) : unit =
+        Octets.zeroize pads33
+
+    let initKeyPadsInto (key: ReadOnlyView<int>) (outPads33: View<int>) : Result<unit, CryptoError> =
+        if View.length outPads33 <> KEY_PAD_WORD_COUNT then
+            Octets.zeroize outPads33
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            if badK <> -1 then
+                Octets.zeroize outPads33
+                Error (InvalidOctet badK)
+            else
+                let keyBlock : int array = Array.zeroCreate 128
+                let padBlock : int array = Array.zeroCreate 128
+                let ipadHHi : int array = Array.zeroCreate 8
+                let ipadHLo : int array = Array.zeroCreate 8
+                let opadHHi : int array = Array.zeroCreate 8
+                let opadHLo : int array = Array.zeroCreate 8
+                let hHi : int array = Array.zeroCreate 8
+                let hLo : int array = Array.zeroCreate 8
+                let wHi : int array = Array.zeroCreate 80
+                let wLo : int array = Array.zeroCreate 80
+                let buf : int array = Array.zeroCreate 128
+                let meta : int array = Array.zeroCreate 5
+
+                let keyLen = View.length key
+                if keyLen > BLOCK_LEN then
+                    let _ = Sha384.initState hHi hLo
+                    Octets.zeroize (View.ofArray meta)
+                    absorbView hHi hLo wHi wLo buf meta key
+                    finalizeSha384Array hHi hLo wHi wLo buf meta keyBlock
+                else
+                    let mutable ki = 0
+                    while ki < keyLen do
+                        keyBlock.[ki] <- key.[ki]
+                        ki <- ki + 1
+
+                let mutable i = 0
+                while i < BLOCK_LEN do
+                    padBlock.[i] <- keyBlock.[i] ^^^ IPAD_BYTE
+                    i <- i + 1
+                let _ = Sha384.initState ipadHHi ipadHLo
+                Sha512.compressBlock ipadHHi ipadHLo wHi wLo padBlock 0
+
+                i <- 0
+                while i < BLOCK_LEN do
+                    padBlock.[i] <- keyBlock.[i] ^^^ OPAD_BYTE
+                    i <- i + 1
+                let _ = Sha384.initState opadHHi opadHLo
+                Sha512.compressBlock opadHHi opadHLo wHi wLo padBlock 0
+
+                i <- 0
+                while i < 8 do
+                    outPads33.[i] <- ipadHHi.[i]
+                    outPads33.[8 + i] <- ipadHLo.[i]
+                    outPads33.[16 + i] <- opadHHi.[i]
+                    outPads33.[24 + i] <- opadHLo.[i]
+                    i <- i + 1
+                outPads33.[32] <- PAD_ACTIVE_SENTINEL
+
+                Octets.zeroize (View.ofArray keyBlock)
+                Octets.zeroize (View.ofArray padBlock)
+                Octets.zeroize (View.ofArray ipadHHi)
+                Octets.zeroize (View.ofArray ipadHLo)
+                Octets.zeroize (View.ofArray opadHHi)
+                Octets.zeroize (View.ofArray opadHLo)
+                Octets.zeroize (View.ofArray hHi)
+                Octets.zeroize (View.ofArray hLo)
+                Octets.zeroize (View.ofArray wHi)
+                Octets.zeroize (View.ofArray wLo)
+                Octets.zeroize (View.ofArray buf)
+                Octets.zeroize (View.ofArray meta)
+                Ok ()
+
+    let computePadsCore
+        (pads33: View<int>)
+        (part1: ReadOnlyView<int>)
+        (part2: ReadOnlyView<int>)
+        (hasPart2: bool)
+        (outMac48: View<int>) : Result<unit, CryptoError> =
+        if View.length pads33 <> KEY_PAD_WORD_COUNT || pads33.[32] <> PAD_ACTIVE_SENTINEL then
+            Octets.zeroize outMac48
+            Error InvalidPublicInput
+        elif View.length outMac48 <> DIGEST_LEN then
+            Octets.zeroize outMac48
+            Error InvalidLength
+        else
+            let bad1 = Octets.findInvalidOctet part1
+            let bad2 = if hasPart2 then Octets.findInvalidOctet part2 else -1
+            if bad1 <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet bad1)
+            elif bad2 <> -1 then
+                Octets.zeroize outMac48
+                Error (InvalidOctet bad2)
+            else
+                let hHi : int array = Array.zeroCreate 8
+                let hLo : int array = Array.zeroCreate 8
+                let wHi : int array = Array.zeroCreate 80
+                let wLo : int array = Array.zeroCreate 80
+                let buf : int array = Array.zeroCreate 128
+                let meta : int array = Array.zeroCreate 5
+                let innerDigest : int array = Array.zeroCreate 48
+                let outTmp : int array = Array.zeroCreate 48
+
+                let mutable i = 0
+                while i < 8 do
+                    hHi.[i] <- pads33.[i]
+                    hLo.[i] <- pads33.[8 + i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray meta)
+                addByteCount meta BLOCK_LEN
+                absorbView hHi hLo wHi wLo buf meta part1
+                if hasPart2 then absorbView hHi hLo wHi wLo buf meta part2
+                finalizeSha384Array hHi hLo wHi wLo buf meta innerDigest
+
+                i <- 0
+                while i < 8 do
+                    hHi.[i] <- pads33.[16 + i]
+                    hLo.[i] <- pads33.[24 + i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray meta)
+                addByteCount meta BLOCK_LEN
+                absorbArray hHi hLo wHi wLo buf meta innerDigest DIGEST_LEN
+                finalizeSha384Array hHi hLo wHi wLo buf meta outTmp
+
+                i <- 0
+                while i < DIGEST_LEN do
+                    outMac48.[i] <- outTmp.[i]
+                    i <- i + 1
+
+                Octets.zeroize (View.ofArray hHi)
+                Octets.zeroize (View.ofArray hLo)
+                Octets.zeroize (View.ofArray wHi)
+                Octets.zeroize (View.ofArray wLo)
+                Octets.zeroize (View.ofArray buf)
+                Octets.zeroize (View.ofArray meta)
+                Octets.zeroize (View.ofArray innerDigest)
+                Octets.zeroize (View.ofArray outTmp)
+                Ok ()
+
+    let compute2WithPadsInto
+        (pads33: View<int>)
+        (part1: ReadOnlyView<int>)
+        (part2: ReadOnlyView<int>)
+        (outMac48: View<int>) : Result<unit, CryptoError> =
+        computePadsCore pads33 part1 part2 true outMac48
+
+    let computeWithPadsInto (pads33: View<int>) (msg: ReadOnlyView<int>) (outMac48: View<int>) : Result<unit, CryptoError> =
+        computePadsCore pads33 msg msg false outMac48
 
     let emptyRo () : ReadOnlyView<int> =
         let e : int array = Array.zeroCreate 0

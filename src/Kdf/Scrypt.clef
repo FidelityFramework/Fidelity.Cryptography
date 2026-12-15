@@ -1,0 +1,370 @@
+///{ First-party Pure-NTU Clef scrypt (RFC 7914, SafeSSL#25).
+     Implements Salsa20/8 Core, scryptBlockMix, scryptROMix, and internal single-iteration
+     PBKDF2-HMAC-SHA256 over Fidelity.Cryptography.Mac.HmacSha256 caller-owned stack key pads (zero heap
+     allocation inside Salsa20/8, BlockMix, ROMix, and PBKDF2 loops; exact transitive malloc == free).
+     Enforces power-of-2 N >= 2, r >= 1, p >= 1, overflow-safe explicit memory resource budgets,
+     full input/output overlap safety via private staging, and deterministic zeroization of all
+     work arrays (B, V, X, Y, Salsa20 scratch, HMAC key state, output staging) on every exit path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Kdf.Scrypt
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Mac.HmacSha256
+
+signature
+    val defaultMaxMemBytes : int
+    val hardMaxMemBytes : int
+    val maxNCost : int
+    val minDkLen : int
+    val maxDkLen : int
+    val deriveInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (nCost: int)
+        (r: int)
+        (p: int)
+        (outDk: View<int>) : Result<unit, CryptoError>
+    val deriveWithBudgetInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (nCost: int)
+        (r: int)
+        (p: int)
+        (maxMemBytes: int)
+        (outDk: View<int>) : Result<unit, CryptoError>
+end
+module Scrypt : gradeZero =
+    let literal W32 = 4294967295
+    let literal DEFAULT_MAX_MEM_BYTES = 67108864
+    let literal HARD_MAX_MEM_BYTES = 134217728
+    let literal MIN_BUDGET_BYTES = 1024
+    let literal MAX_N_COST = 1048576
+    let literal MAX_PASSWORD_LEN = 4096
+    let literal MAX_SALT_LEN = 4096
+    let literal MIN_DK_LEN = 16
+    let literal MAX_DK_LEN = 4096
+
+    let defaultMaxMemBytes : int = DEFAULT_MAX_MEM_BYTES
+    let hardMaxMemBytes : int = HARD_MAX_MEM_BYTES
+    let maxNCost : int = MAX_N_COST
+    let minDkLen : int = MIN_DK_LEN
+    let maxDkLen : int = MAX_DK_LEN
+
+    let rotl32 (v: int) (k: int) : int =
+        (((v <<< k) ||| (v >>> (32 - k))) &&& W32)
+
+    let loadLe32 (src: int array) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let storeLe32 (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- w &&& 255
+        dst.[off + 1] <- (w >>> 8) &&& 255
+        dst.[off + 2] <- (w >>> 16) &&& 255
+        dst.[off + 3] <- (w >>> 24) &&& 255
+
+    let writeBe32 (dst: int array) (v: int) : unit =
+        dst.[0] <- (v >>> 24) &&& 255
+        dst.[1] <- (v >>> 16) &&& 255
+        dst.[2] <- (v >>> 8) &&& 255
+        dst.[3] <- v &&& 255
+
+    // RFC 7914 §3: Salsa20/8 Core operating in-place on 16 unsigned 32-bit words in b16, using x16 scratch.
+    let salsa20_8 (b16: int array) (x16: int array) : unit =
+        let mutable i = 0
+        while i < 16 do
+            x16.[i] <- b16.[i]
+            i <- i + 1
+        let mutable round = 0
+        while round < 4 do
+            // Odd round (columns)
+            x16.[4] <- x16.[4] ^^^ rotl32 ((x16.[0] + x16.[12]) &&& W32) 7
+            x16.[8] <- x16.[8] ^^^ rotl32 ((x16.[4] + x16.[0]) &&& W32) 9
+            x16.[12] <- x16.[12] ^^^ rotl32 ((x16.[8] + x16.[4]) &&& W32) 13
+            x16.[0] <- x16.[0] ^^^ rotl32 ((x16.[12] + x16.[8]) &&& W32) 18
+
+            x16.[9] <- x16.[9] ^^^ rotl32 ((x16.[5] + x16.[1]) &&& W32) 7
+            x16.[13] <- x16.[13] ^^^ rotl32 ((x16.[9] + x16.[5]) &&& W32) 9
+            x16.[1] <- x16.[1] ^^^ rotl32 ((x16.[13] + x16.[9]) &&& W32) 13
+            x16.[5] <- x16.[5] ^^^ rotl32 ((x16.[1] + x16.[13]) &&& W32) 18
+
+            x16.[14] <- x16.[14] ^^^ rotl32 ((x16.[10] + x16.[6]) &&& W32) 7
+            x16.[2] <- x16.[2] ^^^ rotl32 ((x16.[14] + x16.[10]) &&& W32) 9
+            x16.[6] <- x16.[6] ^^^ rotl32 ((x16.[2] + x16.[14]) &&& W32) 13
+            x16.[10] <- x16.[10] ^^^ rotl32 ((x16.[6] + x16.[2]) &&& W32) 18
+
+            x16.[3] <- x16.[3] ^^^ rotl32 ((x16.[15] + x16.[11]) &&& W32) 7
+            x16.[7] <- x16.[7] ^^^ rotl32 ((x16.[3] + x16.[15]) &&& W32) 9
+            x16.[11] <- x16.[11] ^^^ rotl32 ((x16.[7] + x16.[3]) &&& W32) 13
+            x16.[15] <- x16.[15] ^^^ rotl32 ((x16.[11] + x16.[7]) &&& W32) 18
+
+            // Even round (rows)
+            x16.[1] <- x16.[1] ^^^ rotl32 ((x16.[0] + x16.[3]) &&& W32) 7
+            x16.[2] <- x16.[2] ^^^ rotl32 ((x16.[1] + x16.[0]) &&& W32) 9
+            x16.[3] <- x16.[3] ^^^ rotl32 ((x16.[2] + x16.[1]) &&& W32) 13
+            x16.[0] <- x16.[0] ^^^ rotl32 ((x16.[3] + x16.[2]) &&& W32) 18
+
+            x16.[6] <- x16.[6] ^^^ rotl32 ((x16.[5] + x16.[4]) &&& W32) 7
+            x16.[7] <- x16.[7] ^^^ rotl32 ((x16.[6] + x16.[5]) &&& W32) 9
+            x16.[4] <- x16.[4] ^^^ rotl32 ((x16.[7] + x16.[6]) &&& W32) 13
+            x16.[5] <- x16.[5] ^^^ rotl32 ((x16.[4] + x16.[7]) &&& W32) 18
+
+            x16.[11] <- x16.[11] ^^^ rotl32 ((x16.[10] + x16.[9]) &&& W32) 7
+            x16.[8] <- x16.[8] ^^^ rotl32 ((x16.[11] + x16.[10]) &&& W32) 9
+            x16.[9] <- x16.[9] ^^^ rotl32 ((x16.[8] + x16.[11]) &&& W32) 13
+            x16.[10] <- x16.[10] ^^^ rotl32 ((x16.[9] + x16.[8]) &&& W32) 18
+
+            x16.[12] <- x16.[12] ^^^ rotl32 ((x16.[15] + x16.[14]) &&& W32) 7
+            x16.[13] <- x16.[13] ^^^ rotl32 ((x16.[12] + x16.[15]) &&& W32) 9
+            x16.[14] <- x16.[14] ^^^ rotl32 ((x16.[13] + x16.[12]) &&& W32) 13
+            x16.[15] <- x16.[15] ^^^ rotl32 ((x16.[14] + x16.[13]) &&& W32) 18
+            round <- round + 1
+        i <- 0
+        while i < 16 do
+            b16.[i] <- (b16.[i] + x16.[i]) &&& W32
+            i <- i + 1
+
+    // RFC 7914 §4: scryptBlockMix over 32-bit word arrays (2*r chunks of 16 words).
+    let blockMix
+        (srcWords: int array)
+        (dstWords: int array)
+        (r: int)
+        (t16: int array)
+        (salsaScratch16: int array) : unit =
+        let twoR = r <<< 1
+        let lastOff = (twoR - 1) <<< 4
+        let mutable k = 0
+        while k < 16 do
+            t16.[k] <- srcWords.[lastOff + k]
+            k <- k + 1
+        let mutable i = 0
+        while i < twoR do
+            let srcOff = i <<< 4
+            k <- 0
+            while k < 16 do
+                t16.[k] <- t16.[k] ^^^ srcWords.[srcOff + k]
+                k <- k + 1
+            salsa20_8 t16 salsaScratch16
+            let dstChunk =
+                if (i &&& 1) = 0 then i >>> 1
+                else r + (i >>> 1)
+            let dstOff = dstChunk <<< 4
+            k <- 0
+            while k < 16 do
+                dstWords.[dstOff + k] <- t16.[k]
+                k <- k + 1
+            i <- i + 1
+
+    // RFC 7914 §5: scryptROMix operating on one 128*r-byte lane inside bBytes at byteOff.
+    let roMix
+        (bBytes: int array)
+        (byteOff: int)
+        (nCost: int)
+        (r: int)
+        (vWords: int array)
+        (xWords: int array)
+        (yWords: int array)
+        (t16: int array)
+        (salsaScratch16: int array) : unit =
+        let wordsPerBlock = r <<< 5
+        let lastChunkWordOff = ((r <<< 1) - 1) <<< 4
+        let nMask = nCost - 1
+
+        // Load B[lane] into xWords (little-endian 32-bit words).
+        let mutable w = 0
+        while w < wordsPerBlock do
+            xWords.[w] <- loadLe32 bBytes (byteOff + (w <<< 2))
+            w <- w + 1
+
+        // Step 1: Fill V[0..N-1] via BlockMix.
+        let mutable i = 0
+        while i < nCost do
+            let vOff = i * wordsPerBlock
+            w <- 0
+            while w < wordsPerBlock do
+                vWords.[vOff + w] <- xWords.[w]
+                w <- w + 1
+            blockMix xWords yWords r t16 salsaScratch16
+            w <- 0
+            while w < wordsPerBlock do
+                xWords.[w] <- yWords.[w]
+                w <- w + 1
+            i <- i + 1
+
+        // Step 2: Random-access mix using Integerify(X) mod N.
+        // N <= 2^20 < 2^32 and N is a power of 2, so low 32-bit word of the last 64B chunk masked with (N - 1) is exact.
+        i <- 0
+        while i < nCost do
+            let j = xWords.[lastChunkWordOff] &&& nMask
+            let vOff = j * wordsPerBlock
+            w <- 0
+            while w < wordsPerBlock do
+                xWords.[w] <- xWords.[w] ^^^ vWords.[vOff + w]
+                w <- w + 1
+            blockMix xWords yWords r t16 salsaScratch16
+            w <- 0
+            while w < wordsPerBlock do
+                xWords.[w] <- yWords.[w]
+                w <- w + 1
+            i <- i + 1
+
+        // Store xWords back into B[lane] as little-endian bytes.
+        w <- 0
+        while w < wordsPerBlock do
+            storeLe32 bBytes (byteOff + (w <<< 2)) xWords.[w]
+            w <- w + 1
+
+    // Private RFC 7914 §6 single-iteration PBKDF2-HMAC-SHA256 helper (not exported).
+    let pbkdf2Sha256Iter1Into
+        (keyPadsView: View<int>)
+        (saltRo: ReadOnlyView<int>)
+        (outBuf: int array)
+        (outLen: int)
+        (ctr4: int array)
+        (u32: int array) : Result<unit, CryptoError> =
+        let ctrRo = View.asReadOnly (View.ofArray ctr4)
+        let uView = View.ofArray u32
+        let nBlocks = (outLen + 31) >>> 5
+        let mutable written = 0
+        let mutable blockIdx = 1
+        let mutable hasErr = false
+        let mutable errVal : CryptoError = DeviceFault
+        while blockIdx <= nBlocks && not hasErr do
+            writeBe32 ctr4 blockIdx
+            match HmacSha256.compute2WithPadsInto keyPadsView saltRo ctrRo uView with
+            | Error err ->
+                errVal <- err
+                hasErr <- true
+            | Ok () ->
+                let rem = outLen - written
+                let take = if rem < 32 then rem else 32
+                let mutable k = 0
+                while k < take do
+                    outBuf.[written + k] <- u32.[k]
+                    k <- k + 1
+                written <- written + take
+            blockIdx <- blockIdx + 1
+        if hasErr then Error errVal else Ok ()
+
+    let deriveWithBudgetInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (nCost: int)
+        (r: int)
+        (p: int)
+        (maxMemBytes: int)
+        (outDk: View<int>) : Result<unit, CryptoError> =
+        let pwLen = View.length password
+        let saltLen = View.length salt
+        let dkLen = View.length outDk
+        if dkLen < MIN_DK_LEN || dkLen > MAX_DK_LEN then
+            Octets.zeroize outDk
+            Error InvalidLength
+        elif pwLen < 0 || pwLen > MAX_PASSWORD_LEN || saltLen < 0 || saltLen > MAX_SALT_LEN then
+            Octets.zeroize outDk
+            Error InvalidLength
+        elif maxMemBytes < MIN_BUDGET_BYTES || maxMemBytes > HARD_MAX_MEM_BYTES then
+            Octets.zeroize outDk
+            Error InvalidPublicInput
+        elif nCost < 2 || (nCost &&& (nCost - 1)) <> 0 || r < 1 || p < 1 then
+            Octets.zeroize outDk
+            Error InvalidPublicInput
+        // RFC 7914 §2 & §6: N must be strictly less than 2^(128 * r / 8) = 2^(16 * r).
+        elif r < 4 && nCost >= (1 <<< (r <<< 4)) then
+            Octets.zeroize outDk
+            Error InvalidPublicInput
+        elif nCost > MAX_N_COST then
+            Octets.zeroize outDk
+            Error ResourceExhausted
+        else
+            // Overflow-safe memory budget validation:
+            // Logical memory = 128 * r * (N + p) <= maxMemBytes.
+            let maxR = maxMemBytes >>> 7
+            if r > maxR then
+                Octets.zeroize outDk
+                Error ResourceExhausted
+            else
+                let blockBytes = r <<< 7
+                let maxBlocks = maxMemBytes / blockBytes
+                if nCost > maxBlocks || p > maxBlocks || nCost > maxBlocks - p then
+                    Octets.zeroize outDk
+                    Error ResourceExhausted
+                else
+                    let badPw = Octets.findInvalidOctet password
+                    let badSalt = Octets.findInvalidOctet salt
+                    if badPw <> -1 then
+                        Octets.zeroize outDk
+                        Error (InvalidOctet badPw)
+                    elif badSalt <> -1 then
+                        Octets.zeroize outDk
+                        Error (InvalidOctet badSalt)
+                    else
+                        let keyPads : int array = Array.zeroCreate 17
+                        let keyPadsView = View.ofArray keyPads
+                        match HmacSha256.initKeyPadsInto password keyPadsView with
+                        | Error err ->
+                            Octets.zeroize outDk
+                            HmacSha256.zeroizeKeyPads keyPadsView
+                            Error err
+                        | Ok () ->
+                            let saltBuf : int array = Array.zeroCreate saltLen
+                            let mutable si = 0
+                            while si < saltLen do
+                                saltBuf.[si] <- salt.[si]
+                                si <- si + 1
+                            let saltRo = View.asReadOnly (View.ofArray saltBuf)
+
+                            let bTotalBytes = p * blockBytes
+                            let wordsPerBlock = r <<< 5
+                            let bBytes : int array = Array.zeroCreate bTotalBytes
+                            let vWords : int array = Array.zeroCreate (nCost * wordsPerBlock)
+                            let xWords : int array = Array.zeroCreate wordsPerBlock
+                            let yWords : int array = Array.zeroCreate wordsPerBlock
+                            let t16 : int array = Array.zeroCreate 16
+                            let salsaScratch16 : int array = Array.zeroCreate 16
+                            let ctr4 : int array = Array.zeroCreate 4
+                            let u32 : int array = Array.zeroCreate 32
+                            let tmpDk : int array = Array.zeroCreate dkLen
+
+                            let res : Result<unit, CryptoError> =
+                                match pbkdf2Sha256Iter1Into keyPadsView saltRo bBytes bTotalBytes ctr4 u32 with
+                                | Error err -> Error err
+                                | Ok () ->
+                                    let mutable lane = 0
+                                    while lane < p do
+                                        roMix bBytes (lane * blockBytes) nCost r vWords xWords yWords t16 salsaScratch16
+                                        lane <- lane + 1
+                                    let bRo = View.asReadOnly (View.ofArray bBytes)
+                                    pbkdf2Sha256Iter1Into keyPadsView bRo tmpDk dkLen ctr4 u32
+
+                            match res with
+                            | Ok () ->
+                                let mutable i = 0
+                                while i < dkLen do
+                                    outDk.[i] <- tmpDk.[i]
+                                    i <- i + 1
+                            | Error _ ->
+                                Octets.zeroize outDk
+
+                            HmacSha256.zeroizeKeyPads keyPadsView
+                            Octets.zeroize (View.ofArray saltBuf)
+                            Octets.zeroize (View.ofArray bBytes)
+                            Octets.zeroize (View.ofArray vWords)
+                            Octets.zeroize (View.ofArray xWords)
+                            Octets.zeroize (View.ofArray yWords)
+                            Octets.zeroize (View.ofArray t16)
+                            Octets.zeroize (View.ofArray salsaScratch16)
+                            Octets.zeroize (View.ofArray ctr4)
+                            Octets.zeroize (View.ofArray u32)
+                            Octets.zeroize (View.ofArray tmpDk)
+                            res
+
+    let deriveInto
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (nCost: int)
+        (r: int)
+        (p: int)
+        (outDk: View<int>) : Result<unit, CryptoError> =
+        deriveWithBudgetInto password salt nCost r p DEFAULT_MAX_MEM_BYTES outDk
