@@ -100,6 +100,10 @@ signature
 
     val rnsContextProfile (ctx: BfvRnsPublicContext) : BfvRnsProfile
     val rnsContextKeySetId (ctx: BfvRnsPublicContext) : int
+    val rnsContextPk0Flat (ctx: BfvRnsPublicContext) : ReadOnlyView<int>
+    val rnsContextPk1Flat (ctx: BfvRnsPublicContext) : ReadOnlyView<int>
+    val rnsContextRlk0NttFlat (ctx: BfvRnsPublicContext) : ReadOnlyView<int>
+    val rnsContextRlk1NttFlat (ctx: BfvRnsPublicContext) : ReadOnlyView<int>
     val rnsContextPk0Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError>
     val rnsContextPk1Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError>
 
@@ -1778,6 +1782,10 @@ module BfvNttRnsEval : gradeZero =
 
     let rnsContextProfile (ctx: BfvRnsPublicContext) : BfvRnsProfile = ctx.Profile
     let rnsContextKeySetId (ctx: BfvRnsPublicContext) : int = ctx.KeySetId
+    let rnsContextPk0Flat (ctx: BfvRnsPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Pk0Flat)
+    let rnsContextPk1Flat (ctx: BfvRnsPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Pk1Flat)
+    let rnsContextRlk0NttFlat (ctx: BfvRnsPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Rlk0NttFlat)
+    let rnsContextRlk1NttFlat (ctx: BfvRnsPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Rlk1NttFlat)
 
     let rnsContextPk0Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError> =
         if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
