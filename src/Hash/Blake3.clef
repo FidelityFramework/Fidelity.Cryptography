@@ -1,19 +1,27 @@
-///{ Pure-NTU Clef streaming BLAKE3 (256-bit) cryptographic hash primitive
+///{ Pure-NTU Clef streaming BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF primitive
      implementing the official BLAKE3 specification (64-byte blocks, 1024-byte chunks,
-     54-entry Merkle CV stack supporting arbitrary multi-chunk and multi-subtree inputs),
+     54-entry Merkle CV stack supporting arbitrary multi-chunk and multi-subtree inputs,
+     KEYED_HASH, DERIVE_KEY_CONTEXT/DERIVE_KEY_MATERIAL, and seekable arbitrary-length XOF),
      plus Wrangler-compatible case-preserving Cloudflare Pages Direct Upload asset hashing.
      Signature-sealed, gradeZero, zero width-named surface types, zero .NET/BCL, zero exceptions.
 }///
 module Fidelity.Cryptography.Hash.Blake3
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
 
 let literal B3_WORD_MASK = 4294967295
 let literal B3_CHUNK_START = 1
 let literal B3_CHUNK_END = 2
 let literal B3_PARENT = 4
 let literal B3_ROOT = 8
+let literal B3_KEYED_HASH = 16
+let literal B3_DERIVE_KEY_CONTEXT = 32
+let literal B3_DERIVE_KEY_MATERIAL = 64
 let literal B3_BLOCK_LEN = 64
 let literal B3_CHUNK_LEN = 1024
 let literal B3_DIGEST_LEN = 32
+let literal B3_KEY_LEN = 32
 let literal B3_MAX_CV_STACK = 54
 let literal B3_MAX_CHUNKS = 18014398509481984 // 2^54 chunks -> exact BLAKE3 spec ceiling 2^64 - 1 bytes
 
@@ -33,6 +41,7 @@ type Blake3Status =
     | InvalidOctet = 3
     | InvalidExtension = 4
     | InputTooLong = 5
+    | Retired = 6
 
 type Blake3Error =
     | B3InvalidDigestLength
@@ -44,14 +53,25 @@ type Blake3Error =
 signature
     type Blake3State
     val create () : Blake3State
+    val createKeyed (key32: ReadOnlyView<int>) : Result<Blake3State, CryptoError>
+    val createDeriveKey (context: ReadOnlyView<int>) : Result<Blake3State, CryptoError>
     val reset (st: Blake3State) : unit
+    val zeroize (st: Blake3State) : unit
     val withinMaxLength (completedChunks: int) (currentChunkBytes: int) (addLen: int) : bool
     val lastInvalidOctetIndex (st: Blake3State) : int
     val updateSlice (st: Blake3State) (input: int array) (off: int) (len: int) : Blake3Status
     val update (st: Blake3State) (input: int array) : Blake3Status
+    val updateView (st: Blake3State) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
     val finalizeInto (st: Blake3State) (digest: int array) : Blake3Status
+    val finalizeXofInto (st: Blake3State) (output: View<int>) : Result<unit, CryptoError>
+    val finalizeXofSeekInto (st: Blake3State) (startBlockCounter: int) (output: View<int>) : Result<unit, CryptoError>
     val hashSliceInto (st: Blake3State) (input: int array) (off: int) (len: int) (digest: int array) : Blake3Status
     val hashInto (st: Blake3State) (input: int array) (digest: int array) : Blake3Status
+    val hashXofInto (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val keyedHashInto (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError>
+    val deriveKeyInto (context: ReadOnlyView<int>) (keyMaterial: ReadOnlyView<int>) (outDerived: View<int>) : Result<unit, CryptoError>
+    val verifyKeyed (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac32: ReadOnlyView<int>) : Result<bool, CryptoError>
+    val verifyKeyedLen (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedLen: int) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError>
     val toLowerHexInto (bytes: int array) (count: int) (outHexBytes: int array) : Blake3Status
     val pagesAssetHashBytesInto (st: Blake3State) (content: int array) (off: int) (len: int) (extBytes: int array) (extOff: int) (extLen: int) (outHex32: int array) : Blake3Status
     val toLowerHex (bytes: int array) (count: int) : Result<string, Blake3Error>
@@ -61,6 +81,8 @@ signature
 end
 module Blake3 : gradeZero =
     type Blake3State = {
+        KeyWords: int array
+        ModeFlags: int
         Cv: int array
         Block: int array
         mutable BlockLen: int
@@ -69,6 +91,7 @@ module Blake3 : gradeZero =
         CvStack: int array
         mutable CvStackLen: int
         mutable LastInvalidOctet: int
+        mutable Retired: bool
         StateBuf: int array
         MsgBuf: int array
         PermBuf: int array
@@ -76,6 +99,12 @@ module Blake3 : gradeZero =
         ParentWords: int array
         BlockWords: int array
         OutWords: int array
+        OutWords16: int array
+        RootCv: int array
+        RootBlockWords: int array
+        mutable RootBlockLen: int
+        mutable RootFlags: int
+        XofBlkBytes: int array
         CurCv: int array
         B64Chunk: int array
         PagesDigest: int array
@@ -131,14 +160,14 @@ module Blake3 : gradeZero =
             msgWords.[i] <- b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
             i <- i + 1
 
-    let compressWords
+    // Shared 7-round BLAKE3 compression core into st.StateBuf (v[0..15]), zero duplication.
+    let compressCore
         (st: Blake3State)
         (cvIn: int array) (cvOff: int)
         (msgWords: int array)
         (counter: int)
         (blockLen: int)
-        (flags: int)
-        (outWords: int array) (outOff: int) : unit =
+        (flags: int) : unit =
         let v = st.StateBuf
         let m = st.MsgBuf
         let p = st.PermBuf
@@ -180,10 +209,43 @@ module Blake3 : gradeZero =
                     k <- k + 1
             r <- r + 1
 
-        i <- 0
+    let compressWords
+        (st: Blake3State)
+        (cvIn: int array) (cvOff: int)
+        (msgWords: int array)
+        (counter: int)
+        (blockLen: int)
+        (flags: int)
+        (outWords: int array) (outOff: int) : unit =
+        compressCore st cvIn cvOff msgWords counter blockLen flags
+        let v = st.StateBuf
+        let mutable i = 0
         while i < 8 do
             outWords.[outOff + i] <- (v.[i] ^^^ v.[i + 8]) &&& B3_WORD_MASK
             i <- i + 1
+        Octets.zeroize (View.ofArray st.StateBuf)
+        Octets.zeroize (View.ofArray st.MsgBuf)
+        Octets.zeroize (View.ofArray st.PermBuf)
+
+    // Full 16-word (64-byte) BLAKE3 root output compression for arbitrary-length XOF squeezing.
+    let compressWords16
+        (st: Blake3State)
+        (cvIn: int array) (cvOff: int)
+        (msgWords: int array)
+        (counter: int)
+        (blockLen: int)
+        (flags: int)
+        (outWords16: int array) : unit =
+        compressCore st cvIn cvOff msgWords counter blockLen flags
+        let v = st.StateBuf
+        let mutable i = 0
+        while i < 8 do
+            outWords16.[i] <- (v.[i] ^^^ v.[i + 8]) &&& B3_WORD_MASK
+            outWords16.[i + 8] <- (v.[i + 8] ^^^ (cvIn.[cvOff + i] &&& B3_WORD_MASK)) &&& B3_WORD_MASK
+            i <- i + 1
+        Octets.zeroize (View.ofArray st.StateBuf)
+        Octets.zeroize (View.ofArray st.MsgBuf)
+        Octets.zeroize (View.ofArray st.PermBuf)
 
     let compressParent
         (st: Blake3State)
@@ -197,17 +259,14 @@ module Blake3 : gradeZero =
             pw.[i] <- leftCv.[leftOff + i] &&& B3_WORD_MASK
             pw.[8 + i] <- rightCv.[rightOff + i] &&& B3_WORD_MASK
             i <- i + 1
-        compressWords st ivWords 0 pw 0 B3_BLOCK_LEN flags outWords outOff
+        compressWords st st.KeyWords 0 pw 0 B3_BLOCK_LEN flags outWords outOff
+        Octets.zeroize (View.ofArray pw)
 
     let resetChunk (st: Blake3State) (nextCounter: int) : unit =
-        st.Cv.[0] <- B3_IV0
-        st.Cv.[1] <- B3_IV1
-        st.Cv.[2] <- B3_IV2
-        st.Cv.[3] <- B3_IV3
-        st.Cv.[4] <- B3_IV4
-        st.Cv.[5] <- B3_IV5
-        st.Cv.[6] <- B3_IV6
-        st.Cv.[7] <- B3_IV7
+        let mutable i = 0
+        while i < 8 do
+            st.Cv.[i] <- st.KeyWords.[i]
+            i <- i + 1
         st.BlockLen <- 0
         st.BlocksCompressed <- 0
         st.ChunkCounter <- nextCounter
@@ -226,9 +285,56 @@ module Blake3 : gradeZero =
             newChunks < B3_MAX_CHUNKS
 
     let reset (st: Blake3State) : unit =
-        resetChunk st 0
+        if not st.Retired then
+            Octets.zeroize (View.ofArray st.Block)
+            Octets.zeroize (View.ofArray st.CvStack)
+            Octets.zeroize (View.ofArray st.StateBuf)
+            Octets.zeroize (View.ofArray st.MsgBuf)
+            Octets.zeroize (View.ofArray st.PermBuf)
+            Octets.zeroize (View.ofArray st.TmpCv)
+            Octets.zeroize (View.ofArray st.ParentWords)
+            Octets.zeroize (View.ofArray st.BlockWords)
+            Octets.zeroize (View.ofArray st.OutWords)
+            Octets.zeroize (View.ofArray st.OutWords16)
+            Octets.zeroize (View.ofArray st.RootCv)
+            Octets.zeroize (View.ofArray st.RootBlockWords)
+            Octets.zeroize (View.ofArray st.XofBlkBytes)
+            Octets.zeroize (View.ofArray st.CurCv)
+            Octets.zeroize (View.ofArray st.B64Chunk)
+            Octets.zeroize (View.ofArray st.PagesDigest)
+            st.RootBlockLen <- 0
+            st.RootFlags <- 0
+            resetChunk st 0
+            st.CvStackLen <- 0
+            st.LastInvalidOctet <- -1
+
+    let zeroize (st: Blake3State) : unit =
+        Octets.zeroize (View.ofArray st.KeyWords)
+        Octets.zeroize (View.ofArray st.Cv)
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.CvStack)
+        Octets.zeroize (View.ofArray st.StateBuf)
+        Octets.zeroize (View.ofArray st.MsgBuf)
+        Octets.zeroize (View.ofArray st.PermBuf)
+        Octets.zeroize (View.ofArray st.TmpCv)
+        Octets.zeroize (View.ofArray st.ParentWords)
+        Octets.zeroize (View.ofArray st.BlockWords)
+        Octets.zeroize (View.ofArray st.OutWords)
+        Octets.zeroize (View.ofArray st.OutWords16)
+        Octets.zeroize (View.ofArray st.RootCv)
+        Octets.zeroize (View.ofArray st.RootBlockWords)
+        Octets.zeroize (View.ofArray st.XofBlkBytes)
+        Octets.zeroize (View.ofArray st.CurCv)
+        Octets.zeroize (View.ofArray st.B64Chunk)
+        Octets.zeroize (View.ofArray st.PagesDigest)
+        st.RootBlockLen <- 0
+        st.RootFlags <- 0
+        st.BlockLen <- 0
+        st.BlocksCompressed <- 0
+        st.ChunkCounter <- 0
         st.CvStackLen <- 0
         st.LastInvalidOctet <- -1
+        st.Retired <- true
 
     let pushCompletedChunkCode (st: Blake3State) : int =
         if st.ChunkCounter + 1 >= B3_MAX_CHUNKS then
@@ -243,35 +349,42 @@ module Blake3 : gradeZero =
             if st.CvStackLen - pops >= B3_MAX_CV_STACK then
                 5
             else
-                let flags = if st.BlocksCompressed = 0 then (B3_CHUNK_START ||| B3_CHUNK_END) else B3_CHUNK_END
+                let flags = (if st.BlocksCompressed = 0 then (B3_CHUNK_START ||| B3_CHUNK_END) else B3_CHUNK_END) ||| st.ModeFlags
                 loadBlockWords st.Block st.BlockLen st.BlockWords
                 compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen flags st.TmpCv 0
+                Octets.zeroize (View.ofArray st.Block)
+                Octets.zeroize (View.ofArray st.BlockWords)
                 let mutable remPops = pops
                 while remPops > 0 do
                     st.CvStackLen <- st.CvStackLen - 1
                     let leftOff = st.CvStackLen * 8
-                    compressParent st st.CvStack leftOff st.TmpCv 0 B3_PARENT st.TmpCv 0
+                    compressParent st st.CvStack leftOff st.TmpCv 0 (B3_PARENT ||| st.ModeFlags) st.TmpCv 0
+                    let mutable zi = 0
+                    while zi < 8 do
+                        st.CvStack.[leftOff + zi] <- 0
+                        zi <- zi + 1
                     remPops <- remPops - 1
                 let dstOff = st.CvStackLen * 8
                 let mutable i = 0
                 while i < 8 do
                     st.CvStack.[dstOff + i] <- st.TmpCv.[i]
                     i <- i + 1
+                Octets.zeroize (View.ofArray st.TmpCv)
                 st.CvStackLen <- st.CvStackLen + 1
                 resetChunk st nextCounter
                 0
 
-    let create () : Blake3State =
+    let createWithKeyWords (keyWords: int array) (modeFlags: int) : Blake3State =
+        let kw : int array = Array.zeroCreate 8
         let cv : int array = Array.zeroCreate 8
-        cv.[0] <- B3_IV0
-        cv.[1] <- B3_IV1
-        cv.[2] <- B3_IV2
-        cv.[3] <- B3_IV3
-        cv.[4] <- B3_IV4
-        cv.[5] <- B3_IV5
-        cv.[6] <- B3_IV6
-        cv.[7] <- B3_IV7
+        let mutable i = 0
+        while i < 8 do
+            kw.[i] <- keyWords.[i] &&& B3_WORD_MASK
+            cv.[i] <- kw.[i]
+            i <- i + 1
         {
+            KeyWords = kw
+            ModeFlags = modeFlags
             Cv = cv
             Block = Array.zeroCreate B3_BLOCK_LEN
             BlockLen = 0
@@ -280,6 +393,7 @@ module Blake3 : gradeZero =
             CvStack = Array.zeroCreate (B3_MAX_CV_STACK * 8)
             CvStackLen = 0
             LastInvalidOctet = -1
+            Retired = false
             StateBuf = Array.zeroCreate 16
             MsgBuf = Array.zeroCreate 16
             PermBuf = Array.zeroCreate 16
@@ -287,10 +401,37 @@ module Blake3 : gradeZero =
             ParentWords = Array.zeroCreate 16
             BlockWords = Array.zeroCreate 16
             OutWords = Array.zeroCreate 8
+            OutWords16 = Array.zeroCreate 16
+            RootCv = Array.zeroCreate 8
+            RootBlockWords = Array.zeroCreate 16
+            RootBlockLen = 0
+            RootFlags = 0
+            XofBlkBytes = Array.zeroCreate 64
             CurCv = Array.zeroCreate 8
             B64Chunk = Array.zeroCreate 64
             PagesDigest = Array.zeroCreate B3_DIGEST_LEN
         }
+
+    let create () : Blake3State =
+        createWithKeyWords ivWords 0
+
+    let createKeyed (key32: ReadOnlyView<int>) : Result<Blake3State, CryptoError> =
+        if View.length key32 <> B3_KEY_LEN then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            if badK <> -1 then
+                Error (InvalidOctet badK)
+            else
+                let kw : int array = Array.zeroCreate 8
+                let mutable i = 0
+                while i < 8 do
+                    let o = i <<< 2
+                    kw.[i] <- key32.[o] ||| (key32.[o + 1] <<< 8) ||| (key32.[o + 2] <<< 16) ||| (key32.[o + 3] <<< 24)
+                    i <- i + 1
+                let st = createWithKeyWords kw B3_KEYED_HASH
+                Octets.zeroize (View.ofArray kw)
+                Ok st
 
     // Returns -1 when valid, -2 for invalid slice bounds, or >= 0 for the first invalid octet index (zero heap allocation).
     let validateSliceCode (input: int array) (off: int) (len: int) : int =
@@ -317,9 +458,11 @@ module Blake3 : gradeZero =
                 if st.BlocksCompressed * B3_BLOCK_LEN + st.BlockLen = B3_CHUNK_LEN then
                     errCode <- pushCompletedChunkCode st
                 elif st.BlockLen = B3_BLOCK_LEN then
-                    let flags = if st.BlocksCompressed = 0 then B3_CHUNK_START else 0
+                    let flags = (if st.BlocksCompressed = 0 then B3_CHUNK_START else 0) ||| st.ModeFlags
                     loadBlockWords st.Block B3_BLOCK_LEN st.BlockWords
                     compressWords st st.Cv 0 st.BlockWords st.ChunkCounter B3_BLOCK_LEN flags st.Cv 0
+                    Octets.zeroize (View.ofArray st.Block)
+                    Octets.zeroize (View.ofArray st.BlockWords)
                     st.BlocksCompressed <- st.BlocksCompressed + 1
                     st.BlockLen <- 0
 
@@ -339,43 +482,282 @@ module Blake3 : gradeZero =
         st.LastInvalidOctet
 
     let updateSlice (st: Blake3State) (input: int array) (off: int) (len: int) : Blake3Status =
-        st.LastInvalidOctet <- -1
-        let vc = validateSliceCode input off len
-        if vc = -2 then Blake3Status.InvalidSlice
-        elif vc >= 0 then
-            st.LastInvalidOctet <- vc
-            Blake3Status.InvalidOctet
-        elif updateValidated st input off len = 0 then Blake3Status.Ok
-        else Blake3Status.InputTooLong
+        if st.Retired then
+            Blake3Status.Retired
+        else
+            st.LastInvalidOctet <- -1
+            let vc = validateSliceCode input off len
+            if vc = -2 then
+                if st.ModeFlags <> 0 then zeroize st
+                Blake3Status.InvalidSlice
+            elif vc >= 0 then
+                if st.ModeFlags <> 0 then zeroize st
+                st.LastInvalidOctet <- vc
+                Blake3Status.InvalidOctet
+            elif updateValidated st input off len = 0 then Blake3Status.Ok
+            else
+                if st.ModeFlags <> 0 then zeroize st
+                Blake3Status.InputTooLong
 
     let update (st: Blake3State) (input: int array) : Blake3Status =
         updateSlice st input 0 input.Length
 
+    let updateView (st: Blake3State) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if st.Retired then
+            Error InvalidPublicInput
+        else
+            let badIdx = Octets.findInvalidOctet input
+            if badIdx <> -1 then
+                zeroize st
+                st.LastInvalidOctet <- badIdx
+                Error (InvalidOctet badIdx)
+            else
+                let len = View.length input
+                let curChunkBytes = st.BlocksCompressed * B3_BLOCK_LEN + st.BlockLen
+                if not (withinMaxLength st.ChunkCounter curChunkBytes len) then
+                    zeroize st
+                    Error InvalidLength
+                else
+                    let mutable pos = 0
+                    let mutable errCode = 0
+                    while pos < len && errCode = 0 do
+                        if st.BlocksCompressed * B3_BLOCK_LEN + st.BlockLen = B3_CHUNK_LEN then
+                            errCode <- pushCompletedChunkCode st
+                        elif st.BlockLen = B3_BLOCK_LEN then
+                            let flags = (if st.BlocksCompressed = 0 then B3_CHUNK_START else 0) ||| st.ModeFlags
+                            loadBlockWords st.Block B3_BLOCK_LEN st.BlockWords
+                            compressWords st st.Cv 0 st.BlockWords st.ChunkCounter B3_BLOCK_LEN flags st.Cv 0
+                            Octets.zeroize (View.ofArray st.Block)
+                            Octets.zeroize (View.ofArray st.BlockWords)
+                            st.BlocksCompressed <- st.BlocksCompressed + 1
+                            st.BlockLen <- 0
+                        if errCode = 0 then
+                            let remIn = len - pos
+                            let remBlock = B3_BLOCK_LEN - st.BlockLen
+                            let take = if remIn < remBlock then remIn else remBlock
+                            let mutable k = 0
+                            while k < take do
+                                st.Block.[st.BlockLen + k] <- input.[pos + k]
+                                k <- k + 1
+                            st.BlockLen <- st.BlockLen + take
+                            pos <- pos + take
+                    if errCode = 0 then Ok ()
+                    else
+                        zeroize st
+                        Error InvalidLength
+
+    // Prepare root compression inputs strictly in-place on state (zero heap allocation).
+    let prepareRoot (st: Blake3State) : unit =
+        loadBlockWords st.Block st.BlockLen st.BlockWords
+        let baseFlags = (if st.BlocksCompressed = 0 then (B3_CHUNK_START ||| B3_CHUNK_END) else B3_CHUNK_END) ||| st.ModeFlags
+        if st.CvStackLen = 0 then
+            let mutable i = 0
+            while i < 8 do
+                st.RootCv.[i] <- st.Cv.[i]
+                i <- i + 1
+            i <- 0
+            while i < 16 do
+                st.RootBlockWords.[i] <- st.BlockWords.[i]
+                i <- i + 1
+            st.RootBlockLen <- st.BlockLen
+            st.RootFlags <- baseFlags ||| B3_ROOT
+        else
+            compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen baseFlags st.CurCv 0
+            let mutable idx = st.CvStackLen - 1
+            while idx > 0 do
+                compressParent st st.CvStack (idx * 8) st.CurCv 0 (B3_PARENT ||| st.ModeFlags) st.CurCv 0
+                idx <- idx - 1
+            let mutable i = 0
+            while i < 8 do
+                st.RootCv.[i] <- st.KeyWords.[i]
+                st.RootBlockWords.[i] <- st.CvStack.[i] &&& B3_WORD_MASK
+                st.RootBlockWords.[8 + i] <- st.CurCv.[i] &&& B3_WORD_MASK
+                i <- i + 1
+            st.RootBlockLen <- B3_BLOCK_LEN
+            st.RootFlags <- B3_PARENT ||| st.ModeFlags ||| B3_ROOT
+        Octets.zeroize (View.ofArray st.BlockWords)
+        Octets.zeroize (View.ofArray st.CurCv)
+
     let finalizeInto (st: Blake3State) (digest: int array) : Blake3Status =
-        if digest.Length <> B3_DIGEST_LEN then
+        if st.Retired then
+            Octets.zeroize (View.ofArray digest)
+            Blake3Status.Retired
+        elif digest.Length <> B3_DIGEST_LEN then
+            if st.ModeFlags <> 0 then
+                zeroize st
+                Octets.zeroize (View.ofArray digest)
             Blake3Status.InvalidDigestLength
         else
-            loadBlockWords st.Block st.BlockLen st.BlockWords
-            let baseFlags = if st.BlocksCompressed = 0 then (B3_CHUNK_START ||| B3_CHUNK_END) else B3_CHUNK_END
-            if st.CvStackLen = 0 then
-                compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen (baseFlags ||| B3_ROOT) st.OutWords 0
-            else
-                compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen baseFlags st.CurCv 0
-                let mutable idx = st.CvStackLen - 1
-                while idx > 0 do
-                    compressParent st st.CvStack (idx * 8) st.CurCv 0 B3_PARENT st.CurCv 0
-                    idx <- idx - 1
-                compressParent st st.CvStack 0 st.CurCv 0 (B3_PARENT ||| B3_ROOT) st.OutWords 0
+            prepareRoot st
+            compressWords st st.RootCv 0 st.RootBlockWords 0 st.RootBlockLen st.RootFlags st.OutWords 0
             let mutable i = 0
             while i < 8 do
                 writeLe32 digest (i * 4) st.OutWords.[i]
                 i <- i + 1
+            Octets.zeroize (View.ofArray st.OutWords)
+            Octets.zeroize (View.ofArray st.RootCv)
+            Octets.zeroize (View.ofArray st.RootBlockWords)
+            st.RootBlockLen <- 0
+            st.RootFlags <- 0
+            if st.ModeFlags <> 0 then zeroize st
             Blake3Status.Ok
 
-    /// Zero-allocation one-shot slice hash using caller-owned reusable `st`.
+    let finalizeXofSeekInto (st: Blake3State) (startBlockCounter: int) (output: View<int>) : Result<unit, CryptoError> =
+        let outLen = View.length output
+        if st.Retired then
+            Octets.zeroize output
+            Error InvalidPublicInput
+        elif outLen < 1 || startBlockCounter < 0 then
+            zeroize st
+            Octets.zeroize output
+            Error InvalidLength
+        else
+            prepareRoot st
+            let blkBytes = st.XofBlkBytes
+            let mutable outPos = 0
+            let mutable blkCounter = startBlockCounter
+            while outPos < outLen do
+                compressWords16 st st.RootCv 0 st.RootBlockWords blkCounter st.RootBlockLen st.RootFlags st.OutWords16
+                let mutable wi = 0
+                while wi < 16 do
+                    writeLe32 blkBytes (wi <<< 2) st.OutWords16.[wi]
+                    wi <- wi + 1
+                let rem = outLen - outPos
+                let take = if rem < 64 then rem else 64
+                let mutable bi = 0
+                while bi < take do
+                    output.[outPos + bi] <- blkBytes.[bi]
+                    bi <- bi + 1
+                Octets.zeroize (View.ofArray blkBytes)
+                Octets.zeroize (View.ofArray st.OutWords16)
+                outPos <- outPos + take
+                blkCounter <- blkCounter + 1
+            Octets.zeroize (View.ofArray st.RootCv)
+            Octets.zeroize (View.ofArray st.RootBlockWords)
+            st.RootBlockLen <- 0
+            st.RootFlags <- 0
+            Ok ()
+
+    let finalizeXofInto (st: Blake3State) (output: View<int>) : Result<unit, CryptoError> =
+        finalizeXofSeekInto st 0 output
+
+    // BLAKE3 derive_key mode: hash context string with DERIVE_KEY_CONTEXT to obtain 32-byte context key,
+    // then initialize a DERIVE_KEY_MATERIAL state keyed by that context key.
+    let createDeriveKey (context: ReadOnlyView<int>) : Result<Blake3State, CryptoError> =
+        let badC = Octets.findInvalidOctet context
+        if badC <> -1 then
+            Error (InvalidOctet badC)
+        else
+            let ctxSt = createWithKeyWords ivWords B3_DERIVE_KEY_CONTEXT
+            match updateView ctxSt context with
+            | Error e ->
+                zeroize ctxSt
+                Error e
+            | Ok () ->
+                let ctxKey : int array = Array.zeroCreate 32
+                if finalizeInto ctxSt ctxKey <> Blake3Status.Ok then
+                    zeroize ctxSt
+                    Octets.zeroize (View.ofArray ctxKey)
+                    Error InvalidPublicInput
+                else
+                    zeroize ctxSt
+                    let kw : int array = Array.zeroCreate 8
+                    let mutable i = 0
+                    while i < 8 do
+                        let o = i <<< 2
+                        kw.[i] <- ctxKey.[o] ||| (ctxKey.[o + 1] <<< 8) ||| (ctxKey.[o + 2] <<< 16) ||| (ctxKey.[o + 3] <<< 24)
+                        i <- i + 1
+                    let matSt = createWithKeyWords kw B3_DERIVE_KEY_MATERIAL
+                    Octets.zeroize (View.ofArray ctxKey)
+                    Octets.zeroize (View.ofArray kw)
+                    Ok matSt
+
+    let hashXofInto (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        if View.length output < 1 then
+            Octets.zeroize output
+            Error InvalidLength
+        else
+            let st = create ()
+            match updateView st msg with
+            | Error e ->
+                zeroize st
+                Octets.zeroize output
+                Error e
+            | Ok () ->
+                let r = finalizeXofInto st output
+                zeroize st
+                r
+
+    let keyedHashInto (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError> =
+        if View.length outMac < 1 then
+            Octets.zeroize outMac
+            Error InvalidLength
+        else
+            match createKeyed key32 with
+            | Error e ->
+                Octets.zeroize outMac
+                Error e
+            | Ok st ->
+                match updateView st msg with
+                | Error e ->
+                    zeroize st
+                    Octets.zeroize outMac
+                    Error e
+                | Ok () ->
+                    let r = finalizeXofInto st outMac
+                    zeroize st
+                    r
+
+    let deriveKeyInto (context: ReadOnlyView<int>) (keyMaterial: ReadOnlyView<int>) (outDerived: View<int>) : Result<unit, CryptoError> =
+        if View.length outDerived < 1 then
+            Octets.zeroize outDerived
+            Error InvalidLength
+        else
+            match createDeriveKey context with
+            | Error e ->
+                Octets.zeroize outDerived
+                Error e
+            | Ok st ->
+                match updateView st keyMaterial with
+                | Error e ->
+                    zeroize st
+                    Octets.zeroize outDerived
+                    Error e
+                | Ok () ->
+                    let r = finalizeXofInto st outDerived
+                    zeroize st
+                    r
+
+    let verifyKeyedLen (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedLen: int) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        if expectedLen < B3_DIGEST_LEN || View.length expectedMac <> expectedLen then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedMac
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate expectedLen
+                match keyedHashInto key32 msg (View.ofArray computed) with
+                | Error e ->
+                    Octets.zeroize (View.ofArray computed)
+                    Error e
+                | Ok () ->
+                    let eq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray computed)) expectedMac
+                    Octets.zeroize (View.ofArray computed)
+                    Ok eq
+
+    let verifyKeyed (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac32: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        verifyKeyedLen key32 msg B3_DIGEST_LEN expectedMac32
+
+    /// Zero-allocation one-shot slice hash using caller-owned reusable unkeyed `st`.
     /// Validates `digest` and `input` BEFORE resetting `st` or writing `digest`.
+    /// Keyed/derivation states and retired states fail closed and zeroize `digest`.
     let hashSliceInto (st: Blake3State) (input: int array) (off: int) (len: int) (digest: int array) : Blake3Status =
-        if digest.Length <> B3_DIGEST_LEN then
+        if st.Retired || st.ModeFlags <> 0 then
+            zeroize st
+            Octets.zeroize (View.ofArray digest)
+            Blake3Status.Retired
+        elif digest.Length <> B3_DIGEST_LEN then
             Blake3Status.InvalidDigestLength
         else
             let vc = validateSliceCode input off len
@@ -450,14 +832,19 @@ module Blake3 : gradeZero =
         hashSliceHex input 0 input.Length
 
     /// Zero-allocation Wrangler-compatible Cloudflare Pages asset hash into caller-owned `outHex32` (32 ASCII hex bytes).
-    /// Reuses caller-owned `st` (including `st.B64Chunk` and `st.PagesDigest`), checks ALL slice bounds BEFORE
+    /// Reuses caller-owned unkeyed `st` (including `st.B64Chunk` and `st.PagesDigest`), checks ALL slice bounds BEFORE
     /// reading any payload byte, and supports arbitrary dot-free extension lengths with zero heap allocation.
+    /// Keyed/derivation states and retired states fail closed and zeroize `outHex32`.
     let pagesAssetHashBytesInto
         (st: Blake3State)
         (content: int array) (off: int) (len: int)
         (extBytes: int array) (extOff: int) (extLen: int)
         (outHex32: int array) : Blake3Status =
-        if outHex32.Length <> 32 then
+        if st.Retired || st.ModeFlags <> 0 then
+            zeroize st
+            Octets.zeroize (View.ofArray outHex32)
+            Blake3Status.Retired
+        elif outHex32.Length <> 32 then
             Blake3Status.InvalidDigestLength
         elif off < 0 || len < 0 || off > content.Length || len > content.Length - off
              || extOff < 0 || extLen < 0 || extOff > extBytes.Length || extLen > extBytes.Length - extOff then

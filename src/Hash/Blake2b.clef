@@ -1,0 +1,414 @@
+///{ First-party Pure-NTU Clef BLAKE2b (RFC 7693, SafeSSL#21).
+     Uses explicit nonnegative 32-bit half-words (hi, lo in [0, 2^32 - 1]) for exact 64-bit
+     little-endian arithmetic without signed shift hazards or hardware division.
+     Supports unkeyed hashing (1..64 bytes, including BLAKE2b-256 and BLAKE2b-512) and keyed MAC
+     (key length 1..64 bytes in keyed entrypoints, 0..64 bytes in streaming create) with constant-time
+     verification, permanent state retirement on completion or terminal error (SAFESSL-ADL-07),
+     and deterministic zeroization on every exit path (SAFESSL-ADL-08).
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Hash.Blake2b
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+
+signature
+    type Blake2bState
+    val create (digestLen: int) (key: ReadOnlyView<int>) : Result<Blake2bState, CryptoError>
+    val update (st: Blake2bState) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val finalizeInto (st: Blake2bState) (outDigest: View<int>) : Result<unit, CryptoError>
+    val zeroize (st: Blake2bState) : unit
+    val hashInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
+    val hash256Into (msg: ReadOnlyView<int>) (outDigest32: View<int>) : Result<unit, CryptoError>
+    val hash512Into (msg: ReadOnlyView<int>) (outDigest64: View<int>) : Result<unit, CryptoError>
+    val keyedHashInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError>
+    val keyedMac256Into (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac32: View<int>) : Result<unit, CryptoError>
+    val keyedMac512Into (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac64: View<int>) : Result<unit, CryptoError>
+    val verifyKeyedMac (expectedLen: int) (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError>
+    val verifyKeyedMac256 (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac32: ReadOnlyView<int>) : Result<bool, CryptoError>
+    val verifyKeyedMac512 (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac64: ReadOnlyView<int>) : Result<bool, CryptoError>
+end
+module Blake2b : gradeZero =
+    let literal W32 = 4294967295
+    let literal BLOCK_LEN = 128
+    let literal MAX_KEY_LEN = 64
+    let literal MAX_DIGEST_LEN = 64
+
+    // RFC 7693 §2.6 BLAKE2b IV constants (same 64-bit values as FIPS 180-4 SHA-512 IV),
+    // split into nonnegative 32-bit (hi, lo) halves.
+    let ivHi : int array =
+        [ 1779033703; 3144134277; 1013904242; 2773480762
+          1359893119; 2600822924; 528734635; 1541459225 ]
+
+    let ivLo : int array =
+        [ 4089235720; 2227873595; 4271175723; 1595750129
+          2917565137; 725511199; 4215389547; 327033209 ]
+
+    // RFC 7693 §2.7 message schedule permutation SIGMA (10 rows * 16; rounds 10..11 wrap to rows 0..1).
+    let sigmaTable : int array =
+        [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15
+          14; 10; 4; 8; 9; 15; 13; 6; 1; 12; 0; 2; 11; 7; 5; 3
+          11; 8; 12; 0; 5; 2; 15; 13; 10; 14; 3; 6; 7; 1; 9; 4
+          7; 9; 3; 1; 13; 12; 11; 14; 2; 6; 5; 10; 4; 0; 15; 8
+          9; 0; 5; 7; 2; 4; 10; 15; 14; 1; 11; 12; 6; 8; 3; 13
+          2; 12; 6; 10; 0; 11; 8; 3; 4; 13; 7; 5; 15; 14; 1; 9
+          12; 5; 1; 15; 14; 13; 4; 10; 0; 7; 6; 3; 9; 2; 8; 11
+          13; 11; 7; 14; 12; 1; 3; 9; 5; 0; 15; 4; 8; 6; 2; 10
+          6; 15; 14; 9; 11; 3; 0; 8; 12; 2; 13; 7; 1; 4; 10; 5
+          10; 2; 8; 4; 7; 6; 1; 5; 15; 11; 9; 14; 3; 12; 13; 0 ]
+
+    type Blake2bState = {
+        HHi: int array
+        HLo: int array
+        Buf: int array
+        VHi: int array
+        VLo: int array
+        MHi: int array
+        MLo: int array
+        Out64: int array
+        DigestLen: int
+        mutable BufPos: int
+        mutable T0Lo: int
+        mutable T0Hi: int
+        mutable T1Lo: int
+        mutable T1Hi: int
+        mutable Retired: bool
+    }
+
+    let loadU32Le (src: int array) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let storeU32Le (dst: int array) (off: int) (w: int) : unit =
+        dst.[off] <- w &&& 255
+        dst.[off + 1] <- (w >>> 8) &&& 255
+        dst.[off + 2] <- (w >>> 16) &&& 255
+        dst.[off + 3] <- (w >>> 24) &&& 255
+
+    // RFC 7693 §3.1 mixing function G with 64-bit rotations (32, 24, 16, 63) over split (hi, lo) halves.
+    let mixG
+        (vHi: int array) (vLo: int array)
+        (a: int) (b: int) (c: int) (d: int)
+        (xHi: int) (xLo: int) (yHi: int) (yLo: int) : unit =
+        // v[a] = v[a] + v[b] + x
+        let s1Lo = vLo.[a] + vLo.[b] + xLo
+        let aLo1 = s1Lo &&& W32
+        let aHi1 = (vHi.[a] + vHi.[b] + xHi + (s1Lo >>> 32)) &&& W32
+
+        // v[d] = ROTR64(v[d] ^ v[a], 32)  => swap (hi, lo)
+        let dXHi1 = vHi.[d] ^^^ aHi1
+        let dXLo1 = vLo.[d] ^^^ aLo1
+        let dHi1 = dXLo1
+        let dLo1 = dXHi1
+
+        // v[c] = v[c] + v[d]
+        let s2Lo = vLo.[c] + dLo1
+        let cLo1 = s2Lo &&& W32
+        let cHi1 = (vHi.[c] + dHi1 + (s2Lo >>> 32)) &&& W32
+
+        // v[b] = ROTR64(v[b] ^ v[c], 24)
+        let bXHi1 = vHi.[b] ^^^ cHi1
+        let bXLo1 = vLo.[b] ^^^ cLo1
+        let bHi1 = ((bXHi1 >>> 24) ||| (bXLo1 <<< 8)) &&& W32
+        let bLo1 = ((bXLo1 >>> 24) ||| (bXHi1 <<< 8)) &&& W32
+
+        // v[a] = v[a] + v[b] + y
+        let s3Lo = aLo1 + bLo1 + yLo
+        let aLo2 = s3Lo &&& W32
+        let aHi2 = (aHi1 + bHi1 + yHi + (s3Lo >>> 32)) &&& W32
+
+        // v[d] = ROTR64(v[d] ^ v[a], 16)
+        let dXHi2 = dHi1 ^^^ aHi2
+        let dXLo2 = dLo1 ^^^ aLo2
+        let dHi2 = ((dXHi2 >>> 16) ||| (dXLo2 <<< 16)) &&& W32
+        let dLo2 = ((dXLo2 >>> 16) ||| (dXHi2 <<< 16)) &&& W32
+
+        // v[c] = v[c] + v[d]
+        let s4Lo = cLo1 + dLo2
+        let cLo2 = s4Lo &&& W32
+        let cHi2 = (cHi1 + dHi2 + (s4Lo >>> 32)) &&& W32
+
+        // v[b] = ROTR64(v[b] ^ v[c], 63) = ROTL64(v[b] ^ v[c], 1)
+        let bXHi2 = bHi1 ^^^ cHi2
+        let bXLo2 = bLo1 ^^^ cLo2
+        let bHi2 = ((bXHi2 <<< 1) ||| (bXLo2 >>> 31)) &&& W32
+        let bLo2 = ((bXLo2 <<< 1) ||| (bXHi2 >>> 31)) &&& W32
+
+        vHi.[a] <- aHi2
+        vLo.[a] <- aLo2
+        vHi.[b] <- bHi2
+        vLo.[b] <- bLo2
+        vHi.[c] <- cHi2
+        vLo.[c] <- cLo2
+        vHi.[d] <- dHi2
+        vLo.[d] <- dLo2
+
+    let compress (st: Blake2bState) (isLast: bool) : unit =
+        let vHi = st.VHi
+        let vLo = st.VLo
+        let mHi = st.MHi
+        let mLo = st.MLo
+        let mutable i = 0
+        while i < 8 do
+            vHi.[i] <- st.HHi.[i]
+            vLo.[i] <- st.HLo.[i]
+            vHi.[8 + i] <- ivHi.[i]
+            vLo.[8 + i] <- ivLo.[i]
+            i <- i + 1
+        vHi.[12] <- vHi.[12] ^^^ st.T0Hi
+        vLo.[12] <- vLo.[12] ^^^ st.T0Lo
+        vHi.[13] <- vHi.[13] ^^^ st.T1Hi
+        vLo.[13] <- vLo.[13] ^^^ st.T1Lo
+        if isLast then
+            vHi.[14] <- vHi.[14] ^^^ W32
+            vLo.[14] <- vLo.[14] ^^^ W32
+        i <- 0
+        while i < 16 do
+            let off = i <<< 3
+            mLo.[i] <- loadU32Le st.Buf off
+            mHi.[i] <- loadU32Le st.Buf (off + 4)
+            i <- i + 1
+        let mutable r = 0
+        while r < 12 do
+            let row = if r < 10 then r else r - 10
+            let sOff = row <<< 4
+            let s0 = sigmaTable.[sOff]
+            let s1 = sigmaTable.[sOff + 1]
+            let s2 = sigmaTable.[sOff + 2]
+            let s3 = sigmaTable.[sOff + 3]
+            let s4 = sigmaTable.[sOff + 4]
+            let s5 = sigmaTable.[sOff + 5]
+            let s6 = sigmaTable.[sOff + 6]
+            let s7 = sigmaTable.[sOff + 7]
+            let s8 = sigmaTable.[sOff + 8]
+            let s9 = sigmaTable.[sOff + 9]
+            let s10 = sigmaTable.[sOff + 10]
+            let s11 = sigmaTable.[sOff + 11]
+            let s12 = sigmaTable.[sOff + 12]
+            let s13 = sigmaTable.[sOff + 13]
+            let s14 = sigmaTable.[sOff + 14]
+            let s15 = sigmaTable.[sOff + 15]
+            mixG vHi vLo 0 4 8 12 mHi.[s0] mLo.[s0] mHi.[s1] mLo.[s1]
+            mixG vHi vLo 1 5 9 13 mHi.[s2] mLo.[s2] mHi.[s3] mLo.[s3]
+            mixG vHi vLo 2 6 10 14 mHi.[s4] mLo.[s4] mHi.[s5] mLo.[s5]
+            mixG vHi vLo 3 7 11 15 mHi.[s6] mLo.[s6] mHi.[s7] mLo.[s7]
+            mixG vHi vLo 0 5 10 15 mHi.[s8] mLo.[s8] mHi.[s9] mLo.[s9]
+            mixG vHi vLo 1 6 11 12 mHi.[s10] mLo.[s10] mHi.[s11] mLo.[s11]
+            mixG vHi vLo 2 7 8 13 mHi.[s12] mLo.[s12] mHi.[s13] mLo.[s13]
+            mixG vHi vLo 3 4 9 14 mHi.[s14] mLo.[s14] mHi.[s15] mLo.[s15]
+            r <- r + 1
+        i <- 0
+        while i < 8 do
+            st.HHi.[i] <- st.HHi.[i] ^^^ vHi.[i] ^^^ vHi.[8 + i]
+            st.HLo.[i] <- st.HLo.[i] ^^^ vLo.[i] ^^^ vLo.[8 + i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray vHi)
+        Octets.zeroize (View.ofArray vLo)
+        Octets.zeroize (View.ofArray mHi)
+        Octets.zeroize (View.ofArray mLo)
+
+    let addCounter (st: Blake2bState) (inc: int) : unit =
+        let n0Lo = st.T0Lo + inc
+        st.T0Lo <- n0Lo &&& W32
+        let c0 = n0Lo >>> 32
+        let n0Hi = st.T0Hi + c0
+        st.T0Hi <- n0Hi &&& W32
+        let c1 = n0Hi >>> 32
+        if c1 <> 0 then
+            let n1Lo = st.T1Lo + c1
+            st.T1Lo <- n1Lo &&& W32
+            let c2 = n1Lo >>> 32
+            if c2 <> 0 then
+                st.T1Hi <- (st.T1Hi + c2) &&& W32
+
+    let zeroize (st: Blake2bState) : unit =
+        Octets.zeroize (View.ofArray st.HHi)
+        Octets.zeroize (View.ofArray st.HLo)
+        Octets.zeroize (View.ofArray st.Buf)
+        Octets.zeroize (View.ofArray st.VHi)
+        Octets.zeroize (View.ofArray st.VLo)
+        Octets.zeroize (View.ofArray st.MHi)
+        Octets.zeroize (View.ofArray st.MLo)
+        Octets.zeroize (View.ofArray st.Out64)
+        st.BufPos <- 0
+        st.T0Lo <- 0
+        st.T0Hi <- 0
+        st.T1Lo <- 0
+        st.T1Hi <- 0
+        st.Retired <- true
+
+    let create (digestLen: int) (key: ReadOnlyView<int>) : Result<Blake2bState, CryptoError> =
+        let keyLen = View.length key
+        if digestLen < 1 || digestLen > MAX_DIGEST_LEN || keyLen > MAX_KEY_LEN then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            if badK <> -1 then
+                Error (InvalidOctet badK)
+            else
+                let hHi : int array = Array.zeroCreate 8
+                let hLo : int array = Array.zeroCreate 8
+                let mutable i = 0
+                while i < 8 do
+                    hHi.[i] <- ivHi.[i]
+                    hLo.[i] <- ivLo.[i]
+                    i <- i + 1
+                // RFC 7693 §2.5 parameter block low 32 bits of word 0:
+                // digest_len | (key_len << 8) | (fanout=1 << 16) | (depth=1 << 24)
+                hLo.[0] <- hLo.[0] ^^^ (16842752 ||| (keyLen <<< 8) ||| digestLen)
+                let buf : int array = Array.zeroCreate BLOCK_LEN
+                let st : Blake2bState = {
+                    HHi = hHi
+                    HLo = hLo
+                    Buf = buf
+                    VHi = Array.zeroCreate 16
+                    VLo = Array.zeroCreate 16
+                    MHi = Array.zeroCreate 16
+                    MLo = Array.zeroCreate 16
+                    Out64 = Array.zeroCreate 64
+                    DigestLen = digestLen
+                    BufPos = 0
+                    T0Lo = 0
+                    T0Hi = 0
+                    T1Lo = 0
+                    T1Hi = 0
+                    Retired = false
+                }
+                if keyLen > 0 then
+                    i <- 0
+                    while i < keyLen do
+                        st.Buf.[i] <- key.[i]
+                        i <- i + 1
+                    st.BufPos <- BLOCK_LEN
+                Ok st
+
+    let update (st: Blake2bState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if st.Retired then
+            Error InvalidPublicInput
+        else
+            let badIn = Octets.findInvalidOctet input
+            if badIn <> -1 then
+                zeroize st
+                Error (InvalidOctet badIn)
+            else
+                let n = View.length input
+                let mutable i = 0
+                while i < n do
+                    if st.BufPos = BLOCK_LEN then
+                        addCounter st BLOCK_LEN
+                        compress st false
+                        Octets.zeroize (View.ofArray st.Buf)
+                        st.BufPos <- 0
+                    st.Buf.[st.BufPos] <- input.[i]
+                    st.BufPos <- st.BufPos + 1
+                    i <- i + 1
+                Ok ()
+
+    let finalizeInto (st: Blake2bState) (outDigest: View<int>) : Result<unit, CryptoError> =
+        if st.Retired then
+            Octets.zeroize outDigest
+            Error InvalidPublicInput
+        elif View.length outDigest <> st.DigestLen then
+            zeroize st
+            Octets.zeroize outDigest
+            Error InvalidLength
+        else
+            addCounter st st.BufPos
+            let mutable i = st.BufPos
+            while i < BLOCK_LEN do
+                st.Buf.[i] <- 0
+                i <- i + 1
+            compress st true
+            let out64 = st.Out64
+            i <- 0
+            while i < 8 do
+                let off = i <<< 3
+                storeU32Le out64 off st.HLo.[i]
+                storeU32Le out64 (off + 4) st.HHi.[i]
+                i <- i + 1
+            i <- 0
+            while i < st.DigestLen do
+                outDigest.[i] <- out64.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray out64)
+            zeroize st
+            Ok ()
+
+    let hashInternal (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        let outLen = View.length outDigest
+        match create outLen key with
+        | Error err ->
+            Octets.zeroize outDigest
+            Error err
+        | Ok st ->
+            match update st msg with
+            | Error err ->
+                zeroize st
+                Octets.zeroize outDigest
+                Error err
+            | Ok () ->
+                finalizeInto st outDigest
+
+    let hashInto (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        let empty : int array = Array.zeroCreate 0
+        hashInternal (View.asReadOnly (View.ofArray empty)) msg outDigest
+
+    let hash256Into (msg: ReadOnlyView<int>) (outDigest32: View<int>) : Result<unit, CryptoError> =
+        if View.length outDigest32 <> 32 then
+            Octets.zeroize outDigest32
+            Error InvalidLength
+        else
+            hashInto msg outDigest32
+
+    let hash512Into (msg: ReadOnlyView<int>) (outDigest64: View<int>) : Result<unit, CryptoError> =
+        if View.length outDigest64 <> 64 then
+            Octets.zeroize outDigest64
+            Error InvalidLength
+        else
+            hashInto msg outDigest64
+
+    // Keyed BLAKE2b MAC requires a non-empty key (1..64 bytes) and digest length (1..64 bytes).
+    let keyedHashInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outDigest: View<int>) : Result<unit, CryptoError> =
+        let kLen = View.length key
+        if kLen < 1 || kLen > MAX_KEY_LEN then
+            Octets.zeroize outDigest
+            Error InvalidLength
+        else
+            hashInternal key msg outDigest
+
+    let keyedMac256Into (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac32: View<int>) : Result<unit, CryptoError> =
+        if View.length outMac32 <> 32 then
+            Octets.zeroize outMac32
+            Error InvalidLength
+        else
+            keyedHashInto key msg outMac32
+
+    let keyedMac512Into (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac64: View<int>) : Result<unit, CryptoError> =
+        if View.length outMac64 <> 64 then
+            Octets.zeroize outMac64
+            Error InvalidLength
+        else
+            keyedHashInto key msg outMac64
+
+    let verifyKeyedMac (expectedLen: int) (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        if expectedLen < 16 || expectedLen > MAX_DIGEST_LEN || View.length expectedMac <> expectedLen then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedMac
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate expectedLen
+                match keyedHashInto key msg (View.ofArray computed) with
+                | Error err ->
+                    Octets.zeroize (View.ofArray computed)
+                    Error err
+                | Ok () ->
+                    let eq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray computed)) expectedMac
+                    Octets.zeroize (View.ofArray computed)
+                    Ok eq
+
+    let verifyKeyedMac256 (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac32: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        verifyKeyedMac 32 key msg expectedMac32
+
+    let verifyKeyedMac512 (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac64: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        verifyKeyedMac 64 key msg expectedMac64

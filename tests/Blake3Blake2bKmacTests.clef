@@ -1,0 +1,900 @@
+module Fidelity.Cryptography.Tests.Blake3Blake2bKmacTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Blake3
+open Fidelity.Cryptography.Hash.Blake2b
+open Fidelity.Cryptography.Hash.Keccak
+open Fidelity.Cryptography.Mac.Kmac
+
+let hexChars : int array =
+    [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+
+let toHex (bytes: int array) : string =
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable ok = true
+    let mutable i = 0
+    while i < bytes.Length && ok do
+        let b = bytes.[i]
+        if b < 0 || b > 255 then
+            ok <- false
+        else
+            out.[i * 2] <- hexChars.[(b >>> 4) &&& 15]
+            out.[i * 2 + 1] <- hexChars.[b &&& 15]
+        i <- i + 1
+    if ok then String.fromBytes out else "INVALID_OCTET"
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let fromHex (s: string) : Option<int array> =
+    let raw = String.toBytes s
+    if (raw.Length &&& 1) <> 0 then None
+    else
+        let n = raw.Length / 2
+        let out : int array = Array.zeroCreate n
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            let hi = hexNibble raw.[i * 2]
+            let lo = hexNibble raw.[i * 2 + 1]
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Some out else None
+
+let makePattern (len: int) : int array =
+    let a : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        a.[i] <- i % 251
+        i <- i + 1
+    a
+
+let makeLinear (len: int) (mul: int) (add: int) : int array =
+    let a : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        a.[i] <- (i * mul + add) &&& 255
+        i <- i + 1
+    a
+
+let allZero (buf: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < buf.Length && ok do
+        if buf.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let fillConst (buf: int array) (v: int) : unit =
+    let mutable i = 0
+    while i < buf.Length do
+        buf.[i] <- v
+        i <- i + 1
+
+let cryptoErrCode (e: CryptoError) : int =
+    match e with
+    | InvalidLength -> 1
+    | InvalidOctet idx -> 1000 + idx
+    | InvalidPublicInput -> 2
+    | AuthenticationFailed -> 3
+    | RandomUnavailable -> 4
+    | _ -> 99
+
+let isOk (res: Result<unit, CryptoError>) : bool =
+    match res with
+    | Ok () -> true
+    | Error _ -> false
+
+let isKeccakOk (res: Result<unit, KeccakError>) : bool =
+    match res with
+    | Ok () -> true
+    | Error _ -> false
+
+let isCryptoErr (expected: CryptoError) (res: Result<unit, CryptoError>) : bool =
+    match res with
+    | Error e -> cryptoErrCode e = cryptoErrCode expected
+    | Ok _ -> false
+
+let checkB3Case
+    (counts: int array)
+    (keyBytes: int array)
+    (ctxBytes: int array)
+    (len: int)
+    (expHash131: string)
+    (expKeyed131: string)
+    (expDerive131: string) : unit =
+    let msg = makePattern len
+    let msgV = View.asReadOnly (View.ofArray msg)
+    let keyV = View.asReadOnly (View.ofArray keyBytes)
+    let ctxV = View.asReadOnly (View.ofArray ctxBytes)
+    let outH : int array = Array.zeroCreate 131
+    let outK : int array = Array.zeroCreate 131
+    let outD : int array = Array.zeroCreate 131
+    let rH = Blake3.hashXofInto msgV (View.ofArray outH)
+    let rK = Blake3.keyedHashInto keyV msgV (View.ofArray outK)
+    let rD = Blake3.deriveKeyInto ctxV msgV (View.ofArray outD)
+    let okH = (match rH with | Ok () -> toHex outH = expHash131 | Error _ -> false)
+    let okK = (match rK with | Ok () -> toHex outK = expKeyed131 | Error _ -> false)
+    let okD = (match rD with | Ok () -> toHex outD = expDerive131 | Error _ -> false)
+    if okH then counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: blake3_xof_hash_len_{len}"
+    if okK then counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: blake3_xof_keyed_len_{len}"
+    if okD then counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: blake3_xof_derive_len_{len}"
+
+    // Streaming multi-step check + XOF block-1 seek check (bytes 64..130)
+    let steps : int array = [ 1; 7; 13; 63; 64; 65; 257; 1023; 1024; 1025 ]
+    let stKRes = Blake3.createKeyed keyV
+    let okStreamK =
+        match stKRes with
+        | Error _ -> false
+        | Ok stK ->
+            let mutable pos = 0
+            let mutable si = 0
+            let mutable uOk = true
+            while pos < len && uOk do
+                let step = steps.[si % steps.Length]
+                let rem = len - pos
+                let take = if step < rem then step else rem
+                let sub = View.slice pos (pos + take - 1) msgV
+                match Blake3.updateView stK sub with
+                | Ok () -> ()
+                | Error _ -> uOk <- false
+                pos <- pos + take
+                si <- si + 1
+            let sOut : int array = Array.zeroCreate 131
+            let seekOut : int array = Array.zeroCreate 67
+            let r1 = if uOk then Blake3.finalizeXofInto stK (View.ofArray sOut) else Error InvalidPublicInput
+            let r2 = if uOk then Blake3.finalizeXofSeekInto stK 1 (View.ofArray seekOut) else Error InvalidPublicInput
+            Blake3.zeroize stK
+            match r1, r2 with
+            | Ok (), Ok () ->
+                let mutable seekEq = true
+                let mutable bi = 0
+                while bi < 67 && seekEq do
+                    if seekOut.[bi] <> outK.[64 + bi] then seekEq <- false
+                    bi <- bi + 1
+                toHex sOut = expKeyed131 && seekEq
+            | _ -> false
+    if okStreamK then counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: blake3_stream_and_seek_keyed_len_{len}"
+
+let checkCond (counts: int array) (name: string) (cond: bool) : unit =
+    if cond then counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: {name}"
+
+let runSelfContainedSuite () : int =
+    let counts : int array = Array.zeroCreate 2
+
+    // =========================================================================
+    // 1. Official BLAKE3 KATs (BLAKE3-team/BLAKE3/test_vectors/test_vectors.json)
+    //    default hash, keyed_hash, derive_key, 131-byte XOF, streaming & seek
+    // =========================================================================
+    let b3Key = String.toBytes "whats the Elvish word for friend"
+    let b3Ctx = String.toBytes "BLAKE3 2019-12-27 16:29:52 test vectors context"
+
+    checkB3Case counts b3Key b3Ctx 0
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d"
+        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d3b73cbf97b797d5e59948c7ef788f54372df45e45e4293c7dc18c1d41144a9758be58960856be1eabbe22c2653190de560ca3b2ac4aa692a9210694254c371e851bc8f"
+        "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4a3f746752c6b0ce6a83b0da81d59649257cdf8eb3e9f7d4998e41021fac119deefb896224ac99f860011f73609e6e0e4540f93b273e56547dfd3aa1a035ba6689d89a0"
+
+    checkB3Case counts b3Key b3Ctx 1
+        "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213c3a6cb8bf623e20cdb535f8d1a5ffb86342d9c0b64aca3bce1d31f60adfa137b358ad4d79f97b47c3d5e79f179df87a3b9776ef8325f8329886ba42f07fb138bb502f4081cbcec3195c5871e6c23e2cc97d3c69a613eba131e5f1351f3f1da786545e5"
+        "6d7878dfff2f485635d39013278ae14f1454b8c0a3a2d34bc1ab38228a80c95b6568c0490609413006fbd428eb3fd14e7756d90f73a4725fad147f7bf70fd61c4e0cf7074885e92b0e3f125978b4154986d4fb202a3f331a3fb6cf349a3a70e49990f98fe4289761c8602c4e6ab1138d31d3b62218078b2f3ba9a88e1d08d0dd4cea11"
+        "b3e2e340a117a499c6cf2398a19ee0d29cca2bb7404c73063382693bf66cb06c5827b91bf889b6b97c5477f535361caefca0b5d8c4746441c57617111933158950670f9aa8a05d791daae10ac683cbef8faf897c84e6114a59d2173c3f417023a35d6983f2c7dfa57e7fc559ad751dbfb9ffab39c2ef8c4aafebc9ae973a64f0c76551"
+
+    checkB3Case counts b3Key b3Ctx 64
+        "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98fc9cc56cb831ffe33ea8e7e1d1df09b26efd2767670066aa82d023b1dfe8ab1b2b7fbb5b97592d46ffe3e05a6a9b592e2949c74160e4674301bc3f97e04903f8c6cf95b863174c33228924cdef7ae47559b10b294acd660666c4538833582b43f82d74"
+        "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e68244c26010afc3f762615bbac552a1ca909e67c83e2fd5478cf46b9e811efccc93f77a21b17a152ebaca1695733fdb086e23cd0eb48c41c034d52523fc21236e5d8c9255306e48d52ba40b4dac24256460d56573d1312319afcf3ed39d72d0bfc69acb"
+        "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e9b9493a9befebe0bf0c9509fb3105cfa0e262cde141aa8e3f2c2f77890bb64a4cca96922a21ead111f6338ad5244f2c15c44cb595443ac2ac294231e31be4a4307d0a91e874d36fc9852aeb1265c09b6e0cda7c37ef686fbbcab97e8ff66718be048bb"
+
+    checkB3Case counts b3Key b3Ctx 1024
+        "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af71cf8107265ecdaf8505b95d8fcec83a98a6a96ea5109d2c179c47a387ffbb404756f6eeae7883b446b70ebb144527c2075ab8ab204c0086bb22b7c93d465efc57f8d917f0b385c6df265e77003b85102967486ed57db5c5ca170ba441427ed9afa684e"
+        "75c46f6f3d9eb4f55ecaaee480db732e6c2105546f1e675003687c31719c7ba4a78bc838c72852d4f49c864acb7adafe2478e824afe51c8919d06168414c265f298a8094b1ad813a9b8614acabac321f24ce61c5a5346eb519520d38ecc43e89b5000236df0597243e4d2493fd626730e2ba17ac4d8824d09d1a4a8f57b8227778e2de"
+        "7356cd7720d5b66b6d0697eb3177d9f8d73a4a5c5e968896eb6a6896843027066c23b601d3ddfb391e90d5c8eccdef4ae2a264bce9e612ba15e2bc9d654af1481b2e75dbabe615974f1070bba84d56853265a34330b4766f8e75edd1f4a1650476c10802f22b64bd3919d246ba20a17558bc51c199efdec67e80a227251808d8ce5bad"
+
+    checkB3Case counts b3Key b3Ctx 1025
+        "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bfe332b0ef84b409108cda080e6269ed4b3e2c3f7d722aa4cdc98d16deb554e5627be8f955c98e1d5f9565a9194cad0c4285f93700062d9595adb992ae68ff12800ab67a"
+        "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69362396b77fdc0d2634a552970843722066c3c15902ae5097e00ff53f1e116f1cd5352720113a837ab2452cafbde4d54085d9cf5d21ca613071551b25d52e69d6c81123872b6f19cd3bc1333edf0c52b94de23ba772cf82636cff4542540a7738d5b930"
+        "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb5d31013a167509e9066273ab6e2123bc835b408b067d88f96addb550d96b6852dad38e320b9d940f86db74d398c770f462118b35d2724efa13da97194491d96dd37c3c09cbef665953f2ee85ec83d88b88d11547a6f911c8217cca46defa2751e7f3ad"
+
+    checkB3Case counts b3Key b3Ctx 2048
+        "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a9a60bf80001410ec9eea6698cd537939fad4749edd484cb541aced55cd9bf54764d063f23f6f1e32e12958ba5cfeb1bf618ad094266d4fc3c968c2088f677454c288c67ba0dba337b9d91c7e1ba586dc9a5bc2d5e90c14f53a8863ac75655461cea8f9"
+        "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd10173b961cd574288194b23ece278c330fbb8585485e74967f31352a8183aa782b2b22f26cdcadb61eed1a5bc144b8198fbb0c13abbf8e3192c145d0a5c21633b0ef86054f42809df823389ee40811a5910dcbd1018af31c3b43aa55201ed4edaac74fe"
+        "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23e2c11a1ebffcea4d80447867b61badb1383d842d4e79645d48dd82ccba290769caa7af8eaa1bd78a2a5e6e94fbdab78d9c7b74e894879f6a515257ccf6f95056f4e25390f24f6b35ffbb74b766202569b1d797f2d4bd9d17524c720107f985f4ddc583"
+
+    // Multi-parent subtree cases (len=2049, 3072): exercises non-root compressParent with st.KeyWords & ModeFlags!
+    checkB3Case counts b3Key b3Ctx 2049
+        "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b687952256303096de31d71d74103403822a2e0bc1eb193e7aecc9643a76b7bbc0c9f9c52e8783aae98764ca468962b5c2ec92f0c74eb5448d519713e09413719431c802f948dd5d90425a4ecdadece9eb178d80f26efccae630734dff63340285adec2aed3b51073ad3"
+        "9f29700902f7c86e514ddc4df1e3049f258b2472b6dd5267f61bf13983b78dd5f9a88abfefdfa1e00b418971f2b39c64ca621e8eb37fceac57fd0c8fc8e117d43b81447be22d5d8186f8f5919ba6bcc6846bd7d50726c06d245672c2ad4f61702c646499ee1173daa061ffe15bf45a631e2946d616a4c345822f1151284712f76b2b0e"
+        "2ea477c5515cc3dd606512ee72bb3e0e758cfae7232826f35fb98ca1bcbdf27316d8e9e79081a80b046b60f6a263616f33ca464bd78d79fa18200d06c7fc9bffd808cc4755277a7d5e09da0f29ed150f6537ea9bed946227ff184cc66a72a5f8c1e4bd8b04e81cf40fe6dc4427ad5678311a61f4ffc39d195589bdbc670f63ae70f4b6"
+
+    checkB3Case counts b3Key b3Ctx 3072
+        "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd29a3f6b0b978d6608335c09dc94ccf682f9951cdfc501bfe47b9c9189a6fc7b404d120258506341a6d802857322fbd20d3e5dae05b95c88793fa83db1cb08e7d8008d1599b6209d78336e24839724c191b2a52a80448306e0daa84a3fdb566661a37e11"
+        "044a0e7b172a312dc02a4c9a818c036ffa2776368d7f528268d2e6b5df19177022f302d0529e4174cc507c463671217975e81dab02b8fdeb0d7ccc7568dd22574c783a76be215441b32e91b9a904be8ea81f7a0afd14bad8ee7c8efc305ace5d3dd61b996febe8da4f56ca0919359a7533216e2999fc87ff7d8f176fbecb3d6f34278b"
+        "050df97f8c2ead654d9bb3ab8c9178edcd902a32f8495949feadcc1e0480c46b3604131bbd6e3ba573b6dd682fa0a63e5b165d39fc43a625d00207607a2bfeb65ff1d29292152e26b298868e3b87be95d6458f6f2ce6118437b632415abe6ad522874bcd79e4030a5e7bad2efa90a7a7c67e93f0a18fb28369d0a9329ab5c24134ccb0"
+
+    // Multi-level finalize stack-fold case (len=3073 -> CvStackLen=2 at finalize, exercises prepareRoot while idx > 0 loop!)
+    checkB3Case counts b3Key b3Ctx 3073
+        "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd39a27ae3b79d68d89da9bf25bc27139ae65a324918a5f9b7828181e52cf373c84f35b639b7fccbb985b6f2fa56aea0c18f531203497b8bbd3a07ceb5926f1cab74d14bd66486d9a91eba99059a98bd1cd25876b2af5a76c3e9eed554ed72ea952b603bf"
+        "68dede9bef00ba89e43f31a6825f4cf433389fedae75c04ee9f0cf16a427c95a96d6da3fe985054d3478865be9a092250839a697bbda74e279e8a9e69f0025e4cfddd6cfb434b1cd9543aaf97c635d1b451a4386041e4bb100f5e45407cbbc24fa53ea2de3536ccb329e4eb9466ec37093a42cf62b82903c696a93a50b702c80f3c3c5"
+        "72613c9ec9ff7e40f8f5c173784c532ad852e827dba2bf85b2ab4b76f7079081576288e552647a9d86481c2cae75c2dd4e7c5195fb9ada1ef50e9c5098c249d743929191441301c69e1f48505a4305ec1778450ee48b8e69dc23a25960fe33070ea549119599760a8a2d28aeca06b8c5e9ba58bc19e11fe57b6ee98aa44b2a8e6b14a5"
+
+    // BLAKE3 verifyKeyed positive + 1-bit tamper + short-tag rejection
+    let b3Msg = makePattern 64
+    let b3Tag32 : int array = Array.zeroCreate 32
+    let rB3Tag = Blake3.keyedHashInto (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray b3Tag32)
+    checkCond counts "blake3_verify_keyed_ok" (match rB3Tag, Blake3.verifyKeyed (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) (View.asReadOnly (View.ofArray b3Tag32)) with | Ok (), Ok true -> true | _ -> false)
+    let b3Tag1 : int array = [ b3Tag32.[0] ]
+    let b3Tag16 : int array = Array.zeroCreate 16
+    checkCond counts "neg_blake3_verify_short_tag_1b" (match Blake3.verifyKeyed (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) (View.asReadOnly (View.ofArray b3Tag1)) with | Error InvalidLength -> true | _ -> false)
+    checkCond counts "neg_blake3_verify_short_tag_16b" (match Blake3.verifyKeyedLen (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) 16 (View.asReadOnly (View.ofArray b3Tag16)) with | Error InvalidLength -> true | _ -> false)
+    b3Tag32.[15] <- b3Tag32.[15] ^^^ 1
+    checkCond counts "neg_blake3_verify_keyed_tamper" (match Blake3.verifyKeyed (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) (View.asReadOnly (View.ofArray b3Tag32)) with | Ok false -> true | _ -> false)
+
+    // BLAKE3 negative & zeroization controls
+    let b3Out : int array = Array.zeroCreate 32
+    fillConst b3Out 0xAA
+    let emptyArr : int array = Array.zeroCreate 0
+    let shortKey31 : int array = Array.zeroCreate 31
+    let longKey33 : int array = Array.zeroCreate 33
+    checkCond counts "neg_blake3_empty_key_rejected_and_zeroized" (isCryptoErr InvalidLength (Blake3.keyedHashInto (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray b3Out)) && allZero b3Out)
+    fillConst b3Out 0xAA
+    checkCond counts "neg_blake3_short_key31_rejected_and_zeroized" (isCryptoErr InvalidLength (Blake3.keyedHashInto (View.asReadOnly (View.ofArray shortKey31)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray b3Out)) && allZero b3Out)
+    fillConst b3Out 0xAA
+    checkCond counts "neg_blake3_long_key33_rejected_and_zeroized" (isCryptoErr InvalidLength (Blake3.keyedHashInto (View.asReadOnly (View.ofArray longKey33)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray b3Out)) && allZero b3Out)
+    checkCond counts "neg_blake3_zero_xof_out_rejected" (isCryptoErr InvalidLength (Blake3.hashXofInto (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray emptyArr)))
+    let badKey32 : int array = Array.zeroCreate 32
+    badKey32.[7] <- 256
+    fillConst b3Out 0xAA
+    checkCond counts "neg_blake3_invalid_key_octet" (isCryptoErr (InvalidOctet 7) (Blake3.keyedHashInto (View.asReadOnly (View.ofArray badKey32)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray b3Out)) && allZero b3Out)
+    let badCtx : int array = [ 65; -1; 67 ]
+    fillConst b3Out 0xAA
+    checkCond counts "neg_blake3_invalid_ctx_octet" (isCryptoErr (InvalidOctet 1) (Blake3.deriveKeyInto (View.asReadOnly (View.ofArray badCtx)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray b3Out)) && allZero b3Out)
+    let badMsg : int array = [ 1; 2; 300 ]
+    fillConst b3Out 0xAA
+    checkCond counts "neg_blake3_invalid_msg_octet" (isCryptoErr (InvalidOctet 2) (Blake3.hashXofInto (View.asReadOnly (View.ofArray badMsg)) (View.ofArray b3Out)) && allZero b3Out)
+    // BLAKE3 automatic terminal-error retirement & destination zeroization (independently poisoned buffers!)
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stBadOct ->
+        let rGood = Blake3.updateView stBadOct (View.asReadOnly (View.ofArray b3Msg))
+        let rBad = Blake3.updateView stBadOct (View.asReadOnly (View.ofArray badMsg))
+        fillConst b3Out 0xCC
+        let rAfterBad = Blake3.finalizeXofInto stBadOct (View.ofArray b3Out)
+        checkCond counts "neg_blake3_update_bad_octet_retires_keyed_state" (isOk rGood && isCryptoErr (InvalidOctet 2) rBad && isCryptoErr InvalidPublicInput rAfterBad && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_update_bad_octet_retires_keyed_state" false
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stRet ->
+        fillConst b3Out 0xAA
+        checkCond counts "neg_blake3_seek_negative_counter" (isCryptoErr InvalidLength (Blake3.finalizeXofSeekInto stRet (-1) (View.ofArray b3Out)) && allZero b3Out)
+        // Verify automatic retirement BEFORE any explicit zeroize call!
+        fillConst b3Out 0xBB
+        checkCond counts "neg_blake3_seek_negative_auto_retires" (isCryptoErr InvalidPublicInput (Blake3.finalizeXofInto stRet (View.ofArray b3Out)) && allZero b3Out)
+        // Codex B2 counterexample: retired keyed state passed to hashInto MUST wipe poisoned destination!
+        fillConst b3Out 0xCC
+        checkCond counts "neg_blake3_retired_hashInto_wipes_dest" (Blake3.hashInto stRet b3Msg b3Out = Blake3Status.Retired && allZero b3Out)
+        Blake3.zeroize stRet
+        checkCond counts "neg_blake3_use_after_zeroize_update" (isCryptoErr InvalidPublicInput (Blake3.updateView stRet (View.asReadOnly (View.ofArray b3Msg))))
+        fillConst b3Out 0xBB
+        checkCond counts "neg_blake3_use_after_zeroize_xof" (isCryptoErr InvalidPublicInput (Blake3.finalizeXofInto stRet (View.ofArray b3Out)) && allZero b3Out)
+        fillConst b3Out 0xDD
+        checkCond counts "neg_blake3_use_after_zeroize_finalize" (Blake3.finalizeInto stRet b3Out = Blake3Status.Retired && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_seek_negative_counter" false
+
+    // Codex B4 counterexample: retired UNKEYED state passed to hashInto / hashSliceInto MUST reject immediately via st.Retired and wipe destination!
+    let unkeyedRet = Blake3.create ()
+    Blake3.zeroize unkeyedRet
+    fillConst b3Out 0xCC
+    let rUR1 = Blake3.hashInto unkeyedRet b3Msg b3Out
+    let wUR1 = allZero b3Out
+    fillConst b3Out 0xDD
+    let rUR2 = Blake3.hashSliceInto unkeyedRet b3Msg (-1) 2 b3Out
+    checkCond counts "neg_blake3_unkeyed_retired_hashInto_wipes_dest" (rUR1 = Blake3Status.Retired && wUR1 && rUR2 = Blake3Status.Retired && allZero b3Out)
+
+    // Codex B1 counterexample: successful keyed & derivation finalizeInto MUST permanently zeroize & retire state!
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stKeyFin ->
+        let rUp = Blake3.updateView stKeyFin (View.asReadOnly (View.ofArray b3Msg))
+        let keyFin32 : int array = Array.zeroCreate 32
+        let keyRef32 : int array = Array.zeroCreate 32
+        let rFin = Blake3.finalizeInto stKeyFin keyFin32
+        let rRef = Blake3.keyedHashInto (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray keyRef32)
+        let rUpAfter = Blake3.updateView stKeyFin (View.asReadOnly (View.ofArray b3Msg))
+        fillConst b3Out 0xEE
+        let rXofAfter = Blake3.finalizeXofInto stKeyFin (View.ofArray b3Out)
+        checkCond counts "neg_blake3_keyed_finalizeInto_retires_state" (isOk rUp && rFin = Blake3Status.Ok && isOk rRef && toHex keyFin32 = toHex keyRef32 && isCryptoErr InvalidPublicInput rUpAfter && isCryptoErr InvalidPublicInput rXofAfter && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_keyed_finalizeInto_retires_state" false
+
+    let drvCtx = String.toBytes "SafeSSL-M1-DeriveRetire"
+    match Blake3.createDeriveKey (View.asReadOnly (View.ofArray drvCtx)) with
+    | Ok stDrvFin ->
+        let rUp = Blake3.updateView stDrvFin (View.asReadOnly (View.ofArray b3Msg))
+        let drvFin32 : int array = Array.zeroCreate 32
+        let drvRef32 : int array = Array.zeroCreate 32
+        let rFin = Blake3.finalizeInto stDrvFin drvFin32
+        let rRef = Blake3.deriveKeyInto (View.asReadOnly (View.ofArray drvCtx)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray drvRef32)
+        let rUpAfter = Blake3.updateView stDrvFin (View.asReadOnly (View.ofArray b3Msg))
+        fillConst b3Out 0xEE
+        let rXofAfter = Blake3.finalizeXofInto stDrvFin (View.ofArray b3Out)
+        checkCond counts "neg_blake3_derive_finalizeInto_retires_state" (isOk rUp && rFin = Blake3Status.Ok && isOk rRef && toHex drvFin32 = toHex drvRef32 && isCryptoErr InvalidPublicInput rUpAfter && isCryptoErr InvalidPublicInput rXofAfter && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_derive_finalizeInto_retires_state" false
+
+    // Keyed state reset + multi-block (65B) wipe preserves repeated XOF seek & clean reset
+    let b3Sensitive65 = makeLinear 65 3 11
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stRst ->
+        let rFeed = Blake3.updateView stRst (View.asReadOnly (View.ofArray b3Sensitive65))
+        Blake3.reset stRst
+        let rMsg = Blake3.updateView stRst (View.asReadOnly (View.ofArray b3Msg))
+        let outSeekA : int array = Array.zeroCreate 64
+        let outSeekB : int array = Array.zeroCreate 64
+        let outRef64 : int array = Array.zeroCreate 64
+        let rS1 = Blake3.finalizeXofSeekInto stRst 0 (View.ofArray outSeekA)
+        let rS2 = Blake3.finalizeXofSeekInto stRst 0 (View.ofArray outSeekB)
+        let rRef = Blake3.keyedHashInto (View.asReadOnly (View.ofArray b3Key)) (View.asReadOnly (View.ofArray b3Msg)) (View.ofArray outRef64)
+        Blake3.zeroize stRst
+        checkCond counts "blake3_reset_clears_prior_state_and_repeats_xof_seek" (isOk rFeed && isOk rMsg && isOk rS1 && isOk rS2 && isOk rRef && toHex outSeekA = toHex outRef64 && toHex outSeekB = toHex outRef64)
+    | Error _ ->
+        checkCond counts "blake3_reset_clears_prior_state_and_repeats_xof_seek" false
+
+    // Keyed state entering unkeyed one-shot helpers (hashInto / pagesAssetHashBytesInto) MUST retire & wipe destination
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stKH ->
+        fillConst b3Out 0xDD
+        let rH = Blake3.hashInto stKH b3Msg b3Out
+        let wiped1 = allZero b3Out
+        fillConst b3Out 0xEE
+        let rProbe = Blake3.finalizeXofInto stKH (View.ofArray b3Out)
+        checkCond counts "neg_blake3_keyed_hashInto_rejected_retires_and_wipes" (rH = Blake3Status.Retired && wiped1 && isCryptoErr InvalidPublicInput rProbe && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_keyed_hashInto_rejected_retires_and_wipes" false
+
+    let pagesExt = String.toBytes "txt"
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stKP ->
+        fillConst b3Out 0xDD
+        let rP = Blake3.pagesAssetHashBytesInto stKP b3Msg 0 b3Msg.Length pagesExt 0 pagesExt.Length b3Out
+        let wiped1 = allZero b3Out
+        let rProbe = Blake3.updateView stKP (View.asReadOnly (View.ofArray b3Msg))
+        checkCond counts "neg_blake3_keyed_pagesAssetHash_rejected_retires_and_wipes" (rP = Blake3Status.Retired && wiped1 && isCryptoErr InvalidPublicInput rProbe)
+    | Error _ ->
+        checkCond counts "neg_blake3_keyed_pagesAssetHash_rejected_retires_and_wipes" false
+
+    // Keyed updateSlice / finalizeInto automatic retirement probed BEFORE any explicit zeroize
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stUS ->
+        let rBadSl = Blake3.updateSlice stUS b3Msg (-1) 2
+        fillConst b3Out 0xEE
+        let rProbe = Blake3.finalizeXofInto stUS (View.ofArray b3Out)
+        checkCond counts "neg_blake3_keyed_updateSlice_bad_slice_retires" (rBadSl = Blake3Status.InvalidSlice && isCryptoErr InvalidPublicInput rProbe && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_keyed_updateSlice_bad_slice_retires" false
+
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stUO ->
+        let rBadO = Blake3.updateSlice stUO badMsg 0 badMsg.Length
+        fillConst b3Out 0xEE
+        let rProbe = Blake3.finalizeXofInto stUO (View.ofArray b3Out)
+        checkCond counts "neg_blake3_keyed_updateSlice_bad_octet_retires" (rBadO = Blake3Status.InvalidOctet && isCryptoErr InvalidPublicInput rProbe && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_keyed_updateSlice_bad_octet_retires" false
+
+    let badDig31 : int array = Array.zeroCreate 31
+    match Blake3.createKeyed (View.asReadOnly (View.ofArray b3Key)) with
+    | Ok stFL ->
+        fillConst badDig31 0xAA
+        let rBadF = Blake3.finalizeInto stFL badDig31
+        let wiped1 = allZero badDig31
+        fillConst b3Out 0xEE
+        let rProbe = Blake3.finalizeXofInto stFL (View.ofArray b3Out)
+        checkCond counts "neg_blake3_keyed_finalizeInto_bad_len_retires" (rBadF = Blake3Status.InvalidDigestLength && wiped1 && isCryptoErr InvalidPublicInput rProbe && allZero b3Out)
+    | Error _ ->
+        checkCond counts "neg_blake3_keyed_finalizeInto_bad_len_retires" false
+
+    // =========================================================================
+    // 2. RFC 7693 BLAKE2b (256/512 unkeyed & keyed) + OpenSSL 4.1.1 KATs
+    // =========================================================================
+    let abc = String.toBytes "abc"
+    let pat257 = makePattern 257
+    let b2_64 : int array = Array.zeroCreate 64
+    let b2_32 : int array = Array.zeroCreate 32
+
+    let rB2_1 = Blake2b.hash512Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray b2_64)
+    checkCond counts "blake2b_512_empty" (isOk rB2_1 && toHex b2_64 = "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce")
+
+    let rB2_2 = Blake2b.hash512Into (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_64)
+    checkCond counts "blake2b_512_abc_rfc7693" (isOk rB2_2 && toHex b2_64 = "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+
+    let rB2_3 = Blake2b.hash512Into (View.asReadOnly (View.ofArray pat257)) (View.ofArray b2_64)
+    checkCond counts "blake2b_512_pat257_multiblock" (isOk rB2_3 && toHex b2_64 = "9ca40e2ddee9436dbbd08efc65dbaf4870059f5eb3d76efd20241ae5bf13c60f250b882ea5c564838257a3fc95c496819ace2c6490b55b268535208dfc31822c")
+
+    // BLAKE2b-256 standard RFC 7693 vectors (empty & "abc")
+    let rB2_4 = Blake2b.hash256Into (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray b2_32)
+    checkCond counts "blake2b_256_empty" (isOk rB2_4 && toHex b2_32 = "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8")
+    let rB2_5 = Blake2b.hash256Into (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_32)
+    checkCond counts "blake2b_256_abc" (isOk rB2_5 && toHex b2_32 = "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319")
+
+    // Keyed BLAKE2b MACs verified against OpenSSL 4.1.1 BLAKE2BMAC
+    let key64 = makeLinear 64 1 0
+    let key32 = makeLinear 32 1 0
+    let rB2_6 = Blake2b.keyedMac512Into (View.asReadOnly (View.ofArray key64)) (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_64)
+    checkCond counts "blake2b_keyed_mac512_abc_openssl" (isOk rB2_6 && toHex b2_64 = "06bbc3dedf13a31139498655251b7588ccd3bb5aaa071b2d44d8e0a04095579ed590fbfdcf941f4370ce5ce623624e7a76d33e7a8109dcda9b57d72f8f8efa51")
+
+    let rB2_7 = Blake2b.keyedMac256Into (View.asReadOnly (View.ofArray key64)) (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_32)
+    checkCond counts "blake2b_keyed_mac256_abc_openssl" (isOk rB2_7 && toHex b2_32 = "dff38c978666dff5631db35ca15535520d134f5c8060ea569c6a178ad393719f")
+
+    let rB2_8 = Blake2b.keyedMac256Into (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.ofArray b2_32)
+    checkCond counts "blake2b_keyed_mac256_pat257_openssl" (isOk rB2_8 && toHex b2_32 = "2ab00e85cc9d8b39f1570b3bedf7aa7434624efdd07eb8b3a705dd65ffc4d87a")
+
+    let b2EmptyKeyed : int array = Array.zeroCreate 32
+    let rB2_9 = Blake2b.keyedMac256Into (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray b2EmptyKeyed)
+    checkCond counts "blake2b_keyed_mac256_empty_msg_openssl" (isOk rB2_9 && toHex b2EmptyKeyed = "4e51e7a913fc80137da52880fecca175bf81e117d5c68126dc2774033517ea0d")
+
+    // Streaming BLAKE2b keyed multi-step equivalence + verifyKeyedMac positive/negative
+    let b2StreamOk =
+        match Blake2b.create 32 (View.asReadOnly (View.ofArray key32)) with
+        | Error _ -> false
+        | Ok st ->
+            let steps : int array = [ 1; 7; 13; 63; 127; 128; 129 ]
+            let patV = View.asReadOnly (View.ofArray pat257)
+            let mutable pos = 0
+            let mutable si = 0
+            let mutable ok = true
+            while pos < pat257.Length && ok do
+                let step = steps.[si % steps.Length]
+                let rem = pat257.Length - pos
+                let take = if step < rem then step else rem
+                match Blake2b.update st (View.slice pos (pos + take - 1) patV) with
+                | Ok () -> ()
+                | Error _ -> ok <- false
+                pos <- pos + take
+                si <- si + 1
+            let outS : int array = Array.zeroCreate 32
+            let rF = if ok then Blake2b.finalizeInto st (View.ofArray outS) else Error InvalidPublicInput
+            let digestMatches = (match rF with | Ok () -> toHex outS = "2ab00e85cc9d8b39f1570b3bedf7aa7434624efdd07eb8b3a705dd65ffc4d87a" | Error _ -> false)
+            // Use-after-finalize MUST fail closed and zeroize poisoned destination!
+            let rAfter = Blake2b.update st (View.asReadOnly (View.ofArray abc))
+            fillConst outS 0xEE
+            let rAfterFin = Blake2b.finalizeInto st (View.ofArray outS)
+            match rAfter, rAfterFin with
+            | Error InvalidPublicInput, Error InvalidPublicInput -> digestMatches && allZero outS
+            | _ -> false
+    checkCond counts "blake2b_streaming_retires_after_finalize" b2StreamOk
+
+    let b2StreamMatch =
+        match Blake2b.create 32 (View.asReadOnly (View.ofArray key32)) with
+        | Error _ -> false
+        | Ok st ->
+            let patV = View.asReadOnly (View.ofArray pat257)
+            let r1 = Blake2b.update st (View.slice 0 127 patV)
+            let r2 = Blake2b.update st (View.slice 128 256 patV)
+            let outS : int array = Array.zeroCreate 32
+            let rF = Blake2b.finalizeInto st (View.ofArray outS)
+            match r1, r2, rF with
+            | Ok (), Ok (), Ok () -> toHex outS = "2ab00e85cc9d8b39f1570b3bedf7aa7434624efdd07eb8b3a705dd65ffc4d87a"
+            | _ -> false
+    checkCond counts "blake2b_streaming_exact_block_boundary_match" b2StreamMatch
+
+    checkCond counts "blake2b_verify_keyed_ok" (match Blake2b.verifyKeyedMac256 (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.asReadOnly (View.ofArray b2_32)) with | Ok true -> true | _ -> false)
+    checkCond counts "blake2b_verify_keyed512_ok" (match Blake2b.verifyKeyedMac512 (View.asReadOnly (View.ofArray key64)) (View.asReadOnly (View.ofArray abc)) (View.asReadOnly (View.ofArray b2_64)) with | Ok true -> true | _ -> false)
+    checkCond counts "neg_blake2b_verify_keyed512_truncated" (match Blake2b.verifyKeyedMac512 (View.asReadOnly (View.ofArray key64)) (View.asReadOnly (View.ofArray abc)) (View.asReadOnly (View.ofArray b2_32)) with | Error InvalidLength -> true | _ -> false)
+    b2_64.[31] <- b2_64.[31] ^^^ 1
+    checkCond counts "neg_blake2b_verify_keyed512_tamper" (match Blake2b.verifyKeyedMac512 (View.asReadOnly (View.ofArray key64)) (View.asReadOnly (View.ofArray abc)) (View.asReadOnly (View.ofArray b2_64)) with | Ok false -> true | _ -> false)
+    let b2Tag16 : int array = Array.zeroCreate 16
+    let rB2_16 = Blake2b.keyedHashInto (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.ofArray b2Tag16)
+    checkCond counts "blake2b_verify_keyed_exact_floor_16b_ok" (isOk rB2_16 && (match Blake2b.verifyKeyedMac 16 (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.asReadOnly (View.ofArray b2Tag16)) with | Ok true -> true | _ -> false))
+    let b2Tag1 : int array = [ b2_32.[0] ]
+    let b2Tag15 : int array = Array.zeroCreate 15
+    checkCond counts "neg_blake2b_verify_short_tag_1b" (match Blake2b.verifyKeyedMac 1 (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.asReadOnly (View.ofArray b2Tag1)) with | Error InvalidLength -> true | _ -> false)
+    checkCond counts "neg_blake2b_verify_short_tag_15b" (match Blake2b.verifyKeyedMac 15 (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.asReadOnly (View.ofArray b2Tag15)) with | Error InvalidLength -> true | _ -> false)
+    checkCond counts "neg_blake2b_verify_len_mismatch" (match Blake2b.verifyKeyedMac 32 (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.asReadOnly (View.ofArray b2Tag15)) with | Error InvalidLength -> true | _ -> false)
+    b2_32.[10] <- b2_32.[10] ^^^ 1
+    checkCond counts "neg_blake2b_verify_keyed_tamper" (match Blake2b.verifyKeyedMac256 (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray pat257)) (View.asReadOnly (View.ofArray b2_32)) with | Ok false -> true | _ -> false)
+
+    // BLAKE2b streaming bad-octet automatic retirement probed BEFORE explicit zeroize
+    match Blake2b.create 32 (View.asReadOnly (View.ofArray key32)) with
+    | Ok b2BadSt ->
+        let rBadB2 = Blake2b.update b2BadSt (View.asReadOnly (View.ofArray badMsg))
+        fillConst b2_32 0xEE
+        let rProbeB2 = Blake2b.finalizeInto b2BadSt (View.ofArray b2_32)
+        checkCond counts "neg_blake2b_streaming_bad_octet_auto_retires" (isCryptoErr (InvalidOctet 2) rBadB2 && isCryptoErr InvalidPublicInput rProbeB2 && allZero b2_32)
+    | Error _ ->
+        checkCond counts "neg_blake2b_streaming_bad_octet_auto_retires" false
+
+    // BLAKE2b negative & zeroization controls
+    fillConst b2_32 0xCC
+    checkCond counts "neg_blake2b_keyed_empty_key_rejected" (isCryptoErr InvalidLength (Blake2b.keyedMac256Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_32)) && allZero b2_32)
+    let key65 : int array = Array.zeroCreate 65
+    fillConst b2_64 0xCC
+    checkCond counts "neg_blake2b_key65_rejected" (isCryptoErr InvalidLength (Blake2b.keyedMac512Into (View.asReadOnly (View.ofArray key65)) (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_64)) && allZero b2_64)
+    checkCond counts "neg_blake2b_digest0_rejected" (isCryptoErr InvalidLength (Blake2b.hashInto (View.asReadOnly (View.ofArray abc)) (View.ofArray emptyArr)))
+    let out65 : int array = Array.zeroCreate 65
+    fillConst out65 0xCC
+    checkCond counts "neg_blake2b_digest65_rejected" (isCryptoErr InvalidLength (Blake2b.hashInto (View.asReadOnly (View.ofArray abc)) (View.ofArray out65)) && allZero out65)
+    let out31 : int array = Array.zeroCreate 31
+    fillConst out31 0xCC
+    checkCond counts "neg_blake2b_hash256_wrong_len" (isCryptoErr InvalidLength (Blake2b.hash256Into (View.asReadOnly (View.ofArray abc)) (View.ofArray out31)) && allZero out31)
+    fillConst b2_32 0xCC
+    checkCond counts "neg_blake2b_hash512_wrong_len" (isCryptoErr InvalidLength (Blake2b.hash512Into (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_32)) && allZero b2_32)
+    fillConst b2_32 0xCC
+    checkCond counts "neg_blake2b_invalid_msg_octet" (isCryptoErr (InvalidOctet 2) (Blake2b.hash256Into (View.asReadOnly (View.ofArray badMsg)) (View.ofArray b2_32)) && allZero b2_32)
+    let badK2b : int array = [ 1; 256; 3 ]
+    fillConst b2_32 0xCC
+    checkCond counts "neg_blake2b_invalid_key_octet" (isCryptoErr (InvalidOctet 1) (Blake2b.keyedMac256Into (View.asReadOnly (View.ofArray badK2b)) (View.asReadOnly (View.ofArray abc)) (View.ofArray b2_32)) && allZero b2_32)
+
+    // =========================================================================
+    // 3. NIST SP 800-185 cSHAKE128/256 & KMAC128/256 / KMACXOF128/256 KATs
+    // =========================================================================
+    // 3a. cSHAKE empty (N="", S="") MUST exactly equal SHAKE128 / SHAKE256 (domain sep 0x1F)
+    //     Verified with checked Ok() results AND independent NIST SHAKE128/256("abc") KAT hex!
+    let csOut32 : int array = Array.zeroCreate 32
+    let shOut32 : int array = Array.zeroCreate 32
+    let rCs128 = Kmac.cshake128Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray abc)) (View.ofArray csOut32)
+    let sh128 = Keccak.createShake128 ()
+    let rSh128A = Keccak.absorb sh128 (View.asReadOnly (View.ofArray abc))
+    let rSh128S = Keccak.squeezeInto sh128 (View.ofArray shOut32)
+    Keccak.zeroize sh128
+    checkCond counts "cshake128_empty_ns_equals_shake128" (isOk rCs128 && isKeccakOk rSh128A && isKeccakOk rSh128S && toHex csOut32 = toHex shOut32 && toHex csOut32 = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8")
+
+    let csOut64 : int array = Array.zeroCreate 64
+    let shOut64 : int array = Array.zeroCreate 64
+    let rCs256 = Kmac.cshake256Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray abc)) (View.ofArray csOut64)
+    let sh256 = Keccak.createShake256 ()
+    let rSh256A = Keccak.absorb sh256 (View.asReadOnly (View.ofArray abc))
+    let rSh256S = Keccak.squeezeInto sh256 (View.ofArray shOut64)
+    Keccak.zeroize sh256
+    checkCond counts "cshake256_empty_ns_equals_shake256" (isOk rCs256 && isKeccakOk rSh256A && isKeccakOk rSh256S && toHex csOut64 = toHex shOut64 && toHex csOut64 = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4")
+
+    // 3b. Official NIST SP 800-185 / CSRC cSHAKE128 & cSHAKE256 Sample vectors (X = 00010203, N = "", S = "Email Signature")
+    let spMsg : int array = [ 0; 1; 2; 3 ]
+    let emailSig = String.toBytes "Email Signature"
+    let rCsN1 = Kmac.cshake128Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emailSig)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray csOut32)
+    checkCond counts "cshake128_nist_sample1" (isOk rCsN1 && toHex csOut32 = "c1c36925b6409a04f1b504fcbca9d82b4017277cb5ed2b2065fc1d3814d5aaf5")
+    let rCsN3 = Kmac.cshake256Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emailSig)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray csOut64)
+    checkCond counts "cshake256_nist_sample3" (isOk rCsN3 && toHex csOut64 = "d008828e2b80ac9d2218ffee1d070c48b8e4c87bff32c9699d5b6896eee0edd164020e2be0560858d9c00c037e34a96937c561a74c412bb4c746469527281c8c")
+
+    // Streaming cSHAKE256 + update-after-squeeze automatic retirement probed BEFORE explicit zeroize!
+    let cshStreamOk =
+        match Kmac.createCShake256 (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emailSig)) with
+        | Error _ -> false
+        | Ok cst ->
+            let spV = View.asReadOnly (View.ofArray spMsg)
+            let u1 = Kmac.updateCShake cst (View.slice 0 1 spV)
+            let u2 = Kmac.updateCShake cst (View.slice 2 3 spV)
+            let sA : int array = Array.zeroCreate 20
+            let sB : int array = Array.zeroCreate 44
+            let q1 = Kmac.squeezeCShakeInto cst (View.ofArray sA)
+            let q2 = Kmac.squeezeCShakeInto cst (View.ofArray sB)
+            let badU = Kmac.updateCShake cst (View.asReadOnly (View.ofArray abc))
+            // Probe automatic retirement BEFORE explicit zeroize using a poisoned destination!
+            let probeCs : int array = Array.zeroCreate 16
+            fillConst probeCs 0xEE
+            let qAfterBad = Kmac.squeezeCShakeInto cst (View.ofArray probeCs)
+            Kmac.zeroizeCShake cst
+            match u1, u2, q1, q2, badU, qAfterBad with
+            | Ok (), Ok (), Ok (), Ok (), Error InvalidPublicInput, Error InvalidPublicInput ->
+                let mutable eq = allZero probeCs
+                let mutable i = 0
+                while i < 20 && eq do
+                    if sA.[i] <> csOut64.[i] then eq <- false
+                    i <- i + 1
+                i <- 0
+                while i < 44 && eq do
+                    if sB.[i] <> csOut64.[20 + i] then eq <- false
+                    i <- i + 1
+                eq
+            | _ -> false
+    checkCond counts "cshake256_streaming_and_update_after_squeeze_rejected" cshStreamOk
+
+    match Kmac.createCShake128 (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emailSig)) with
+    | Ok cshBad ->
+        let rBadCs = Kmac.updateCShake cshBad (View.asReadOnly (View.ofArray badMsg))
+        fillConst csOut32 0xCC
+        let rProbeCs = Kmac.squeezeCShakeInto cshBad (View.ofArray csOut32)
+        checkCond counts "neg_cshake_update_bad_octet_auto_retires" (isCryptoErr (InvalidOctet 2) rBadCs && isCryptoErr InvalidPublicInput rProbeCs && allZero csOut32)
+    | Error _ ->
+        checkCond counts "neg_cshake_update_bad_octet_auto_retires" false
+
+    // Exact NIST SP 800-185 / OpenSSL 4.1.1 non-empty function-name (N="KMAC", S="My Tagged Application") cSHAKE128 KAT:
+    // bytepad(encode_string(spKey32), 168) || spMsg(00010203) || right_encode(256) == KMAC128 Sample 2!
+    let spKey = makeLinear 32 1 0x40 // 404142...5f
+    let myTag = String.toBytes "My Tagged Application"
+    let fnKmac = String.toBytes "KMAC"
+    let cshKmacIn : int array = Array.zeroCreate 175
+    // bytepad header: left_encode(168)=[1; 168], encode_string(spKey32): left_encode(256)=[2; 1; 0] || spKey[0..31], zero-padded to 168 bytes
+    cshKmacIn.[0] <- 1
+    cshKmacIn.[1] <- 168
+    cshKmacIn.[2] <- 2
+    cshKmacIn.[3] <- 1
+    cshKmacIn.[4] <- 0
+    let mutable ci = 0
+    while ci < 32 do
+        cshKmacIn.[5 + ci] <- spKey.[ci]
+        ci <- ci + 1
+    // spMsg = [0; 1; 2; 3] at 168..171, right_encode(256) = [1; 0; 2] at 172..174
+    cshKmacIn.[168] <- 0
+    cshKmacIn.[169] <- 1
+    cshKmacIn.[170] <- 2
+    cshKmacIn.[171] <- 3
+    cshKmacIn.[172] <- 1
+    cshKmacIn.[173] <- 0
+    cshKmacIn.[174] <- 2
+    let csFoo32 : int array = Array.zeroCreate 32
+    let rCsFoo = Kmac.cshake128Into (View.asReadOnly (View.ofArray fnKmac)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray cshKmacIn)) (View.ofArray csFoo32)
+    checkCond counts "cshake128_nonempty_funcname_exact_nist_kat" (isOk rCsFoo && toHex csFoo32 = "3b1fba963cd8b0b59e8c1a6d71888b7143651af8ba0a7070c0979e2811324aa5")
+
+    // 3c. Official NIST SP 800-185 / OpenSSL 4.1.1 KMAC128 / KMAC256 / KMACXOF128 / KMACXOF256 KATs
+    let km32 : int array = Array.zeroCreate 32
+    let km64 : int array = Array.zeroCreate 64
+
+    let rKmK1 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km32)
+    checkCond counts "kmac128_nist_sample1_empty_custom" (isOk rKmK1 && toHex km32 = "e5780b0d3ea6f7d3a429c5706aa43a00fadbd7d49628839e3187243f456ee14e")
+
+    let rKmK2 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km32)
+    checkCond counts "kmac128_nist_sample2_tagged" (isOk rKmK2 && toHex km32 = "3b1fba963cd8b0b59e8c1a6d71888b7143651af8ba0a7070c0979e2811324aa5")
+
+    let rKmK3 = Kmac.xof128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km32)
+    checkCond counts "kmacxof128_nist_empty_custom" (isOk rKmK3 && toHex km32 = "cd83740bbd92ccc8cf032b1481a0f4460e7ca9dd12b08a0c4031178bacd6ec35")
+
+    let rKmK4 = Kmac.mac256Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km64)
+    checkCond counts "kmac256_nist_sample4_tagged" (isOk rKmK4 && toHex km64 = "20c570c31346f703c9ac36c61c03cb64c3970d0cfc787e9b79599d273a68d2f7f69d4cc3de9d104a351689f27cf6f5951f0103f33f4f24871024d9c27773a8dd")
+
+    let rKmK5 = Kmac.xof256Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km64)
+    checkCond counts "kmacxof256_nist_tagged" (isOk rKmK5 && toHex km64 = "1755133f1534752aad0748f2c706fb5c784512cab835cd15676b16c0c6647fa96faa7af634a0bf8ff6df39374fa00fad9a39e322a7c92065a64eb1fb0801eb2b")
+
+    // Multi-block key (>168B) + multi-block message (300B) + multi-block XOF output (200B) verified against OpenSSL 4.1.1!
+    let key200 = makeLinear 200 7 3
+    let msg300 = makeLinear 300 13 5
+    let mbCustom = String.toBytes "SafeSSL-M1-MultiBlock"
+    let km48 : int array = Array.zeroCreate 48
+    let km200 : int array = Array.zeroCreate 200
+    let rKmM1 = Kmac.mac128Into (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.ofArray km48)
+    checkCond counts "kmac128_multiblock_key200_msg300_openssl" (isOk rKmM1 && toHex km48 = "d610793236131a2a77a5455da0d6a44422f7c127d858541c7e178443063f8e5c54240d692a0fd2cefea425d2002db920")
+
+    let rKmM2 = Kmac.mac256Into (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.ofArray km64)
+    checkCond counts "kmac256_multiblock_key200_msg300_openssl" (isOk rKmM2 && toHex km64 = "aba598941e98ba21d839d9467d48a243d6f90767d90825982b5d3a4731dbe81caf3c5094fb61832536bfea7d9a48c9d94da6d13a06053a2ce41e530b246e2ed0")
+
+    let rKmM3 = Kmac.xof256Into (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.ofArray km200)
+    checkCond counts "kmacxof256_multiblock_200b_openssl" (isOk rKmM3 && toHex km200 = "19e1df879dce45f39ca48afde0edf2a538bb386a0f2bef1d169c219e299eb33b51106b46eb2d6e07d3ccffb6f32c7274ebbd17adfdbfee872cc10fe88a031bae3d2d0c87172c953001c872cb97cafd4fb2cff0fa75d5594df6ead38169911d25a333ab20ddb16f36c5001ccb945fd6a26914cee9698d4f0ea2de8ae5128a87afee1b0174acdfa7f1db97f5ec8a8ab1cab9881d9e1313b38cb782b06d8062ba036a74d2487144c80ccf2074eacee07667e9563006ccd7d7970f8155767c8fda19cafa5c120512fa1a")
+
+    // Empty-message KMAC128 & KMAC256 verified against OpenSSL 4.1.1
+    let kmEmpty32 : int array = Array.zeroCreate 32
+    let kmEmpty64 : int array = Array.zeroCreate 64
+    let emptyCust = String.toBytes "EmptyMsg"
+    let rKmE1 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray kmEmpty32)
+    checkCond counts "kmac128_empty_msg_openssl" (isOk rKmE1 && toHex kmEmpty32 = "58e8a99428d57617aa5caeae1de3db108af411286e64a00a6e1f308c3fe9557c")
+    let rKmE2 = Kmac.mac256Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyCust)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray kmEmpty64)
+    checkCond counts "kmac256_empty_msg_openssl" (isOk rKmE2 && toHex kmEmpty64 = "73c2f782e8fb6848d8473c96cf6673bb206ac68d893a761e70260f26876744d75b7c6622a0ced88afcd70770c509157e0ca675b33286159934221a7f8fb8ab80")
+
+    // KMAC length-binding vs KMACXOF prefix invariance (explicitly requiring Ok () results!)
+    let km128_32 : int array = Array.zeroCreate 32
+    let km128_64 : int array = Array.zeroCreate 64
+    let rKm32 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km128_32)
+    let rKm64 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km128_64)
+    let mutable fixedPrefixSame = true
+    let mutable pi = 0
+    while pi < 32 do
+        if km128_32.[pi] <> km128_64.[pi] then fixedPrefixSame <- false
+        pi <- pi + 1
+    checkCond counts "kmac128_fixed_output_length_domain_separation" (match rKm32, rKm64 with | Ok (), Ok () -> not fixedPrefixSame | _ -> false)
+
+    let xof128_32 : int array = Array.zeroCreate 32
+    let xof128_64 : int array = Array.zeroCreate 64
+    let rXof32 = Kmac.xof128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray xof128_32)
+    let rXof64 = Kmac.xof128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray xof128_64)
+    let mutable xofPrefixSame = true
+    pi <- 0
+    while pi < 32 do
+        if xof128_32.[pi] <> xof128_64.[pi] then xofPrefixSame <- false
+        pi <- pi + 1
+    checkCond counts "kmacxof128_prefix_invariance" (match rXof32, rXof64 with | Ok (), Ok () -> xofPrefixSame && not (allZero xof128_32) | _ -> false)
+
+    // Streaming KMACXOF256 multi-chunk absorb + multi-chunk squeeze across rate=136 boundary equals one-shot km200!
+    let streamXofOk =
+        match Kmac.createKmacXof256 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) with
+        | Error _ -> false
+        | Ok st ->
+            let msgV = View.asReadOnly (View.ofArray msg300)
+            let u1 = Kmac.updateKmac st (View.slice 0 135 msgV)
+            let u2 = Kmac.updateKmac st (View.slice 136 299 msgV)
+            let p1 : int array = Array.zeroCreate 73
+            let p2 : int array = Array.zeroCreate 127
+            let s1 = Kmac.squeezeKmacXofInto st (View.ofArray p1)
+            let s2 = Kmac.squeezeKmacXofInto st (View.ofArray p2)
+            // Calling updateKmac AFTER squeezing MUST fail closed & auto-retire BEFORE explicit zeroize!
+            let badUpd = Kmac.updateKmac st (View.asReadOnly (View.ofArray abc))
+            let probeKm : int array = Array.zeroCreate 16
+            fillConst probeKm 0xEE
+            let sAfterBad = Kmac.squeezeKmacXofInto st (View.ofArray probeKm)
+            Kmac.zeroizeKmac st
+            match u1, u2, s1, s2, badUpd, sAfterBad with
+            | Ok (), Ok (), Ok (), Ok (), Error InvalidPublicInput, Error InvalidPublicInput ->
+                let mutable eq = allZero probeKm
+                let mutable i = 0
+                while i < 73 && eq do
+                    if p1.[i] <> km200.[i] then eq <- false
+                    i <- i + 1
+                i <- 0
+                while i < 127 && eq do
+                    if p2.[i] <> km200.[73 + i] then eq <- false
+                    i <- i + 1
+                eq
+            | _ -> false
+    checkCond counts "kmacxof256_streaming_absorb_and_squeeze_match" streamXofOk
+
+    // KMAC verify128 / verify256 positive, exact floor boundary positives, 1-bit tamper, and SP 800-185 short-tag / length-mismatch rejections
+    checkCond counts "kmac_verify128_ok" (match Kmac.verify128 32 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.asReadOnly (View.ofArray km128_32)) with | Ok true -> true | _ -> false)
+    let kmTag16Exact : int array = Array.zeroCreate 16
+    let rKm16 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray kmTag16Exact)
+    checkCond counts "kmac128_verify_exact_floor_16b_ok" (isOk rKm16 && (match Kmac.verify128 16 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.asReadOnly (View.ofArray kmTag16Exact)) with | Ok true -> true | _ -> false))
+    let kmTag32Exact : int array = Array.zeroCreate 32
+    let rKm32Exact = Kmac.mac256Into (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.ofArray kmTag32Exact)
+    checkCond counts "kmac256_verify_exact_floor_32b_ok" (isOk rKm32Exact && (match Kmac.verify256 32 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.asReadOnly (View.ofArray kmTag32Exact)) with | Ok true -> true | _ -> false))
+    let kmShort3 : int array = Array.zeroCreate 3
+    fillConst kmShort3 0xAA
+    checkCond counts "neg_kmac128_output_below_4b_rejected" (isCryptoErr InvalidLength (Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray kmShort3)) && allZero kmShort3)
+    // Exact NIST SP 800-185 §8.4.2 4-byte minimum output floor positive control (verified against OpenSSL 4.1.1)
+    let kmMin4 : int array = Array.zeroCreate 4
+    let rKmMin4 = Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray kmMin4)
+    checkCond counts "kmac128_exact_min_4b_floor_openssl" (isOk rKmMin4 && toHex kmMin4 = "f267f1d2")
+    let kmTag1 : int array = [ km128_32.[0] ]
+    let kmTag15 : int array = Array.zeroCreate 15
+    let kmTag16 : int array = Array.zeroCreate 16
+    checkCond counts "neg_kmac128_verify_short_tag_1b" (match Kmac.verify128 1 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.asReadOnly (View.ofArray kmTag1)) with | Error InvalidLength -> true | _ -> false)
+    checkCond counts "neg_kmac128_verify_short_tag_15b" (match Kmac.verify128 15 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.asReadOnly (View.ofArray kmTag15)) with | Error InvalidLength -> true | _ -> false)
+    km128_32.[0] <- km128_32.[0] ^^^ 1
+    checkCond counts "neg_kmac_verify128_tamper" (match Kmac.verify128 32 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray myTag)) (View.asReadOnly (View.ofArray spMsg)) (View.asReadOnly (View.ofArray km128_32)) with | Ok false -> true | _ -> false)
+    checkCond counts "kmac_verify256_ok" (match Kmac.verify256 64 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.asReadOnly (View.ofArray km64)) with | Ok true -> true | _ -> false)
+    checkCond counts "neg_kmac256_verify_short_tag_16b" (match Kmac.verify256 16 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.asReadOnly (View.ofArray kmTag16)) with | Error InvalidLength -> true | _ -> false)
+    checkCond counts "neg_kmac256_verify_len_mismatch" (match Kmac.verify256 64 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.asReadOnly (View.ofArray kmTag16)) with | Error InvalidLength -> true | _ -> false)
+    km64.[63] <- km64.[63] ^^^ 1
+    checkCond counts "neg_kmac_verify256_tamper" (match Kmac.verify256 64 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) (View.asReadOnly (View.ofArray msg300)) (View.asReadOnly (View.ofArray km64)) with | Ok false -> true | _ -> false)
+
+    // KMAC / cSHAKE negative & state-machine controls
+    fillConst km32 0xDD
+    checkCond counts "neg_kmac128_empty_key_rejected" (isCryptoErr InvalidLength (Kmac.mac128Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km32)) && allZero km32)
+    fillConst km64 0xDD
+    checkCond counts "neg_kmac256_empty_key_rejected" (isCryptoErr InvalidLength (Kmac.mac256Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km64)) && allZero km64)
+    checkCond counts "neg_kmac128_zero_output_rejected" (isCryptoErr InvalidLength (Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray emptyArr)))
+    checkCond counts "neg_cshake128_zero_output_rejected" (isCryptoErr InvalidLength (Kmac.cshake128Into (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emailSig)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray emptyArr)))
+    fillConst km32 0xDD
+    checkCond counts "neg_kmac_invalid_key_octet" (isCryptoErr (InvalidOctet 1) (Kmac.mac128Into (View.asReadOnly (View.ofArray badK2b)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km32)) && allZero km32)
+    fillConst km32 0xDD
+    checkCond counts "neg_kmac_invalid_custom_octet" (isCryptoErr (InvalidOctet 1) (Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray badCtx)) (View.asReadOnly (View.ofArray spMsg)) (View.ofArray km32)) && allZero km32)
+    fillConst km32 0xDD
+    checkCond counts "neg_kmac_invalid_msg_octet" (isCryptoErr (InvalidOctet 2) (Kmac.mac128Into (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray badMsg)) (View.ofArray km32)) && allZero km32)
+
+    // Wrong mode: finalizeKmacInto on XOF state, squeezeKmacXofInto on fixed state, update bad octet, update after finalize
+    // Every terminal error MUST auto-retire, verified by probing a formerly valid operation with a poisoned dest BEFORE cleanup!
+    match Kmac.createKmacXof128 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) with
+    | Ok xSt ->
+        fillConst km32 0xEE
+        let rWrong1 = Kmac.finalizeKmacInto xSt (View.ofArray km32)
+        let w1 = allZero km32
+        checkCond counts "neg_kmac_finalize_on_xof_state" (isCryptoErr InvalidPublicInput rWrong1 && w1)
+        fillConst km32 0xCC
+        let rProbe1 = Kmac.squeezeKmacXofInto xSt (View.ofArray km32)
+        checkCond counts "neg_kmac_finalize_on_xof_state_auto_retires" (isCryptoErr InvalidPublicInput rProbe1 && allZero km32)
+    | Error _ ->
+        checkCond counts "neg_kmac_finalize_on_xof_state" false
+        checkCond counts "neg_kmac_finalize_on_xof_state_auto_retires" false
+    match Kmac.createKmac128 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) with
+    | Ok fSt ->
+        fillConst km32 0xEE
+        let rWrong2 = Kmac.squeezeKmacXofInto fSt (View.ofArray km32)
+        let w2 = allZero km32
+        checkCond counts "neg_kmac_squeeze_on_fixed_state" (isCryptoErr InvalidPublicInput rWrong2 && w2)
+        fillConst km32 0xCC
+        let rProbe2 = Kmac.finalizeKmacInto fSt (View.ofArray km32)
+        checkCond counts "neg_kmac_squeeze_on_fixed_state_auto_retires" (isCryptoErr InvalidPublicInput rProbe2 && allZero km32)
+    | Error _ ->
+        checkCond counts "neg_kmac_squeeze_on_fixed_state" false
+        checkCond counts "neg_kmac_squeeze_on_fixed_state_auto_retires" false
+    match Kmac.createKmac128 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) with
+    | Ok fBad ->
+        let rBadUp = Kmac.updateKmac fBad (View.asReadOnly (View.ofArray badMsg))
+        fillConst km32 0xCC
+        let rProbeBad = Kmac.finalizeKmacInto fBad (View.ofArray km32)
+        checkCond counts "neg_kmac_update_bad_octet_auto_retires" (isCryptoErr (InvalidOctet 2) rBadUp && isCryptoErr InvalidPublicInput rProbeBad && allZero km32)
+    | Error _ ->
+        checkCond counts "neg_kmac_update_bad_octet_auto_retires" false
+    match Kmac.createKmac128 (View.asReadOnly (View.ofArray spKey)) (View.asReadOnly (View.ofArray emptyArr)) with
+    | Ok fSt2 ->
+        let retiredBefore = Kmac.isKmacRetired fSt2
+        let rFin = Kmac.finalizeKmacInto fSt2 (View.ofArray km32)
+        let retiredAfter = Kmac.isKmacRetired fSt2
+        let rAfter = Kmac.updateKmac fSt2 (View.asReadOnly (View.ofArray abc))
+        checkCond counts "neg_kmac_use_after_finalize" (not retiredBefore && retiredAfter && (match rFin, rAfter with | Ok (), Error InvalidPublicInput -> true | _ -> false))
+    | Error _ -> checkCond counts "neg_kmac_use_after_finalize" false
+
+    let expectedPassed = 137
+    Console.writeln $"Fidelity.Cryptography.Blake3Blake2bKmacTests: passed={counts.[0]} failed={counts.[1]} expected={expectedPassed}"
+    if counts.[1] = 0 && counts.[0] = expectedPassed then 0 else 1
+
+let parseSmallPosInt (s: string) : int =
+    let raw = String.toBytes s
+    if raw.Length < 1 || raw.Length > 5 then -1
+    else
+        let mutable v = 0
+        let mutable ok = true
+        let mutable i = 0
+        while i < raw.Length && ok do
+            let c = raw.[i]
+            if c < 48 || c > 57 then ok <- false
+            else v <- v * 10 + (c - 48)
+            i <- i + 1
+        if ok && v >= 1 && v <= 4096 then v else -1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length = 0 then
+        runSelfContainedSuite ()
+    elif argv.[0] = "--blake2b" && argv.Length = 4 then
+        let outLen = parseSmallPosInt argv.[1]
+        let keyOpt = if argv.[2] = "none" then Some (Array.zeroCreate 0) else fromHex argv.[2]
+        let msgOpt = if argv.[3] = "empty" then Some (Array.zeroCreate 0) else fromHex argv.[3]
+        match outLen, keyOpt, msgOpt with
+        | n, Some k, Some m when n >= 1 && n <= 64 ->
+            let out : int array = Array.zeroCreate n
+            let r =
+                if k.Length = 0 then Blake2b.hashInto (View.asReadOnly (View.ofArray m)) (View.ofArray out)
+                else Blake2b.keyedHashInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray m)) (View.ofArray out)
+            match r with
+            | Ok () ->
+                Console.writeln (toHex out)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                1
+        | _ ->
+            Console.writeln "BAD_ARGS"
+            2
+    elif argv.[0] = "--kmac" && argv.Length = 7 then
+        let bits = argv.[1]
+        let mode = argv.[2]
+        let outLen = parseSmallPosInt argv.[3]
+        let keyOpt = fromHex argv.[4]
+        let customOpt = if argv.[5] = "none" then Some (Array.zeroCreate 0) else fromHex argv.[5]
+        let msgOpt = if argv.[6] = "empty" then Some (Array.zeroCreate 0) else fromHex argv.[6]
+        match outLen, keyOpt, customOpt, msgOpt with
+        | n, Some k, Some c, Some m when n >= 1 ->
+            let out : int array = Array.zeroCreate n
+            let r =
+                if bits = "128" && mode = "mac" then Kmac.mac128Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray c)) (View.asReadOnly (View.ofArray m)) (View.ofArray out)
+                elif bits = "256" && mode = "mac" then Kmac.mac256Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray c)) (View.asReadOnly (View.ofArray m)) (View.ofArray out)
+                elif bits = "128" && mode = "xof" then Kmac.xof128Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray c)) (View.asReadOnly (View.ofArray m)) (View.ofArray out)
+                elif bits = "256" && mode = "xof" then Kmac.xof256Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray c)) (View.asReadOnly (View.ofArray m)) (View.ofArray out)
+                else Error InvalidPublicInput
+            match r with
+            | Ok () ->
+                Console.writeln (toHex out)
+                0
+            | Error _ ->
+                Console.writeln "ERR"
+                1
+        | _ ->
+            Console.writeln "BAD_ARGS"
+            2
+    else
+        Console.writeln "USAGE_ERR"
+        2

@@ -1,0 +1,468 @@
+///{ First-party Pure-NTU Clef NIST SP 800-185 cSHAKE128/256 and KMAC128/256 (fixed & XOF)
+     built directly over Fidelity.Cryptography.Hash.Keccak (SafeSSL#21, SAFESSL-ADL-00, SAFESSL-ADL-06).
+     - Exact SP 800-185 §2.3 left_encode, right_encode, encode_string, and streaming bytepad.
+     - Exact SP 800-185 §3.3 cSHAKE128/256 (automatically delegates to SHAKE128/256 when N and S are both empty).
+     - Exact SP 800-185 §4.3 KMAC128/256 and KMACXOF128/256 (enforcing non-empty key and non-empty output).
+     - Constant-time tag verification, permanent state retirement on completion or terminal error (SAFESSL-ADL-07),
+       and deterministic zeroization of sponge and scratch buffers on every exit path (SAFESSL-ADL-08).
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Mac.Kmac
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Keccak
+
+signature
+    type CShakeState
+    type KmacState
+    val createCShake128 (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<CShakeState, CryptoError>
+    val createCShake256 (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<CShakeState, CryptoError>
+    val updateCShake (st: CShakeState) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val squeezeCShakeInto (st: CShakeState) (output: View<int>) : Result<unit, CryptoError>
+    val isCShakeRetired (st: CShakeState) : bool
+    val zeroizeCShake (st: CShakeState) : unit
+    val cshake128Into (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val cshake256Into (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val createKmac128 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError>
+    val createKmac256 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError>
+    val createKmacXof128 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError>
+    val createKmacXof256 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError>
+    val updateKmac (st: KmacState) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val finalizeKmacInto (st: KmacState) (outMac: View<int>) : Result<unit, CryptoError>
+    val squeezeKmacXofInto (st: KmacState) (output: View<int>) : Result<unit, CryptoError>
+    val isKmacRetired (st: KmacState) : bool
+    val zeroizeKmac (st: KmacState) : unit
+    val mac128Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError>
+    val mac256Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError>
+    val xof128Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val xof256Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val verify128 (expectedLen: int) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError>
+    val verify256 (expectedLen: int) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError>
+end
+module Kmac : gradeZero =
+    let literal RATE_128 = 168
+    let literal RATE_256 = 136
+    let literal MIN_MAC_BYTES = 4          // NIST SP 800-185 §8.4.2 minimum KMAC output >= 32 bits (4 bytes)
+    let literal MIN_VERIFY_128_BYTES = 16  // >= 128-bit tag for KMAC128 verification
+    let literal MIN_VERIFY_256_BYTES = 32  // >= 256-bit tag for KMAC256 verification
+    let literal MAX_ENCODE_BYTE_LEN = 1073741824 // 2^30 bytes -> bitLen <= 2^33 (safe in 64-bit int)
+
+    // ASCII "KMAC" = [0x4B; 0x4D; 0x41; 0x43]
+    let kmacFuncName : int array = [ 75; 77; 65; 67 ]
+
+    type CShakeState = {
+        Sponge: KeccakState
+        mutable Retired: bool
+    }
+
+    type KmacState = {
+        Sponge: KeccakState
+        IsXof: bool
+        REnc9: int array
+        mutable SqueezingXof: bool
+        mutable Retired: bool
+    }
+
+    let mapKeccakErr (err: KeccakError) : CryptoError =
+        match err with
+        | InvalidDigestLength -> InvalidLength
+        | InvalidOctet idx -> InvalidOctet idx
+        | AlreadySqueezing -> InvalidPublicInput
+        | NotXofMode -> InvalidPublicInput
+        | WrongMode -> InvalidPublicInput
+
+    // Encode SP 800-185 §2.3.1 left_encode(x) into dst[0..n], returning total encoded length (n + 1) with zero allocation.
+    let encodeLeftInto (x: int) (dst: int array) : int =
+        if x = 0 then
+            dst.[0] <- 1
+            dst.[1] <- 0
+            2
+        else
+            let mutable v = x
+            let mutable n = 0
+            while v > 0 && n < 8 do
+                v <- v >>> 8
+                n <- n + 1
+            dst.[0] <- n
+            let mutable i = 0
+            while i < n do
+                dst.[n - i] <- (x >>> (i * 8)) &&& 255
+                i <- i + 1
+            n + 1
+
+    // Encode SP 800-185 §2.3.1 right_encode(x) into dst[0..n], returning total encoded length (n + 1) with zero allocation.
+    let encodeRightInto (x: int) (dst: int array) : int =
+        if x = 0 then
+            dst.[0] <- 0
+            dst.[1] <- 1
+            2
+        else
+            let mutable v = x
+            let mutable n = 0
+            while v > 0 && n < 8 do
+                v <- v >>> 8
+                n <- n + 1
+            let mutable i = 0
+            while i < n do
+                dst.[n - 1 - i] <- (x >>> (i * 8)) &&& 255
+                i <- i + 1
+            dst.[n] <- n
+            n + 1
+
+    let absorbSlice (sponge: KeccakState) (buf: int array) (len: int) : Result<unit, CryptoError> =
+        if len <= 0 then Ok ()
+        else
+            let slice = View.slice 0 (len - 1) (View.asReadOnly (View.ofArray buf))
+            match Keccak.absorb sponge slice with
+            | Ok () -> Ok ()
+            | Error e -> Error (mapKeccakErr e)
+
+    // Absorb SP 800-185 §2.3.2 encode_string(S) = left_encode(|S| * 8) || S, returning bytes absorbed.
+    let absorbEncodedString (sponge: KeccakState) (s: ReadOnlyView<int>) : Result<int, CryptoError> =
+        let sLen = View.length s
+        if sLen < 0 || sLen > MAX_ENCODE_BYTE_LEN then
+            Error InvalidLength
+        else
+            let enc : int array = Array.zeroCreate 9
+            let eLen = encodeLeftInto (sLen * 8) enc
+            match absorbSlice sponge enc eLen with
+            | Error e -> Error e
+            | Ok () ->
+                if sLen = 0 then Ok eLen
+                else
+                    match Keccak.absorb sponge s with
+                    | Ok () -> Ok (eLen + sLen)
+                    | Error ke -> Error (mapKeccakErr ke)
+
+    // Absorb SP 800-185 §2.3.3 bytepad(encode_string(a) || encode_string(b), w) streaming directly into sponge.
+    let absorbBytepadTwo (sponge: KeccakState) (w: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        let wEnc : int array = Array.zeroCreate 9
+        let wLen = encodeLeftInto w wEnc
+        match absorbSlice sponge wEnc wLen with
+        | Error e -> Error e
+        | Ok () ->
+            match absorbEncodedString sponge a with
+            | Error e -> Error e
+            | Ok aAbs ->
+                match absorbEncodedString sponge b with
+                | Error e -> Error e
+                | Ok bAbs ->
+                    let rem = (wLen + aAbs + bAbs) % w
+                    if rem = 0 then Ok ()
+                    else
+                        let padLen = w - rem
+                        let zeros : int array = Array.zeroCreate padLen
+                        absorbSlice sponge zeros padLen
+
+    // Absorb SP 800-185 §2.3.3 bytepad(encode_string(k), w) streaming directly into sponge.
+    let absorbBytepadOne (sponge: KeccakState) (w: int) (k: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        let wEnc : int array = Array.zeroCreate 9
+        let wLen = encodeLeftInto w wEnc
+        match absorbSlice sponge wEnc wLen with
+        | Error e -> Error e
+        | Ok () ->
+            match absorbEncodedString sponge k with
+            | Error e -> Error e
+            | Ok kAbs ->
+                let rem = (wLen + kAbs) % w
+                if rem = 0 then Ok ()
+                else
+                    let padLen = w - rem
+                    let zeros : int array = Array.zeroCreate padLen
+                    absorbSlice sponge zeros padLen
+
+    // === cSHAKE128 / cSHAKE256 ===
+
+    let isCShakeRetired (st: CShakeState) : bool =
+        st.Retired
+
+    let zeroizeCShake (st: CShakeState) : unit =
+        Keccak.zeroize st.Sponge
+        st.Retired <- true
+
+    let createCShakeCore (is256: bool) (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<CShakeState, CryptoError> =
+        let nLen = View.length funcName
+        let sLen = View.length custom
+        if nLen > MAX_ENCODE_BYTE_LEN || sLen > MAX_ENCODE_BYTE_LEN then
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet funcName
+            let badS = Octets.findInvalidOctet custom
+            if badN <> -1 then
+                Error (InvalidOctet badN)
+            elif badS <> -1 then
+                Error (InvalidOctet badS)
+            elif nLen = 0 && sLen = 0 then
+                // SP 800-185 §3.3: when both N and S are empty, cSHAKE equals SHAKE (domain sep 0x1F).
+                let sp = if is256 then Keccak.createShake256 () else Keccak.createShake128 ()
+                Ok { Sponge = sp; Retired = false }
+            else
+                let sp = if is256 then Keccak.createCShake256 () else Keccak.createCShake128 ()
+                let rate = if is256 then RATE_256 else RATE_128
+                match absorbBytepadTwo sp rate funcName custom with
+                | Ok () -> Ok { Sponge = sp; Retired = false }
+                | Error e ->
+                    Keccak.zeroize sp
+                    Error e
+
+    let createCShake128 (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<CShakeState, CryptoError> =
+        createCShakeCore false funcName custom
+
+    let createCShake256 (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<CShakeState, CryptoError> =
+        createCShakeCore true funcName custom
+
+    let updateCShake (st: CShakeState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if st.Retired || Keccak.isSqueezing st.Sponge then
+            zeroizeCShake st
+            Error InvalidPublicInput
+        else
+            match Keccak.absorb st.Sponge input with
+            | Ok () -> Ok ()
+            | Error e ->
+                zeroizeCShake st
+                Error (mapKeccakErr e)
+
+    let squeezeCShakeInto (st: CShakeState) (output: View<int>) : Result<unit, CryptoError> =
+        if st.Retired then
+            Octets.zeroize output
+            Error InvalidPublicInput
+        elif View.length output < 1 then
+            zeroizeCShake st
+            Error InvalidLength
+        else
+            match Keccak.squeezeInto st.Sponge output with
+            | Ok () -> Ok ()
+            | Error e ->
+                zeroizeCShake st
+                Octets.zeroize output
+                Error (mapKeccakErr e)
+
+    let cshakeOneShotCore (is256: bool) (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        if View.length output < 1 then
+            Octets.zeroize output
+            Error InvalidLength
+        else
+            match createCShakeCore is256 funcName custom with
+            | Error e ->
+                Octets.zeroize output
+                Error e
+            | Ok st ->
+                match updateCShake st msg with
+                | Error e ->
+                    zeroizeCShake st
+                    Octets.zeroize output
+                    Error e
+                | Ok () ->
+                    let res = squeezeCShakeInto st output
+                    zeroizeCShake st
+                    res
+
+    let cshake128Into (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        cshakeOneShotCore false funcName custom msg output
+
+    let cshake256Into (funcName: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        cshakeOneShotCore true funcName custom msg output
+
+    // === KMAC128 / KMAC256 / KMACXOF128 / KMACXOF256 ===
+
+    let isKmacRetired (st: KmacState) : bool =
+        st.Retired
+
+    let zeroizeKmac (st: KmacState) : unit =
+        Keccak.zeroize st.Sponge
+        Octets.zeroize (View.ofArray st.REnc9)
+        st.SqueezingXof <- false
+        st.Retired <- true
+
+    let createKmacCore (is256: bool) (isXof: bool) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError> =
+        let kLen = View.length key
+        let sLen = View.length custom
+        if kLen < 1 || kLen > MAX_ENCODE_BYTE_LEN || sLen > MAX_ENCODE_BYTE_LEN then
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key
+            let badS = Octets.findInvalidOctet custom
+            if badK <> -1 then
+                Error (InvalidOctet badK)
+            elif badS <> -1 then
+                Error (InvalidOctet badS)
+            else
+                let sp = if is256 then Keccak.createCShake256 () else Keccak.createCShake128 ()
+                let rate = if is256 then RATE_256 else RATE_128
+                let fnView = View.asReadOnly (View.ofArray kmacFuncName)
+                match absorbBytepadTwo sp rate fnView custom with
+                | Error e ->
+                    Keccak.zeroize sp
+                    Error e
+                | Ok () ->
+                    match absorbBytepadOne sp rate key with
+                    | Error e ->
+                        Keccak.zeroize sp
+                        Error e
+                    | Ok () ->
+                        Ok { Sponge = sp; IsXof = isXof; REnc9 = Array.zeroCreate 9; SqueezingXof = false; Retired = false }
+
+    let createKmac128 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError> =
+        createKmacCore false false key custom
+
+    let createKmac256 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError> =
+        createKmacCore true false key custom
+
+    let createKmacXof128 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError> =
+        createKmacCore false true key custom
+
+    let createKmacXof256 (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) : Result<KmacState, CryptoError> =
+        createKmacCore true true key custom
+
+    let updateKmac (st: KmacState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if st.Retired || st.SqueezingXof || Keccak.isSqueezing st.Sponge then
+            zeroizeKmac st
+            Error InvalidPublicInput
+        else
+            match Keccak.absorb st.Sponge input with
+            | Ok () -> Ok ()
+            | Error e ->
+                zeroizeKmac st
+                Error (mapKeccakErr e)
+
+    // Finalize fixed-length KMAC128/256: absorbs right_encode(|outMac| * 8), squeezes outMac, and permanently retires state.
+    let finalizeKmacInto (st: KmacState) (outMac: View<int>) : Result<unit, CryptoError> =
+        let outLen = View.length outMac
+        if st.Retired || st.IsXof || Keccak.isSqueezing st.Sponge then
+            zeroizeKmac st
+            Octets.zeroize outMac
+            Error InvalidPublicInput
+        elif outLen < MIN_MAC_BYTES || outLen > MAX_ENCODE_BYTE_LEN then
+            zeroizeKmac st
+            Octets.zeroize outMac
+            Error InvalidLength
+        else
+            let rEnc = st.REnc9
+            let rLen = encodeRightInto (outLen * 8) rEnc
+            let absRes = absorbSlice st.Sponge rEnc rLen
+            Octets.zeroize (View.ofArray rEnc)
+            match absRes with
+            | Error e ->
+                zeroizeKmac st
+                Octets.zeroize outMac
+                Error e
+            | Ok () ->
+                let res : Result<unit, CryptoError> =
+                    match Keccak.squeezeInto st.Sponge outMac with
+                    | Ok () -> Ok ()
+                    | Error ke ->
+                        Octets.zeroize outMac
+                        Error (mapKeccakErr ke)
+                zeroizeKmac st
+                res
+
+    // Streaming squeeze for KMACXOF128/256: on first squeeze absorbs right_encode(0) and transitions into XOF output.
+    let squeezeKmacXofInto (st: KmacState) (output: View<int>) : Result<unit, CryptoError> =
+        if st.Retired || not st.IsXof then
+            zeroizeKmac st
+            Octets.zeroize output
+            Error InvalidPublicInput
+        elif View.length output < 1 then
+            zeroizeKmac st
+            Error InvalidLength
+        else
+            let prepRes : Result<unit, CryptoError> =
+                if st.SqueezingXof then Ok ()
+                else
+                    let rEnc = st.REnc9
+                    let rLen = encodeRightInto 0 rEnc
+                    let absRes = absorbSlice st.Sponge rEnc rLen
+                    Octets.zeroize (View.ofArray rEnc)
+                    match absRes with
+                    | Ok () ->
+                        st.SqueezingXof <- true
+                        Ok ()
+                    | Error e -> Error e
+            match prepRes with
+            | Error e ->
+                zeroizeKmac st
+                Octets.zeroize output
+                Error e
+            | Ok () ->
+                match Keccak.squeezeInto st.Sponge output with
+                | Ok () -> Ok ()
+                | Error ke ->
+                    zeroizeKmac st
+                    Octets.zeroize output
+                    Error (mapKeccakErr ke)
+
+    let macOneShotCore (is256: bool) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError> =
+        let outLen = View.length outMac
+        if outLen < MIN_MAC_BYTES || outLen > MAX_ENCODE_BYTE_LEN then
+            Octets.zeroize outMac
+            Error InvalidLength
+        else
+            match createKmacCore is256 false key custom with
+            | Error e ->
+                Octets.zeroize outMac
+                Error e
+            | Ok st ->
+                match updateKmac st msg with
+                | Error e ->
+                    zeroizeKmac st
+                    Octets.zeroize outMac
+                    Error e
+                | Ok () ->
+                    finalizeKmacInto st outMac
+
+    let xofOneShotCore (is256: bool) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        if View.length output < 1 then
+            Octets.zeroize output
+            Error InvalidLength
+        else
+            match createKmacCore is256 true key custom with
+            | Error e ->
+                Octets.zeroize output
+                Error e
+            | Ok st ->
+                match updateKmac st msg with
+                | Error e ->
+                    zeroizeKmac st
+                    Octets.zeroize output
+                    Error e
+                | Ok () ->
+                    let res = squeezeKmacXofInto st output
+                    zeroizeKmac st
+                    res
+
+    let mac128Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError> =
+        macOneShotCore false key custom msg outMac
+
+    let mac256Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac: View<int>) : Result<unit, CryptoError> =
+        macOneShotCore true key custom msg outMac
+
+    let xof128Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        xofOneShotCore false key custom msg output
+
+    let xof256Into (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
+        xofOneShotCore true key custom msg output
+
+    let verifyCore (is256: bool) (minBytes: int) (expectedLen: int) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        if expectedLen < minBytes || expectedLen > MAX_ENCODE_BYTE_LEN || View.length expectedMac <> expectedLen then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedMac
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate expectedLen
+                match macOneShotCore is256 key custom msg (View.ofArray computed) with
+                | Error e ->
+                    Octets.zeroize (View.ofArray computed)
+                    Error e
+                | Ok () ->
+                    let eq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray computed)) expectedMac
+                    Octets.zeroize (View.ofArray computed)
+                    Ok eq
+
+    let verify128 (expectedLen: int) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        verifyCore false MIN_VERIFY_128_BYTES expectedLen key custom msg expectedMac
+
+    let verify256 (expectedLen: int) (key: ReadOnlyView<int>) (custom: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedMac: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        verifyCore true MIN_VERIFY_256_BYTES expectedLen key custom msg expectedMac

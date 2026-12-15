@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.Blake3Blake2bKmacTests"
+version = "0.2.0"
+description = "Official KAT, streaming, negative, and OpenSSL 4.1.1 oracle harness for BLAKE3 keyed/KDF/XOF, BLAKE2b (256/512 unkeyed & keyed), and SP 800-185 cSHAKE128/256 & KMAC128/256 (SafeSSL#21)"
+
+[compilation]
+target = "native"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Hash.Keccak = { path = "../src/Hash/Fidelity.Cryptography.Hash.Keccak.fidproj" }
+Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.Blake3Blake2bKmacTests"
+output_kind = "console"
+sources = [ "Blake3Blake2bKmacTests.clef" ]

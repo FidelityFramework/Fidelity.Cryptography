@@ -14,6 +14,8 @@ type KeccakMode =
     | ModeSha3_512
     | ModeShake128
     | ModeShake256
+    | ModeCShake128
+    | ModeCShake256
 
 type KeccakError =
     | InvalidDigestLength
@@ -29,6 +31,8 @@ signature
     val createSha3_512 () : KeccakState
     val createShake128 () : KeccakState
     val createShake256 () : KeccakState
+    val createCShake128 () : KeccakState
+    val createCShake256 () : KeccakState
     val reset (st: KeccakState) : unit
     val zeroize (st: KeccakState) : unit
     val modeOf (st: KeccakState) : KeccakMode
@@ -49,6 +53,7 @@ module Keccak : gradeZero =
     let literal K_ROUNDS = 24
     let literal K_DOMAIN_SHA3 = 6
     let literal K_DOMAIN_SHAKE = 31
+    let literal K_DOMAIN_CSHAKE = 4
     let literal K_PAD_FINAL = 128
 
     // Exact FIPS 202 Algorithm 5 round constants split into nonnegative 32-bit (lo, hi) halves.
@@ -152,6 +157,12 @@ module Keccak : gradeZero =
 
     let createShake256 () : KeccakState =
         createState ModeShake256 136 K_DOMAIN_SHAKE 0 true
+
+    let createCShake128 () : KeccakState =
+        createState ModeCShake128 168 K_DOMAIN_CSHAKE 0 true
+
+    let createCShake256 () : KeccakState =
+        createState ModeCShake256 136 K_DOMAIN_CSHAKE 0 true
 
     let reset (st: KeccakState) : unit =
         clearArray st.Lo
@@ -300,6 +311,7 @@ module Keccak : gradeZero =
         let dHi = st.DHi
         if aLo.Length >= 25 && aHi.Length >= 25 && bLo.Length >= 25 && bHi.Length >= 25 && cLo.Length >= 5 && cHi.Length >= 5 && dLo.Length >= 5 && dHi.Length >= 5 then
             permuteLanesRaw aLo aHi bLo bHi cLo cHi dLo dHi
+            clearScratch st
 
     // Opaque, fixed-size Keccak-f[1600] lane & scratch state for zero-allocation sibling callers
     // (e.g. SLH-DSA tweakable SHAKE256, #49 item 2). Construction guarantees exact array lengths (25 / 5),
@@ -470,9 +482,9 @@ module Keccak : gradeZero =
                     clearScratch st
                 Ok ()
 
-    /// Advancing XOF squeeze cursor (SHAKE128 / SHAKE256 only).
+    /// Advancing XOF squeeze cursor (SHAKE128 / SHAKE256 / cSHAKE128 / cSHAKE256).
     /// Transitions the sponge to squeezing on the first call, then advances SqueezePos across
-    /// arbitrary rate boundaries (168 B for SHAKE128, 136 B for SHAKE256) with zero heap allocation.
+    /// arbitrary rate boundaries (168 B for 128-bit XOF, 136 B for 256-bit XOF) with zero heap allocation.
     let squeezeInto (st: KeccakState) (output: View<int>) : Result<unit, KeccakError> =
         if not st.IsXof then
             Error NotXofMode
