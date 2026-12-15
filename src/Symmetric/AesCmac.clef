@@ -1,0 +1,207 @@
+///{ Tier Green NIST SP 800-38B AES-256-CMAC built directly over constant-time bitsliced AesCore
+     (SafeSSL#24, SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08).
+     - Constant-time Rb=0x87 subkey doubling (K1, K2).
+     - Flat statically bounded streaming state machine with ZERO heap allocations in update/finalizeInto,
+       immediate consumed-block zeroization, and permanent retirement on completion or terminal error.
+     - Explicit tag-length floor on verify (verify16 requires exact 16B; verifyLen enforces 8..16B).
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Symmetric.AesCmac
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.AesCore
+
+signature
+    type Aes256CmacState
+    val create (key32: ReadOnlyView<int>) : Result<Aes256CmacState, CryptoError>
+    val update (st: Aes256CmacState) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val finalizeInto (st: Aes256CmacState) (outTag16: View<int>) : Result<unit, CryptoError>
+    val isRetired (st: Aes256CmacState) : bool
+    val zeroize (st: Aes256CmacState) : unit
+    val macInto (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val verify16 (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedTag16: ReadOnlyView<int>) : Result<bool, CryptoError>
+    val verifyLen (expectedLen: int) (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedTag: ReadOnlyView<int>) : Result<bool, CryptoError>
+end
+module AesCmac : gradeZero =
+    let literal KEY_LEN = 32
+    let literal BLOCK_LEN = 16
+    let literal TAG_LEN = 16
+    let literal MIN_VERIFY_LEN = 8 // SP 800-38B §5.3 minimum recommended truncated CMAC tag >= 64 bits
+
+    type Aes256CmacState = {
+        Scratch: AesScratch
+        K1: int array
+        K2: int array
+        MacX: int array
+        Buf: int array
+        WorkBlk: int array
+        mutable BufLen: int
+        mutable Retired: bool
+    }
+
+    // Constant-time GF(2^128) doubling by x mod (x^128 + x^7 + x^2 + x + 1) (SP 800-38B §6.1 Rb = 0x87).
+    let doubleRb16 (src: int array) (dst: int array) : unit =
+        let msb = (src.[0] >>> 7) &&& 1
+        let rbMask = 0 - msb
+        let mutable i = 0
+        while i < 15 do
+            dst.[i] <- ((src.[i] <<< 1) ||| (src.[i + 1] >>> 7)) &&& 255
+            i <- i + 1
+        dst.[15] <- (((src.[15] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
+
+    let isRetired (st: Aes256CmacState) : bool =
+        st.Retired
+
+    let zeroize (st: Aes256CmacState) : unit =
+        AesCore.zeroizeScratch st.Scratch
+        Octets.zeroize (View.ofArray st.K1)
+        Octets.zeroize (View.ofArray st.K2)
+        Octets.zeroize (View.ofArray st.MacX)
+        Octets.zeroize (View.ofArray st.Buf)
+        Octets.zeroize (View.ofArray st.WorkBlk)
+        st.BufLen <- 0
+        st.Retired <- true
+
+    let create (key32: ReadOnlyView<int>) : Result<Aes256CmacState, CryptoError> =
+        if View.length key32 <> KEY_LEN then
+            Error InvalidLength
+        else
+            let sc = AesCore.createScratch ()
+            match AesCore.expandKeyWithScratch sc key32 with
+            | Error e ->
+                AesCore.zeroizeScratch sc
+                Error e
+            | Ok () ->
+                let zero16 : int array = Array.zeroCreate BLOCK_LEN
+                let l16 : int array = Array.zeroCreate BLOCK_LEN
+                let k1 : int array = Array.zeroCreate BLOCK_LEN
+                let k2 : int array = Array.zeroCreate BLOCK_LEN
+                AesCore.encryptBlockWithScratch sc zero16 l16
+                doubleRb16 l16 k1
+                doubleRb16 k1 k2
+                Octets.zeroize (View.ofArray l16)
+                Ok {
+                    Scratch = sc
+                    K1 = k1
+                    K2 = k2
+                    MacX = Array.zeroCreate BLOCK_LEN
+                    Buf = Array.zeroCreate BLOCK_LEN
+                    WorkBlk = Array.zeroCreate BLOCK_LEN
+                    BufLen = 0
+                    Retired = false
+                }
+
+    // Zero-allocation CBC-MAC block compression with immediate wipe of consumed Buf and WorkBlk.
+    let compressPendingBlock (st: Aes256CmacState) : unit =
+        let mutable i = 0
+        while i < BLOCK_LEN do
+            st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.Buf.[i]
+            i <- i + 1
+        AesCore.encryptBlockWithScratch st.Scratch st.WorkBlk st.MacX
+        Octets.zeroize (View.ofArray st.Buf)
+        Octets.zeroize (View.ofArray st.WorkBlk)
+        st.BufLen <- 0
+
+    let update (st: Aes256CmacState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        if st.Retired then
+            Error InvalidPublicInput
+        else
+            let badIn = Octets.findInvalidOctet input
+            if badIn <> -1 then
+                zeroize st
+                Error (InvalidOctet badIn)
+            else
+                let len = View.length input
+                let mutable pos = 0
+                while pos < len do
+                    // Delay compression of a full 16B block until at least one more byte arrives so finalizeInto knows complete vs incomplete.
+                    if st.BufLen = BLOCK_LEN then
+                        compressPendingBlock st
+                    let remIn = len - pos
+                    let remBuf = BLOCK_LEN - st.BufLen
+                    let take = if remIn < remBuf then remIn else remBuf
+                    let mutable k = 0
+                    while k < take do
+                        st.Buf.[st.BufLen + k] <- input.[pos + k]
+                        k <- k + 1
+                    st.BufLen <- st.BufLen + take
+                    pos <- pos + take
+                Ok ()
+
+    // Zero-allocation finalization with permanent retirement & full state zeroization.
+    let finalizeInto (st: Aes256CmacState) (outTag16: View<int>) : Result<unit, CryptoError> =
+        if st.Retired then
+            Octets.zeroize outTag16
+            Error InvalidPublicInput
+        elif View.length outTag16 <> TAG_LEN then
+            zeroize st
+            Octets.zeroize outTag16
+            Error InvalidLength
+        else
+            if st.BufLen = BLOCK_LEN then
+                let mutable i = 0
+                while i < BLOCK_LEN do
+                    st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.Buf.[i] ^^^ st.K1.[i]
+                    i <- i + 1
+            else
+                let mutable i = 0
+                while i < st.BufLen do
+                    st.WorkBlk.[i] <- st.Buf.[i]
+                    i <- i + 1
+                st.WorkBlk.[st.BufLen] <- 0x80
+                i <- st.BufLen + 1
+                while i < BLOCK_LEN do
+                    st.WorkBlk.[i] <- 0
+                    i <- i + 1
+                i <- 0
+                while i < BLOCK_LEN do
+                    st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.WorkBlk.[i] ^^^ st.K2.[i]
+                    i <- i + 1
+            AesCore.encryptBlockWithScratch st.Scratch st.WorkBlk st.MacX
+            let mutable i = 0
+            while i < TAG_LEN do
+                outTag16.[i] <- st.MacX.[i]
+                i <- i + 1
+            zeroize st
+            Ok ()
+
+    let macInto (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length outTag16 <> TAG_LEN then
+            Octets.zeroize outTag16
+            Error InvalidLength
+        else
+            match create key32 with
+            | Error e ->
+                Octets.zeroize outTag16
+                Error e
+            | Ok st ->
+                match update st msg with
+                | Error e ->
+                    zeroize st
+                    Octets.zeroize outTag16
+                    Error e
+                | Ok () ->
+                    finalizeInto st outTag16
+
+    let verifyLen (expectedLen: int) (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedTag: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        if expectedLen < MIN_VERIFY_LEN || expectedLen > TAG_LEN || View.length expectedTag <> expectedLen then
+            Error InvalidLength
+        else
+            let badExp = Octets.findInvalidOctet expectedTag
+            if badExp <> -1 then
+                Error (InvalidOctet badExp)
+            else
+                let computed : int array = Array.zeroCreate TAG_LEN
+                match macInto key32 msg (View.ofArray computed) with
+                | Error e ->
+                    Octets.zeroize (View.ofArray computed)
+                    Error e
+                | Ok () ->
+                    let compSlice = View.slice 0 (expectedLen - 1) (View.asReadOnly (View.ofArray computed))
+                    let eq = Octets.constantTimeEqual compSlice expectedTag
+                    Octets.zeroize (View.ofArray computed)
+                    Ok eq
+
+    let verify16 (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedTag16: ReadOnlyView<int>) : Result<bool, CryptoError> =
+        verifyLen TAG_LEN key32 msg expectedTag16

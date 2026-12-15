@@ -1,0 +1,674 @@
+///{ Tier Amber opt-in symmetric primitives in Fidelity.Cryptography (SafeSSL#24,
+     SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-08, SAFESSL-ADL-10):
+     - AES-128-GCM (SP 800-38D): reduced 128-bit key margin (TLS 1.3 baseline interop; blocked under CNSA-2.0/PQ-STRICT).
+     - AES-256-XTS (IEEE 1619): unauthenticated storage encryption with CTS and FIPS 140-3 K1 == K2 rejection.
+     - AES-256-CTR (SP 800-38A): unauthenticated counter stream mode.
+     - Decrypt-only AES-256-CBC (SP 800-38A + constant-time PKCS#7 unpadding): migration helper with ZERO encrypt API.
+     SafeSSL wraps every entrypoint behind SafeSSL.Policy opt-in flags and structured SAFESSL_WARN_* codes.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Symmetric.AesAmberModes
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.AesCore
+
+signature
+    val sealAes128GcmInto (key16: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val openAes128GcmInto (key16: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val encryptAes256XtsInto (key64: ReadOnlyView<int>) (tweak16: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<unit, CryptoError>
+    val decryptAes256XtsInto (key64: ReadOnlyView<int>) (tweak16: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val xorAes256CtrInto (key32: ReadOnlyView<int>) (iv16: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError>
+    val decryptAes256CbcNoPadInto (key32: ReadOnlyView<int>) (iv16: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val decryptAes256CbcPkcs7Into (key32: ReadOnlyView<int>) (iv16: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<int, CryptoError>
+end
+module AesAmberModes : gradeZero =
+    let literal BLOCK_LEN = 16
+    let literal TAG_LEN = 16
+    let literal W32 = 4294967295
+    // SP 800-38D §5.2.1.1: plaintext/ciphertext length <= 2^39 - 256 bits = 2^36 - 32 bytes.
+    let literal MAX_GCM_PLAINTEXT_BYTES = 68719476704
+    // IEEE 1619 / NIST SP 800-38E §5.1: max 2^20 AES blocks (16 MiB) per data unit.
+    let literal MAX_XTS_DATA_UNIT_BYTES = 16777216
+
+    // =========================================================================
+    // 1. Tier Amber: AES-128-GCM (SP 800-38D) — strictly owned by AesAmberModes (SAFESSL-ADL-10)
+    // =========================================================================
+
+    let gcm128Inc32InPlace (cb16: int array) : unit =
+        let w = (AesCore.loadU32BeArray cb16 12 + 1) &&& W32
+        AesCore.storeU32BeArray cb16 12 w
+
+    let gcm128ComputeJ0 (hW4: int array) (yW4: int array) (blk16: int array) (zW4: int array) (vW4: int array) (j0_16: int array) (iv: ReadOnlyView<int>) : unit =
+        let ivLen = View.length iv
+        if ivLen = 12 then
+            let mutable i = 0
+            while i < 12 do
+                j0_16.[i] <- iv.[i]
+                i <- i + 1
+            j0_16.[12] <- 0
+            j0_16.[13] <- 0
+            j0_16.[14] <- 0
+            j0_16.[15] <- 1
+        else
+            Octets.zeroize (View.ofArray yW4)
+            AesCore.ghashUpdateView yW4 hW4 blk16 zW4 vW4 iv
+            let mutable i = 0
+            while i < 8 do
+                blk16.[i] <- 0
+                i <- i + 1
+            AesCore.storeU64BeArray blk16 8 (ivLen <<< 3)
+            AesCore.ghashBlockBytes yW4 hW4 blk16 zW4 vW4
+            AesCore.storeU32BeArray j0_16 0 yW4.[0]
+            AesCore.storeU32BeArray j0_16 4 yW4.[1]
+            AesCore.storeU32BeArray j0_16 8 yW4.[2]
+            AesCore.storeU32BeArray j0_16 12 yW4.[3]
+            Octets.zeroize (View.ofArray yW4)
+            Octets.zeroize (View.ofArray blk16)
+
+    // Overlap-safe AES-128 GCTR: stages output into private tmpOut before writing output.
+    let gcm128GctrXorInto (sc: AesScratch) (j0_16: int array) (ctr16: int array) (ks16: int array) (input: ReadOnlyView<int>) (output: View<int>) : unit =
+        let len = View.length input
+        let tmpOut : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < 16 do
+            ctr16.[i] <- j0_16.[i]
+            i <- i + 1
+        let mutable off = 0
+        while off < len do
+            gcm128Inc32InPlace ctr16
+            AesCore.encryptBlockWithScratch sc ctr16 ks16
+            let rem = len - off
+            let take = if rem < 16 then rem else 16
+            let mutable k = 0
+            while k < take do
+                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+            Octets.zeroize (View.ofArray ks16)
+            off <- off + take
+        i <- 0
+        while i < len do
+            output.[i] <- tmpOut.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray tmpOut)
+        Octets.zeroize (View.ofArray ctr16)
+
+    let gcm128ComputeTag
+        (sc: AesScratch)
+        (hW4: int array)
+        (yW4: int array)
+        (blk16: int array)
+        (zW4: int array)
+        (vW4: int array)
+        (j0_16: int array)
+        (ej0_16: int array)
+        (aad: ReadOnlyView<int>)
+        (ct: ReadOnlyView<int>)
+        (outTag16: int array) : unit =
+        Octets.zeroize (View.ofArray yW4)
+        AesCore.ghashUpdateView yW4 hW4 blk16 zW4 vW4 aad
+        AesCore.ghashUpdateView yW4 hW4 blk16 zW4 vW4 ct
+        AesCore.storeU64BeArray blk16 0 ((View.length aad) <<< 3)
+        AesCore.storeU64BeArray blk16 8 ((View.length ct) <<< 3)
+        AesCore.ghashBlockBytes yW4 hW4 blk16 zW4 vW4
+        AesCore.encryptBlockWithScratch sc j0_16 ej0_16
+        AesCore.storeU32BeArray blk16 0 yW4.[0]
+        AesCore.storeU32BeArray blk16 4 yW4.[1]
+        AesCore.storeU32BeArray blk16 8 yW4.[2]
+        AesCore.storeU32BeArray blk16 12 yW4.[3]
+        let mutable i = 0
+        while i < 16 do
+            outTag16.[i] <- blk16.[i] ^^^ ej0_16.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray yW4)
+        Octets.zeroize (View.ofArray blk16)
+        Octets.zeroize (View.ofArray ej0_16)
+
+    let sealAes128GcmInto
+        (key16: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length key16 <> 16 || View.length iv <= 0 || View.length outTag16 <> TAG_LEN
+           || View.length plaintext <> View.length outCiphertext || View.length plaintext > MAX_GCM_PLAINTEXT_BYTES then
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key16
+            let badIv = Octets.findInvalidOctet iv
+            let badA = Octets.findInvalidOctet aad
+            let badP = Octets.findInvalidOctet plaintext
+            if badK <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badK)
+            elif badIv <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badIv)
+            elif badA <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badA)
+            elif badP <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badP)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key16 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag16
+                    Error e
+                | Ok () ->
+                    let hW4 : int array = Array.zeroCreate 4
+                    let yW4 : int array = Array.zeroCreate 4
+                    let zW4 : int array = Array.zeroCreate 4
+                    let vW4 : int array = Array.zeroCreate 4
+                    let j0_16 : int array = Array.zeroCreate 16
+                    let ej0_16 : int array = Array.zeroCreate 16
+                    let blk16 : int array = Array.zeroCreate 16
+                    let ctr16 : int array = Array.zeroCreate 16
+                    let ks16 : int array = Array.zeroCreate 16
+                    let tag16 : int array = Array.zeroCreate 16
+                    let ptLen = View.length plaintext
+                    let tmpCt : int array = Array.zeroCreate ptLen
+                    AesCore.encryptBlockWithScratch sc blk16 ks16
+                    hW4.[0] <- AesCore.loadU32BeArray ks16 0
+                    hW4.[1] <- AesCore.loadU32BeArray ks16 4
+                    hW4.[2] <- AesCore.loadU32BeArray ks16 8
+                    hW4.[3] <- AesCore.loadU32BeArray ks16 12
+                    Octets.zeroize (View.ofArray ks16)
+                    gcm128ComputeJ0 hW4 yW4 blk16 zW4 vW4 j0_16 iv
+                    gcm128GctrXorInto sc j0_16 ctr16 ks16 plaintext (View.ofArray tmpCt)
+                    gcm128ComputeTag sc hW4 yW4 blk16 zW4 vW4 j0_16 ej0_16 aad (View.asReadOnly (View.ofArray tmpCt)) tag16
+                    let mutable i = 0
+                    while i < ptLen do
+                        outCiphertext.[i] <- tmpCt.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < 16 do
+                        outTag16.[i] <- tag16.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpCt)
+                    Octets.zeroize (View.ofArray hW4)
+                    Octets.zeroize (View.ofArray yW4)
+                    Octets.zeroize (View.ofArray zW4)
+                    Octets.zeroize (View.ofArray vW4)
+                    Octets.zeroize (View.ofArray j0_16)
+                    Octets.zeroize (View.ofArray ej0_16)
+                    Octets.zeroize (View.ofArray blk16)
+                    Octets.zeroize (View.ofArray ctr16)
+                    Octets.zeroize (View.ofArray ks16)
+                    Octets.zeroize (View.ofArray tag16)
+                    AesCore.zeroizeScratch sc
+                    Ok ()
+
+    // Authentication-before-release & deterministic zeroization on any error (SAFESSL-ADL-08).
+    let openAes128GcmInto
+        (key16: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        if View.length key16 <> 16 || View.length iv <= 0 || View.length tag16 <> TAG_LEN
+           || View.length ciphertext <> View.length outPlaintext || View.length ciphertext > MAX_GCM_PLAINTEXT_BYTES then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key16
+            let badIv = Octets.findInvalidOctet iv
+            let badA = Octets.findInvalidOctet aad
+            let badC = Octets.findInvalidOctet ciphertext
+            let badT = Octets.findInvalidOctet tag16
+            if badK <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badK)
+            elif badIv <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badIv)
+            elif badA <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badA)
+            elif badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            elif badT <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badT)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key16 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let hW4 : int array = Array.zeroCreate 4
+                    let yW4 : int array = Array.zeroCreate 4
+                    let zW4 : int array = Array.zeroCreate 4
+                    let vW4 : int array = Array.zeroCreate 4
+                    let j0_16 : int array = Array.zeroCreate 16
+                    let ej0_16 : int array = Array.zeroCreate 16
+                    let blk16 : int array = Array.zeroCreate 16
+                    let ctr16 : int array = Array.zeroCreate 16
+                    let ks16 : int array = Array.zeroCreate 16
+                    let calcTag16 : int array = Array.zeroCreate 16
+                    AesCore.encryptBlockWithScratch sc blk16 ks16
+                    hW4.[0] <- AesCore.loadU32BeArray ks16 0
+                    hW4.[1] <- AesCore.loadU32BeArray ks16 4
+                    hW4.[2] <- AesCore.loadU32BeArray ks16 8
+                    hW4.[3] <- AesCore.loadU32BeArray ks16 12
+                    Octets.zeroize (View.ofArray ks16)
+                    gcm128ComputeJ0 hW4 yW4 blk16 zW4 vW4 j0_16 iv
+                    gcm128ComputeTag sc hW4 yW4 blk16 zW4 vW4 j0_16 ej0_16 aad ciphertext calcTag16
+                    let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray calcTag16)) tag16
+                    if tagOk then
+                        gcm128GctrXorInto sc j0_16 ctr16 ks16 ciphertext outPlaintext
+                        Octets.zeroize (View.ofArray hW4)
+                        Octets.zeroize (View.ofArray yW4)
+                        Octets.zeroize (View.ofArray zW4)
+                        Octets.zeroize (View.ofArray vW4)
+                        Octets.zeroize (View.ofArray j0_16)
+                        Octets.zeroize (View.ofArray ej0_16)
+                        Octets.zeroize (View.ofArray blk16)
+                        Octets.zeroize (View.ofArray ctr16)
+                        Octets.zeroize (View.ofArray ks16)
+                        Octets.zeroize (View.ofArray calcTag16)
+                        AesCore.zeroizeScratch sc
+                        Ok ()
+                    else
+                        Octets.zeroize (View.ofArray hW4)
+                        Octets.zeroize (View.ofArray yW4)
+                        Octets.zeroize (View.ofArray zW4)
+                        Octets.zeroize (View.ofArray vW4)
+                        Octets.zeroize (View.ofArray j0_16)
+                        Octets.zeroize (View.ofArray ej0_16)
+                        Octets.zeroize (View.ofArray blk16)
+                        Octets.zeroize (View.ofArray ctr16)
+                        Octets.zeroize (View.ofArray ks16)
+                        Octets.zeroize (View.ofArray calcTag16)
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize outPlaintext
+                        Error AuthenticationFailed
+
+    // =========================================================================
+    // 2. Tier Amber: AES-256-XTS (IEEE 1619, with CTS and FIPS 140-3 K1 != K2)
+    // =========================================================================
+
+    // Constant-time GF(2^128) multiplication by alpha (x) in little-endian polynomial basis mod (x^128 + x^7 + x^2 + x + 1).
+    let xtsMulAlphaInPlace (t16: int array) : unit =
+        let msb = (t16.[15] >>> 7) &&& 1
+        let rbMask = 0 - msb
+        let mutable i = 15
+        while i > 0 do
+            t16.[i] <- ((t16.[i] <<< 1) ||| (t16.[i - 1] >>> 7)) &&& 255
+            i <- i - 1
+        t16.[0] <- (((t16.[0] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
+
+    let xtsCryptBlock
+        (sc1: AesScratch)
+        (isEncrypt: bool)
+        (t16: int array)
+        (inBlk16: int array)
+        (outBlk16: int array) : unit =
+        let mutable i = 0
+        while i < 16 do
+            inBlk16.[i] <- inBlk16.[i] ^^^ t16.[i]
+            i <- i + 1
+        if isEncrypt then
+            AesCore.encryptBlockWithScratch sc1 inBlk16 outBlk16
+        else
+            AesCore.decryptBlockWithScratch sc1 inBlk16 outBlk16
+        Octets.zeroize (View.ofArray inBlk16)
+        i <- 0
+        while i < 16 do
+            outBlk16.[i] <- outBlk16.[i] ^^^ t16.[i]
+            i <- i + 1
+
+    let xtsCore
+        (isEncrypt: bool)
+        (key64: ReadOnlyView<int>)
+        (tweak16: ReadOnlyView<int>)
+        (input: ReadOnlyView<int>)
+        (output: View<int>) : Result<unit, CryptoError> =
+        let len = View.length input
+        if View.length key64 <> 64 || View.length tweak16 <> 16 || len < 16 || len > MAX_XTS_DATA_UNIT_BYTES || View.length output <> len then
+            Octets.zeroize output
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key64
+            let badT = Octets.findInvalidOctet tweak16
+            let badIn = Octets.findInvalidOctet input
+            if badK <> -1 then
+                Octets.zeroize output
+                Error (InvalidOctet badK)
+            elif badT <> -1 then
+                Octets.zeroize output
+                Error (InvalidOctet badT)
+            elif badIn <> -1 then
+                Octets.zeroize output
+                Error (InvalidOctet badIn)
+            else
+                let k1View = View.slice 0 31 key64
+                let k2View = View.slice 32 63 key64
+                // FIPS 140-3 IG C.I / NIST SP 800-38E: K1 and K2 MUST NOT be identical.
+                if Octets.constantTimeEqual k1View k2View then
+                    Octets.zeroize output
+                    Error InvalidPublicInput
+                else
+                    let sc1 = AesCore.createScratch ()
+                    let sc2 = AesCore.createScratch ()
+                    match AesCore.expandKeyWithScratch sc1 k1View, AesCore.expandKeyWithScratch sc2 k2View with
+                    | Ok (), Ok () ->
+                        let tmpIn : int array = Array.zeroCreate len
+                        let tCur : int array = Array.zeroCreate 16
+                        let tNext : int array = Array.zeroCreate 16
+                        let inBlk : int array = Array.zeroCreate 16
+                        let outBlk : int array = Array.zeroCreate 16
+                        let mutable i = 0
+                        while i < len do
+                            tmpIn.[i] <- input.[i]
+                            i <- i + 1
+                        i <- 0
+                        while i < 16 do
+                            inBlk.[i] <- tweak16.[i]
+                            i <- i + 1
+                        AesCore.encryptBlockWithScratch sc2 inBlk tCur
+                        AesCore.zeroizeScratch sc2
+
+                        let fullBlocks = len >>> 4
+                        let rem = len &&& 15
+                        let normalBlocks = if rem = 0 then fullBlocks else fullBlocks - 1
+                        let mutable b = 0
+                        while b < normalBlocks do
+                            let off = b <<< 4
+                            i <- 0
+                            while i < 16 do
+                                inBlk.[i] <- tmpIn.[off + i]
+                                i <- i + 1
+                            xtsCryptBlock sc1 isEncrypt tCur inBlk outBlk
+                            i <- 0
+                            while i < 16 do
+                                output.[off + i] <- outBlk.[i]
+                                i <- i + 1
+                            xtsMulAlphaInPlace tCur
+                            b <- b + 1
+
+                        // IEEE 1619 §5.2 Ciphertext Stealing (CTS) for partial final block.
+                        // Reads strictly from snapshotted tmpIn so in-place AND arbitrary partial-overlap aliasing are sound!
+                        if rem > 0 then
+                            let penOff = normalBlocks <<< 4
+                            let lastOff = penOff + 16
+                            i <- 0
+                            while i < 16 do
+                                tNext.[i] <- tCur.[i]
+                                i <- i + 1
+                            xtsMulAlphaInPlace tNext
+                            let tFirst = if isEncrypt then tCur else tNext
+                            let tSecond = if isEncrypt then tNext else tCur
+                            i <- 0
+                            while i < 16 do
+                                inBlk.[i] <- tmpIn.[penOff + i]
+                                i <- i + 1
+                            xtsCryptBlock sc1 isEncrypt tFirst inBlk outBlk
+                            i <- 0
+                            while i < rem do
+                                output.[lastOff + i] <- outBlk.[i]
+                                inBlk.[i] <- tmpIn.[lastOff + i]
+                                i <- i + 1
+                            while i < 16 do
+                                inBlk.[i] <- outBlk.[i]
+                                i <- i + 1
+                            xtsCryptBlock sc1 isEncrypt tSecond inBlk outBlk
+                            i <- 0
+                            while i < 16 do
+                                output.[penOff + i] <- outBlk.[i]
+                                i <- i + 1
+
+                        Octets.zeroize (View.ofArray tmpIn)
+                        Octets.zeroize (View.ofArray tCur)
+                        Octets.zeroize (View.ofArray tNext)
+                        Octets.zeroize (View.ofArray inBlk)
+                        Octets.zeroize (View.ofArray outBlk)
+                        AesCore.zeroizeScratch sc1
+                        Ok ()
+                    | Error e, _ ->
+                        AesCore.zeroizeScratch sc1
+                        AesCore.zeroizeScratch sc2
+                        Octets.zeroize output
+                        Error e
+                    | _, Error e ->
+                        AesCore.zeroizeScratch sc1
+                        AesCore.zeroizeScratch sc2
+                        Octets.zeroize output
+                        Error e
+
+    let encryptAes256XtsInto
+        (key64: ReadOnlyView<int>)
+        (tweak16: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>) : Result<unit, CryptoError> =
+        xtsCore true key64 tweak16 plaintext outCiphertext
+
+    let decryptAes256XtsInto
+        (key64: ReadOnlyView<int>)
+        (tweak16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        xtsCore false key64 tweak16 ciphertext outPlaintext
+
+    // =========================================================================
+    // 3. Tier Amber: AES-256-CTR (NIST SP 800-38A, full 128-bit big-endian counter)
+    // =========================================================================
+
+    let inc128BeInPlace (ctr16: int array) : unit =
+        let mutable i = 15
+        let mutable carry = 1
+        while i >= 0 do
+            let sum = ctr16.[i] + carry
+            ctr16.[i] <- sum &&& 255
+            carry <- sum >>> 8
+            i <- i - 1
+
+    let xorAes256CtrInto
+        (key32: ReadOnlyView<int>)
+        (iv16: ReadOnlyView<int>)
+        (input: ReadOnlyView<int>)
+        (output: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> 32 || View.length iv16 <> 16 || View.length input <> View.length output then
+            Octets.zeroize output
+            Error InvalidLength
+        else
+            let badIv = Octets.findInvalidOctet iv16
+            let badIn = Octets.findInvalidOctet input
+            if badIv <> -1 then
+                Octets.zeroize output
+                Error (InvalidOctet badIv)
+            elif badIn <> -1 then
+                Octets.zeroize output
+                Error (InvalidOctet badIn)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize output
+                    Error e
+                | Ok () ->
+                    let len = View.length input
+                    let tmpOut : int array = Array.zeroCreate len
+                    let ctr16 : int array = Array.zeroCreate 16
+                    let ks16 : int array = Array.zeroCreate 16
+                    let mutable i = 0
+                    while i < 16 do
+                        ctr16.[i] <- iv16.[i]
+                        i <- i + 1
+                    let mutable off = 0
+                    while off < len do
+                        AesCore.encryptBlockWithScratch sc ctr16 ks16
+                        let rem = len - off
+                        let take = if rem < 16 then rem else 16
+                        let mutable k = 0
+                        while k < take do
+                            tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                            k <- k + 1
+                        Octets.zeroize (View.ofArray ks16)
+                        inc128BeInPlace ctr16
+                        off <- off + take
+                    i <- 0
+                    while i < len do
+                        output.[i] <- tmpOut.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpOut)
+                    Octets.zeroize (View.ofArray ctr16)
+                    AesCore.zeroizeScratch sc
+                    Ok ()
+
+    // =========================================================================
+    // 4. Tier Amber: Decrypt-Only AES-256-CBC (SP 800-38A + Constant-Time PKCS#7)
+    //    ZERO encrypt API by design (SAFESSL-ADL-00, SAFESSL-ADL-10).
+    // =========================================================================
+
+    let decryptAes256CbcRaw
+        (sc: AesScratch)
+        (iv16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : unit =
+        let ctLen = View.length ciphertext
+        let prev : int array = Array.zeroCreate 16
+        let cur : int array = Array.zeroCreate 16
+        let dec : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < 16 do
+            prev.[i] <- iv16.[i]
+            i <- i + 1
+        let mutable off = 0
+        while off < ctLen do
+            i <- 0
+            while i < 16 do
+                cur.[i] <- ciphertext.[off + i]
+                i <- i + 1
+            AesCore.decryptBlockWithScratch sc cur dec
+            i <- 0
+            while i < 16 do
+                outPlaintext.[off + i] <- dec.[i] ^^^ prev.[i]
+                prev.[i] <- cur.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray dec)
+            off <- off + 16
+        Octets.zeroize (View.ofArray prev)
+        Octets.zeroize (View.ofArray cur)
+
+    let decryptAes256CbcNoPadInto
+        (key32: ReadOnlyView<int>)
+        (iv16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let ctLen = View.length ciphertext
+        if View.length key32 <> 32 || View.length iv16 <> 16 || ctLen < 16 || (ctLen &&& 15) <> 0 || View.length outPlaintext <> ctLen then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badIv = Octets.findInvalidOctet iv16
+            let badC = Octets.findInvalidOctet ciphertext
+            if badIv <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badIv)
+            elif badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let tmpPt : int array = Array.zeroCreate ctLen
+                    decryptAes256CbcRaw sc iv16 ciphertext (View.ofArray tmpPt)
+                    let mutable i = 0
+                    while i < ctLen do
+                        outPlaintext.[i] <- tmpPt.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpPt)
+                    AesCore.zeroizeScratch sc
+                    Ok ()
+
+    // Decrypt-only AES-256-CBC with private staging and strictly constant-time PKCS#7 unpadding.
+    // Unauthenticated plaintext never touches outPlaintext; final-block write is fixed-bound (16 iterations, masked).
+    let decryptAes256CbcPkcs7Into
+        (key32: ReadOnlyView<int>)
+        (iv16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<int, CryptoError> =
+        let ctLen = View.length ciphertext
+        if View.length key32 <> 32 || View.length iv16 <> 16 || ctLen < 16 || (ctLen &&& 15) <> 0 || View.length outPlaintext < ctLen then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badIv = Octets.findInvalidOctet iv16
+            let badC = Octets.findInvalidOctet ciphertext
+            if badIv <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badIv)
+            elif badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let tmpPt : int array = Array.zeroCreate ctLen
+                    decryptAes256CbcRaw sc iv16 ciphertext (View.ofArray tmpPt)
+                    AesCore.zeroizeScratch sc
+                    // Branchless constant-time PKCS#7 validation over all 16 bytes of the final block.
+                    let baseOff = ctLen - 16
+                    let padLen = tmpPt.[ctLen - 1]
+                    let lt1 = ((padLen - 1) >>> 63) &&& 1
+                    let gt16 = ((16 - padLen) >>> 63) &&& 1
+                    let rangeFail = lt1 ||| gt16
+                    let mutable badAcc = 0
+                    let mutable k = 0
+                    while k < 16 do
+                        let distFromEnd = 15 - k
+                        let isPad = ((distFromEnd - padLen) >>> 63) &&& 1
+                        let mask = 0 - isPad
+                        badAcc <- badAcc ||| ((tmpPt.[baseOff + k] ^^^ padLen) &&& mask)
+                        k <- k + 1
+                    let padFail = rangeFail ||| badAcc
+                    if padFail <> 0 then
+                        Octets.zeroize (View.ofArray tmpPt)
+                        Octets.zeroize outPlaintext
+                        Error AuthenticationFailed
+                    else
+                        let mutable i = 0
+                        while i < baseOff do
+                            outPlaintext.[i] <- tmpPt.[i]
+                            i <- i + 1
+                        // Fixed-bound 16-byte masked write for final block (zero padding-dependent store count!).
+                        let keepInLast = 16 - padLen
+                        let mutable fk = 0
+                        while fk < 16 do
+                            let keepBit = ((fk - keepInLast) >>> 63) &&& 1
+                            let keepMask = 0 - keepBit
+                            outPlaintext.[baseOff + fk] <- tmpPt.[baseOff + fk] &&& keepMask
+                            fk <- fk + 1
+                        // Zeroize any extra caller capacity strictly beyond public ctLen.
+                        let mutable z = ctLen
+                        while z < View.length outPlaintext do
+                            outPlaintext.[z] <- 0
+                            z <- z + 1
+                        Octets.zeroize (View.ofArray tmpPt)
+                        Ok (ctLen - padLen)

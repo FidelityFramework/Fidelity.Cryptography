@@ -1,0 +1,355 @@
+///{ Tier Green AES-256 Key Wrap (RFC 3394 AES-256-KW) and Key Wrap with Padding
+     (RFC 5649 AES-256-KWP), built directly over constant-time bitsliced AesCore
+     (SafeSSL#24, required by SafeSSL#6 RFC 9629 CMS KEMRecipientInfo; SAFESSL-ADL-00,
+     SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08).
+     Constant-time AIV and padding verification before plaintext release; deterministic
+     zeroization of all intermediate blocks, round keys, and outputs on every exit/error path.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Symmetric.AesKeyWrap
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.AesCore
+
+signature
+    val wrap256Into (kek32: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<unit, CryptoError>
+    val unwrap256Into (kek32: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val wrapPad256Into (kek32: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<unit, CryptoError>
+    val unwrapPad256Into (kek32: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<int, CryptoError>
+end
+module AesKeyWrap : gradeZero =
+    let literal KEY_LEN = 32
+    let literal MAX_KW_BYTES = 1048576 // 1 MiB bounded key-wrap ceiling
+
+    // RFC 3394 §2.2.3.1 default 64-bit ICV: 0xA6A6A6A6A6A6A6A6
+    let kwDefaultIv : int array = [ 0xA6; 0xA6; 0xA6; 0xA6; 0xA6; 0xA6; 0xA6; 0xA6 ]
+    // RFC 5649 §3 alternate 32-bit ICV prefix: 0xA65959A6
+    let kwpAivPrefix : int array = [ 0xA6; 0x59; 0x59; 0xA6 ]
+
+    let xorU64BeIntoA8 (a8: int array) (t: int) : unit =
+        a8.[0] <- a8.[0] ^^^ ((t >>> 56) &&& 255)
+        a8.[1] <- a8.[1] ^^^ ((t >>> 48) &&& 255)
+        a8.[2] <- a8.[2] ^^^ ((t >>> 40) &&& 255)
+        a8.[3] <- a8.[3] ^^^ ((t >>> 32) &&& 255)
+        a8.[4] <- a8.[4] ^^^ ((t >>> 24) &&& 255)
+        a8.[5] <- a8.[5] ^^^ ((t >>> 16) &&& 255)
+        a8.[6] <- a8.[6] ^^^ ((t >>> 8) &&& 255)
+        a8.[7] <- a8.[7] ^^^ (t &&& 255)
+
+    // RFC 3394 W-loop over A[0..7] and R[0..(8*n - 1)] (n >= 2), zero heap allocation inside loop.
+    let kwWrapLoop (sc: AesScratch) (n: int) (a8: int array) (rBuf: int array) (inBlk16: int array) (outBlk16: int array) : unit =
+        let mutable j = 0
+        while j < 6 do
+            let mutable i = 1
+            while i <= n do
+                let rOff = (i - 1) * 8
+                let mutable k = 0
+                while k < 8 do
+                    inBlk16.[k] <- a8.[k]
+                    inBlk16.[8 + k] <- rBuf.[rOff + k]
+                    k <- k + 1
+                AesCore.encryptBlockWithScratch sc inBlk16 outBlk16
+                let t = n * j + i
+                k <- 0
+                while k < 8 do
+                    a8.[k] <- outBlk16.[k]
+                    rBuf.[rOff + k] <- outBlk16.[8 + k]
+                    k <- k + 1
+                xorU64BeIntoA8 a8 t
+                i <- i + 1
+            j <- j + 1
+        Octets.zeroize (View.ofArray inBlk16)
+        Octets.zeroize (View.ofArray outBlk16)
+
+    // RFC 3394 W^-1-loop over A[0..7] and R[0..(8*n - 1)] (n >= 2), zero heap allocation inside loop.
+    let kwUnwrapLoop (sc: AesScratch) (n: int) (a8: int array) (rBuf: int array) (inBlk16: int array) (outBlk16: int array) : unit =
+        let mutable j = 5
+        while j >= 0 do
+            let mutable i = n
+            while i >= 1 do
+                let rOff = (i - 1) * 8
+                let t = n * j + i
+                xorU64BeIntoA8 a8 t
+                let mutable k = 0
+                while k < 8 do
+                    inBlk16.[k] <- a8.[k]
+                    inBlk16.[8 + k] <- rBuf.[rOff + k]
+                    k <- k + 1
+                AesCore.decryptBlockWithScratch sc inBlk16 outBlk16
+                k <- 0
+                while k < 8 do
+                    a8.[k] <- outBlk16.[k]
+                    rBuf.[rOff + k] <- outBlk16.[8 + k]
+                    k <- k + 1
+                i <- i - 1
+            j <- j - 1
+        Octets.zeroize (View.ofArray inBlk16)
+        Octets.zeroize (View.ofArray outBlk16)
+
+    // RFC 3394 AES-256-KW Wrap: plaintext length >= 16 and multiple of 8; outCiphertext length = ptLen + 8.
+    let wrap256Into (kek32: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length plaintext
+        if View.length kek32 <> KEY_LEN || ptLen < 16 || (ptLen &&& 7) <> 0 || ptLen > MAX_KW_BYTES || View.length outCiphertext <> ptLen + 8 then
+            Octets.zeroize outCiphertext
+            Error InvalidLength
+        else
+            let badP = Octets.findInvalidOctet plaintext
+            if badP <> -1 then
+                Octets.zeroize outCiphertext
+                Error (InvalidOctet badP)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc kek32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outCiphertext
+                    Error e
+                | Ok () ->
+                    let n = ptLen >>> 3
+                    let a8 : int array = Array.zeroCreate 8
+                    let rBuf : int array = Array.zeroCreate ptLen
+                    let inBlk16 : int array = Array.zeroCreate 16
+                    let outBlk16 : int array = Array.zeroCreate 16
+                    let mutable i = 0
+                    while i < 8 do
+                        a8.[i] <- kwDefaultIv.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < ptLen do
+                        rBuf.[i] <- plaintext.[i]
+                        i <- i + 1
+                    kwWrapLoop sc n a8 rBuf inBlk16 outBlk16
+                    i <- 0
+                    while i < 8 do
+                        outCiphertext.[i] <- a8.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < ptLen do
+                        outCiphertext.[8 + i] <- rBuf.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray a8)
+                    Octets.zeroize (View.ofArray rBuf)
+                    AesCore.zeroizeScratch sc
+                    Ok ()
+
+    // RFC 3394 AES-256-KW Unwrap: ciphertext length >= 24 and multiple of 8; outPlaintext length = ctLen - 8.
+    // Verifies 0xA6A6A6A6A6A6A6A6 in constant time BEFORE writing outPlaintext; wipes outPlaintext on any failure.
+    let unwrap256Into (kek32: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let ctLen = View.length ciphertext
+        if View.length kek32 <> KEY_LEN || ctLen < 24 || (ctLen &&& 7) <> 0 || ctLen > MAX_KW_BYTES + 8 || View.length outPlaintext <> ctLen - 8 then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badC = Octets.findInvalidOctet ciphertext
+            if badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc kek32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let ptLen = ctLen - 8
+                    let n = ptLen >>> 3
+                    let a8 : int array = Array.zeroCreate 8
+                    let rBuf : int array = Array.zeroCreate ptLen
+                    let inBlk16 : int array = Array.zeroCreate 16
+                    let outBlk16 : int array = Array.zeroCreate 16
+                    let mutable i = 0
+                    while i < 8 do
+                        a8.[i] <- ciphertext.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < ptLen do
+                        rBuf.[i] <- ciphertext.[8 + i]
+                        i <- i + 1
+                    kwUnwrapLoop sc n a8 rBuf inBlk16 outBlk16
+                    let ivOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray a8)) (View.asReadOnly (View.ofArray kwDefaultIv))
+                    if ivOk then
+                        i <- 0
+                        while i < ptLen do
+                            outPlaintext.[i] <- rBuf.[i]
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray a8)
+                        Octets.zeroize (View.ofArray rBuf)
+                        AesCore.zeroizeScratch sc
+                        Ok ()
+                    else
+                        Octets.zeroize (View.ofArray a8)
+                        Octets.zeroize (View.ofArray rBuf)
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize outPlaintext
+                        Error AuthenticationFailed
+
+    // RFC 5649 AES-256-KWP Wrap-With-Padding: plaintext length >= 1; paddedLen = ceil(ptLen/8)*8; outCiphertext length = paddedLen + 8.
+    let wrapPad256Into (kek32: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<unit, CryptoError> =
+        let ptLen = View.length plaintext
+        if View.length kek32 <> KEY_LEN || ptLen < 1 || ptLen > MAX_KW_BYTES then
+            Octets.zeroize outCiphertext
+            Error InvalidLength
+        else
+            let padLen = (8 - (ptLen &&& 7)) &&& 7
+            let paddedLen = ptLen + padLen
+            if View.length outCiphertext <> paddedLen + 8 then
+                Octets.zeroize outCiphertext
+                Error InvalidLength
+            else
+                let badP = Octets.findInvalidOctet plaintext
+                if badP <> -1 then
+                    Octets.zeroize outCiphertext
+                    Error (InvalidOctet badP)
+                else
+                    let sc = AesCore.createScratch ()
+                    match AesCore.expandKeyWithScratch sc kek32 with
+                    | Error e ->
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize outCiphertext
+                        Error e
+                    | Ok () ->
+                        let n = paddedLen >>> 3
+                        let a8 : int array = Array.zeroCreate 8
+                        a8.[0] <- kwpAivPrefix.[0]
+                        a8.[1] <- kwpAivPrefix.[1]
+                        a8.[2] <- kwpAivPrefix.[2]
+                        a8.[3] <- kwpAivPrefix.[3]
+                        AesCore.storeU32BeArray a8 4 ptLen
+                        let inBlk16 : int array = Array.zeroCreate 16
+                        let outBlk16 : int array = Array.zeroCreate 16
+                        if n = 1 then
+                            let mutable i = 0
+                            while i < 8 do
+                                inBlk16.[i] <- a8.[i]
+                                inBlk16.[8 + i] <- if i < ptLen then plaintext.[i] else 0
+                                i <- i + 1
+                            AesCore.encryptBlockWithScratch sc inBlk16 outBlk16
+                            i <- 0
+                            while i < 16 do
+                                outCiphertext.[i] <- outBlk16.[i]
+                                i <- i + 1
+                            Octets.zeroize (View.ofArray inBlk16)
+                            Octets.zeroize (View.ofArray outBlk16)
+                            Octets.zeroize (View.ofArray a8)
+                            AesCore.zeroizeScratch sc
+                            Ok ()
+                        else
+                            let rBuf : int array = Array.zeroCreate paddedLen
+                            let mutable i = 0
+                            while i < ptLen do
+                                rBuf.[i] <- plaintext.[i]
+                                i <- i + 1
+                            kwWrapLoop sc n a8 rBuf inBlk16 outBlk16
+                            i <- 0
+                            while i < 8 do
+                                outCiphertext.[i] <- a8.[i]
+                                i <- i + 1
+                            i <- 0
+                            while i < paddedLen do
+                                outCiphertext.[8 + i] <- rBuf.[i]
+                                i <- i + 1
+                            Octets.zeroize (View.ofArray a8)
+                            Octets.zeroize (View.ofArray rBuf)
+                            AesCore.zeroizeScratch sc
+                            Ok ()
+
+    // RFC 5649 AES-256-KWP Unwrap-With-Padding: ciphertext length >= 16 and multiple of 8.
+    // Returns Ok mli (exact unwrapped plaintext byte count) after constant-time AIV, MLI, and zero-padding checks.
+    // Zeroizes outPlaintext on ANY failure and zeroizes any unused tail bytes in outPlaintext on success.
+    let unwrapPad256Into (kek32: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<int, CryptoError> =
+        let ctLen = View.length ciphertext
+        if View.length kek32 <> KEY_LEN || ctLen < 16 || (ctLen &&& 7) <> 0 || ctLen > MAX_KW_BYTES + 8 then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badC = Octets.findInvalidOctet ciphertext
+            if badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc kek32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let paddedLen = ctLen - 8
+                    let n = paddedLen >>> 3
+                    let a8 : int array = Array.zeroCreate 8
+                    let rBuf : int array = Array.zeroCreate paddedLen
+                    let inBlk16 : int array = Array.zeroCreate 16
+                    let outBlk16 : int array = Array.zeroCreate 16
+                    if n = 1 then
+                        let mutable i = 0
+                        while i < 16 do
+                            inBlk16.[i] <- ciphertext.[i]
+                            i <- i + 1
+                        AesCore.decryptBlockWithScratch sc inBlk16 outBlk16
+                        i <- 0
+                        while i < 8 do
+                            a8.[i] <- outBlk16.[i]
+                            rBuf.[i] <- outBlk16.[8 + i]
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray inBlk16)
+                        Octets.zeroize (View.ofArray outBlk16)
+                    else
+                        let mutable i = 0
+                        while i < 8 do
+                            a8.[i] <- ciphertext.[i]
+                            i <- i + 1
+                        i <- 0
+                        while i < paddedLen do
+                            rBuf.[i] <- ciphertext.[8 + i]
+                            i <- i + 1
+                        kwUnwrapLoop sc n a8 rBuf inBlk16 outBlk16
+
+                    // Branchless constant-time RFC 5649 §3 verification:
+                    // prefix == 0xA65959A6, 8*(n-1) < MLI <= 8*n, trailing pad bytes == 0x00.
+                    let mutable prefixDiff = 0
+                    prefixDiff <- prefixDiff ||| (a8.[0] ^^^ kwpAivPrefix.[0])
+                    prefixDiff <- prefixDiff ||| (a8.[1] ^^^ kwpAivPrefix.[1])
+                    prefixDiff <- prefixDiff ||| (a8.[2] ^^^ kwpAivPrefix.[2])
+                    prefixDiff <- prefixDiff ||| (a8.[3] ^^^ kwpAivPrefix.[3])
+                    let mli = AesCore.loadU32BeArray a8 4
+                    let minMli = paddedLen - 7
+                    let geMin = ((mli - minMli) >>> 63) &&& 1
+                    let leMax = ((paddedLen - mli) >>> 63) &&& 1
+                    let rangeFail = geMin ||| leMax
+                    let rangeOkMask = 0 - ((rangeFail ^^^ 1) &&& 1)
+                    let padLen = (paddedLen - mli) &&& rangeOkMask
+                    // Constant-time check across all 7 possible trailing padding slots (zero conditional branch before authFail).
+                    let mutable padBad = 0
+                    let mutable p = 0
+                    while p < 7 do
+                        let isPad = ((p - padLen) >>> 63) &&& 1
+                        let mask = 0 - isPad
+                        padBad <- padBad ||| (rBuf.[paddedLen - 1 - p] &&& mask)
+                        p <- p + 1
+                    let authFail = prefixDiff ||| rangeFail ||| padBad
+                    if authFail <> 0 then
+                        Octets.zeroize (View.ofArray a8)
+                        Octets.zeroize (View.ofArray rBuf)
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize outPlaintext
+                        Error AuthenticationFailed
+                    elif View.length outPlaintext < mli then
+                        Octets.zeroize (View.ofArray a8)
+                        Octets.zeroize (View.ofArray rBuf)
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize outPlaintext
+                        Error InvalidLength
+                    else
+                        let mutable i = 0
+                        while i < mli do
+                            outPlaintext.[i] <- rBuf.[i]
+                            i <- i + 1
+                        while i < View.length outPlaintext do
+                            outPlaintext.[i] <- 0
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray a8)
+                        Octets.zeroize (View.ofArray rBuf)
+                        AesCore.zeroizeScratch sc
+                        Ok mli

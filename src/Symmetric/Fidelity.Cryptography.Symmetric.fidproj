@@ -1,7 +1,7 @@
 [package]
 name = "Fidelity.Cryptography.Symmetric"
 version = "0.2.0"
-description = "First-party Pure-NTU Clef AEAD ciphers: portable ChaCha20-Poly1305 (RFC 8439) and bitsliced constant-time software AES-256 + GHASH + GCM (FIPS 197 / SP 800-38D) with MBS sealing envelope (#27, CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+description = "First-party Pure-NTU Clef symmetric modes: ChaCha20-Poly1305, XChaCha20-Poly1305, bitsliced constant-time AES-128/192/256 core, AES-256/192/128-GCM, AES-256-GCM-SIV, AES-256-CCM, AES-256-KW/KWP, AES-256-CMAC, AES-256-XTS, AES-256-CTR, decrypt-only AES-256-CBC, and MBS sealing (SafeSSL#24, CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12)"
 
 [compilation]
 target = "library"
@@ -19,6 +19,11 @@ output = "fidelity_cryptography_symmetric"
 output_kind = "library"
 sources = [
     "ChaCha20Poly1305.clef",
+    "AesCore.clef",
     "Aes256Gcm.clef",
+    "AesKeyWrap.clef",
+    "AesCmac.clef",
+    "AesAeadModes.clef",
+    "AesAmberModes.clef",
     "MbsSealing.clef"
 ]

@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.Cryptography.SymmetricModesTests"
+version = "0.2.0"
+description = "SafeSSL#24 NIST ACVP / RFC 3394 / RFC 5649 / SP 800-38B / SP 800-38D / RFC 8452 / RFC 3610 / XChaCha20 / IEEE 1619 / SP 800-38A symmetric mode KATs, negative zeroization controls, and OpenSSL 4.1.1 CLI oracle harness"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Symmetric = { path = "../src/Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
+
+[build]
+output = "Fidelity.Cryptography.SymmetricModesTests"
+output_kind = "executable"
+sources = [
+    "SymmetricModesTests.clef"
+]

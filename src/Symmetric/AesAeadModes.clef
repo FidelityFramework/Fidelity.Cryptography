@@ -1,0 +1,815 @@
+///{ Tier Green AEAD symmetric modes in Fidelity.Cryptography (SafeSSL#24, SAFESSL-ADL-00,
+     SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08):
+     - AES-192-GCM (NIST SP 800-38D) over constant-time bitsliced AesCore.
+     - AES-256-GCM-SIV (RFC 8452) nonce-misuse-resistant AEAD over AesCore + constant-time POLYVAL.
+     - AES-256-CCM (RFC 3610 / NIST SP 800-38C) enforcing 7..13B nonce and >=64-bit tag {8,10,12,14,16}.
+     - XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha) over HChaCha20 + existing ChaCha20Poly1305.
+     Every open path verifies tag in constant time and zeroizes outPlaintext on ANY error.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module Fidelity.Cryptography.Symmetric.AesAeadModes
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.AesCore
+open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+
+signature
+    val sealAes192GcmInto (key24: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val openAes192GcmInto (key24: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val sealAes256GcmSivInto (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val openAes256GcmSivInto (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val sealAes256CcmInto (key32: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag: View<int>) : Result<unit, CryptoError>
+    val openAes256CcmInto (key32: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+    val hchacha20Into (key32: ReadOnlyView<int>) (nonce16: ReadOnlyView<int>) (outSubkey32: View<int>) : Result<unit, CryptoError>
+    val sealXChaCha20Poly1305Into (key32: ReadOnlyView<int>) (nonce24: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>
+    val openXChaCha20Poly1305Into (key32: ReadOnlyView<int>) (nonce24: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<unit, CryptoError>
+end
+module AesAeadModes : gradeZero =
+    let literal W32 = 4294967295
+    let literal BLOCK_LEN = 16
+    let literal TAG16_LEN = 16
+    // RFC 8452 §6: max plaintext length = 2^36 bytes.
+    let literal MAX_GCM_SIV_BYTES = 68719476736
+
+    // RFC 8439 / draft-irtf-cfrg-xchacha "expand 32-byte k" constants.
+    let literal CHACHA_C0 = 1634760805
+    let literal CHACHA_C1 = 857760878
+    let literal CHACHA_C2 = 2036477234
+    let literal CHACHA_C3 = 1797285236
+
+    // =========================================================================
+    // 1. AES-192-GCM (NIST SP 800-38D)
+    // =========================================================================
+
+    let sealAes192GcmInto
+        (key24: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<unit, CryptoError> =
+        AesCore.gcmSealCore 24 key24 iv aad plaintext outCiphertext outTag16
+
+    let openAes192GcmInto
+        (key24: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        AesCore.gcmOpenCore 24 key24 iv aad ciphertext tag16 outPlaintext
+
+    // =========================================================================
+    // 2. AES-256-GCM-SIV (RFC 8452)
+    // =========================================================================
+
+    let gcmSivDeriveKeys
+        (sc: AesScratch)
+        (nonce12: ReadOnlyView<int>)
+        (authKey16: int array)
+        (encKey32: int array)
+        (ctrBlk16: int array)
+        (outBlk16: int array) : unit =
+        let mutable i = 0
+        while i < 12 do
+            ctrBlk16.[4 + i] <- nonce12.[i]
+            i <- i + 1
+        let mutable idx = 0
+        while idx < 6 do
+            AesCore.storeU32LeArray ctrBlk16 0 idx
+            AesCore.encryptBlockWithScratch sc ctrBlk16 outBlk16
+            let mutable k = 0
+            while k < 8 do
+                if idx = 0 then authKey16.[k] <- outBlk16.[k]
+                elif idx = 1 then authKey16.[8 + k] <- outBlk16.[k]
+                elif idx = 2 then encKey32.[k] <- outBlk16.[k]
+                elif idx = 3 then encKey32.[8 + k] <- outBlk16.[k]
+                elif idx = 4 then encKey32.[16 + k] <- outBlk16.[k]
+                else encKey32.[24 + k] <- outBlk16.[k]
+                k <- k + 1
+            idx <- idx + 1
+        Octets.zeroize (View.ofArray ctrBlk16)
+        Octets.zeroize (View.ofArray outBlk16)
+
+    let polyvalUpdatePaddedView (yW: int array) (hGhashW4: int array) (blk16: int array) (rev16: int array) (zW: int array) (vW: int array) (src: ReadOnlyView<int>) : unit =
+        let len = View.length src
+        let mutable off = 0
+        while len - off >= 16 do
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- src.[off + i]
+                i <- i + 1
+            AesCore.polyvalUpdateBlock yW hGhashW4 blk16 rev16 zW vW
+            off <- off + 16
+        let rem = len - off
+        if rem > 0 then
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- 0
+                i <- i + 1
+            i <- 0
+            while i < rem do
+                blk16.[i] <- src.[off + i]
+                i <- i + 1
+            AesCore.polyvalUpdateBlock yW hGhashW4 blk16 rev16 zW vW
+        Octets.zeroize (View.ofArray blk16)
+
+    let gcmSivComputeTag
+        (encSc: AesScratch)
+        (authKey16: int array)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (pt: ReadOnlyView<int>)
+        (outTag16: int array) : unit =
+        let hGhashW4 : int array = Array.zeroCreate 4
+        let yW : int array = Array.zeroCreate 4
+        let zW : int array = Array.zeroCreate 4
+        let vW : int array = Array.zeroCreate 4
+        let blk16 : int array = Array.zeroCreate 16
+        let rev16 : int array = Array.zeroCreate 16
+        let s16 : int array = Array.zeroCreate 16
+        AesCore.polyvalInitKey authKey16 hGhashW4 rev16
+        polyvalUpdatePaddedView yW hGhashW4 blk16 rev16 zW vW aad
+        polyvalUpdatePaddedView yW hGhashW4 blk16 rev16 zW vW pt
+        AesCore.storeU64LeArray blk16 0 ((View.length aad) <<< 3)
+        AesCore.storeU64LeArray blk16 8 ((View.length pt) <<< 3)
+        AesCore.polyvalUpdateBlock yW hGhashW4 blk16 rev16 zW vW
+        AesCore.polyvalFinishBytes yW s16 rev16
+        let mutable i = 0
+        while i < 12 do
+            s16.[i] <- s16.[i] ^^^ nonce12.[i]
+            i <- i + 1
+        s16.[15] <- s16.[15] &&& 0x7F
+        AesCore.encryptBlockWithScratch encSc s16 outTag16
+        Octets.zeroize (View.ofArray hGhashW4)
+        Octets.zeroize (View.ofArray yW)
+        Octets.zeroize (View.ofArray zW)
+        Octets.zeroize (View.ofArray vW)
+        Octets.zeroize (View.ofArray blk16)
+        Octets.zeroize (View.ofArray rev16)
+        Octets.zeroize (View.ofArray s16)
+
+    // Overlap-safe RFC 8452 CTR XOR: stages into private tmpOut before writing output.
+    let gcmSivCtrXorInto
+        (encSc: AesScratch)
+        (tag16: int array)
+        (input: ReadOnlyView<int>)
+        (output: View<int>) : unit =
+        let len = View.length input
+        let tmpOut : int array = Array.zeroCreate len
+        let ctr16 : int array = Array.zeroCreate 16
+        let ks16 : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < 16 do
+            ctr16.[i] <- tag16.[i]
+            i <- i + 1
+        ctr16.[15] <- ctr16.[15] ||| 0x80
+        let mutable off = 0
+        while off < len do
+            AesCore.encryptBlockWithScratch encSc ctr16 ks16
+            let rem = len - off
+            let take = if rem < 16 then rem else 16
+            let mutable k = 0
+            while k < take do
+                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+            Octets.zeroize (View.ofArray ks16)
+            // RFC 8452 §4: increment little-endian 32-bit counter word ctr[0..3] mod 2^32.
+            let nextCtr = (AesCore.loadU32LeArray ctr16 0 + 1) &&& W32
+            AesCore.storeU32LeArray ctr16 0 nextCtr
+            off <- off + take
+        i <- 0
+        while i < len do
+            output.[i] <- tmpOut.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray tmpOut)
+        Octets.zeroize (View.ofArray ctr16)
+
+    let sealAes256GcmSivInto
+        (key32: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> 32 || View.length nonce12 <> 12 || View.length outTag16 <> TAG16_LEN
+           || View.length plaintext <> View.length outCiphertext
+           || View.length plaintext > MAX_GCM_SIV_BYTES || View.length aad > MAX_GCM_SIV_BYTES then
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet nonce12
+            let badA = Octets.findInvalidOctet aad
+            let badP = Octets.findInvalidOctet plaintext
+            if badN <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badN)
+            elif badA <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badA)
+            elif badP <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badP)
+            else
+                let kdfSc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch kdfSc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch kdfSc
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag16
+                    Error e
+                | Ok () ->
+                    let authKey16 : int array = Array.zeroCreate 16
+                    let encKey32 : int array = Array.zeroCreate 32
+                    let ctrBlk16 : int array = Array.zeroCreate 16
+                    let outBlk16 : int array = Array.zeroCreate 16
+                    gcmSivDeriveKeys kdfSc nonce12 authKey16 encKey32 ctrBlk16 outBlk16
+                    AesCore.zeroizeScratch kdfSc
+                    let encSc = AesCore.createScratch ()
+                    match AesCore.expandKeyWithScratch encSc (View.asReadOnly (View.ofArray encKey32)) with
+                    | Error e ->
+                        Octets.zeroize (View.ofArray authKey16)
+                        Octets.zeroize (View.ofArray encKey32)
+                        AesCore.zeroizeScratch encSc
+                        Octets.zeroize outCiphertext
+                        Octets.zeroize outTag16
+                        Error e
+                    | Ok () ->
+                        let tagArr : int array = Array.zeroCreate 16
+                        gcmSivComputeTag encSc authKey16 nonce12 aad plaintext tagArr
+                        gcmSivCtrXorInto encSc tagArr plaintext outCiphertext
+                        let mutable i = 0
+                        while i < 16 do
+                            outTag16.[i] <- tagArr.[i]
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray tagArr)
+                        Octets.zeroize (View.ofArray authKey16)
+                        Octets.zeroize (View.ofArray encKey32)
+                        AesCore.zeroizeScratch encSc
+                        Ok ()
+
+    // RFC 8452 AES-256-GCM-SIV Open: decrypts into private staging buffer first; caller outPlaintext
+    // is never written with unauthenticated plaintext and is zeroized on any failure.
+    let openAes256GcmSivInto
+        (key32: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let ctLen = View.length ciphertext
+        if View.length key32 <> 32 || View.length nonce12 <> 12 || View.length tag16 <> TAG16_LEN
+           || ctLen <> View.length outPlaintext
+           || ctLen > MAX_GCM_SIV_BYTES || View.length aad > MAX_GCM_SIV_BYTES then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet nonce12
+            let badA = Octets.findInvalidOctet aad
+            let badC = Octets.findInvalidOctet ciphertext
+            let badT = Octets.findInvalidOctet tag16
+            if badN <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badN)
+            elif badA <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badA)
+            elif badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            elif badT <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badT)
+            else
+                let kdfSc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch kdfSc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch kdfSc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let authKey16 : int array = Array.zeroCreate 16
+                    let encKey32 : int array = Array.zeroCreate 32
+                    let ctrBlk16 : int array = Array.zeroCreate 16
+                    let outBlk16 : int array = Array.zeroCreate 16
+                    gcmSivDeriveKeys kdfSc nonce12 authKey16 encKey32 ctrBlk16 outBlk16
+                    AesCore.zeroizeScratch kdfSc
+                    let encSc = AesCore.createScratch ()
+                    match AesCore.expandKeyWithScratch encSc (View.asReadOnly (View.ofArray encKey32)) with
+                    | Error e ->
+                        Octets.zeroize (View.ofArray authKey16)
+                        Octets.zeroize (View.ofArray encKey32)
+                        AesCore.zeroizeScratch encSc
+                        Octets.zeroize outPlaintext
+                        Error e
+                    | Ok () ->
+                        let inTagArr : int array = Array.zeroCreate 16
+                        let mutable i = 0
+                        while i < 16 do
+                            inTagArr.[i] <- tag16.[i]
+                            i <- i + 1
+                        let tmpPt : int array = Array.zeroCreate ctLen
+                        gcmSivCtrXorInto encSc inTagArr ciphertext (View.ofArray tmpPt)
+                        let expectedTag : int array = Array.zeroCreate 16
+                        gcmSivComputeTag encSc authKey16 nonce12 aad (View.asReadOnly (View.ofArray tmpPt)) expectedTag
+                        let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray expectedTag)) tag16
+                        Octets.zeroize (View.ofArray inTagArr)
+                        Octets.zeroize (View.ofArray expectedTag)
+                        Octets.zeroize (View.ofArray authKey16)
+                        Octets.zeroize (View.ofArray encKey32)
+                        AesCore.zeroizeScratch encSc
+                        if tagOk then
+                            i <- 0
+                            while i < ctLen do
+                                outPlaintext.[i] <- tmpPt.[i]
+                                i <- i + 1
+                            Octets.zeroize (View.ofArray tmpPt)
+                            Ok ()
+                        else
+                            Octets.zeroize (View.ofArray tmpPt)
+                            Octets.zeroize outPlaintext
+                            Error AuthenticationFailed
+
+    // =========================================================================
+    // 3. AES-256-CCM (RFC 3610 / NIST SP 800-38C)
+    // =========================================================================
+
+    let isValidCcmTagLen (tLen: int) : bool =
+        tLen = 8 || tLen = 10 || tLen = 12 || tLen = 14 || tLen = 16
+
+    let ccmPayloadFitsL (ptLen: int) (lBytes: int) : bool =
+        if ptLen < 0 then false
+        elif lBytes >= 8 then true
+        else
+            let maxLen = 1 <<< (lBytes * 8)
+            ptLen < maxLen
+
+    let ccmCbcStep (sc: AesScratch) (macX: int array) (blk16: int array) : unit =
+        let mutable i = 0
+        while i < 16 do
+            blk16.[i] <- macX.[i] ^^^ blk16.[i]
+            i <- i + 1
+        AesCore.encryptBlockWithScratch sc blk16 macX
+
+    let ccmComputeMac
+        (sc: AesScratch)
+        (nonce: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (pt: ReadOnlyView<int>)
+        (tagLen: int)
+        (outT16: int array) : unit =
+        let nLen = View.length nonce
+        let lBytes = 15 - nLen
+        let aadLen = View.length aad
+        let ptLen = View.length pt
+        let blk16 : int array = Array.zeroCreate 16
+        let macX : int array = Array.zeroCreate 16
+
+        // B_0: flags | nonce[0..nLen-1] | big-endian L-byte ptLen
+        let aadBit = if aadLen > 0 then 64 else 0
+        let mField = ((tagLen - 2) >>> 1) <<< 3
+        let lField = lBytes - 1
+        blk16.[0] <- aadBit ||| mField ||| lField
+        let mutable i = 0
+        while i < nLen do
+            blk16.[1 + i] <- nonce.[i]
+            i <- i + 1
+        i <- 0
+        while i < lBytes do
+            let shift = (lBytes - 1 - i) * 8
+            blk16.[1 + nLen + i] <- if shift >= 63 then 0 else (ptLen >>> shift) &&& 255
+            i <- i + 1
+        AesCore.encryptBlockWithScratch sc blk16 macX
+
+        // Optional AAD formatting (SP 800-38C §A.2.2)
+        if aadLen > 0 then
+            let mutable bPos = 0
+            if aadLen < 65280 then
+                blk16.[0] <- (aadLen >>> 8) &&& 255
+                blk16.[1] <- aadLen &&& 255
+                bPos <- 2
+            elif aadLen <= W32 then
+                blk16.[0] <- 0xFF
+                blk16.[1] <- 0xFE
+                AesCore.storeU32BeArray blk16 2 aadLen
+                bPos <- 6
+            else
+                blk16.[0] <- 0xFF
+                blk16.[1] <- 0xFF
+                AesCore.storeU64BeArray blk16 2 aadLen
+                bPos <- 10
+            let mutable aPos = 0
+            while aPos < aadLen do
+                let remA = aadLen - aPos
+                let remB = 16 - bPos
+                let take = if remA < remB then remA else remB
+                let mutable k = 0
+                while k < take do
+                    blk16.[bPos + k] <- aad.[aPos + k]
+                    k <- k + 1
+                bPos <- bPos + take
+                aPos <- aPos + take
+                if bPos = 16 then
+                    ccmCbcStep sc macX blk16
+                    bPos <- 0
+            if bPos > 0 then
+                while bPos < 16 do
+                    blk16.[bPos] <- 0
+                    bPos <- bPos + 1
+                ccmCbcStep sc macX blk16
+
+        // Plaintext blocks zero-padded to 16-byte boundary
+        let mutable pPos = 0
+        while pPos < ptLen do
+            let remP = ptLen - pPos
+            let take = if remP < 16 then remP else 16
+            let mutable k = 0
+            while k < take do
+                blk16.[k] <- pt.[pPos + k]
+                k <- k + 1
+            while k < 16 do
+                blk16.[k] <- 0
+                k <- k + 1
+            ccmCbcStep sc macX blk16
+            pPos <- pPos + take
+
+        i <- 0
+        while i < 16 do
+            outT16.[i] <- macX.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray blk16)
+        Octets.zeroize (View.ofArray macX)
+
+    let ccmBuildCtrBlock (ctr16: int array) (nonce: ReadOnlyView<int>) (counterVal: int) : unit =
+        let nLen = View.length nonce
+        let lBytes = 15 - nLen
+        ctr16.[0] <- lBytes - 1
+        let mutable i = 0
+        while i < nLen do
+            ctr16.[1 + i] <- nonce.[i]
+            i <- i + 1
+        i <- 0
+        while i < lBytes do
+            let shift = (lBytes - 1 - i) * 8
+            ctr16.[1 + nLen + i] <- if shift >= 63 then 0 else (counterVal >>> shift) &&& 255
+            i <- i + 1
+
+    // Overlap-safe SP 800-38C CTR XOR: stages into private tmpOut before writing output.
+    let ccmCtrXorPayload (sc: AesScratch) (nonce: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : unit =
+        let len = View.length input
+        let tmpOut : int array = Array.zeroCreate len
+        let ctr16 : int array = Array.zeroCreate 16
+        let ks16 : int array = Array.zeroCreate 16
+        let mutable blkCtr = 1
+        let mutable off = 0
+        while off < len do
+            ccmBuildCtrBlock ctr16 nonce blkCtr
+            AesCore.encryptBlockWithScratch sc ctr16 ks16
+            let rem = len - off
+            let take = if rem < 16 then rem else 16
+            let mutable k = 0
+            while k < take do
+                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+            Octets.zeroize (View.ofArray ks16)
+            off <- off + take
+            blkCtr <- blkCtr + 1
+        let mutable i = 0
+        while i < len do
+            output.[i] <- tmpOut.[i]
+            i <- i + 1
+        Octets.zeroize (View.ofArray tmpOut)
+        Octets.zeroize (View.ofArray ctr16)
+
+    let sealAes256CcmInto
+        (key32: ReadOnlyView<int>)
+        (nonce: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag: View<int>) : Result<unit, CryptoError> =
+        let nLen = View.length nonce
+        let tLen = View.length outTag
+        let ptLen = View.length plaintext
+        if View.length key32 <> 32 || nLen < 7 || nLen > 13 || not (isValidCcmTagLen tLen)
+           || ptLen <> View.length outCiphertext || not (ccmPayloadFitsL ptLen (15 - nLen)) then
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet nonce
+            let badA = Octets.findInvalidOctet aad
+            let badP = Octets.findInvalidOctet plaintext
+            if badN <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag
+                Error (InvalidOctet badN)
+            elif badA <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag
+                Error (InvalidOctet badA)
+            elif badP <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag
+                Error (InvalidOctet badP)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag
+                    Error e
+                | Ok () ->
+                    let tArr : int array = Array.zeroCreate 16
+                    let a0 : int array = Array.zeroCreate 16
+                    let s0 : int array = Array.zeroCreate 16
+                    let tmpTag : int array = Array.zeroCreate tLen
+                    let tmpCt : int array = Array.zeroCreate ptLen
+                    ccmComputeMac sc nonce aad plaintext tLen tArr
+                    ccmBuildCtrBlock a0 nonce 0
+                    AesCore.encryptBlockWithScratch sc a0 s0
+                    let mutable i = 0
+                    while i < tLen do
+                        tmpTag.[i] <- tArr.[i] ^^^ s0.[i]
+                        i <- i + 1
+                    ccmCtrXorPayload sc nonce plaintext (View.ofArray tmpCt)
+                    i <- 0
+                    while i < ptLen do
+                        outCiphertext.[i] <- tmpCt.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < tLen do
+                        outTag.[i] <- tmpTag.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpCt)
+                    Octets.zeroize (View.ofArray tmpTag)
+                    Octets.zeroize (View.ofArray tArr)
+                    Octets.zeroize (View.ofArray a0)
+                    Octets.zeroize (View.ofArray s0)
+                    AesCore.zeroizeScratch sc
+                    Ok ()
+
+    // RFC 3610 / SP 800-38C AES-256-CCM Open: decrypts into private staging buffer first; caller outPlaintext
+    // is never written with unauthenticated plaintext and is zeroized on any failure.
+    let openAes256CcmInto
+        (key32: ReadOnlyView<int>)
+        (nonce: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        let nLen = View.length nonce
+        let tLen = View.length tag
+        let ctLen = View.length ciphertext
+        if View.length key32 <> 32 || nLen < 7 || nLen > 13 || not (isValidCcmTagLen tLen)
+           || ctLen <> View.length outPlaintext || not (ccmPayloadFitsL ctLen (15 - nLen)) then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet nonce
+            let badA = Octets.findInvalidOctet aad
+            let badC = Octets.findInvalidOctet ciphertext
+            let badT = Octets.findInvalidOctet tag
+            if badN <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badN)
+            elif badA <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badA)
+            elif badC <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badC)
+            elif badT <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badT)
+            else
+                let sc = AesCore.createScratch ()
+                match AesCore.expandKeyWithScratch sc key32 with
+                | Error e ->
+                    AesCore.zeroizeScratch sc
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let tmpPt : int array = Array.zeroCreate ctLen
+                    ccmCtrXorPayload sc nonce ciphertext (View.ofArray tmpPt)
+                    let tArr : int array = Array.zeroCreate 16
+                    let a0 : int array = Array.zeroCreate 16
+                    let s0 : int array = Array.zeroCreate 16
+                    let expectedTag : int array = Array.zeroCreate tLen
+                    ccmComputeMac sc nonce aad (View.asReadOnly (View.ofArray tmpPt)) tLen tArr
+                    ccmBuildCtrBlock a0 nonce 0
+                    AesCore.encryptBlockWithScratch sc a0 s0
+                    let mutable i = 0
+                    while i < tLen do
+                        expectedTag.[i] <- tArr.[i] ^^^ s0.[i]
+                        i <- i + 1
+                    let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray expectedTag)) tag
+                    Octets.zeroize (View.ofArray tArr)
+                    Octets.zeroize (View.ofArray a0)
+                    Octets.zeroize (View.ofArray s0)
+                    Octets.zeroize (View.ofArray expectedTag)
+                    AesCore.zeroizeScratch sc
+                    if tagOk then
+                        i <- 0
+                        while i < ctLen do
+                            outPlaintext.[i] <- tmpPt.[i]
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray tmpPt)
+                        Ok ()
+                    else
+                        Octets.zeroize (View.ofArray tmpPt)
+                        Octets.zeroize outPlaintext
+                        Error AuthenticationFailed
+
+    // =========================================================================
+    // 4. XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha over ChaCha20Poly1305)
+    // =========================================================================
+
+    let rotl32 (x: int) (n: int) : int =
+        ((x <<< n) ||| (x >>> (32 - n))) &&& W32
+
+    let loadU32LeView (src: ReadOnlyView<int>) (off: int) : int =
+        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+
+    let chachaQR (st: int array) (a: int) (b: int) (c: int) (d: int) : unit =
+        let mutable va = st.[a]
+        let mutable vb = st.[b]
+        let mutable vc = st.[c]
+        let mutable vd = st.[d]
+        va <- (va + vb) &&& W32
+        vd <- rotl32 (vd ^^^ va) 16
+        vc <- (vc + vd) &&& W32
+        vb <- rotl32 (vb ^^^ vc) 12
+        va <- (va + vb) &&& W32
+        vd <- rotl32 (vd ^^^ va) 8
+        vc <- (vc + vd) &&& W32
+        vb <- rotl32 (vb ^^^ vc) 7
+        st.[a] <- va
+        st.[b] <- vb
+        st.[c] <- vc
+        st.[d] <- vd
+
+    // HChaCha20 (draft-irtf-cfrg-xchacha §2.2): 20 ChaCha rounds without final addition,
+    // returning words 0..3 and 12..15 as the 32-byte subkey.
+    let hchacha20Into (key32: ReadOnlyView<int>) (nonce16: ReadOnlyView<int>) (outSubkey32: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> 32 || View.length nonce16 <> 16 || View.length outSubkey32 <> 32 then
+            Octets.zeroize outSubkey32
+            Error InvalidLength
+        else
+            let badK = Octets.findInvalidOctet key32
+            let badN = Octets.findInvalidOctet nonce16
+            if badK <> -1 then
+                Octets.zeroize outSubkey32
+                Error (InvalidOctet badK)
+            elif badN <> -1 then
+                Octets.zeroize outSubkey32
+                Error (InvalidOctet badN)
+            else
+                let st : int array = Array.zeroCreate 16
+                st.[0] <- CHACHA_C0
+                st.[1] <- CHACHA_C1
+                st.[2] <- CHACHA_C2
+                st.[3] <- CHACHA_C3
+                let mutable i = 0
+                while i < 8 do
+                    st.[4 + i] <- loadU32LeView key32 (i * 4)
+                    i <- i + 1
+                i <- 0
+                while i < 4 do
+                    st.[12 + i] <- loadU32LeView nonce16 (i * 4)
+                    i <- i + 1
+                let mutable round = 0
+                while round < 10 do
+                    chachaQR st 0 4 8 12
+                    chachaQR st 1 5 9 13
+                    chachaQR st 2 6 10 14
+                    chachaQR st 3 7 11 15
+                    chachaQR st 0 5 10 15
+                    chachaQR st 1 6 11 12
+                    chachaQR st 2 7 8 13
+                    chachaQR st 3 4 9 14
+                    round <- round + 1
+                let outArr : int array = Array.zeroCreate 32
+                i <- 0
+                while i < 4 do
+                    AesCore.storeU32LeArray outArr (i * 4) st.[i]
+                    AesCore.storeU32LeArray outArr (16 + i * 4) st.[12 + i]
+                    i <- i + 1
+                i <- 0
+                while i < 32 do
+                    outSubkey32.[i] <- outArr.[i]
+                    i <- i + 1
+                Octets.zeroize (View.ofArray st)
+                Octets.zeroize (View.ofArray outArr)
+                Ok ()
+
+    let sealXChaCha20Poly1305Into
+        (key32: ReadOnlyView<int>)
+        (nonce24: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> 32 || View.length nonce24 <> 24 || View.length outTag16 <> TAG16_LEN
+           || View.length plaintext <> View.length outCiphertext then
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet nonce24
+            if badN <> -1 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (InvalidOctet badN)
+            else
+                let subkey : int array = Array.zeroCreate 32
+                let subNonce : int array = Array.zeroCreate 12
+                match hchacha20Into key32 (View.slice 0 15 nonce24) (View.ofArray subkey) with
+                | Error e ->
+                    Octets.zeroize (View.ofArray subkey)
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag16
+                    Error e
+                | Ok () ->
+                    let ptLen = View.length plaintext
+                    let tmpCt : int array = Array.zeroCreate ptLen
+                    let tmpTag : int array = Array.zeroCreate TAG16_LEN
+                    let mutable i = 0
+                    while i < 8 do
+                        subNonce.[4 + i] <- nonce24.[16 + i]
+                        i <- i + 1
+                    let res = ChaCha20Poly1305.sealInto (View.asReadOnly (View.ofArray subkey)) (View.asReadOnly (View.ofArray subNonce)) aad plaintext (View.ofArray tmpCt) (View.ofArray tmpTag)
+                    Octets.zeroize (View.ofArray subkey)
+                    Octets.zeroize (View.ofArray subNonce)
+                    match res with
+                    | Ok () ->
+                        i <- 0
+                        while i < ptLen do
+                            outCiphertext.[i] <- tmpCt.[i]
+                            i <- i + 1
+                        i <- 0
+                        while i < TAG16_LEN do
+                            outTag16.[i] <- tmpTag.[i]
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray tmpCt)
+                        Octets.zeroize (View.ofArray tmpTag)
+                        Ok ()
+                    | Error e ->
+                        Octets.zeroize (View.ofArray tmpCt)
+                        Octets.zeroize (View.ofArray tmpTag)
+                        Octets.zeroize outCiphertext
+                        Octets.zeroize outTag16
+                        Error e
+
+    let openXChaCha20Poly1305Into
+        (key32: ReadOnlyView<int>)
+        (nonce24: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<unit, CryptoError> =
+        if View.length key32 <> 32 || View.length nonce24 <> 24 || View.length tag16 <> TAG16_LEN
+           || View.length ciphertext <> View.length outPlaintext then
+            Octets.zeroize outPlaintext
+            Error InvalidLength
+        else
+            let badN = Octets.findInvalidOctet nonce24
+            if badN <> -1 then
+                Octets.zeroize outPlaintext
+                Error (InvalidOctet badN)
+            else
+                let subkey : int array = Array.zeroCreate 32
+                let subNonce : int array = Array.zeroCreate 12
+                match hchacha20Into key32 (View.slice 0 15 nonce24) (View.ofArray subkey) with
+                | Error e ->
+                    Octets.zeroize (View.ofArray subkey)
+                    Octets.zeroize outPlaintext
+                    Error e
+                | Ok () ->
+                    let ctLen = View.length ciphertext
+                    let tmpPt : int array = Array.zeroCreate ctLen
+                    let mutable i = 0
+                    while i < 8 do
+                        subNonce.[4 + i] <- nonce24.[16 + i]
+                        i <- i + 1
+                    let res = ChaCha20Poly1305.openInto (View.asReadOnly (View.ofArray subkey)) (View.asReadOnly (View.ofArray subNonce)) aad ciphertext tag16 (View.ofArray tmpPt)
+                    Octets.zeroize (View.ofArray subkey)
+                    Octets.zeroize (View.ofArray subNonce)
+                    match res with
+                    | Ok () ->
+                        i <- 0
+                        while i < ctLen do
+                            outPlaintext.[i] <- tmpPt.[i]
+                            i <- i + 1
+                        Octets.zeroize (View.ofArray tmpPt)
+                        Ok ()
+                    | Error e ->
+                        Octets.zeroize (View.ofArray tmpPt)
+                        Octets.zeroize outPlaintext
+                        Error e

@@ -1,0 +1,1159 @@
+module Fidelity.Cryptography.Tests.SymmetricModesTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.AesCore
+open Fidelity.Cryptography.Symmetric.AesKeyWrap
+open Fidelity.Cryptography.Symmetric.AesCmac
+open Fidelity.Cryptography.Symmetric.AesAeadModes
+open Fidelity.Cryptography.Symmetric.AesAmberModes
+
+let hexChars : int array =
+    [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+
+let toHex (bytes: int array) : string =
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
+    let mutable ok = true
+    let mutable i = 0
+    while i < bytes.Length && ok do
+        let b = bytes.[i]
+        if b < 0 || b > 255 then
+            ok <- false
+        else
+            out.[i * 2] <- hexChars.[(b >>> 4) &&& 15]
+            out.[i * 2 + 1] <- hexChars.[b &&& 15]
+        i <- i + 1
+    if ok then String.fromBytes out else "INVALID_OCTET"
+
+let toHexLen (bytes: int array) (len: int) : string =
+    if len < 0 || len > bytes.Length then "INVALID_LEN"
+    else
+        let out : int array = Array.zeroCreate (len * 2)
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let b = bytes.[i]
+            if b < 0 || b > 255 then
+                ok <- false
+            else
+                out.[i * 2] <- hexChars.[(b >>> 4) &&& 15]
+                out.[i * 2 + 1] <- hexChars.[b &&& 15]
+            i <- i + 1
+        if ok then String.fromBytes out else "INVALID_OCTET"
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let fromHex (s: string) : Option<int array> =
+    if s = "empty" || s = "none" then
+        Some (Array.zeroCreate 0)
+    else
+        let raw = String.toBytes s
+        if (raw.Length &&& 1) <> 0 then None
+        else
+            let n = raw.Length / 2
+            let out : int array = Array.zeroCreate n
+            let mutable ok = true
+            let mutable i = 0
+            while i < n && ok do
+                let hi = hexNibble raw.[i * 2]
+                let lo = hexNibble raw.[i * 2 + 1]
+                if hi < 0 || lo < 0 then ok <- false
+                else out.[i] <- (hi <<< 4) ||| lo
+                i <- i + 1
+            if ok then Some out else None
+
+let mustHex (s: string) : int array =
+    match fromHex s with
+    | Some a -> a
+    | None -> Array.zeroCreate 0
+
+let allZero (buf: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < buf.Length && ok do
+        if buf.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let fillConst (buf: int array) (v: int) : unit =
+    let mutable i = 0
+    while i < buf.Length do
+        buf.[i] <- v
+        i <- i + 1
+
+let cryptoErrCode (e: CryptoError) : int =
+    match e with
+    | InvalidLength -> 1
+    | InvalidOctet idx -> 1000 + idx
+    | InvalidPublicInput -> 2
+    | AuthenticationFailed -> 3
+    | RandomUnavailable -> 4
+    | _ -> 99
+
+let isOk (res: Result<unit, CryptoError>) : bool =
+    match res with
+    | Ok () -> true
+    | Error _ -> false
+
+let isErr (expected: CryptoError) (res: Result<unit, CryptoError>) : bool =
+    match res with
+    | Error e -> cryptoErrCode e = cryptoErrCode expected
+    | Ok () -> false
+
+let isIntErr (expected: CryptoError) (res: Result<int, CryptoError>) : bool =
+    match res with
+    | Error e -> cryptoErrCode e = cryptoErrCode expected
+    | Ok _ -> false
+
+let isBoolErr (expected: CryptoError) (res: Result<bool, CryptoError>) : bool =
+    match res with
+    | Error e -> cryptoErrCode e = cryptoErrCode expected
+    | Ok _ -> false
+
+let checkCond (counts: int array) (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: {name}"
+
+let runAllTests () : int =
+    let counts : int array = Array.zeroCreate 2
+    let emptyArr : int array = Array.zeroCreate 0
+
+    // =========================================================================
+    // 1. AesCore: Exhaustive 256-element bitsliced InvSbox(Sbox(x)) == x
+    //    and FIPS 197 Appendix C AES-128/192/256 encrypt & decrypt block KATs
+    // =========================================================================
+    let mutable sboxAllOk = true
+    let mutable sb = 0
+    while sb < 256 && sboxAllOk do
+        let s = AesCore.bitsliceSboxByte sb
+        let inv = AesCore.bitsliceInvSboxByte s
+        if inv <> sb then sboxAllOk <- false
+        sb <- sb + 1
+    checkCond counts "aes_core_bitslice_invsbox_exhaustive_256" sboxAllOk
+
+    let fipsPt = mustHex "00112233445566778899aabbccddeeff"
+    let fipsK128 = mustHex "000102030405060708090a0b0c0d0e0f"
+    let fipsK192 = mustHex "000102030405060708090a0b0c0d0e0f1011121314151617"
+    let fipsK256 = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let blkCt : int array = Array.zeroCreate 16
+    let blkDec : int array = Array.zeroCreate 16
+
+    let scFips = AesCore.createScratch ()
+    let rExp128 = AesCore.expandKeyWithScratch scFips (View.asReadOnly (View.ofArray fipsK128))
+    AesCore.encryptBlockWithScratch scFips fipsPt blkCt
+    fillConst blkDec 0xAA
+    AesCore.decryptBlockWithScratch scFips blkCt blkDec
+    checkCond counts "aes128_fips197_c1_enc_dec" (isOk rExp128 && toHex blkCt = "69c4e0d86a7b0430d8cdb78070b4c55a" && toHex blkDec = toHex fipsPt)
+
+    let rExp192 = AesCore.expandKeyWithScratch scFips (View.asReadOnly (View.ofArray fipsK192))
+    AesCore.encryptBlockWithScratch scFips fipsPt blkCt
+    fillConst blkDec 0xBB
+    AesCore.decryptBlockWithScratch scFips blkCt blkDec
+    AesCore.zeroizeScratch scFips
+    checkCond counts "aes192_fips197_c2_enc_dec" (isOk rExp192 && toHex blkCt = "dda97ca4864cdfe06eaf70a0ec0d7191" && toHex blkDec = toHex fipsPt)
+
+    let rE256 = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray fipsK256)) (View.asReadOnly (View.ofArray fipsPt)) (View.ofArray blkCt)
+    fillConst blkDec 0xCC
+    let rD256 = AesCore.decryptBlockInto (View.asReadOnly (View.ofArray fipsK256)) (View.asReadOnly (View.ofArray blkCt)) (View.ofArray blkDec)
+    checkCond counts "aes256_fips197_c3_enc_dec" (isOk rE256 && isOk rD256 && toHex blkCt = "8ea2b7ca516745bfeafc49904b496089" && toHex blkDec = toHex fipsPt)
+
+    // SAFESSL-ADL-10: AesCore rejects Tier Amber 16B keys on gcmSealCore/gcmOpenCore and non-32B keys on encryptBlockInto/decryptBlockInto!
+    let isoIv12 : int array = Array.zeroCreate 12
+    let isoOut16 : int array = Array.zeroCreate 16
+    let isoTag16 : int array = Array.zeroCreate 16
+    fillConst isoOut16 0xAA
+    fillConst isoTag16 0xBB
+    let rIsoGcmS = AesCore.gcmSealCore 16 (View.asReadOnly (View.ofArray fipsK128)) (View.asReadOnly (View.ofArray isoIv12)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray fipsPt)) (View.ofArray isoOut16) (View.ofArray isoTag16)
+    let isoGcmSWiped = allZero isoOut16 && allZero isoTag16
+    fillConst isoOut16 0xCC
+    let rIsoGcmO = AesCore.gcmOpenCore 16 (View.asReadOnly (View.ofArray fipsK128)) (View.asReadOnly (View.ofArray isoIv12)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray fipsPt)) (View.asReadOnly (View.ofArray isoTag16)) (View.ofArray isoOut16)
+    let isoGcmOWiped = allZero isoOut16
+    fillConst isoOut16 0xDD
+    let rIsoBlkE = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray fipsK128)) (View.asReadOnly (View.ofArray fipsPt)) (View.ofArray isoOut16)
+    let isoBlkEWiped = allZero isoOut16
+    fillConst isoOut16 0xEE
+    let rIsoBlkD = AesCore.decryptBlockInto (View.asReadOnly (View.ofArray fipsK192)) (View.asReadOnly (View.ofArray fipsPt)) (View.ofArray isoOut16)
+    let isoBlkDWiped = allZero isoOut16
+    checkCond counts "neg_aescore_tier_amber_isolation" (
+        isErr InvalidLength rIsoGcmS && isoGcmSWiped
+        && isErr InvalidLength rIsoGcmO && isoGcmOWiped
+        && isErr InvalidLength rIsoBlkE && isoBlkEWiped
+        && isErr InvalidLength rIsoBlkD && isoBlkDWiped
+    )
+
+    let badKey20 : int array = Array.zeroCreate 20
+    fillConst blkCt 0xAA
+    checkCond counts "neg_aes_core_invalid_key_len_wipes" (isErr InvalidLength (AesCore.encryptBlockInto (View.asReadOnly (View.ofArray badKey20)) (View.asReadOnly (View.ofArray fipsPt)) (View.ofArray blkCt)) && allZero blkCt)
+
+    // Failed expandKeyWithScratch MUST wipe previously populated schedule and zeroize subsequent block output!
+    let scFail = AesCore.createScratch ()
+    let rExpOk = AesCore.expandKeyWithScratch scFail (View.asReadOnly (View.ofArray fipsK256))
+    let rExpBad = AesCore.expandKeyWithScratch scFail (View.asReadOnly (View.ofArray badKey20))
+    fillConst blkCt 0xDD
+    AesCore.encryptBlockWithScratch scFail fipsPt blkCt
+    AesCore.zeroizeScratch scFail
+    checkCond counts "neg_aes_core_failed_expand_wipes_scratch" (isOk rExpOk && isErr InvalidLength rExpBad && allZero blkCt)
+
+    // SAFESSL-ADL-00/02/08: Public AesCore array helpers enforce overflow-safe bounds (including Int64.MaxValue-1)
+    // and deterministically zeroize writable working/output arrays on rejected GHASH/POLYVAL calls!
+    let tiny2 : int array = Array.zeroCreate 2
+    tiny2.[0] <- 0xAA
+    tiny2.[1] <- 0xBB
+    let tiny4 : int array = Array.zeroCreate 4
+    tiny4.[0] <- 0x11
+    tiny4.[1] <- 0x22
+    tiny4.[2] <- 0x33
+    tiny4.[3] <- 0x44
+    let tiny8 : int array = Array.zeroCreate 8
+    fillConst tiny8 0x55
+    let ovfOff = 9223372036854775806
+    let badLoadBe = AesCore.loadU32BeArray tiny2 0
+    let badLoadBeNeg = AesCore.loadU32BeArray tiny4 (-1)
+    let badLoadBeOvf = AesCore.loadU32BeArray tiny4 ovfOff
+    let badLoadLe = AesCore.loadU32LeArray tiny2 0
+    let badLoadLeOvf = AesCore.loadU32LeArray tiny4 ovfOff
+    AesCore.storeU32BeArray tiny2 0 0x12345678
+    AesCore.storeU32BeArray tiny4 ovfOff 0x12345678
+    AesCore.storeU64BeArray tiny4 0 0x12345678
+    AesCore.storeU64BeArray tiny8 ovfOff 0x12345678
+    AesCore.storeU32LeArray tiny2 0 0x12345678
+    AesCore.storeU32LeArray tiny4 ovfOff 0x12345678
+    AesCore.storeU64LeArray tiny4 0 0x12345678
+    AesCore.storeU64LeArray tiny8 ovfOff 0x12345678
+    let endianUntouched =
+        badLoadBe = 0 && badLoadBeNeg = 0 && badLoadBeOvf = 0 && badLoadLe = 0 && badLoadLeOvf = 0
+        && tiny2.[0] = 0xAA && tiny2.[1] = 0xBB
+        && tiny4.[0] = 0x11 && tiny4.[1] = 0x22 && tiny4.[2] = 0x33 && tiny4.[3] = 0x44
+        && tiny8.[0] = 0x55 && tiny8.[7] = 0x55
+    let gY : int array = Array.zeroCreate 4
+    let gZ : int array = Array.zeroCreate 4
+    let gV : int array = Array.zeroCreate 4
+    let gOut : int array = Array.zeroCreate 16
+    let gTmp : int array = Array.zeroCreate 16
+    fillConst gY 0x99
+    fillConst gZ 0xAA
+    fillConst gV 0xBB
+    AesCore.ghashMulInPlace gY tiny2 gZ gV
+    let gMulWiped = allZero gY && allZero gZ && allZero gV
+    fillConst tiny2 0xCC
+    AesCore.ghashMulXInPlace tiny2
+    let gMulXWiped = allZero tiny2
+    fillConst gY 0x99
+    fillConst gZ 0xAA
+    fillConst gV 0xBB
+    AesCore.ghashBlockBytes gY tiny4 tiny2 gZ gV
+    let gBlkWiped = allZero gY && allZero gZ && allZero gV
+    fillConst gZ 0xDD
+    fillConst gTmp 0xEE
+    AesCore.polyvalInitKey tiny2 gZ gTmp
+    let pvInitWiped = allZero gZ && allZero gTmp
+    fillConst gY 0x99
+    fillConst gTmp 0xAA
+    fillConst gZ 0xBB
+    fillConst gV 0xCC
+    AesCore.polyvalUpdateBlock gY tiny4 tiny2 gTmp gZ gV
+    let pvUpdWiped = allZero gY && allZero gTmp && allZero gZ && allZero gV
+    fillConst gY 0x99
+    fillConst tiny2 0xAA
+    fillConst gTmp 0xBB
+    AesCore.polyvalFinishBytes gY tiny2 gTmp
+    let pvFinWiped = allZero gY && allZero tiny2 && allZero gTmp
+    fillConst gY 0x99
+    fillConst gTmp 0xAA
+    fillConst gZ 0xBB
+    fillConst gV 0xCC
+    AesCore.ghashUpdateView gY tiny2 gTmp gZ gV (View.asReadOnly (View.ofArray fipsPt))
+    let gUpdWiped = allZero gY && allZero gTmp && allZero gZ && allZero gV
+    checkCond counts "neg_aescore_helpers_bounds_safe" (
+        endianUntouched && gMulWiped && gMulXWiped && gBlkWiped
+        && pvInitWiped && pvUpdWiped && pvFinWiped && gUpdWiped
+    )
+
+    // SAFESSL-ADL-08: Valid-path deterministic zeroization across ALL public GHASH & POLYVAL helpers!
+    let vY : int array = Array.zeroCreate 4
+    let vH : int array = Array.zeroCreate 4
+    let vZ : int array = Array.zeroCreate 4
+    let vV : int array = Array.zeroCreate 4
+    let vBlk : int array = Array.zeroCreate 16
+    let vRev : int array = Array.zeroCreate 16
+    let vTmp : int array = Array.zeroCreate 16
+    let vOut : int array = Array.zeroCreate 16
+    vY.[0] <- 0x12345678
+    vH.[0] <- 0x9abcdef0
+    fillConst vZ 0xAA
+    fillConst vV 0xBB
+    AesCore.ghashMulInPlace vY vH vZ vV
+    let okValidGmul = allZero vZ && allZero vV
+    fillConst vZ 0xAA
+    fillConst vV 0xBB
+    fillConst vBlk 0x11
+    AesCore.ghashBlockBytes vY vH vBlk vZ vV
+    let okValidGblk = allZero vZ && allZero vV
+    fillConst vTmp 0xCC
+    AesCore.polyvalInitKey fipsPt vH vTmp
+    let okValidPvInit = allZero vTmp
+    fillConst vRev 0xDD
+    fillConst vZ 0xAA
+    fillConst vV 0xBB
+    AesCore.polyvalUpdateBlock vY vH fipsPt vRev vZ vV
+    let okValidPvUpd = allZero vRev && allZero vZ && allZero vV
+    fillConst vTmp 0xEE
+    AesCore.polyvalFinishBytes vY vOut vTmp
+    let okValidPvFin = allZero vTmp
+    fillConst vBlk 0x33
+    fillConst vZ 0xAA
+    fillConst vV 0xBB
+    AesCore.ghashUpdateView vY vH vBlk vZ vV (View.asReadOnly (View.ofArray fipsPt))
+    let okValidGupd = allZero vBlk && allZero vZ && allZero vV
+    checkCond counts "aescore_ghash_polyval_valid_path_zeroizes_work_arrays" (
+        okValidGmul && okValidGblk && okValidPvInit && okValidPvUpd && okValidPvFin && okValidGupd
+    )
+    // Valid empty-input ghashUpdateView MUST preserve yW accumulator while zeroizing blk16, zW, and vW!
+    vY.[0] <- 0x13579bdf
+    vY.[1] <- 0x2468ace0
+    vY.[2] <- 0x0fedcba9
+    vY.[3] <- 0x87654321
+    fillConst vBlk 0x55
+    fillConst vZ 0xAA
+    fillConst vV 0xBB
+    AesCore.ghashUpdateView vY vH vBlk vZ vV (View.asReadOnly (View.ofArray emptyArr))
+    checkCond counts "aescore_ghash_update_empty_zeroizes_work_arrays" (
+        vY.[0] = 0x13579bdf && vY.[1] = 0x2468ace0 && vY.[2] = 0x0fedcba9 && vY.[3] = 0x87654321
+        && allZero vBlk && allZero vZ && allZero vV
+    )
+
+    // =========================================================================
+    // 2. Tier Green: AES-256-KW (RFC 3394) & AES-256-KWP (RFC 5649)
+    // =========================================================================
+    let kwKek = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let kwPt16 = mustHex "00112233445566778899aabbccddeeff"
+    let kwCt24 : int array = Array.zeroCreate 24
+    let kwOut16 : int array = Array.zeroCreate 16
+    let rKw1 = AesKeyWrap.wrap256Into (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwPt16)) (View.ofArray kwCt24)
+    let rKw1U = AesKeyWrap.unwrap256Into (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwCt24)) (View.ofArray kwOut16)
+    checkCond counts "aes256_kw_rfc3394_128b_wrap_unwrap" (isOk rKw1 && isOk rKw1U && toHex kwCt24 = "64e8c3f9ce0f5ba263e9777905818a2a93c8191e7d6e8ae7" && toHex kwOut16 = toHex kwPt16)
+
+    let kwPt32 = mustHex "00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f"
+    let kwCt40 : int array = Array.zeroCreate 40
+    let kwOut32 : int array = Array.zeroCreate 32
+    let rKw2 = AesKeyWrap.wrap256Into (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwPt32)) (View.ofArray kwCt40)
+    let rKw2U = AesKeyWrap.unwrap256Into (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwCt40)) (View.ofArray kwOut32)
+    checkCond counts "aes256_kw_rfc3394_256b_wrap_unwrap" (isOk rKw2 && isOk rKw2U && toHex kwCt40 = "28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21" && toHex kwOut32 = toHex kwPt32)
+
+    // KW wrong-key (OpenSSL evpciph_aes_wrap.txt:49-56) & tamper negative controls with poisoned destination
+    let kwWrongKek = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e00"
+    fillConst kwOut32 0xBB
+    checkCond counts "neg_aes256_kw_wrong_key_wipes" (isErr AuthenticationFailed (AesKeyWrap.unwrap256Into (View.asReadOnly (View.ofArray kwWrongKek)) (View.asReadOnly (View.ofArray kwCt40)) (View.ofArray kwOut32)) && allZero kwOut32)
+    kwCt40.[0] <- kwCt40.[0] ^^^ 1
+    fillConst kwOut32 0xCC
+    checkCond counts "neg_aes256_kw_tamper_wipes_dest" (isErr AuthenticationFailed (AesKeyWrap.unwrap256Into (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwCt40)) (View.ofArray kwOut32)) && allZero kwOut32)
+    let kwBadPt20 : int array = Array.zeroCreate 20
+    let kwBadCt28 : int array = Array.zeroCreate 28
+    fillConst kwBadCt28 0xCC
+    checkCond counts "neg_aes256_kw_non_multiple_8_rejected" (isErr InvalidLength (AesKeyWrap.wrap256Into (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwBadPt20)) (View.ofArray kwBadCt28)) && allZero kwBadCt28)
+
+    // RFC 5649 AES-256-KWP multi-block (20B -> 32B) and single-block (n=1, 7B -> 16B)
+    let kwpKek = mustHex "5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a80001020304050607"
+    let kwpPt20 = mustHex "c37b7e6492584340bed12207808941155068f738"
+    let kwpCt32 : int array = Array.zeroCreate 32
+    let kwpOut24 : int array = Array.zeroCreate 24
+    fillConst kwpOut24 0xEE
+    let rKwp1 = AesKeyWrap.wrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray kwpPt20)) (View.ofArray kwpCt32)
+    let rKwp1U = AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray kwpCt32)) (View.ofArray kwpOut24)
+    let kwp1Ok =
+        match rKwp1, rKwp1U with
+        | Ok (), Ok mli ->
+            mli = 20 && toHex kwpCt32 = "a3696fe696c7baa90972a62d5a334c353ca01cd2d02cb407d72a231e01ead9dd"
+            && toHexLen kwpOut24 20 = toHex kwpPt20
+            && kwpOut24.[20] = 0 && kwpOut24.[21] = 0 && kwpOut24.[22] = 0 && kwpOut24.[23] = 0
+        | _ -> false
+    checkCond counts "aes256_kwp_rfc5649_20b_multiblock_openssl" kwp1Ok
+
+    let kwpPt7 = mustHex "466f7250617369"
+    let kwpCt16 : int array = Array.zeroCreate 16
+    let kwpOut8 : int array = Array.zeroCreate 8
+    fillConst kwpOut8 0xDD
+    let rKwpS = AesKeyWrap.wrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray kwpPt7)) (View.ofArray kwpCt16)
+    let rKwpSU = AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray kwpCt16)) (View.ofArray kwpOut8)
+    let kwpSingleOk =
+        match rKwpS, rKwpSU with
+        | Ok (), Ok mli -> mli = 7 && toHexLen kwpOut8 7 = toHex kwpPt7 && kwpOut8.[7] = 0
+        | _ -> false
+    checkCond counts "aes256_kwp_single_block_n1_roundtrip" kwpSingleOk
+
+    let kwpOut19 : int array = Array.zeroCreate 19
+    fillConst kwpOut19 0xCC
+    checkCond counts "neg_aes256_kwp_outbuf_too_short_wipes" (isIntErr InvalidLength (AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray kwpCt32)) (View.ofArray kwpOut19)) && allZero kwpOut19)
+
+    // KWP tamper & non-zero pad byte forged single-block rejection (n=1 direct encrypt with non-zero pad byte!)
+    kwpCt32.[15] <- kwpCt32.[15] ^^^ 1
+    fillConst kwpOut24 0xCC
+    checkCond counts "neg_aes256_kwp_tamper_wipes_dest" (isIntErr AuthenticationFailed (AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray kwpCt32)) (View.ofArray kwpOut24)) && allZero kwpOut24)
+
+    let forgedKwpIn : int array = [ 0xA6; 0x59; 0x59; 0xA6; 0; 0; 0; 5; 1; 2; 3; 4; 5; 0; 0; 1 ] // trailing pad byte 15 is 0x01 != 0!
+    let forgedKwpCt : int array = Array.zeroCreate 16
+    let rForgeEnc = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedKwpIn)) (View.ofArray forgedKwpCt)
+    fillConst kwpOut8 0xCC
+    checkCond counts "neg_aes256_kwp_nonzero_pad_rejected_and_wiped" (isOk rForgeEnc && isIntErr AuthenticationFailed (AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedKwpCt)) (View.ofArray kwpOut8)) && allZero kwpOut8)
+
+    let forgedMliIn : int array = [ 0xA6; 0x59; 0x59; 0xA6; 0; 0; 0; 9; 1; 2; 3; 4; 5; 6; 7; 8 ] // MLI=9 > 8*n!
+    let rForgeMli = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedMliIn)) (View.ofArray forgedKwpCt)
+    fillConst kwpOut8 0xCC
+    checkCond counts "neg_aes256_kwp_out_of_range_mli_rejected" (isOk rForgeMli && isIntErr AuthenticationFailed (AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedKwpCt)) (View.ofArray kwpOut8)) && allZero kwpOut8)
+
+    let forgedMliZeroIn : int array = [ 0xA6; 0x59; 0x59; 0xA6; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 ] // MLI=0 < 8*(n-1)+1!
+    let rForgeMli0 = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedMliZeroIn)) (View.ofArray forgedKwpCt)
+    fillConst kwpOut8 0xCC
+    checkCond counts "neg_aes256_kwp_mli_zero_rejected" (isOk rForgeMli0 && isIntErr AuthenticationFailed (AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedKwpCt)) (View.ofArray kwpOut8)) && allZero kwpOut8)
+
+    // Forged KWP block with WRONG AIV prefix (0xA6 0x59 0x59 0xA7), VALID MLI=5, and VALID 3 zero pad bytes!
+    let forgedBadPrefixIn : int array = [ 0xA6; 0x59; 0x59; 0xA7; 0; 0; 0; 5; 1; 2; 3; 4; 5; 0; 0; 0 ]
+    let rForgePfx = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedBadPrefixIn)) (View.ofArray forgedKwpCt)
+    fillConst kwpOut8 0xCC
+    checkCond counts "neg_aes256_kwp_wrong_prefix_valid_mli_pad_rejected" (isOk rForgePfx && isIntErr AuthenticationFailed (AesKeyWrap.unwrapPad256Into (View.asReadOnly (View.ofArray kwpKek)) (View.asReadOnly (View.ofArray forgedKwpCt)) (View.ofArray kwpOut8)) && allZero kwpOut8)
+
+    // =========================================================================
+    // 3. Tier Green: AES-256-CMAC (NIST SP 800-38B) + Streaming + Retirement
+    // =========================================================================
+    let cmacKey = mustHex "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"
+    let cmacM16 = mustHex "6bc1bee22e409f96e93d7e117393172a"
+    let cmacM40 = mustHex "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411"
+    let cmacM64 = mustHex "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let cmacOut16 : int array = Array.zeroCreate 16
+
+    let rCm0 = AesCmac.macInto (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray cmacOut16)
+    checkCond counts "aes256_cmac_sp800_38b_empty" (isOk rCm0 && toHex cmacOut16 = "028962f61b7bf89efc6b551f4667d983")
+
+    let rCm16 = AesCmac.macInto (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM16)) (View.ofArray cmacOut16)
+    checkCond counts "aes256_cmac_sp800_38b_16b" (isOk rCm16 && toHex cmacOut16 = "28a7023f452e8f82bd4bf28d8c37c35c")
+
+    let rCm40 = AesCmac.macInto (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM40)) (View.ofArray cmacOut16)
+    checkCond counts "aes256_cmac_sp800_38b_40b" (isOk rCm40 && toHex cmacOut16 = "aaf3d8f1de5640c232f5b169b9c911e6")
+
+    let rCm64 = AesCmac.macInto (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM64)) (View.ofArray cmacOut16)
+    checkCond counts "aes256_cmac_sp800_38b_64b" (isOk rCm64 && toHex cmacOut16 = "e1992190549f6ed5696a2c056c315410")
+
+    // Streaming CMAC across irregular chunks + permanent retirement observed BEFORE cleanup
+    let cmacStreamOk =
+        match AesCmac.create (View.asReadOnly (View.ofArray cmacKey)) with
+        | Error _ -> false
+        | Ok st ->
+            let ret0 = AesCmac.isRetired st
+            let v64 = View.asReadOnly (View.ofArray cmacM64)
+            let u1 = AesCmac.update st (View.slice 0 6 v64)
+            let u2 = AesCmac.update st (View.slice 7 31 v64)
+            let u3 = AesCmac.update st (View.slice 32 63 v64)
+            let sTag : int array = Array.zeroCreate 16
+            let rF = AesCmac.finalizeInto st (View.ofArray sTag)
+            let ret1 = AesCmac.isRetired st
+            let rUpdAfter = AesCmac.update st (View.asReadOnly (View.ofArray cmacM16))
+            let probe16 : int array = Array.zeroCreate 16
+            fillConst probe16 0xEE
+            let rFinAfter = AesCmac.finalizeInto st (View.ofArray probe16)
+            (not ret0) && ret1 && isOk u1 && isOk u2 && isOk u3 && isOk rF
+            && toHex sTag = "e1992190549f6ed5696a2c056c315410"
+            && isErr InvalidPublicInput rUpdAfter && isErr InvalidPublicInput rFinAfter && allZero probe16
+    checkCond counts "aes256_cmac_streaming_and_permanent_retirement" cmacStreamOk
+
+    // CMAC bad-octet automatic retirement probed BEFORE explicit zeroize
+    let badOct : int array = [ 1; 2; 300 ]
+    let cmacBadRetOk =
+        match AesCmac.create (View.asReadOnly (View.ofArray cmacKey)) with
+        | Error _ -> false
+        | Ok st ->
+            let rBad = AesCmac.update st (View.asReadOnly (View.ofArray badOct))
+            let retAfter = AesCmac.isRetired st
+            let probe16 : int array = Array.zeroCreate 16
+            fillConst probe16 0xCC
+            let rProbe = AesCmac.finalizeInto st (View.ofArray probe16)
+            isErr (InvalidOctet 2) rBad && retAfter && isErr InvalidPublicInput rProbe && allZero probe16
+    checkCond counts "neg_aes256_cmac_bad_octet_auto_retires" cmacBadRetOk
+
+    let cmacTamper8 = mustHex "e1992190549f6ed4"
+    checkCond counts "aes256_cmac_verify_len8_tamper_false" (
+        match AesCmac.verifyLen 8 (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM64)) (View.asReadOnly (View.ofArray cmacTamper8)) with
+        | Ok false -> true
+        | _ -> false
+    )
+
+    // CMAC wrong-length finalizeInto automatic retirement probed BEFORE explicit zeroize
+    let cmacWrongLenRetOk =
+        match AesCmac.create (View.asReadOnly (View.ofArray cmacKey)) with
+        | Error _ -> false
+        | Ok st ->
+            let bad15 : int array = Array.zeroCreate 15
+            fillConst bad15 0xAA
+            let rBadF = AesCmac.finalizeInto st (View.ofArray bad15)
+            let retAfter = AesCmac.isRetired st
+            let probe16 : int array = Array.zeroCreate 16
+            fillConst probe16 0xCC
+            let rProbe = AesCmac.finalizeInto st (View.ofArray probe16)
+            isErr InvalidLength rBadF && allZero bad15 && retAfter && isErr InvalidPublicInput rProbe && allZero probe16
+    checkCond counts "neg_aes256_cmac_wrong_len_finalize_auto_retires" cmacWrongLenRetOk
+
+    // CMAC verify16, exact 8B floor positive, 7B floor negative, tamper negative
+    checkCond counts "aes256_cmac_verify16_ok" (match AesCmac.verify16 (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM64)) (View.asReadOnly (View.ofArray cmacOut16)) with | Ok true -> true | _ -> false)
+    checkCond counts "aes256_cmac_verify_exact_8b_floor_ok" (match AesCmac.verifyLen 8 (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM64)) (View.slice 0 7 (View.asReadOnly (View.ofArray cmacOut16))) with | Ok true -> true | _ -> false)
+    checkCond counts "neg_aes256_cmac_verify_short_7b_rejected" (isBoolErr InvalidLength (AesCmac.verifyLen 7 (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM64)) (View.slice 0 6 (View.asReadOnly (View.ofArray cmacOut16)))))
+    cmacOut16.[7] <- cmacOut16.[7] ^^^ 1
+    checkCond counts "neg_aes256_cmac_verify16_tamper" (match AesCmac.verify16 (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM64)) (View.asReadOnly (View.ofArray cmacOut16)) with | Ok false -> true | _ -> false)
+
+    // =========================================================================
+    // 4. Tier Green: AES-192-GCM (SP 800-38D)
+    // =========================================================================
+    let gcm192K = mustHex "feffe9928665731c6d6a8f9467308308feffe9928665731c"
+    let gcmIv = mustHex "cafebabefacedbaddecaf888"
+    let gcmAad = mustHex "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+    let gcmPt = mustHex "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+    let gcmCt : int array = Array.zeroCreate gcmPt.Length
+    let gcmTag : int array = Array.zeroCreate 16
+    let gcmDec : int array = Array.zeroCreate gcmPt.Length
+
+    let rG192S = AesAeadModes.sealAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray gcmCt) (View.ofArray gcmTag)
+    let rG192O = AesAeadModes.openAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmCt)) (View.asReadOnly (View.ofArray gcmTag)) (View.ofArray gcmDec)
+    checkCond counts "aes192_gcm_sp800_38d_aad_pt_seal_open" (
+        isOk rG192S && isOk rG192O
+        && toHex gcmCt = "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710"
+        && toHex gcmTag = "2519498e80f1478f37ba55bd6d27618c"
+        && toHex gcmDec = toHex gcmPt
+    )
+    // Partial forward-overlapping view control (output starts +1 byte after ciphertext in the same buffer)
+    let ovBuf192 : int array = Array.zeroCreate (gcmCt.Length + 1)
+    let mutable oi = 0
+    while oi < gcmCt.Length do
+        ovBuf192.[oi] <- gcmCt.[oi]
+        oi <- oi + 1
+    let ovIn192 = View.slice 0 (gcmCt.Length - 1) (View.asReadOnly (View.ofArray ovBuf192))
+    let ovOut192 = View.slice 1 gcmCt.Length (View.ofArray ovBuf192)
+    let rG192Ov = AesAeadModes.openAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) ovIn192 (View.asReadOnly (View.ofArray gcmTag)) ovOut192
+    let mutable ov192Match = isOk rG192Ov
+    oi <- 0
+    while oi < gcmPt.Length && ov192Match do
+        if ovBuf192.[oi + 1] <> gcmPt.[oi] then ov192Match <- false
+        oi <- oi + 1
+    checkCond counts "aes192_gcm_partial_overlap_shift1_exact" ov192Match
+    // GCM seal overlap control: outCiphertext shares backing buffer with AAD!
+    let ovAadBuf : int array = Array.zeroCreate gcmPt.Length
+    oi <- 0
+    while oi < gcmAad.Length do
+        ovAadBuf.[oi] <- gcmAad.[oi]
+        oi <- oi + 1
+    let ovAadTag : int array = Array.zeroCreate 16
+    let rG192AadOv = AesAeadModes.sealAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (View.slice 0 (gcmAad.Length - 1) (View.asReadOnly (View.ofArray ovAadBuf))) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray ovAadBuf) (View.ofArray ovAadTag)
+    checkCond counts "aes192_gcm_seal_ct_overlaps_aad_exact" (isOk rG192AadOv && toHex ovAadBuf = toHex gcmCt && toHex ovAadTag = toHex gcmTag)
+    gcmTag.[0] <- gcmTag.[0] ^^^ 1
+    fillConst gcmDec 0xAA
+    checkCond counts "neg_aes192_gcm_tag_tamper_wipes_pt" (isErr AuthenticationFailed (AesAeadModes.openAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmCt)) (View.asReadOnly (View.ofArray gcmTag)) (View.ofArray gcmDec)) && allZero gcmDec)
+
+    // Non-12B GCM IV (16-byte IV via GHASH J0 derivation)
+    let gcmIv16 = mustHex "00faac24c1585ef15a43d87500000001"
+    fillConst gcmDec 0xDD
+    let rG192Iv16S = AesAeadModes.sealAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv16)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray gcmCt) (View.ofArray gcmTag)
+    let rG192Iv16O = AesAeadModes.openAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv16)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmCt)) (View.asReadOnly (View.ofArray gcmTag)) (View.ofArray gcmDec)
+    checkCond counts "aes192_gcm_non12b_iv16_seal_open" (isOk rG192Iv16S && isOk rG192Iv16O && toHex gcmDec = toHex gcmPt && not (allZero gcmTag))
+
+    // =========================================================================
+    // 5. Tier Green: AES-256-GCM-SIV (RFC 8452 C.2)
+    // =========================================================================
+    let sivK1 = mustHex "0100000000000000000000000000000000000000000000000000000000000000"
+    let sivN1 = mustHex "030000000000000000000000"
+    let sivTag : int array = Array.zeroCreate 16
+
+    // Empty plaintext & empty AAD
+    let rSiv0 = AesAeadModes.sealAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray emptyArr) (View.ofArray sivTag)
+    let rSiv0O = AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray emptyArr)
+    checkCond counts "aes256_gcm_siv_rfc8452_empty" (isOk rSiv0 && isOk rSiv0O && toHex sivTag = "07f5f4169bbf55a8400cd47ea6fd400f")
+
+    // Multi-block 32-byte plaintext
+    let sivPt32 = mustHex "0100000000000000000000000000000002000000000000000000000000000000"
+    let sivCt32 : int array = Array.zeroCreate 32
+    let sivDec32 : int array = Array.zeroCreate 32
+    let rSiv32S = AesAeadModes.sealAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivPt32)) (View.ofArray sivCt32) (View.ofArray sivTag)
+    let rSiv32O = AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivCt32)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec32)
+    checkCond counts "aes256_gcm_siv_rfc8452_32b_seal_open" (
+        isOk rSiv32S && isOk rSiv32O
+        && toHex sivCt32 = "4a6a9db4c8c6549201b9edb53006cba821ec9cf850948a7c86c68ac7539d027f"
+        && toHex sivTag = "e819e63abcd020b006a976397632eb5d"
+        && toHex sivDec32 = toHex sivPt32
+    )
+
+    // AAD=01 + 16-byte plaintext (OpenSSL 4.1.1 dusty-corner vector!)
+    let sivAad1 = mustHex "01"
+    let sivPt16 = mustHex "02000000000000000000000000000000"
+    let sivCt16 : int array = Array.zeroCreate 16
+    let sivDec16 : int array = Array.zeroCreate 16
+    let rSivAadS = AesAeadModes.sealAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray sivAad1)) (View.asReadOnly (View.ofArray sivPt16)) (View.ofArray sivCt16) (View.ofArray sivTag)
+    let rSivAadO = AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray sivAad1)) (View.asReadOnly (View.ofArray sivCt16)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec16)
+    checkCond counts "aes256_gcm_siv_rfc8452_aad_seal_open" (
+        isOk rSivAadS && isOk rSivAadO
+        && toHex sivCt16 = "c91545823cc24f17dbb0e9e807d5ec17"
+        && toHex sivTag = "b292d28ff61189e8e49f3875ef91aff7"
+        && toHex sivDec16 = toHex sivPt16
+    )
+
+    // GCM-SIV negative controls: 13B/11B nonce rejected on seal & open (OpenSSL context-commitment dusty corner!), tag tamper wipes pt
+    let sivN13 = mustHex "03000000000000000000000000"
+    let sivN11 = mustHex "0300000000000000000000"
+    let sivSealBadCt : int array = Array.zeroCreate 16
+    let sivSealBadTag : int array = Array.zeroCreate 16
+    fillConst sivSealBadCt 0xCC
+    fillConst sivSealBadTag 0xDD
+    checkCond counts "neg_aes256_gcm_siv_seal_nonce13_rejected" (isErr InvalidLength (AesAeadModes.sealAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN13)) (View.asReadOnly (View.ofArray sivAad1)) (View.asReadOnly (View.ofArray sivPt16)) (View.ofArray sivSealBadCt) (View.ofArray sivSealBadTag)) && allZero sivSealBadCt && allZero sivSealBadTag)
+    fillConst sivDec16 0xCC
+    checkCond counts "neg_aes256_gcm_siv_nonce13_rejected" (isErr InvalidLength (AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN13)) (View.asReadOnly (View.ofArray sivAad1)) (View.asReadOnly (View.ofArray sivCt16)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec16)) && allZero sivDec16)
+    fillConst sivDec16 0xCC
+    checkCond counts "neg_aes256_gcm_siv_nonce11_rejected" (isErr InvalidLength (AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN11)) (View.asReadOnly (View.ofArray sivAad1)) (View.asReadOnly (View.ofArray sivCt16)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec16)) && allZero sivDec16)
+    sivTag.[15] <- sivTag.[15] ^^^ 1
+    fillConst sivDec16 0xCC
+    checkCond counts "neg_aes256_gcm_siv_tag_tamper_wipes_pt" (isErr AuthenticationFailed (AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray sivAad1)) (View.asReadOnly (View.ofArray sivCt16)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec16)) && allZero sivDec16)
+    // GCM-SIV partial forward-overlapping view control (+1 shift on BOTH seal & open!)
+    let sivTagRestored = mustHex "b292d28ff61189e8e49f3875ef91aff7"
+    let ovSiv : int array = Array.zeroCreate 17
+    let ovSivTag : int array = Array.zeroCreate 16
+    oi <- 0
+    while oi < 16 do
+        ovSiv.[oi] <- sivPt16.[oi]
+        oi <- oi + 1
+    let rSivOvS = AesAeadModes.sealAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray sivAad1)) (View.slice 0 15 (View.asReadOnly (View.ofArray ovSiv))) (View.slice 1 16 (View.ofArray ovSiv)) (View.ofArray ovSivTag)
+    let mutable ovSivOk = isOk rSivOvS && toHex ovSivTag = toHex sivTagRestored
+    oi <- 0
+    while oi < 16 && ovSivOk do
+        if ovSiv.[oi + 1] <> sivCt16.[oi] then ovSivOk <- false
+        oi <- oi + 1
+    oi <- 0
+    while oi < 16 do
+        ovSiv.[oi] <- sivCt16.[oi]
+        oi <- oi + 1
+    let rSivOvO = AesAeadModes.openAes256GcmSivInto (View.asReadOnly (View.ofArray sivK1)) (View.asReadOnly (View.ofArray sivN1)) (View.asReadOnly (View.ofArray sivAad1)) (View.slice 0 15 (View.asReadOnly (View.ofArray ovSiv))) (View.asReadOnly (View.ofArray sivTagRestored)) (View.slice 1 16 (View.ofArray ovSiv))
+    if not (isOk rSivOvO) then ovSivOk <- false
+    oi <- 0
+    while oi < 16 && ovSivOk do
+        if ovSiv.[oi + 1] <> sivPt16.[oi] then ovSivOk <- false
+        oi <- oi + 1
+    checkCond counts "aes256_gcm_siv_partial_overlap_shift1_exact" ovSivOk
+
+    // =========================================================================
+    // 6. Tier Green: AES-256-CCM (RFC 3610 / SP 800-38C CAVS vectors)
+    // =========================================================================
+    let ccmK16 = mustHex "705334e30f53dd2f92d190d2c1437c8772f940c55aa35e562214ed45bd458ffe"
+    let ccmN7 = mustHex "a544218dadd3c1"
+    let ccmAad1 = mustHex "d3d5424e20fbec43ae495353ed830271515ab104f8860c988d15b6d36c038eab"
+    let ccmPt1 = mustHex "78c46e3249ca28e1ef0531d80fd37c124d9aecb7be6668e3"
+    let ccmCt1 : int array = Array.zeroCreate ccmPt1.Length
+    let ccmTag16 : int array = Array.zeroCreate 16
+    let ccmDec1 : int array = Array.zeroCreate ccmPt1.Length
+    let rCcm1S = AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmPt1)) (View.ofArray ccmCt1) (View.ofArray ccmTag16)
+    let rCcm1O = AesAeadModes.openAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmCt1)) (View.asReadOnly (View.ofArray ccmTag16)) (View.ofArray ccmDec1)
+    checkCond counts "aes256_ccm_cavs_n7_t16_seal_open" (
+        isOk rCcm1S && isOk rCcm1O
+        && toHex ccmCt1 = "3341168eb8c48468c414347fb08f71d2086f7c2d1bd581ce"
+        && toHex ccmTag16 = "1ac68bd42f5ec7fa7e068cc0ecd79c2a"
+        && toHex ccmDec1 = toHex ccmPt1
+    )
+    // CCM seal overlap control: outTag overlaps plaintext backing buffer!
+    let ccmOvBuf : int array = Array.zeroCreate ccmPt1.Length
+    oi <- 0
+    while oi < ccmPt1.Length do
+        ccmOvBuf.[oi] <- ccmPt1.[oi]
+        oi <- oi + 1
+    let ccmOvCt : int array = Array.zeroCreate ccmPt1.Length
+    let rCcmOv = AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmOvBuf)) (View.ofArray ccmOvCt) (View.slice 0 15 (View.ofArray ccmOvBuf))
+    checkCond counts "aes256_ccm_seal_tag_overlaps_pt_exact" (isOk rCcmOv && toHex ccmOvCt = toHex ccmCt1 && toHexLen ccmOvBuf 16 = toHex ccmTag16)
+    // CCM open partial forward-overlapping view control (+1 shift!)
+    let ccmOpenOv : int array = Array.zeroCreate (ccmCt1.Length + 1)
+    oi <- 0
+    while oi < ccmCt1.Length do
+        ccmOpenOv.[oi] <- ccmCt1.[oi]
+        oi <- oi + 1
+    let rCcmOpenOv = AesAeadModes.openAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.slice 0 (ccmCt1.Length - 1) (View.asReadOnly (View.ofArray ccmOpenOv))) (View.asReadOnly (View.ofArray ccmTag16)) (View.slice 1 ccmCt1.Length (View.ofArray ccmOpenOv))
+    let mutable ccmOpenOvOk = isOk rCcmOpenOv
+    oi <- 0
+    while oi < ccmPt1.Length && ccmOpenOvOk do
+        if ccmOpenOv.[oi + 1] <> ccmPt1.[oi] then ccmOpenOvOk <- false
+        oi <- oi + 1
+    checkCond counts "aes256_ccm_open_partial_overlap_shift1_exact" ccmOpenOvOk
+
+    let ccmK8 = mustHex "bae73483de27b581a7c13f178a6d7bda168c1b4a1cb9180512a13e3ab914eb61"
+    let ccmN13 = mustHex "daf54faef6e4fc7867624b76f2"
+    let ccmAad2 = mustHex "7022eaa52c9da821da72d2edd98f6b91dfe474999b75b34699aeb38465f70c1c"
+    let ccmPt2 = mustHex "28ef408d57930086011b167ac04b866e5b58fe6690a0b9c3"
+    let ccmCt2 : int array = Array.zeroCreate ccmPt2.Length
+    let ccmTag8 : int array = Array.zeroCreate 8
+    let ccmDec2 : int array = Array.zeroCreate ccmPt2.Length
+    let rCcm2S = AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK8)) (View.asReadOnly (View.ofArray ccmN13)) (View.asReadOnly (View.ofArray ccmAad2)) (View.asReadOnly (View.ofArray ccmPt2)) (View.ofArray ccmCt2) (View.ofArray ccmTag8)
+    let rCcm2O = AesAeadModes.openAes256CcmInto (View.asReadOnly (View.ofArray ccmK8)) (View.asReadOnly (View.ofArray ccmN13)) (View.asReadOnly (View.ofArray ccmAad2)) (View.asReadOnly (View.ofArray ccmCt2)) (View.asReadOnly (View.ofArray ccmTag8)) (View.ofArray ccmDec2)
+    checkCond counts "aes256_ccm_cavs_n13_t8_seal_open" (
+        isOk rCcm2S && isOk rCcm2O
+        && toHex ccmCt2 = "356367c6cee4453658418d9517f7c6faddcd7c65aef46013"
+        && toHex ccmTag8 = "8cf050f48c505151"
+        && toHex ccmDec2 = toHex ccmPt2
+    )
+
+    // CCM empty AAD + empty plaintext + odd tag length rejection
+    let ccmTag16E : int array = Array.zeroCreate 16
+    let rCcmEmptyS = AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray emptyArr) (View.ofArray ccmTag16E)
+    let rCcmEmptyO = AesAeadModes.openAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray ccmTag16E)) (View.ofArray emptyArr)
+    let ccmTag9 : int array = Array.zeroCreate 9
+    fillConst ccmTag9 0xAA
+    checkCond counts "aes256_ccm_empty_aad_pt_and_odd_tag_rejected" (isOk rCcmEmptyS && isOk rCcmEmptyO && not (allZero ccmTag16E) && isErr InvalidLength (AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray emptyArr) (View.ofArray ccmTag9)) && allZero ccmTag9)
+
+    // CCM negative controls: 4B tag rejected (below 8B floor), 6B nonce rejected, tag tamper wipes pt
+    let ccmTag4 : int array = Array.zeroCreate 4
+    let ccmN6 : int array = Array.zeroCreate 6
+    fillConst ccmCt1 0xAA
+    fillConst ccmTag4 0xAA
+    checkCond counts "neg_aes256_ccm_4b_tag_rejected" (isErr InvalidLength (AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmPt1)) (View.ofArray ccmCt1) (View.ofArray ccmTag4)) && allZero ccmCt1 && allZero ccmTag4)
+    fillConst ccmDec1 0xAA
+    checkCond counts "neg_aes256_ccm_6b_nonce_rejected" (isErr InvalidLength (AesAeadModes.openAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN6)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmCt1)) (View.asReadOnly (View.ofArray ccmTag16)) (View.ofArray ccmDec1)) && allZero ccmDec1)
+    ccmTag8.[0] <- ccmTag8.[0] ^^^ 1
+    fillConst ccmDec2 0xCC
+    checkCond counts "neg_aes256_ccm_tag_tamper_wipes_pt" (isErr AuthenticationFailed (AesAeadModes.openAes256CcmInto (View.asReadOnly (View.ofArray ccmK8)) (View.asReadOnly (View.ofArray ccmN13)) (View.asReadOnly (View.ofArray ccmAad2)) (View.asReadOnly (View.ofArray ccmCt2)) (View.asReadOnly (View.ofArray ccmTag8)) (View.ofArray ccmDec2)) && allZero ccmDec2)
+
+    // =========================================================================
+    // 7. Tier Green: HChaCha20 & XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha)
+    // =========================================================================
+    let hcK = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let hcN16 = mustHex "000000090000004a0000000031415927"
+    let hcOut32 : int array = Array.zeroCreate 32
+    let rHc = AesAeadModes.hchacha20Into (View.asReadOnly (View.ofArray hcK)) (View.asReadOnly (View.ofArray hcN16)) (View.ofArray hcOut32)
+    checkCond counts "hchacha20_cfrg_2_2_1_kat" (isOk rHc && toHex hcOut32 = "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+
+    let xcK = mustHex "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    let xcN24 = mustHex "404142434445464748494a4b4c4d4e4f5051525354555657"
+    let xcAad = mustHex "50515253c0c1c2c3c4c5c6c7"
+    let xcPt = String.toBytes "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let xcCt : int array = Array.zeroCreate xcPt.Length
+    let xcTag : int array = Array.zeroCreate 16
+    let xcDec : int array = Array.zeroCreate xcPt.Length
+    let rXcS = AesAeadModes.sealXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray xcAad)) (View.asReadOnly (View.ofArray xcPt)) (View.ofArray xcCt) (View.ofArray xcTag)
+    let rXcO = AesAeadModes.openXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray xcAad)) (View.asReadOnly (View.ofArray xcCt)) (View.asReadOnly (View.ofArray xcTag)) (View.ofArray xcDec)
+    checkCond counts "xchacha20_poly1305_cfrg_a_3_1_kat" (
+        isOk rXcS && isOk rXcO
+        && toHex xcCt = "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e"
+        && toHex xcTag = "c0875924c1c7987947deafd8780acf49"
+        && toHex xcDec = toHex xcPt
+    )
+    // XChaCha20-Poly1305 partial forward-overlapping view control (+1 shift on BOTH seal & open!)
+    let ovXc : int array = Array.zeroCreate (xcPt.Length + 1)
+    let ovXcTag : int array = Array.zeroCreate 16
+    oi <- 0
+    while oi < xcPt.Length do
+        ovXc.[oi] <- xcPt.[oi]
+        oi <- oi + 1
+    let rXcOvS = AesAeadModes.sealXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray xcAad)) (View.slice 0 (xcPt.Length - 1) (View.asReadOnly (View.ofArray ovXc))) (View.slice 1 xcPt.Length (View.ofArray ovXc)) (View.ofArray ovXcTag)
+    let mutable ovXcMatch = isOk rXcOvS && toHex ovXcTag = toHex xcTag
+    oi <- 0
+    while oi < xcCt.Length && ovXcMatch do
+        if ovXc.[oi + 1] <> xcCt.[oi] then ovXcMatch <- false
+        oi <- oi + 1
+    oi <- 0
+    while oi < xcCt.Length do
+        ovXc.[oi] <- xcCt.[oi]
+        oi <- oi + 1
+    let rXcOvO = AesAeadModes.openXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray xcAad)) (View.slice 0 (xcCt.Length - 1) (View.asReadOnly (View.ofArray ovXc))) (View.asReadOnly (View.ofArray xcTag)) (View.slice 1 xcCt.Length (View.ofArray ovXc))
+    if not (isOk rXcOvO) then ovXcMatch <- false
+    oi <- 0
+    while oi < xcPt.Length && ovXcMatch do
+        if ovXc.[oi + 1] <> xcPt.[oi] then ovXcMatch <- false
+        oi <- oi + 1
+    checkCond counts "xchacha20_partial_overlap_shift1_exact" ovXcMatch
+    xcTag.[15] <- xcTag.[15] ^^^ 1
+    fillConst xcDec 0xEE
+    checkCond counts "neg_xchacha20_tag_tamper_wipes_pt" (isErr AuthenticationFailed (AesAeadModes.openXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray xcAad)) (View.asReadOnly (View.ofArray xcCt)) (View.asReadOnly (View.ofArray xcTag)) (View.ofArray xcDec)) && allZero xcDec)
+    let xcBadN23 : int array = Array.zeroCreate 23
+    let xcBadTag : int array = Array.zeroCreate 16
+    fillConst xcDec 0xAA
+    fillConst xcBadTag 0xBB
+    let rXcBadNS = AesAeadModes.sealXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcBadN23)) (View.asReadOnly (View.ofArray xcAad)) (View.asReadOnly (View.ofArray xcPt)) (View.ofArray xcDec) (View.ofArray xcBadTag)
+    let xcBadNSWiped = allZero xcDec && allZero xcBadTag
+    fillConst xcDec 0xCC
+    let rXcBadNO = AesAeadModes.openXChaCha20Poly1305Into (View.asReadOnly (View.ofArray xcK)) (View.asReadOnly (View.ofArray xcBadN23)) (View.asReadOnly (View.ofArray xcAad)) (View.asReadOnly (View.ofArray xcCt)) (View.asReadOnly (View.ofArray xcTag)) (View.ofArray xcDec)
+    checkCond counts "neg_xchacha20_nonce_len_rejected" (isErr InvalidLength rXcBadNS && xcBadNSWiped && isErr InvalidLength rXcBadNO && allZero xcDec)
+
+    // =========================================================================
+    // 8. Tier Amber: AES-128-GCM, AES-256-XTS (CTS + K1!=K2), AES-256-CTR, Decrypt-Only AES-256-CBC
+    // =========================================================================
+    let gcm128K = mustHex "feffe9928665731c6d6a8f9467308308"
+    let rG128S = AesAmberModes.sealAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray gcmCt) (View.ofArray gcmTag)
+    let rG128O = AesAmberModes.openAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmCt)) (View.asReadOnly (View.ofArray gcmTag)) (View.ofArray gcmDec)
+    checkCond counts "aes128_gcm_amber_sp800_38d_seal_open" (
+        isOk rG128S && isOk rG128O
+        && toHex gcmCt = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+        && toHex gcmTag = "5bc94fbc3221a5db94fae95ae7121a47"
+        && toHex gcmDec = toHex gcmPt
+    )
+    let ovBuf128 : int array = Array.zeroCreate (gcmCt.Length + 1)
+    oi <- 0
+    while oi < gcmCt.Length do
+        ovBuf128.[oi] <- gcmCt.[oi]
+        oi <- oi + 1
+    let ovIn128 = View.slice 0 (gcmCt.Length - 1) (View.asReadOnly (View.ofArray ovBuf128))
+    let ovOut128 = View.slice 1 gcmCt.Length (View.ofArray ovBuf128)
+    let rG128Ov = AesAmberModes.openAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) ovIn128 (View.asReadOnly (View.ofArray gcmTag)) ovOut128
+    let mutable ov128Match = isOk rG128Ov
+    oi <- 0
+    while oi < gcmPt.Length && ov128Match do
+        if ovBuf128.[oi + 1] <> gcmPt.[oi] then ov128Match <- false
+        oi <- oi + 1
+    checkCond counts "aes128_gcm_partial_overlap_shift1_exact" ov128Match
+    let ov128AadBuf : int array = Array.zeroCreate gcmPt.Length
+    oi <- 0
+    while oi < gcmAad.Length do
+        ov128AadBuf.[oi] <- gcmAad.[oi]
+        oi <- oi + 1
+    let ov128AadTag : int array = Array.zeroCreate 16
+    let rG128AadOv = AesAmberModes.sealAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (View.slice 0 (gcmAad.Length - 1) (View.asReadOnly (View.ofArray ov128AadBuf))) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray ov128AadBuf) (View.ofArray ov128AadTag)
+    checkCond counts "aes128_gcm_seal_ct_overlaps_aad_exact" (isOk rG128AadOv && toHex ov128AadBuf = toHex gcmCt && toHex ov128AadTag = toHex gcmTag)
+    gcmTag.[0] <- gcmTag.[0] ^^^ 1
+    fillConst gcmDec 0xBB
+    checkCond counts "neg_aes128_gcm_amber_tag_tamper_wipes_pt" (isErr AuthenticationFailed (AesAmberModes.openAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (View.asReadOnly (View.ofArray gcmAad)) (View.asReadOnly (View.ofArray gcmCt)) (View.asReadOnly (View.ofArray gcmTag)) (View.ofArray gcmDec)) && allZero gcmDec)
+
+    // AES-256-XTS: Official IEEE 1619 Annex B Vector 10 (512 bytes, sequence number 0xff)
+    let xtsK64 = mustHex "27182818284590452353602874713526624977572470936999595749669676273141592653589793238462643383279502884197169399375105820974944592"
+    let xtsV10Tweak = mustHex "ff000000000000000000000000000000"
+    let xtsV10Pt : int array = Array.zeroCreate 512
+    let mutable xi = 0
+    while xi < 512 do
+        xtsV10Pt.[xi] <- xi &&& 255
+        xi <- xi + 1
+    let xtsV10Ct : int array = Array.zeroCreate 512
+    let xtsV10Dec : int array = Array.zeroCreate 512
+    fillConst xtsV10Dec 0xEE
+    let rXtsV10E = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsV10Tweak)) (View.asReadOnly (View.ofArray xtsV10Pt)) (View.ofArray xtsV10Ct)
+    let rXtsV10D = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsV10Tweak)) (View.asReadOnly (View.ofArray xtsV10Ct)) (View.ofArray xtsV10Dec)
+    let xtsV10ExpCt = "1c3b3a102f770386e4836c99e370cf9bea00803f5e482357a4ae12d414a3e63b5d31e276f8fe4a8d66b317f9ac683f44680a86ac35adfc3345befecb4bb188fd5776926c49a3095eb108fd1098baec70aaa66999a72a82f27d848b21d4a741b0c5cd4d5fff9dac89aeba122961d03a757123e9870f8acf1000020887891429ca2a3e7a7d7df7b10355165c8b9a6d0a7de8b062c4500dc4cd120c0f7418dae3d0b5781c34803fa75421c790dfe1de1834f280d7667b327f6c8cd7557e12ac3a0f93ec05c52e0493ef31a12d3d9260f79a289d6a379bc70c50841473d1a8cc81ec583e9645e07b8d9670655ba5bbcfecc6dc3966380ad8fecb17b6ba02469a020a84e18e8f84252070c13e9f1f289be54fbc481457778f616015e1327a02b140f1505eb309326d68378f8374595c849d84f4c333ec4423885143cb47bd71c5edae9be69a2ffeceb1bec9de244fbe15992b11b77c040f12bd8f6a975a44a0f90c29a9abc3d4d893927284c58754cce294529f8614dcd2aba991925fedc4ae74ffac6e333b93eb4aff0479da9a410e4450e0dd7ae4c6e2910900575da401fc07059f645e8b7e9bfdef33943054ff84011493c27b3429eaedb4ed5376441a77ed43851ad77f16f541dfd269d50d6a5f14fb0aab1cbb4c1550be97f7ab4066193c4caa773dad38014bd2092fa755c824bb5e54c4f36ffda9fcea70b9c6e693e148c151"
+    checkCond counts "aes256_xts_ieee1619_vector10_512b_enc_dec" (isOk rXtsV10E && isOk rXtsV10D && toHex xtsV10Ct = xtsV10ExpCt && toHex xtsV10Dec = toHex xtsV10Pt)
+
+    // AES-256-XTS OpenSSL 4.1.1 17-byte CTS (disjoint + in-place aliasing!) + 32-byte roundtrip + FIPS 140-3 K1==K2 rejection
+    let xtsTweak = mustHex "00000000000000000000000000000000"
+    let xtsPt17 = mustHex "000102030405060708090a0b0c0d0e0f10"
+    let xtsCt17 : int array = Array.zeroCreate 17
+    let xtsDec17 : int array = Array.zeroCreate 17
+    fillConst xtsDec17 0xAA
+    let rXtsE = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsCt17)
+    let rXtsD = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsCt17)) (View.ofArray xtsDec17)
+    checkCond counts "aes256_xts_openssl_cts_17b_enc_dec" (isOk rXtsE && isOk rXtsD && toHex xtsCt17 = "b5f737852b18e4cf31d7353ff220ca5e3a" && toHex xtsDec17 = toHex xtsPt17)
+
+    let xtsInPlace : int array = Array.zeroCreate 17
+    xi <- 0
+    while xi < 17 do
+        xtsInPlace.[xi] <- xtsPt17.[xi]
+        xi <- xi + 1
+    let rXtsIpE = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsInPlace)) (View.ofArray xtsInPlace)
+    let ipCtHex = toHex xtsInPlace
+    let rXtsIpD = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsInPlace)) (View.ofArray xtsInPlace)
+    checkCond counts "aes256_xts_inplace_cts_17b_enc_dec" (isOk rXtsIpE && isOk rXtsIpD && ipCtHex = "b5f737852b18e4cf31d7353ff220ca5e3a" && toHex xtsInPlace = toHex xtsPt17)
+
+    let ovXts : int array = Array.zeroCreate 33
+    xi <- 0
+    while xi < 17 do
+        ovXts.[xi] <- xtsPt17.[xi]
+        xi <- xi + 1
+    let rXtsOv = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.slice 0 16 (View.asReadOnly (View.ofArray ovXts))) (View.slice 1 17 (View.ofArray ovXts))
+    let mutable ovXtsMatch = isOk rXtsOv
+    xi <- 0
+    while xi < 17 && ovXtsMatch do
+        if ovXts.[xi + 1] <> xtsCt17.[xi] then ovXtsMatch <- false
+        xi <- xi + 1
+    let xtsPt32 = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let xtsCt32 : int array = Array.zeroCreate 32
+    let xtsDec32 : int array = Array.zeroCreate 32
+    fillConst xtsDec32 0xBB
+    let rXts32E = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsPt32)) (View.ofArray xtsCt32)
+    let rXts32D = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsCt32)) (View.ofArray xtsDec32)
+    checkCond counts "aes256_xts_openssl_32b_full_blocks_roundtrip" (isOk rXts32E && isOk rXts32D && toHex xtsDec32 = toHex xtsPt32 && toHex xtsCt32 <> toHex xtsPt32)
+    xi <- 0
+    while xi < 32 do
+        ovXts.[xi] <- xtsPt32.[xi]
+        xi <- xi + 1
+    let rXtsOv32 = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.slice 0 31 (View.asReadOnly (View.ofArray ovXts))) (View.slice 1 32 (View.ofArray ovXts))
+    if not (isOk rXtsOv32) then ovXtsMatch <- false
+    xi <- 0
+    while xi < 32 && ovXtsMatch do
+        if ovXts.[xi + 1] <> xtsCt32.[xi] then ovXtsMatch <- false
+        xi <- xi + 1
+    // Also verify shifted partial-overlap decryption for both 17B CTS and 32B multi-block!
+    xi <- 0
+    while xi < 17 do
+        ovXts.[xi] <- xtsCt17.[xi]
+        xi <- xi + 1
+    let rXtsOv17D = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.slice 0 16 (View.asReadOnly (View.ofArray ovXts))) (View.slice 1 17 (View.ofArray ovXts))
+    if not (isOk rXtsOv17D) then ovXtsMatch <- false
+    xi <- 0
+    while xi < 17 && ovXtsMatch do
+        if ovXts.[xi + 1] <> xtsPt17.[xi] then ovXtsMatch <- false
+        xi <- xi + 1
+    xi <- 0
+    while xi < 32 do
+        ovXts.[xi] <- xtsCt32.[xi]
+        xi <- xi + 1
+    let rXtsOv32D = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.slice 0 31 (View.asReadOnly (View.ofArray ovXts))) (View.slice 1 32 (View.ofArray ovXts))
+    if not (isOk rXtsOv32D) then ovXtsMatch <- false
+    xi <- 0
+    while xi < 32 && ovXtsMatch do
+        if ovXts.[xi + 1] <> xtsPt32.[xi] then ovXtsMatch <- false
+        xi <- xi + 1
+    // Also verify exact in-place (shift 0) 32B multi-block XTS encrypt + decrypt!
+    let xtsIp32 : int array = Array.zeroCreate 32
+    xi <- 0
+    while xi < 32 do
+        xtsIp32.[xi] <- xtsPt32.[xi]
+        xi <- xi + 1
+    let rXtsIp32E = AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsIp32)) (View.ofArray xtsIp32)
+    if not (isOk rXtsIp32E) || toHex xtsIp32 <> toHex xtsCt32 then ovXtsMatch <- false
+    let rXtsIp32D = AesAmberModes.decryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsIp32)) (View.ofArray xtsIp32)
+    if not (isOk rXtsIp32D) || toHex xtsIp32 <> toHex xtsPt32 then ovXtsMatch <- false
+    checkCond counts "aes256_xts_partial_overlap_shift1_exact" ovXtsMatch
+
+    let xtsDupK = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    fillConst xtsCt32 0xCC
+    checkCond counts "neg_aes256_xts_k1_eq_k2_rejected_fips140_3" (isErr InvalidPublicInput (AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsDupK)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsPt32)) (View.ofArray xtsCt32)) && allZero xtsCt32)
+    let xtsShort15 : int array = Array.zeroCreate 15
+    let xtsOut15 : int array = Array.zeroCreate 15
+    fillConst xtsOut15 0xCC
+    checkCond counts "neg_aes256_xts_below_16b_rejected" (isErr InvalidLength (AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray xtsK64)) (View.asReadOnly (View.ofArray xtsTweak)) (View.asReadOnly (View.ofArray xtsShort15)) (View.ofArray xtsOut15)) && allZero xtsOut15)
+
+    // AES-256-CTR (RFC 3686 Vector #8 / OpenSSL 4.1.1)
+    let ctrK = mustHex "f6d66d6bd52d59bb0796365879eff886c66dd51a5b6a99744b50590c87a23884"
+    let ctrIv = mustHex "00faac24c1585ef15a43d87500000001"
+    let ctrPt = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let ctrCt : int array = Array.zeroCreate 32
+    let ctrDec : int array = Array.zeroCreate 32
+    fillConst ctrDec 0xDD
+    let rCtrE = AesAmberModes.xorAes256CtrInto (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrCt)
+    let rCtrD = AesAmberModes.xorAes256CtrInto (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrCt)) (View.ofArray ctrDec)
+    checkCond counts "aes256_ctr_rfc3686_v8_32b_kat" (isOk rCtrE && isOk rCtrD && toHex ctrCt = "f05e231b3894612c49ee000b804eb2a9b8306b508f839d6a5530831d9344af1c" && toHex ctrDec = toHex ctrPt)
+
+    let ovCtr : int array = Array.zeroCreate 33
+    oi <- 0
+    while oi < 32 do
+        ovCtr.[oi] <- ctrPt.[oi]
+        oi <- oi + 1
+    let rCtrOv = AesAmberModes.xorAes256CtrInto (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.slice 0 31 (View.asReadOnly (View.ofArray ovCtr))) (View.slice 1 32 (View.ofArray ovCtr))
+    let mutable ovCtrMatch = isOk rCtrOv
+    oi <- 0
+    while oi < 32 && ovCtrMatch do
+        if ovCtr.[oi + 1] <> ctrCt.[oi] then ovCtrMatch <- false
+        oi <- oi + 1
+    checkCond counts "aes256_ctr_partial_overlap_shift1_exact" ovCtrMatch
+
+    // AES-256-CTR 128-bit big-endian counter carry wraparound (0xFF..FF -> 0x00..00) verified against OpenSSL 4.1.1
+    let ctrWrapIv = mustHex "ffffffffffffffffffffffffffffffff"
+    let ctrZero32 : int array = Array.zeroCreate 32
+    let ctrWrapOut : int array = Array.zeroCreate 32
+    let rCtrW = AesAmberModes.xorAes256CtrInto (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrWrapIv)) (View.asReadOnly (View.ofArray ctrZero32)) (View.ofArray ctrWrapOut)
+    checkCond counts "aes256_ctr_128bit_carry_wrap_openssl" (isOk rCtrW && toHex ctrWrapOut = "e999e41d4ca770da5387117b5d8f57eef29000b62a499fd0a9f39a6add2e7780")
+    let ctrShortOut : int array = Array.zeroCreate 16
+    fillConst ctrShortOut 0xCC
+    checkCond counts "neg_aes256_ctr_len_mismatch_rejected" (isErr InvalidLength (AesAmberModes.xorAes256CtrInto (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrWrapIv)) (View.asReadOnly (View.ofArray ctrZero32)) (View.ofArray ctrShortOut)) && allZero ctrShortOut)
+
+    // Decrypt-Only AES-256-CBC (SP 800-38A + constant-time PKCS#7 unpadding!)
+    // SP 800-38A F.2.6 AES-256-CBC 64-byte decrypt vector (no padding)
+    let cbcK = mustHex "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"
+    let cbcIv = mustHex "000102030405060708090a0b0c0d0e0f"
+    let cbcCt64 = mustHex "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b"
+    let cbcPt64 = mustHex "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let cbcOut64 : int array = Array.zeroCreate 64
+    let rCbcNoPad = AesAmberModes.decryptAes256CbcNoPadInto (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray cbcCt64)) (View.ofArray cbcOut64)
+    checkCond counts "aes256_cbc_decrypt_only_sp800_38a_f26" (isOk rCbcNoPad && toHex cbcOut64 = toHex cbcPt64)
+    // CBC NoPad partial forward-overlapping view control (+1 shift!)
+    let ovCbc64 : int array = Array.zeroCreate 65
+    oi <- 0
+    while oi < 64 do
+        ovCbc64.[oi] <- cbcCt64.[oi]
+        oi <- oi + 1
+    let rCbcNpOv = AesAmberModes.decryptAes256CbcNoPadInto (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.slice 0 63 (View.asReadOnly (View.ofArray ovCbc64))) (View.slice 1 64 (View.ofArray ovCbc64))
+    let mutable cbcNpOvOk = isOk rCbcNpOv
+    oi <- 0
+    while oi < 64 && cbcNpOvOk do
+        if ovCbc64.[oi + 1] <> cbcPt64.[oi] then cbcNpOvOk <- false
+        oi <- oi + 1
+    checkCond counts "aes256_cbc_nopad_partial_overlap_shift1_exact" cbcNpOvOk
+
+    // PKCS#7 constant-time unpad test: build valid 16B padded block ("hello" + 11*0x0b) encrypted with AesCore.encryptBlockInto
+    let pkcsPt : int array = [ 0x68; 0x65; 0x6c; 0x6c; 0x6f; 11; 11; 11; 11; 11; 11; 11; 11; 11; 11; 11 ]
+    let pkcsXor : int array = Array.zeroCreate 16
+    let mutable pi = 0
+    while pi < 16 do
+        pkcsXor.[pi] <- pkcsPt.[pi] ^^^ cbcIv.[pi]
+        pi <- pi + 1
+    let pkcsCt : int array = Array.zeroCreate 16
+    let rEncPkcs = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray pkcsXor)) (View.ofArray pkcsCt)
+    let pkcsOut : int array = Array.zeroCreate 16
+    fillConst pkcsOut 0xEE
+    let rDecPkcs = AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray pkcsCt)) (View.ofArray pkcsOut)
+    let pkcsOk =
+        match rEncPkcs, rDecPkcs with
+        | Ok (), Ok ptLen -> ptLen = 5 && toHexLen pkcsOut 5 = "68656c6c6f" && pkcsOut.[5] = 0 && pkcsOut.[15] = 0
+        | _ -> false
+    checkCond counts "aes256_cbc_decrypt_pkcs7_valid_5b" pkcsOk
+    // CBC PKCS#7 partial forward-overlapping view control (+1 shift) + oversized destination tail zeroization check!
+    let ovPkcs : int array = Array.zeroCreate 21
+    fillConst ovPkcs 0xEE
+    oi <- 0
+    while oi < 16 do
+        ovPkcs.[oi] <- pkcsCt.[oi]
+        oi <- oi + 1
+    let rDecPkcsOv = AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.slice 0 15 (View.asReadOnly (View.ofArray ovPkcs))) (View.slice 1 20 (View.ofArray ovPkcs))
+    let pkcsOvOk =
+        match rDecPkcsOv with
+        | Ok 5 ->
+            ovPkcs.[1] = 0x68 && ovPkcs.[2] = 0x65 && ovPkcs.[3] = 0x6c && ovPkcs.[4] = 0x6c && ovPkcs.[5] = 0x6f
+            && ovPkcs.[6] = 0 && ovPkcs.[16] = 0 && ovPkcs.[17] = 0 && ovPkcs.[18] = 0 && ovPkcs.[19] = 0 && ovPkcs.[20] = 0
+        | _ -> false
+    checkCond counts "aes256_cbc_pkcs7_partial_overlap_shift1_exact" pkcsOvOk
+
+    // PKCS#7 invalid padding (tamper last byte of IV -> corrupts final pad byte; tamper 6th byte of IV -> corrupts first pad byte while leaving last byte = 11!)
+    let badIvLast : int array = Array.zeroCreate 16
+    let badIvInner : int array = Array.zeroCreate 16
+    pi <- 0
+    while pi < 16 do
+        badIvLast.[pi] <- cbcIv.[pi]
+        badIvInner.[pi] <- cbcIv.[pi]
+        pi <- pi + 1
+    badIvLast.[15] <- badIvLast.[15] ^^^ 1
+    badIvInner.[5] <- badIvInner.[5] ^^^ 1
+    fillConst pkcsOut 0xCC
+    checkCond counts "neg_aes256_cbc_pkcs7_bad_last_pad_wipes" (isIntErr AuthenticationFailed (AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray badIvLast)) (View.asReadOnly (View.ofArray pkcsCt)) (View.ofArray pkcsOut)) && allZero pkcsOut)
+    fillConst pkcsOut 0xCC
+    checkCond counts "neg_aes256_cbc_pkcs7_bad_inner_pad_wipes" (isIntErr AuthenticationFailed (AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray badIvInner)) (View.asReadOnly (View.ofArray pkcsCt)) (View.ofArray pkcsOut)) && allZero pkcsOut)
+
+    // PKCS#7 full-block 16-byte pad (0x10 * 16) -> Ok 0 and zeroized buffer
+    let pad16Xor : int array = Array.zeroCreate 16
+    pi <- 0
+    while pi < 16 do
+        pad16Xor.[pi] <- 16 ^^^ cbcIv.[pi]
+        pi <- pi + 1
+    let rEncP16 = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray pad16Xor)) (View.ofArray pkcsCt)
+    fillConst pkcsOut 0xEE
+    let rDecP16 = AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray pkcsCt)) (View.ofArray pkcsOut)
+    checkCond counts "aes256_cbc_decrypt_pkcs7_full_16b_pad_empty_pt" (isOk rEncP16 && (match rDecP16 with | Ok 0 -> allZero pkcsOut | _ -> false))
+
+    // PKCS#7 padLen=0 rejected with non-zero first 15 bytes so wipe assertion is strictly discriminating!
+    let pad0Pt : int array = [ 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 0 ]
+    let pad0Xor : int array = Array.zeroCreate 16
+    pi <- 0
+    while pi < 16 do
+        pad0Xor.[pi] <- pad0Pt.[pi] ^^^ cbcIv.[pi]
+        pi <- pi + 1
+    let rEncP0 = AesCore.encryptBlockInto (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray pad0Xor)) (View.ofArray pkcsCt)
+    fillConst pkcsOut 0xCC
+    checkCond counts "neg_aes256_cbc_pkcs7_zero_pad_rejected" (isOk rEncP0 && isIntErr AuthenticationFailed (AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray pkcsCt)) (View.ofArray pkcsOut)) && allZero pkcsOut)
+
+    // Non-multiple-of-16 ciphertext (17B >= 16B, isolating alignment check) with independently poisoned destinations!
+    let badCbc17 : int array = Array.zeroCreate 17
+    let badCbcOut17 : int array = Array.zeroCreate 17
+    fillConst badCbcOut17 0xCC
+    let rCbcBad1 = AesAmberModes.decryptAes256CbcNoPadInto (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray badCbc17)) (View.ofArray badCbcOut17)
+    let wCbcBad1 = allZero badCbcOut17
+    fillConst badCbcOut17 0xDD
+    let rCbcBad2 = AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray badCbc17)) (View.ofArray badCbcOut17)
+    let wCbcBad2 = allZero badCbcOut17
+    checkCond counts "neg_aes256_cbc_non_multiple_16_rejected" (isErr InvalidLength rCbcBad1 && wCbcBad1 && isIntErr InvalidLength rCbcBad2 && wCbcBad2)
+
+    let expectedPassed = 85
+    Console.writeln $"Fidelity.Cryptography.SymmetricModesTests: passed={counts.[0]} failed={counts.[1]} expected={expectedPassed}"
+    if counts.[1] = 0 && counts.[0] = expectedPassed then 0 else 1
+
+let parseSmallInt (s: string) : int =
+    let raw = String.toBytes s
+    if raw.Length < 1 || raw.Length > 4 then -1
+    else
+        let mutable v = 0
+        let mutable ok = true
+        let mutable i = 0
+        while i < raw.Length && ok do
+            let c = raw.[i]
+            if c >= 48 && c <= 57 then v <- v * 10 + (c - 48)
+            else ok <- false
+            i <- i + 1
+        if ok then v else -1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length = 0 then
+        runAllTests ()
+    elif argv.[0] = "--kw" && argv.Length = 3 then
+        match fromHex argv.[1], fromHex argv.[2] with
+        | Some k, Some pt ->
+            let ct : int array = Array.zeroCreate (pt.Length + 8)
+            match AesKeyWrap.wrap256Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok () -> Console.writeln (toHex ct); 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--kwp" && argv.Length = 3 then
+        match fromHex argv.[1], fromHex argv.[2] with
+        | Some k, Some pt ->
+            let padLen = (8 - (pt.Length &&& 7)) &&& 7
+            let ct : int array = Array.zeroCreate (pt.Length + padLen + 8)
+            match AesKeyWrap.wrapPad256Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok () -> Console.writeln (toHex ct); 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--cmac" && argv.Length = 3 then
+        match fromHex argv.[1], fromHex argv.[2] with
+        | Some k, Some msg ->
+            let tag : int array = Array.zeroCreate 16
+            match AesCmac.macInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray msg)) (View.ofArray tag) with
+            | Ok () -> Console.writeln (toHex tag); 0
+            | Error _ -> 1
+        | _ -> 2
+    elif (argv.[0] = "--gcm192" || argv.[0] = "--gcm128" || argv.[0] = "--gcmsiv") && argv.Length = 5 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3], fromHex argv.[4] with
+        | Some k, Some iv, Some aad, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate 16
+            let res =
+                if argv.[0] = "--gcm192" then
+                    AesAeadModes.sealAes192GcmInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag)
+                elif argv.[0] = "--gcm128" then
+                    AesAmberModes.sealAes128GcmInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag)
+                else
+                    AesAeadModes.sealAes256GcmSivInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag)
+            match res with
+            | Ok () -> Console.writeln $"{toHex ct}:{toHex tag}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--ccm" && argv.Length = 6 then
+        let tLen = parseSmallInt argv.[1]
+        match fromHex argv.[2], fromHex argv.[3], fromHex argv.[4], fromHex argv.[5] with
+        | Some k, Some iv, Some aad, Some pt when tLen > 0 ->
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate tLen
+            match AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag) with
+            | Ok () -> Console.writeln $"{toHex ct}:{toHex tag}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--xts" && argv.Length = 4 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3] with
+        | Some k, Some tw, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            match AesAmberModes.encryptAes256XtsInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray tw)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok () -> Console.writeln (toHex ct); 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--ctr" && argv.Length = 4 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3] with
+        | Some k, Some iv, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            match AesAmberModes.xorAes256CtrInto (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok () -> Console.writeln (toHex ct); 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--cbc-dec" && argv.Length = 4 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3] with
+        | Some k, Some iv, Some ct ->
+            let pt : int array = Array.zeroCreate ct.Length
+            match AesAmberModes.decryptAes256CbcPkcs7Into (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray ct)) (View.ofArray pt) with
+            | Ok ptLen -> Console.writeln (toHexLen pt ptLen); 0
+            | Error _ -> 1
+        | _ -> 2
+    else
+        2
