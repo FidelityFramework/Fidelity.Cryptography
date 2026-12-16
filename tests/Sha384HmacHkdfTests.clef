@@ -236,5 +236,35 @@ let main (_args: string array) : int =
     checkTest st (match Tls13Hkdf.expandLabelSha384Into (View.asReadOnly (View.ofArray early384)) (View.asReadOnly (View.ofArray label250)) (View.asReadOnly (View.ofArray emptyArr)) (View.ofArray outTmp48) with | Error InvalidLength -> true | _ -> false) "TLS 1.3 Expand-Label rejects 250-byte label (> 249)"
     checkTest st (match Tls13Hkdf.expandLabelSha384Into (View.asReadOnly (View.ofArray early384)) (View.asReadOnly (View.ofArray lblDerived)) (View.asReadOnly (View.ofArray ctx256)) (View.ofArray outTmp48) with | Error InvalidLength -> true | _ -> false) "TLS 1.3 Expand-Label rejects 256-byte context (> 255)"
 
+    // Streaming Sha256State & Sha384.isStateZeroed checks
+    let s256 = Sha256.createState ()
+    let p55 = fillByte 55 0x61
+    let p1 = fillByte 1 0x62
+    let p70 = fillByte 70 0x63
+    let full126 : int array = Array.zeroCreate 126
+    let mutable k = 0
+    while k < 55 do full126.[k] <- 0x61; k <- k + 1
+    full126.[55] <- 0x62
+    k <- 0
+    while k < 70 do full126.[56 + k] <- 0x63; k <- k + 1
+    let snap256a : int array = Array.zeroCreate 32
+    let snap256b : int array = Array.zeroCreate 32
+    let ref256 : int array = Array.zeroCreate 32
+    let _ = Sha256.updateState s256 (View.asReadOnly (View.ofArray p55))
+    let _ = Sha256.updateState s256 (View.asReadOnly (View.ofArray p1))
+    let _ = Sha256.snapshotDigestInto s256 (View.ofArray snap256a)
+    let _ = Sha256.updateState s256 (View.asReadOnly (View.ofArray p70))
+    let _ = Sha256.snapshotDigestInto s256 (View.ofArray snap256b)
+    let _ = Sha256.hashViewInto (View.asReadOnly (View.ofArray full126)) (View.ofArray ref256)
+    let nonZero256Before = not (Sha256.isStateZeroed s256)
+    Sha256.zeroizeState s256
+    checkTest st (Octets.constantTimeEqual (View.asReadOnly (View.ofArray snap256b)) (View.asReadOnly (View.ofArray ref256)) && nonZero256Before && Sha256.isStateZeroed s256) "Sha256 streaming state matches one-shot and zeroizes cleanly"
+
+    let s384z = Sha384.createState ()
+    let _ = Sha384.updateState s384z (View.asReadOnly (View.ofArray p55))
+    let nonZero384Before = not (Sha384.isStateZeroed s384z)
+    Sha384.zeroizeState s384z
+    checkTest st (nonZero384Before && Sha384.isStateZeroed s384z) "Sha384.isStateZeroed discriminates live vs zeroized state"
+
     Console.writeln $"Sha384HmacHkdfTests: {st.[0]} passed, {st.[1]} failed"
     if st.[1] = 0 then 0 else 1

@@ -12,15 +12,30 @@ type HashError =
     | InvalidOctet of int
 
 signature
+    type Sha256State
     val initialState () : int array
     val compressChecked (state: int array) (schedule: int array) (block: int array) (offset: int) : Result<unit, HashError>
     val writeWordChecked (output: int array) (offset: int) (value: int) : Result<unit, HashError>
     val hashInto (input: int array) (digest: int array) : Result<unit, HashError>
     val hashViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError>
+    val createState (u: unit) : Sha256State
+    val resetState (st: Sha256State) : unit
+    val updateState (st: Sha256State) (input: ReadOnlyView<int>) : Result<unit, HashError>
+    val snapshotDigestInto (st: Sha256State) (digest32: View<int>) : Result<unit, HashError>
+    val zeroizeState (st: Sha256State) : unit
+    val isStateZeroed (st: Sha256State) : bool
 end
 module Sha256 : gradeZero =
     let wordModulus : int = 4294967296
     let wordMask : int = 4294967295
+    let maxStreamBytes : int = 2305843009213693951
+
+    type Sha256State = {
+        H: int array
+        Block: int array
+        // Meta = [| pos; totalBytes |]
+        Meta: int array
+    }
 
     let roundConstants : int array =
         [ 1116352408; 1899447441; 3049323471; 3921009573
@@ -297,3 +312,119 @@ module Sha256 : gradeZero =
                 Octets.zeroize (View.ofArray block)
                 Octets.zeroize (View.ofArray outTmp)
                 Ok ()
+
+    let loadInitialWordsInto (h8: int array) : unit =
+        h8.[0] <- 1779033703
+        h8.[1] <- 3144134277
+        h8.[2] <- 1013904242
+        h8.[3] <- 2773480762
+        h8.[4] <- 1359893119
+        h8.[5] <- 2600822924
+        h8.[6] <- 528734635
+        h8.[7] <- 1541459225
+
+    let createState (_u: unit) : Sha256State =
+        let h8 : int array = Array.zeroCreate 8
+        loadInitialWordsInto h8
+        {
+            H = h8
+            Block = Array.zeroCreate 64
+            Meta = Array.zeroCreate 2
+        }
+
+    let resetState (st: Sha256State) : unit =
+        loadInitialWordsInto st.H
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.Meta)
+
+    let updateState (st: Sha256State) (input: ReadOnlyView<int>) : Result<unit, HashError> =
+        let n = View.length input
+        let curTotal = st.Meta.[1]
+        if n > maxStreamBytes - curTotal then
+            Error InputTooLong
+        else
+            let bad = Octets.findInvalidOctet input
+            if bad <> -1 then
+                Error (InvalidOctet bad)
+            else
+                let schedule : int array = Array.zeroCreate 64
+                let mutable pos = st.Meta.[0]
+                let mutable offset = 0
+                while offset < n do
+                    let space = 64 - pos
+                    let rem = n - offset
+                    let take = if rem < space then rem else space
+                    let mutable i = 0
+                    while i < take do
+                        st.Block.[pos + i] <- input.[offset + i]
+                        i <- i + 1
+                    pos <- pos + take
+                    offset <- offset + take
+                    if pos = 64 then
+                        compressRaw st.H schedule st.Block 0
+                        pos <- 0
+                st.Meta.[0] <- pos
+                st.Meta.[1] <- curTotal + n
+                Octets.zeroize (View.ofArray schedule)
+                Ok ()
+
+    let snapshotDigestInto (st: Sha256State) (digest32: View<int>) : Result<unit, HashError> =
+        if View.length digest32 <> 32 then
+            Octets.zeroize digest32
+            Error InvalidDigestLength
+        else
+            let hTmp : int array = Array.zeroCreate 8
+            let schedule : int array = Array.zeroCreate 64
+            let block : int array = Array.zeroCreate 64
+            let outTmp : int array = Array.zeroCreate 32
+            let mutable i = 0
+            while i < 8 do
+                hTmp.[i] <- st.H.[i]
+                i <- i + 1
+            let pos = st.Meta.[0]
+            let totalLen = st.Meta.[1]
+            i <- 0
+            while i < pos do
+                block.[i] <- st.Block.[i]
+                i <- i + 1
+            block.[pos] <- 128
+            if pos >= 56 then
+                compressRaw hTmp schedule block 0
+                i <- 0
+                while i < 64 do
+                    block.[i] <- 0
+                    i <- i + 1
+            let lengthHigh = (totalLen >>> 29) &&& wordMask
+            let lengthLow = (totalLen <<< 3) &&& wordMask
+            writeWord block 56 lengthHigh
+            writeWord block 60 lengthLow
+            compressRaw hTmp schedule block 0
+            i <- 0
+            while i < 8 do
+                writeWord outTmp (i * 4) hTmp.[i]
+                i <- i + 1
+            i <- 0
+            while i < 32 do
+                digest32.[i] <- outTmp.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray hTmp)
+            Octets.zeroize (View.ofArray schedule)
+            Octets.zeroize (View.ofArray block)
+            Octets.zeroize (View.ofArray outTmp)
+            Ok ()
+
+    let zeroizeState (st: Sha256State) : unit =
+        Octets.zeroize (View.ofArray st.H)
+        Octets.zeroize (View.ofArray st.Block)
+        Octets.zeroize (View.ofArray st.Meta)
+
+    let arrAllZero (a: int array) : bool =
+        let mutable i = 0
+        let mutable acc = 0
+        while i < a.Length do
+            acc <- acc ||| a.[i]
+            i <- i + 1
+        acc = 0
+
+    let isStateZeroed (st: Sha256State) : bool =
+        arrAllZero st.H && arrAllZero st.Block && arrAllZero st.Meta

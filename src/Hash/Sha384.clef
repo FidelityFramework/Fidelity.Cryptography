@@ -24,6 +24,7 @@ signature
     val updateState (st: Sha384State) (input: ReadOnlyView<int>) : Result<unit, HashError>
     val snapshotDigestInto (st: Sha384State) (digest48: View<int>) : Result<unit, HashError>
     val zeroizeState (st: Sha384State) : unit
+    val isStateZeroed (st: Sha384State) : bool
 end
 module Sha384 : gradeZero =
     type Sha384State = {
@@ -265,3 +266,14 @@ module Sha384 : gradeZero =
         Octets.zeroize (View.ofArray st.HLo)
         Octets.zeroize (View.ofArray st.Block)
         Octets.zeroize (View.ofArray st.Meta)
+
+    let arrAllZero (a: int array) : bool =
+        let mutable i = 0
+        let mutable acc = 0
+        while i < a.Length do
+            acc <- acc ||| a.[i]
+            i <- i + 1
+        acc = 0
+
+    let isStateZeroed (st: Sha384State) : bool =
+        arrAllZero st.HHi && arrAllZero st.HLo && arrAllZero st.Block && arrAllZero st.Meta
