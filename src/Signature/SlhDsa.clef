@@ -21,7 +21,9 @@ signature
     val keygenInternal (param: SlhDsaParameterSet) (skSeedN: ReadOnlyView<int>) (skPrfN: ReadOnlyView<int>) (pkSeedN: ReadOnlyView<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
     val getPublicKey (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (pkOut: View<int>) : Result<unit, SignError>
     val signInternal (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val signInternalWithOptRand (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (mPrime: ReadOnlyView<int>) (optRand: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
     val signPureInternal (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
+    val signPureWithOptRand (param: SlhDsaParameterSet) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRand: ReadOnlyView<int>) (sigOut: View<int>) : Result<unit, SignError>
     val signPreHashDigestInternal (param: SlhDsaParameterSet) (oid11: ReadOnlyView<int>) (digest: ReadOnlyView<int>) (sk: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
     val signPreHashInternal (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) (sk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (ctx: ReadOnlyView<int>) (optRandOpt: Option<ReadOnlyView<int>>) (sigOut: View<int>) : Result<unit, SignError>
     val keygenWithRandom (param: SlhDsaParameterSet) (rngDesc: RandomSourceDescriptor) (requestsIssued: int) (entropy3N: View<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
@@ -258,13 +260,13 @@ module SlhDsa : gradeZero =
                     i <- i + 1
                 Ok ()
 
-    // FIPS 205 Algorithm 19 (slh_sign_internal).
-    // optRandOpt = None -> deterministic mode (opt_rand = PK.seed); Some r -> hedged mode (r must be N bytes).
-    let signInternal
+    // FIPS 205 Algorithm 19 (slh_sign_internal) with non-escaping N-byte optRand directly
+    // (pkSeed for deterministic mode, fresh DRBG bytes for hedged mode; zero Option/Result view boxing).
+    let signInternalCore
         (param: SlhDsaParameterSet)
         (sk: ReadOnlyView<int>)
         (mPrime: ReadOnlyView<int>)
-        (optRandOpt: Option<ReadOnlyView<int>>)
+        (optRand: ReadOnlyView<int>)
         (sigOut: View<int>) : Result<unit, SignError> =
         let p = slhDsaParamsOf param
         let n = p.N
@@ -277,20 +279,12 @@ module SlhDsa : gradeZero =
             let badMsg = Octets.findInvalidOctet mPrime
             if badSk <> -1 then Error (InvalidSignOctet badSk)
             elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            elif View.length optRand <> n then Error InvalidSeedLength
             else
-                let pkSeed = View.slice (2 * n) (3 * n - 1) sk
-                let optRandCheck : Result<ReadOnlyView<int>, SignError> =
-                    match optRandOpt with
-                    | None -> Ok pkSeed
-                    | Some rView ->
-                        if View.length rView <> n then Error InvalidSeedLength
-                        else
-                            let badR = Octets.findInvalidOctet rView
-                            if badR <> -1 then Error (InvalidSignOctet badR)
-                            else Ok rView
-                match optRandCheck with
-                | Error e -> Error e
-                | Ok optRand ->
+                let badR = Octets.findInvalidOctet optRand
+                if badR <> -1 then Error (InvalidSignOctet badR)
+                else
+                    let pkSeed = View.slice (2 * n) (3 * n - 1) sk
                     let skSeed = View.slice 0 (n - 1) sk
                     let skPrf = View.slice n (2 * n - 1) sk
                     let pk = View.slice (2 * n) (4 * n - 1) sk
@@ -396,6 +390,73 @@ module SlhDsa : gradeZero =
                     Octets.zeroize (View.ofArray treeHiLo)
                     Octets.zeroize (View.ofArray indices)
                     res
+
+    // FIPS 205 Algorithm 19 (slh_sign_internal) with non-escaping ReadOnlyView optRand
+    // (empty = deterministic PK.seed; N bytes = hedged randomization).
+    let signInternalWithOptRand
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (mPrime: ReadOnlyView<int>)
+        (optRand: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if View.length sk <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        elif View.length optRand = 0 then
+            signInternalCore param sk mPrime (View.slice (2 * n) (3 * n - 1) sk) sigOut
+        else
+            signInternalCore param sk mPrime optRand sigOut
+
+    // FIPS 205 Algorithm 19 (slh_sign_internal).
+    // optRandOpt = None -> deterministic mode (opt_rand = PK.seed); Some r -> hedged mode (r must be N bytes).
+    let signInternal
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (mPrime: ReadOnlyView<int>)
+        (optRandOpt: Option<ReadOnlyView<int>>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if View.length sk <> p.SecretKeyBytes then
+            Error InvalidSecretKeyLength
+        else
+            match optRandOpt with
+            | None -> signInternalCore param sk mPrime (View.slice (2 * n) (3 * n - 1) sk) sigOut
+            | Some rView -> signInternalCore param sk mPrime rView sigOut
+
+    // FIPS 205 Algorithm 22 (slh_sign) with non-escaping ReadOnlyView optRand (0 bytes = deterministic, N bytes = hedged).
+    let signPureWithOptRand
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (optRand: ReadOnlyView<int>)
+        (sigOut: View<int>) : Result<unit, SignError> =
+        let ctxLen = View.length ctx
+        if ctxLen > 255 then
+            Error InvalidSignContextLength
+        else
+            let badCtx = Octets.findInvalidOctet ctx
+            let badMsg = Octets.findInvalidOctet msg
+            if badCtx <> -1 then Error (InvalidSignOctet badCtx)
+            elif badMsg <> -1 then Error (InvalidSignOctet badMsg)
+            else
+                let msgLen = View.length msg
+                let mPrime : int array = Array.zeroCreate (2 + ctxLen + msgLen)
+                mPrime.[0] <- 0
+                mPrime.[1] <- ctxLen
+                let mutable i = 0
+                while i < ctxLen do
+                    mPrime.[2 + i] <- ctx.[i]
+                    i <- i + 1
+                i <- 0
+                while i < msgLen do
+                    mPrime.[2 + ctxLen + i] <- msg.[i]
+                    i <- i + 1
+                let res = signInternalWithOptRand param sk (View.asReadOnly (View.ofArray mPrime)) optRand sigOut
+                Octets.zeroize (View.ofArray mPrime)
+                res
 
     // FIPS 205 Algorithm 22 (slh_sign): M' = 0x00 || len(ctx) || ctx || M.
     let signPureInternal
@@ -550,8 +611,10 @@ module SlhDsa : gradeZero =
         let res : Result<unit, SignError> =
             if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
                 Error EntropyFailure
+            elif View.length entropyN <> p.N then
+                Error InvalidSeedLength
             else
-                signPureInternal param sk msg ctx (Some (View.asReadOnly entropyN)) sigOut
+                signPureWithOptRand param sk msg ctx (View.asReadOnly entropyN) sigOut
         Octets.zeroize entropyN
         res
 

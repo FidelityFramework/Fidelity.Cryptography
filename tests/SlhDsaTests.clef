@@ -516,6 +516,29 @@ let runBuiltInSuite () : int =
     let est256f = SlhDsa.scratchEstimateOf SlhDsaSha2_256f
     checkTest st (est256f.KeyGenScratchBytes > 0 && est256f.SignScratchBytes > est256f.VerifyScratchBytes) "Scratch estimate: positive and sign > verify for SLH-DSA-SHA2-256f"
 
+    // 5. Non-escaping ReadOnlyView<int> signPureWithOptRand (deterministic, hedged, and invalid-length negative)
+    let sigDetOpt : int array = Array.zeroCreate 17088
+    let sigDetRef : int array = Array.zeroCreate 17088
+    let emptyOpt : int array = Array.zeroCreate 0
+    let rDetOpt = SlhDsa.signPureWithOptRand SlhDsaSha2_128f (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray emptyOpt)) (View.ofArray sigDetOpt)
+    let rDetRef = SlhDsa.signPureInternal SlhDsaSha2_128f (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) None (View.ofArray sigDetRef)
+    checkTest st (isSignOk rDetOpt && isSignOk rDetRef && arraysEqual sigDetOpt sigDetRef && isVerifyValid (SlhDsa.verifyPure SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigDetOpt)))) "signPureWithOptRand: deterministic matches signPureInternal None"
+
+    let sigHedOpt : int array = Array.zeroCreate 17088
+    let sigHedRef : int array = Array.zeroCreate 17088
+    let opt16 = makeSeedBytes 1005 16
+    let rHedOpt = SlhDsa.signPureWithOptRand SlhDsaSha2_128f (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray opt16)) (View.ofArray sigHedOpt)
+    let rHedRef = SlhDsa.signPureInternal SlhDsaSha2_128f (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (Some (View.asReadOnly (View.ofArray opt16))) (View.ofArray sigHedRef)
+    checkTest st (isSignOk rHedOpt && isSignOk rHedRef && arraysEqual sigHedOpt sigHedRef && isVerifyValid (SlhDsa.verifyPure SlhDsaSha2_128f (View.asReadOnly (View.ofArray pk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigHedOpt)))) "signPureWithOptRand: hedged matches signPureInternal Some"
+
+    let badOpt15 = makeSeedBytes 1006 15
+    let rBadOpt = SlhDsa.signPureWithOptRand SlhDsaSha2_128f (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray badOpt15)) (View.ofArray sigHedOpt)
+    checkTest st (match rBadOpt with | Error InvalidSeedLength -> true | _ -> false) "signPureWithOptRand: wrong optRand length rejected as InvalidSeedLength"
+
+    let emptyEnt : int array = Array.zeroCreate 0
+    let rEmptyRng = SlhDsa.signPureWithRandom SlhDsaSha2_128f rngOk 1 (View.asReadOnly (View.ofArray sk128)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.ofArray emptyEnt) (View.ofArray sigHedOpt)
+    checkTest st (match rEmptyRng with | Error InvalidSeedLength -> true | _ -> false) "signPureWithRandom: empty entropyN rejected as InvalidSeedLength (zero deterministic fallback)"
+
     let passed = st.[0]
     let failed = st.[1]
     Console.writeln $"SlhDsaTests: {passed} passed, {failed} failed"
