@@ -281,7 +281,20 @@ module SlhDsaCore : gradeZero =
         st.[6] <- 528734635
         st.[7] <- 1541459225
 
-    // Streaming SHA-256 over up to 4 views into 32-byte out32 (zero div/idiv, zero full-message copy).
+    let sha256AbsorbView (st: int array) (w: int array) (blk: int array) (posRef: int array) (v: ReadOnlyView<int>) : unit =
+        let len = View.length v
+        let mutable pos = posRef.[0]
+        let mutable i = 0
+        while i < len do
+            blk.[pos] <- v.[i]
+            pos <- pos + 1
+            if pos = 64 then
+                sha256CompressFast st w blk 0
+                pos <- 0
+            i <- i + 1
+        posRef.[0] <- pos
+
+    // Streaming SHA-256 over up to 4 views into 32-byte out32 (zero div/idiv, zero full-message copy, zero closure capture).
     let sha256Stream4
         (usePre: bool)
         (preSt: int array)
@@ -293,22 +306,13 @@ module SlhDsaCore : gradeZero =
         let st : int array = Array.zeroCreate 8
         let w : int array = Array.zeroCreate 64
         let blk : int array = Array.zeroCreate 64
+        let posRef : int array = Array.zeroCreate 1
         if usePre then copySlice st 0 preSt 0 8 else initSha256Iv st
-        let mutable pos = 0
-        let absorbOne (v: ReadOnlyView<int>) =
-            let len = View.length v
-            let mutable i = 0
-            while i < len do
-                blk.[pos] <- v.[i]
-                pos <- pos + 1
-                if pos = 64 then
-                    sha256CompressFast st w blk 0
-                    pos <- 0
-                i <- i + 1
-        absorbOne in1
-        absorbOne in2
-        absorbOne in3
-        absorbOne in4
+        sha256AbsorbView st w blk posRef in1
+        sha256AbsorbView st w blk posRef in2
+        sha256AbsorbView st w blk posRef in3
+        sha256AbsorbView st w blk posRef in4
+        let mutable pos = posRef.[0]
         let baseBytes = if usePre then 64 else 0
         let totalBytes = baseBytes + View.length in1 + View.length in2 + View.length in3 + View.length in4
         blk.[pos] <- 128
@@ -766,27 +770,27 @@ module SlhDsaCore : gradeZero =
             true
         | SlhHashSha2Cat35 ->
             // Trunc_N(HMAC-SHA-512(SK.prf, opt_rand || msg)); N in {24, 32} < 128 block length.
-            let ipad : int array = Array.zeroCreate 128
-            let opad : int array = Array.zeroCreate 128
-            let inner : int array = Array.zeroCreate 64
-            let outer : int array = Array.zeroCreate 64
+            let ipad5 : int array = Array.zeroCreate 128
+            let opad5 : int array = Array.zeroCreate 128
+            let inner5 : int array = Array.zeroCreate 64
+            let outer5 : int array = Array.zeroCreate 64
             let mutable i = 0
             while i < 128 do
                 let kb = if i < n then skPrf.[i] else 0
-                ipad.[i] <- kb ^^^ 54
-                opad.[i] <- kb ^^^ 92
+                ipad5.[i] <- kb ^^^ 54
+                opad5.[i] <- kb ^^^ 92
                 i <- i + 1
-            let r1 = Sha512.sha512ThreeInto (View.asReadOnly (View.ofArray ipad)) optRand msg (View.ofArray inner)
+            let r1 = Sha512.sha512ThreeInto (View.asReadOnly (View.ofArray ipad5)) optRand msg (View.ofArray inner5)
             let r2 =
                 match r1 with
-                | Ok _ -> Sha512.sha512TwoInto (View.asReadOnly (View.ofArray opad)) (View.asReadOnly (View.ofArray inner)) (View.ofArray outer)
+                | Ok _ -> Sha512.sha512TwoInto (View.asReadOnly (View.ofArray opad5)) (View.asReadOnly (View.ofArray inner5)) (View.ofArray outer5)
                 | Error e -> Error e
             let ok = match r2 with | Ok _ -> true | Error _ -> false
-            if ok then copySlice outN 0 outer 0 n
-            Octets.zeroize (View.ofArray ipad)
-            Octets.zeroize (View.ofArray opad)
-            Octets.zeroize (View.ofArray inner)
-            Octets.zeroize (View.ofArray outer)
+            if ok then copySlice outN 0 outer5 0 n
+            Octets.zeroize (View.ofArray ipad5)
+            Octets.zeroize (View.ofArray opad5)
+            Octets.zeroize (View.ofArray inner5)
+            Octets.zeroize (View.ofArray outer5)
             ok
 
     // FIPS 205 §11.1 / §11.2 H_msg(R, PK.seed, PK.root, M) -> splits into mdOut[0..MdBytes-1]
@@ -844,35 +848,35 @@ module SlhDsaCore : gradeZero =
             Octets.zeroize (View.ofArray blkOut)
         | SlhHashSha2Cat35 ->
             // MGF1-SHA-512(R || PK.seed || SHA-512(R || PK.seed || PK.root || M), m)
-            let hMsg : int array = Array.zeroCreate 64
-            let r1 = Sha512.sha512ThreeInto rN pk msg (View.ofArray hMsg)
+            let hMsg5 : int array = Array.zeroCreate 64
+            let r1 = Sha512.sha512ThreeInto rN pk msg (View.ofArray hMsg5)
             match r1 with
             | Error _ -> ok <- false
             | Ok _ ->
-                let seed : int array = Array.zeroCreate (2 * n + 64)
-                copyViewToArr seed 0 rN 0 n
-                copyViewToArr seed n pk 0 n
-                copySlice seed (2 * n) hMsg 0 64
-                let ctr : int array = Array.zeroCreate 4
-                let blkOut : int array = Array.zeroCreate 64
+                let seed5 : int array = Array.zeroCreate (2 * n + 64)
+                copyViewToArr seed5 0 rN 0 n
+                copyViewToArr seed5 n pk 0 n
+                copySlice seed5 (2 * n) hMsg5 0 64
+                let ctr5 : int array = Array.zeroCreate 4
+                let blkOut5 : int array = Array.zeroCreate 64
                 let mutable outOff = 0
                 let mutable counter = 0
                 while outOff < m && ok do
-                    ctr.[0] <- (counter >>> 24) &&& 255
-                    ctr.[1] <- (counter >>> 16) &&& 255
-                    ctr.[2] <- (counter >>> 8) &&& 255
-                    ctr.[3] <- counter &&& 255
-                    match Sha512.sha512TwoInto (View.asReadOnly (View.ofArray seed)) (View.asReadOnly (View.ofArray ctr)) (View.ofArray blkOut) with
+                    ctr5.[0] <- (counter >>> 24) &&& 255
+                    ctr5.[1] <- (counter >>> 16) &&& 255
+                    ctr5.[2] <- (counter >>> 8) &&& 255
+                    ctr5.[3] <- counter &&& 255
+                    match Sha512.sha512TwoInto (View.asReadOnly (View.ofArray seed5)) (View.asReadOnly (View.ofArray ctr5)) (View.ofArray blkOut5) with
                     | Error _ -> ok <- false
                     | Ok _ ->
                         let rem = m - outOff
                         let take = if rem < 64 then rem else 64
-                        copySlice digest outOff blkOut 0 take
+                        copySlice digest outOff blkOut5 0 take
                         outOff <- outOff + take
                         counter <- counter + 1
-                Octets.zeroize (View.ofArray seed)
-                Octets.zeroize (View.ofArray blkOut)
-            Octets.zeroize (View.ofArray hMsg)
+                Octets.zeroize (View.ofArray seed5)
+                Octets.zeroize (View.ofArray blkOut5)
+            Octets.zeroize (View.ofArray hMsg5)
 
         if ok then
             copySlice mdOut 0 digest 0 p.MdBytes

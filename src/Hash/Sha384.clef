@@ -187,9 +187,10 @@ module Sha384 : gradeZero =
                 Octets.zeroize (View.ofArray meta)
                 Ok ()
 
+    let emptyArr : int array = Array.zeroCreate 0
+
     let emptyRo () : ReadOnlyView<int> =
-        let e : int array = Array.zeroCreate 0
-        View.asReadOnly (View.ofArray e)
+        View.asReadOnly (View.ofArray emptyArr)
 
     let sha384Into (input: ReadOnlyView<int>) (digest48: View<int>) : Result<unit, HashError> =
         let e = emptyRo ()

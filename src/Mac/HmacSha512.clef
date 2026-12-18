@@ -347,9 +347,10 @@ module HmacSha512 : gradeZero =
     let computeWithPadsInto (pads33: View<int>) (msg: ReadOnlyView<int>) (outMac64: View<int>) : Result<unit, CryptoError> =
         computePadsCore pads33 msg msg false outMac64
 
+    let emptyArr : int array = Array.zeroCreate 0
+
     let emptyRo () : ReadOnlyView<int> =
-        let e : int array = Array.zeroCreate 0
-        View.asReadOnly (View.ofArray e)
+        View.asReadOnly (View.ofArray emptyArr)
 
     let computeInto (key: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outMac64: View<int>) : Result<unit, CryptoError> =
         let e = emptyRo ()

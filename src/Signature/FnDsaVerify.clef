@@ -640,7 +640,7 @@ module FnDsaVerify : gradeZero =
             let hdr2 = Array.zeroCreate 2
             hdr2.[1] <- ctxLen
             let mutable inputOk = true
-            let mutable oidArr = Array.zeroCreate 11
+            let oidArr = Array.zeroCreate 11
             let mutable useOid = false
             match mode with
             | PureSignature ->

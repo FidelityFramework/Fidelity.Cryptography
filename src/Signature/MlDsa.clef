@@ -227,15 +227,15 @@ module MlDsa : gradeZero =
                             let mutable skOff = 64 + p.TrBytes
                             i <- 0
                             while i < p.L && ok do
-                                let dst = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
-                                if not (isRingOk (MlDsaSignRing.packEta p.Eta s1 (i * N) dst)) then
+                                let dstS1 = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
+                                if not (isRingOk (MlDsaSignRing.packEta p.Eta s1 (i * N) dstS1)) then
                                     ok <- false
                                 skOff <- skOff + p.EtaPolyBytes
                                 i <- i + 1
                             i <- 0
                             while i < p.K && ok do
-                                let dst = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
-                                if not (isRingOk (MlDsaSignRing.packEta p.Eta s2 (i * N) dst)) then
+                                let dstS2 = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
+                                if not (isRingOk (MlDsaSignRing.packEta p.Eta s2 (i * N) dstS2)) then
                                     ok <- false
                                 skOff <- skOff + p.EtaPolyBytes
                                 i <- i + 1
