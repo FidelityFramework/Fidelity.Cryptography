@@ -6,7 +6,7 @@ The source is a development scaffold. A native `abc` example passed with the loc
 
 ## Operation
 
-```fsharp
+```clef
 open Fidelity.Cryptography.Hash.Sha256
 
 let message: int array = [| 97; 98; 99 |]
@@ -47,15 +47,19 @@ Clef must establish its own correspondence to an admitted FIPS 180-4 specificati
 
 The typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`, run via `dotnet run --project tests/Fidelity.Cryptography.Validation -- --sha256` under a Bozzetto lease) replaces the retired Python script (`#1`) and verifies official FIPS 180-4 SHA-256 KATs, boundary lengths, seeded differential inputs against `.NET` SHA-256, exact-reason rejection cases, an aliased destination case, and fault-injection negative controls under exact-integer semantics (`bigint`). Full NIST ACVP / Substantiation Dossier coverage is tracked in `#2` and `#4`.
 
-## Native smoke result
+## Native example
 
-On 2026-09-18, the native [example project](../../examples/hash/Sha256Example.fidproj) compiled with local Composer `a979f64c44acd30d9c4ec0ba29fb788215bfcd9e` and exited zero after comparing the `abc` digest with its known answer. Run from the repository root:
+From the repository root, build the [example](../../examples/hash/Sha256Example.fidproj) with the self-hosted compiler.
 
 ```sh
-dotnet ../Composer/src/bin/Debug/net10.0/Composer.dll compile examples/hash/Sha256Example.fidproj
-./examples/hash/targets/sha256-example
+clef compile examples/hash/Sha256Example.fidproj -o sha256-example
+./sha256-example
 ```
 
-The build reports informational `CCS8011` unobservable-range findings in the hash and example. Its successful exit does not establish that the source's range obligations were discharged. The next compiler acceptance work must establish the array-element and call-site ranges and preserve them through lowering. The test uses a wildcard for the `Ok` payload because the current Baker match recipe rejects the nested unit pattern in `Ok ()`.
+## Historical smoke result
+
+On 2026-09-18, the native [example project](../../examples/hash/Sha256Example.fidproj) compiled with local Composer `a979f64c44acd30d9c4ec0ba29fb788215bfcd9e` and exited zero after comparing the `abc` digest with its known answer. The original invocation used the .NET-hosted Composer DLL from that revision.
+
+That build reported informational `CCS8011` unobservable-range findings in the hash and example. Its successful exit does not establish that the source's range obligations were discharged. The next compiler acceptance work must establish the array-element and call-site ranges and preserve them through lowering. The test uses a wildcard for the `Ok` payload because the Baker match recipe at that revision rejected the nested unit pattern in `Ok ()`.
 
 The run used Composer DLL SHA-256 `f39b4147cb57b0fa4fc4dee05af8c21eb4d8907d6428273ca0f140c3763581dd`. Local logs and the machine-readable result are retained under `artifacts/sha256-native-compile.log` and `artifacts/sha256-native-smoke.json`. This is one native known-answer case. The larger arithmetic test corpus remains a host-adapter result.
