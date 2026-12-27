@@ -1,0 +1,6 @@
+*.clef text eol=lf
+*.clefx text eol=lf
+*.clefc text eol=lf
+
+# Exclude transitional F# oracle validation harness from Clef/Rocq language statistics
+tests/Fidelity.Cryptography.Validation/** linguist-detectable=false
