@@ -8,6 +8,26 @@ open Fidelity.Cryptography.Symmetric.AesCmac
 open Fidelity.Cryptography.Symmetric.AesAeadModes
 open Fidelity.Cryptography.Symmetric.AesAmberModes
 
+let emptySliceArr : int array = Array.zeroCreate 0
+
+let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
+    if lo >= 0 && hi >= lo && hi < View.length v then
+        View.slice lo hi v
+    else
+        View.asReadOnly (View.ofArray emptySliceArr)
+
+let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
+    if lo >= 0 && hi >= lo && hi < a.Length then
+        View.slice lo hi (View.asReadOnly (View.ofArray a))
+    else
+        View.asReadOnly (View.ofArray emptySliceArr)
+
+let safeSliceArr (a: int array) (lo: int) (hi: int) : View<int> =
+    if lo >= 0 && hi >= lo && hi < a.Length then
+        View.slice lo hi (View.ofArray a)
+    else
+        View.ofArray emptySliceArr
+
 let hexChars : int array =
     [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
 
@@ -447,9 +467,9 @@ let runAllTests () : int =
         | Ok st ->
             let ret0 = AesCmac.isRetired st
             let v64 = View.asReadOnly (View.ofArray cmacM64)
-            let u1 = AesCmac.update st (View.slice 0 6 v64)
-            let u2 = AesCmac.update st (View.slice 7 31 v64)
-            let u3 = AesCmac.update st (View.slice 32 63 v64)
+            let u1 = AesCmac.update st (safeSliceRoView v64 0 6)
+            let u2 = AesCmac.update st (safeSliceRoView v64 7 31)
+            let u3 = AesCmac.update st (safeSliceRoView v64 32 63)
             let sTag : int array = Array.zeroCreate 16
             let rF = AesCmac.finalizeInto st (View.ofArray sTag)
             let ret1 = AesCmac.isRetired st
@@ -546,7 +566,7 @@ let runAllTests () : int =
         ovAadBuf.[oi] <- gcmAad.[oi]
         oi <- oi + 1
     let ovAadTag : int array = Array.zeroCreate 16
-    let rG192AadOv = AesAeadModes.sealAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (View.slice 0 (gcmAad.Length - 1) (View.asReadOnly (View.ofArray ovAadBuf))) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray ovAadBuf) (View.ofArray ovAadTag)
+    let rG192AadOv = AesAeadModes.sealAes192GcmInto (View.asReadOnly (View.ofArray gcm192K)) (View.asReadOnly (View.ofArray gcmIv)) (safeSliceRoArr ovAadBuf 0 (gcmAad.Length - 1)) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray ovAadBuf) (View.ofArray ovAadTag)
     checkCond counts "aes192_gcm_seal_ct_overlaps_aad_exact" (isOk rG192AadOv && toHex ovAadBuf = toHex gcmCt && toHex ovAadTag = toHex gcmTag)
     gcmTag.[0] <- gcmTag.[0] ^^^ 1
     fillConst gcmDec 0xAA
@@ -664,7 +684,7 @@ let runAllTests () : int =
         ccmOvBuf.[oi] <- ccmPt1.[oi]
         oi <- oi + 1
     let ccmOvCt : int array = Array.zeroCreate ccmPt1.Length
-    let rCcmOv = AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmOvBuf)) (View.ofArray ccmOvCt) (View.slice 0 15 (View.ofArray ccmOvBuf))
+    let rCcmOv = AesAeadModes.sealAes256CcmInto (View.asReadOnly (View.ofArray ccmK16)) (View.asReadOnly (View.ofArray ccmN7)) (View.asReadOnly (View.ofArray ccmAad1)) (View.asReadOnly (View.ofArray ccmOvBuf)) (View.ofArray ccmOvCt) (safeSliceArr ccmOvBuf 0 15)
     checkCond counts "aes256_ccm_seal_tag_overlaps_pt_exact" (isOk rCcmOv && toHex ccmOvCt = toHex ccmCt1 && toHexLen ccmOvBuf 16 = toHex ccmTag16)
     // CCM open partial forward-overlapping view control (+1 shift!)
     let ccmOpenOv : int array = Array.zeroCreate (ccmCt1.Length + 1)
@@ -809,7 +829,7 @@ let runAllTests () : int =
         ov128AadBuf.[oi] <- gcmAad.[oi]
         oi <- oi + 1
     let ov128AadTag : int array = Array.zeroCreate 16
-    let rG128AadOv = AesAmberModes.sealAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (View.slice 0 (gcmAad.Length - 1) (View.asReadOnly (View.ofArray ov128AadBuf))) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray ov128AadBuf) (View.ofArray ov128AadTag)
+    let rG128AadOv = AesAmberModes.sealAes128GcmInto (View.asReadOnly (View.ofArray gcm128K)) (View.asReadOnly (View.ofArray gcmIv)) (safeSliceRoArr ov128AadBuf 0 (gcmAad.Length - 1)) (View.asReadOnly (View.ofArray gcmPt)) (View.ofArray ov128AadBuf) (View.ofArray ov128AadTag)
     checkCond counts "aes128_gcm_seal_ct_overlaps_aad_exact" (isOk rG128AadOv && toHex ov128AadBuf = toHex gcmCt && toHex ov128AadTag = toHex gcmTag)
     gcmTag.[0] <- gcmTag.[0] ^^^ 1
     fillConst gcmDec 0xBB

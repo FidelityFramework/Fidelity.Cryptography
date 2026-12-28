@@ -27,63 +27,93 @@ module AesKeyWrap : gradeZero =
     // RFC 5649 §3 alternate 32-bit ICV prefix: 0xA65959A6
     let kwpAivPrefix : int array = [ 0xA6; 0x59; 0x59; 0xA6 ]
 
+    let copyRoAtToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (len: int) : unit =
+        if srcOff >= 0 && len > 0 && len <= dst.Length && srcOff + len <= View.length src then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[i]
+                i <- i + 1
+
+    let zeroViewTail (dst: View<int>) (startIdx: int) : unit =
+        let n = View.length dst
+        if startIdx >= 0 && startIdx <= n then
+            let mutable i = startIdx
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- 0
+                i <- i + 1
+
     let xorU64BeIntoA8 (a8: int array) (t: int) : unit =
-        a8.[0] <- a8.[0] ^^^ ((t >>> 56) &&& 255)
-        a8.[1] <- a8.[1] ^^^ ((t >>> 48) &&& 255)
-        a8.[2] <- a8.[2] ^^^ ((t >>> 40) &&& 255)
-        a8.[3] <- a8.[3] ^^^ ((t >>> 32) &&& 255)
-        a8.[4] <- a8.[4] ^^^ ((t >>> 24) &&& 255)
-        a8.[5] <- a8.[5] ^^^ ((t >>> 16) &&& 255)
-        a8.[6] <- a8.[6] ^^^ ((t >>> 8) &&& 255)
-        a8.[7] <- a8.[7] ^^^ (t &&& 255)
+        if a8.Length >= 8 then
+            a8.[0] <- a8.[0] ^^^ ((t >>> 56) &&& 255)
+            a8.[1] <- a8.[1] ^^^ ((t >>> 48) &&& 255)
+            a8.[2] <- a8.[2] ^^^ ((t >>> 40) &&& 255)
+            a8.[3] <- a8.[3] ^^^ ((t >>> 32) &&& 255)
+            a8.[4] <- a8.[4] ^^^ ((t >>> 24) &&& 255)
+            a8.[5] <- a8.[5] ^^^ ((t >>> 16) &&& 255)
+            a8.[6] <- a8.[6] ^^^ ((t >>> 8) &&& 255)
+            a8.[7] <- a8.[7] ^^^ (t &&& 255)
 
     // RFC 3394 W-loop over A[0..7] and R[0..(8*n - 1)] (n >= 2), zero heap allocation inside loop.
     let kwWrapLoop (sc: AesScratch) (n: int) (a8: int array) (rBuf: int array) (inBlk16: int array) (outBlk16: int array) : unit =
-        let mutable j = 0
-        while j < 6 do
-            let mutable i = 1
-            while i <= n do
-                let rOff = (i - 1) * 8
-                let mutable k = 0
-                while k < 8 do
-                    inBlk16.[k] <- a8.[k]
-                    inBlk16.[8 + k] <- rBuf.[rOff + k]
-                    k <- k + 1
-                AesCore.encryptBlockWithScratch sc inBlk16 outBlk16
-                let t = n * j + i
-                k <- 0
-                while k < 8 do
-                    a8.[k] <- outBlk16.[k]
-                    rBuf.[rOff + k] <- outBlk16.[8 + k]
-                    k <- k + 1
-                xorU64BeIntoA8 a8 t
-                i <- i + 1
-            j <- j + 1
+        if a8.Length >= 8 && inBlk16.Length >= 16 && outBlk16.Length >= 16 then
+            let mutable j = 0
+            while j < 6 do
+                let mutable i = 1
+                while i <= n do
+                    let rOff = (i - 1) * 8
+                    if rOff >= 0 && rOff + 8 <= rBuf.Length then
+                        let mutable k1 = 0
+                        while k1 < 8 do
+                            inBlk16.[k1] <- a8.[k1]
+                            inBlk16.[8 + k1] <- rBuf.[rOff + k1]
+                            k1 <- k1 + 1
+                        AesCore.encryptBlockWithScratch sc inBlk16 outBlk16
+                        let t = n * j + i
+                        let mutable k2 = 0
+                        while k2 < 8 do
+                            a8.[k2] <- outBlk16.[k2]
+                            rBuf.[rOff + k2] <- outBlk16.[8 + k2]
+                            k2 <- k2 + 1
+                        xorU64BeIntoA8 a8 t
+                    i <- i + 1
+                j <- j + 1
         Octets.zeroize (View.ofArray inBlk16)
         Octets.zeroize (View.ofArray outBlk16)
 
     // RFC 3394 W^-1-loop over A[0..7] and R[0..(8*n - 1)] (n >= 2), zero heap allocation inside loop.
     let kwUnwrapLoop (sc: AesScratch) (n: int) (a8: int array) (rBuf: int array) (inBlk16: int array) (outBlk16: int array) : unit =
-        let mutable j = 5
-        while j >= 0 do
-            let mutable i = n
-            while i >= 1 do
-                let rOff = (i - 1) * 8
-                let t = n * j + i
-                xorU64BeIntoA8 a8 t
-                let mutable k = 0
-                while k < 8 do
-                    inBlk16.[k] <- a8.[k]
-                    inBlk16.[8 + k] <- rBuf.[rOff + k]
-                    k <- k + 1
-                AesCore.decryptBlockWithScratch sc inBlk16 outBlk16
-                k <- 0
-                while k < 8 do
-                    a8.[k] <- outBlk16.[k]
-                    rBuf.[rOff + k] <- outBlk16.[8 + k]
-                    k <- k + 1
-                i <- i - 1
-            j <- j - 1
+        if a8.Length >= 8 && inBlk16.Length >= 16 && outBlk16.Length >= 16 then
+            let mutable j = 5
+            while j >= 0 do
+                let mutable i = n
+                while i >= 1 do
+                    let rOff = (i - 1) * 8
+                    if rOff >= 0 && rOff + 8 <= rBuf.Length then
+                        let t = n * j + i
+                        xorU64BeIntoA8 a8 t
+                        let mutable k1 = 0
+                        while k1 < 8 do
+                            inBlk16.[k1] <- a8.[k1]
+                            inBlk16.[8 + k1] <- rBuf.[rOff + k1]
+                            k1 <- k1 + 1
+                        AesCore.decryptBlockWithScratch sc inBlk16 outBlk16
+                        let mutable k2 = 0
+                        while k2 < 8 do
+                            a8.[k2] <- outBlk16.[k2]
+                            rBuf.[rOff + k2] <- outBlk16.[8 + k2]
+                            k2 <- k2 + 1
+                    i <- i - 1
+                j <- j - 1
         Octets.zeroize (View.ofArray inBlk16)
         Octets.zeroize (View.ofArray outBlk16)
 
@@ -115,19 +145,10 @@ module AesKeyWrap : gradeZero =
                     while i < 8 do
                         a8.[i] <- kwDefaultIv.[i]
                         i <- i + 1
-                    i <- 0
-                    while i < ptLen do
-                        rBuf.[i] <- plaintext.[i]
-                        i <- i + 1
+                    copyRoAtToArr plaintext 0 rBuf ptLen
                     kwWrapLoop sc n a8 rBuf inBlk16 outBlk16
-                    i <- 0
-                    while i < 8 do
-                        outCiphertext.[i] <- a8.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < ptLen do
-                        outCiphertext.[8 + i] <- rBuf.[i]
-                        i <- i + 1
+                    copyArrToViewAt a8 outCiphertext 0 8
+                    copyArrToViewAt rBuf outCiphertext 8 ptLen
                     Octets.zeroize (View.ofArray a8)
                     Octets.zeroize (View.ofArray rBuf)
                     AesCore.zeroizeScratch sc
@@ -159,21 +180,12 @@ module AesKeyWrap : gradeZero =
                     let rBuf : int array = Array.zeroCreate ptLen
                     let inBlk16 : int array = Array.zeroCreate 16
                     let outBlk16 : int array = Array.zeroCreate 16
-                    let mutable i = 0
-                    while i < 8 do
-                        a8.[i] <- ciphertext.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < ptLen do
-                        rBuf.[i] <- ciphertext.[8 + i]
-                        i <- i + 1
+                    copyRoAtToArr ciphertext 0 a8 8
+                    copyRoAtToArr ciphertext 8 rBuf ptLen
                     kwUnwrapLoop sc n a8 rBuf inBlk16 outBlk16
                     let ivOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray a8)) (View.asReadOnly (View.ofArray kwDefaultIv))
                     if ivOk then
-                        i <- 0
-                        while i < ptLen do
-                            outPlaintext.[i] <- rBuf.[i]
-                            i <- i + 1
+                        copyArrToViewAt rBuf outPlaintext 0 ptLen
                         Octets.zeroize (View.ofArray a8)
                         Octets.zeroize (View.ofArray rBuf)
                         AesCore.zeroizeScratch sc
@@ -223,13 +235,10 @@ module AesKeyWrap : gradeZero =
                             let mutable i = 0
                             while i < 8 do
                                 inBlk16.[i] <- a8.[i]
-                                inBlk16.[8 + i] <- if i < ptLen then plaintext.[i] else 0
+                                inBlk16.[8 + i] <- if i < ptLen && i < View.length plaintext then plaintext.[i] else 0
                                 i <- i + 1
                             AesCore.encryptBlockWithScratch sc inBlk16 outBlk16
-                            i <- 0
-                            while i < 16 do
-                                outCiphertext.[i] <- outBlk16.[i]
-                                i <- i + 1
+                            copyArrToViewAt outBlk16 outCiphertext 0 16
                             Octets.zeroize (View.ofArray inBlk16)
                             Octets.zeroize (View.ofArray outBlk16)
                             Octets.zeroize (View.ofArray a8)
@@ -237,19 +246,10 @@ module AesKeyWrap : gradeZero =
                             Ok ()
                         else
                             let rBuf : int array = Array.zeroCreate paddedLen
-                            let mutable i = 0
-                            while i < ptLen do
-                                rBuf.[i] <- plaintext.[i]
-                                i <- i + 1
+                            copyRoAtToArr plaintext 0 rBuf ptLen
                             kwWrapLoop sc n a8 rBuf inBlk16 outBlk16
-                            i <- 0
-                            while i < 8 do
-                                outCiphertext.[i] <- a8.[i]
-                                i <- i + 1
-                            i <- 0
-                            while i < paddedLen do
-                                outCiphertext.[8 + i] <- rBuf.[i]
-                                i <- i + 1
+                            copyArrToViewAt a8 outCiphertext 0 8
+                            copyArrToViewAt rBuf outCiphertext 8 paddedLen
                             Octets.zeroize (View.ofArray a8)
                             Octets.zeroize (View.ofArray rBuf)
                             AesCore.zeroizeScratch sc
@@ -283,27 +283,18 @@ module AesKeyWrap : gradeZero =
                     let inBlk16 : int array = Array.zeroCreate 16
                     let outBlk16 : int array = Array.zeroCreate 16
                     if n = 1 then
-                        let mutable i = 0
-                        while i < 16 do
-                            inBlk16.[i] <- ciphertext.[i]
-                            i <- i + 1
+                        copyRoAtToArr ciphertext 0 inBlk16 16
                         AesCore.decryptBlockWithScratch sc inBlk16 outBlk16
-                        i <- 0
+                        let mutable i = 0
                         while i < 8 do
                             a8.[i] <- outBlk16.[i]
-                            rBuf.[i] <- outBlk16.[8 + i]
+                            if i < rBuf.Length then rBuf.[i] <- outBlk16.[8 + i]
                             i <- i + 1
                         Octets.zeroize (View.ofArray inBlk16)
                         Octets.zeroize (View.ofArray outBlk16)
                     else
-                        let mutable i = 0
-                        while i < 8 do
-                            a8.[i] <- ciphertext.[i]
-                            i <- i + 1
-                        i <- 0
-                        while i < paddedLen do
-                            rBuf.[i] <- ciphertext.[8 + i]
-                            i <- i + 1
+                        copyRoAtToArr ciphertext 0 a8 8
+                        copyRoAtToArr ciphertext 8 rBuf paddedLen
                         kwUnwrapLoop sc n a8 rBuf inBlk16 outBlk16
 
                     // Branchless constant-time RFC 5649 §3 verification:
@@ -326,7 +317,9 @@ module AesKeyWrap : gradeZero =
                     while p < 7 do
                         let isPad = ((p - padLen) >>> 63) &&& 1
                         let mask = 0 - isPad
-                        padBad <- padBad ||| (rBuf.[paddedLen - 1 - p] &&& mask)
+                        let idx = paddedLen - 1 - p
+                        if idx >= 0 && idx < rBuf.Length then
+                            padBad <- padBad ||| (rBuf.[idx] &&& mask)
                         p <- p + 1
                     let authFail = prefixDiff ||| rangeFail ||| padBad
                     if authFail <> 0 then
@@ -342,13 +335,8 @@ module AesKeyWrap : gradeZero =
                         Octets.zeroize outPlaintext
                         Error InvalidLength
                     else
-                        let mutable i = 0
-                        while i < mli do
-                            outPlaintext.[i] <- rBuf.[i]
-                            i <- i + 1
-                        while i < View.length outPlaintext do
-                            outPlaintext.[i] <- 0
-                            i <- i + 1
+                        copyArrToViewAt rBuf outPlaintext 0 mli
+                        zeroViewTail outPlaintext mli
                         Octets.zeroize (View.ofArray a8)
                         Octets.zeroize (View.ofArray rBuf)
                         AesCore.zeroizeScratch sc

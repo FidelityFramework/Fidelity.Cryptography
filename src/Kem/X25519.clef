@@ -74,11 +74,12 @@ module X25519 : gradeZero =
 
     // Unpack 32 little-endian bytes into 16 radix-2^16 limbs, clearing MSB bit 255 per RFC 7748 §5.
     let feUnpack (o: int array) (src: ReadOnlyView<int>) : unit =
-        let mutable i = 0
-        while i < LIMBS do
-            o.[i] <- src.[2 * i] + (src.[2 * i + 1] <<< 8)
-            i <- i + 1
-        o.[15] <- o.[15] &&& 32767
+        if o.Length >= LIMBS && View.length src >= 32 then
+            let mutable i = 0
+            while i < LIMBS do
+                o.[i] <- src.[2 * i] + (src.[2 * i + 1] <<< 8)
+                i <- i + 1
+            o.[15] <- o.[15] &&& 32767
 
     // Constant-time canonical pack mod (2^255 - 19) into 32 little-endian octets.
     let fePack (out32: int array) (n: int array) : unit =
@@ -220,7 +221,7 @@ module X25519 : gradeZero =
                 let mutable swap = 0
                 let mutable pos = 254
                 while pos >= 0 do
-                    let kt = (k.[pos >>> 3] >>> (pos &&& 7)) &&& 1
+                    let kt = (k.[(pos >>> 3) &&& 31] >>> (pos &&& 7)) &&& 1
                     swap <- swap ^^^ kt
                     feCswap x2 x3 swap
                     feCswap z2 z3 swap

@@ -474,6 +474,30 @@ module Aes256Gcm : gradeZero =
             tmp4.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
             i <- i + 1
 
+    let copyRoRangeToArr (src: ReadOnlyView<int>) (off: int) (dst: int array) (len: int) : unit =
+        if off >= 0 && len > 0 && len <= dst.Length && off + len <= View.length src then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[off + i]
+                i <- i + 1
+
+    let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[i]
+                i <- i + 1
+
+    let xorRoWithKs (input: ReadOnlyView<int>) (ks16: int array) (output: View<int>) (off: int) (take: int) : unit =
+        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= View.length input && off + take <= View.length output then
+            let mutable k = 0
+            while k < take do
+                invariant (0 <= k && k <= take)
+                output.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+
     // Zero-allocation AES-256 key expansion into pre-provisioned static `.bss` scratch workspace (#62, #71).
     let expandAes256BitslicedWithScratch (key32: ReadOnlyView<int>) (sc: Aes256GcmMbsScratch) : unit =
         let _ = sc
@@ -481,10 +505,7 @@ module Aes256Gcm : gradeZero =
         let tmp4 = scTmp4
         let qTmp = scQTmp8
         let rks = scRks120
-        let mutable i = 0
-        while i < 32 do
-            wBytes.[i] <- key32.[i]
-            i <- i + 1
+        copyRoRangeToArr key32 0 wBytes 32
         let mutable wordIdx = 8
         while wordIdx < 60 do
             let prevOff = (wordIdx - 1) * 4
@@ -528,10 +549,7 @@ module Aes256Gcm : gradeZero =
         let wBytes : int array = Array.zeroCreate 240
         let tmp4 : int array = Array.zeroCreate 4
         let qTmp : int array = Array.zeroCreate 8
-        let mutable i = 0
-        while i < 32 do
-            wBytes.[i] <- key32.[i]
-            i <- i + 1
+        copyRoRangeToArr key32 0 wBytes 32
         let mutable wordIdx = 8
         while wordIdx < 60 do
             let prevOff = (wordIdx - 1) * 4
@@ -679,16 +697,10 @@ module Aes256Gcm : gradeZero =
                 let q : int array = Array.zeroCreate 8
                 let inArr : int array = Array.zeroCreate 16
                 let outArr : int array = Array.zeroCreate 16
-                let mutable i = 0
-                while i < 16 do
-                    inArr.[i] <- block16.[i]
-                    i <- i + 1
+                copyRoRangeToArr block16 0 inArr 16
                 expandAes256Bitsliced key32 rks
                 aes256EncryptBlockWithRks rks q inArr outArr
-                i <- 0
-                while i < 16 do
-                    outBlock16.[i] <- outArr.[i]
-                    i <- i + 1
+                copyArrToViewAt outArr outBlock16 0 16
                 Octets.zeroize (View.ofArray rks)
                 Octets.zeroize (View.ofArray q)
                 Octets.zeroize (View.ofArray inArr)
@@ -762,22 +774,16 @@ module Aes256Gcm : gradeZero =
         let len = View.length src
         let mutable off = 0
         while len - off >= 16 do
-            let mutable i = 0
-            while i < 16 do
-                blk16.[i] <- src.[off + i]
-                i <- i + 1
+            copyRoRangeToArr src off blk16 16
             ghashBlockBytes yW hW blk16
             off <- off + 16
         let rem = len - off
-        if rem > 0 then
-            let mutable i = 0
-            while i < 16 do
-                blk16.[i] <- 0
-                i <- i + 1
-            i <- 0
-            while i < rem do
-                blk16.[i] <- src.[off + i]
-                i <- i + 1
+        if rem > 0 && rem < 16 then
+            let mutable z = 0
+            while z < 16 do
+                blk16.[z] <- 0
+                z <- z + 1
+            copyRoRangeToArr src off blk16 rem
             ghashBlockBytes yW hW blk16
 
     // Increment low 32-bit big-endian counter (SP 800-38D inc_32).
@@ -829,10 +835,7 @@ module Aes256Gcm : gradeZero =
             aes256EncryptBlockWithRks rks q ctr ks
             let rem = len - off
             let take = if rem < 16 then rem else 16
-            let mutable k = 0
-            while k < take do
-                output.[off + k] <- input.[off + k] ^^^ ks.[k]
-                k <- k + 1
+            xorRoWithKs input ks output off take
             off <- off + take
         Octets.zeroize (View.ofArray ctr)
         Octets.zeroize (View.ofArray ks)
@@ -997,10 +1000,7 @@ module Aes256Gcm : gradeZero =
             aes256EncryptBlockWithRks scRks120 scQ8 scCtr16 scKs16
             let rem = len - off
             let take = if rem < 16 then rem else 16
-            let mutable k = 0
-            while k < take do
-                output.[off + k] <- input.[off + k] ^^^ scKs16.[k]
-                k <- k + 1
+            xorRoWithKs input scKs16 output off take
             off <- off + take
         Octets.zeroize (View.ofArray scCtr16)
         Octets.zeroize (View.ofArray scKs16)
@@ -1236,20 +1236,22 @@ module Aes256Gcm : gradeZero =
         else mbsRangeEnd.[s] - mbsRangeNext.[s]
 
     let storeU32BeView (dst: View<int>) (off: int) (v: int) : unit =
-        dst.[off] <- (v >>> 24) &&& 255
-        dst.[off + 1] <- (v >>> 16) &&& 255
-        dst.[off + 2] <- (v >>> 8) &&& 255
-        dst.[off + 3] <- v &&& 255
+        if off >= 0 && off + 4 <= View.length dst then
+            dst.[off] <- (v >>> 24) &&& 255
+            dst.[off + 1] <- (v >>> 16) &&& 255
+            dst.[off + 2] <- (v >>> 8) &&& 255
+            dst.[off + 3] <- v &&& 255
 
     let storeU64BeView (dst: View<int>) (off: int) (v: int) : unit =
-        dst.[off] <- (v >>> 56) &&& 255
-        dst.[off + 1] <- (v >>> 48) &&& 255
-        dst.[off + 2] <- (v >>> 40) &&& 255
-        dst.[off + 3] <- (v >>> 32) &&& 255
-        dst.[off + 4] <- (v >>> 24) &&& 255
-        dst.[off + 5] <- (v >>> 16) &&& 255
-        dst.[off + 6] <- (v >>> 8) &&& 255
-        dst.[off + 7] <- v &&& 255
+        if off >= 0 && off + 8 <= View.length dst then
+            dst.[off] <- (v >>> 56) &&& 255
+            dst.[off + 1] <- (v >>> 48) &&& 255
+            dst.[off + 2] <- (v >>> 40) &&& 255
+            dst.[off + 3] <- (v >>> 32) &&& 255
+            dst.[off + 4] <- (v >>> 24) &&& 255
+            dst.[off + 5] <- (v >>> 16) &&& 255
+            dst.[off + 6] <- (v >>> 8) &&& 255
+            dst.[off + 7] <- v &&& 255
 
     // Monotonically consume one unique nonce from an authentic reserved MbsNonceRange (zero heap allocation, #62, #71).
     let consumeMbsNonceFromRangeInto (range: MbsNonceRange) (outNonce12: View<int>) : Result<unit, CryptoError> =
@@ -1393,13 +1395,18 @@ module Aes256Gcm : gradeZero =
                     storeU64BeArray scAad34 18 id.Generation
                     storeU64BeArray scAad34 26 id.KeyEpoch
                     let nonceView = View.slice 6 (6 + MBS_NONCE_LEN - 1) envelope
-                    let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) envelope
-                    let emptyArr : int array = [ ]
-                    if ptLen = 0 then
-                        openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray scAad34)) (View.asReadOnly (View.ofArray emptyArr)) tagView outPlaintext
-                    else
-                        let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
-                        openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray scAad34)) ctView tagView outPlaintext
+                    let tagLo = MBS_HEADER_LEN + ptLen
+                    let tagHi = tagLo + TAG_LEN - 1
+                    if tagLo >= 0 && tagHi < envLen then
+                        let tagView = View.slice tagLo tagHi envelope
+                        let emptyArr : int array = [ ]
+                        if ptLen = 0 then
+                            openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray scAad34)) (View.asReadOnly (View.ofArray emptyArr)) tagView outPlaintext
+                        elif MBS_HEADER_LEN + ptLen - 1 < envLen then
+                            let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
+                            openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray scAad34)) ctView tagView outPlaintext
+                        else -1
+                    else -1
 
     // Zero-allocation canonical MBS envelope seal using pre-provisioned Aes256GcmMbsScratch (spec §6/§9.5, #62).
     let sealMbsEnvelopeWithScratchInto
@@ -1462,14 +1469,23 @@ module Aes256Gcm : gradeZero =
     // Shared canonical envelope sealing over an already-allocated 12-byte nonce.
     let sealMbsEnvelopeWithNonceInto (key32: ReadOnlyView<int>) (nonceArr: int array) (id: MbsRecordIdentity) (aadArr: int array) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
         let ptLen = View.length plaintext
-        let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) outEnvelope
+        let envLen = View.length outEnvelope
+        let tagLo = MBS_HEADER_LEN + ptLen
+        let tagHi = tagLo + TAG_LEN - 1
+        if ptLen < 0 || envLen < MBS_OVERHEAD || tagLo < 0 || tagHi < tagLo || tagHi >= envLen then
+            Octets.zeroize outEnvelope
+            Error InvalidLength
+        else
+        let tagView = View.slice tagLo tagHi outEnvelope
         let sealRes =
             if ptLen = 0 then
                 let emptyCt : int array = Array.zeroCreate 0
                 sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext (View.ofArray emptyCt) tagView
-            else
+            elif MBS_HEADER_LEN + ptLen - 1 < envLen then
                 let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
                 sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext ctView tagView
+            else
+                Error InvalidLength
         match sealRes with
         | Error err ->
             Octets.zeroize outEnvelope
@@ -1478,10 +1494,7 @@ module Aes256Gcm : gradeZero =
             outEnvelope.[0] <- MBS_VERSION
             outEnvelope.[1] <- MBS_SUITE_AES256_GCM
             storeU32BeView outEnvelope 2 id.KeyEpoch
-            let mutable i = 0
-            while i < MBS_NONCE_LEN do
-                outEnvelope.[6 + i] <- nonceArr.[i]
-                i <- i + 1
+            copyArrToViewAt nonceArr outEnvelope 6 MBS_NONCE_LEN
             Ok ()
 
     // Canonical MBS envelope consuming one nonce from a pre-reserved opaque MbsNonceRange (#30, #53).
@@ -1547,10 +1560,15 @@ module Aes256Gcm : gradeZero =
                     | Error err -> Error err
                     | Ok () ->
                         let nonceView = View.slice 6 (6 + MBS_NONCE_LEN - 1) envelope
-                        let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) envelope
-                        if ptLen = 0 then
-                            let emptyCt : int array = Array.zeroCreate 0
-                            openInto key32 nonceView (View.asReadOnly (View.ofArray aadArr)) (View.asReadOnly (View.ofArray emptyCt)) tagView outPlaintext
-                        else
-                            let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
-                            openInto key32 nonceView (View.asReadOnly (View.ofArray aadArr)) ctView tagView outPlaintext
+                        let tagLo = MBS_HEADER_LEN + ptLen
+                        let tagHi = tagLo + TAG_LEN - 1
+                        if tagLo >= 0 && tagHi < envLen then
+                            let tagView = View.slice tagLo tagHi envelope
+                            if ptLen = 0 then
+                                let emptyCt : int array = Array.zeroCreate 0
+                                openInto key32 nonceView (View.asReadOnly (View.ofArray aadArr)) (View.asReadOnly (View.ofArray emptyCt)) tagView outPlaintext
+                            elif MBS_HEADER_LEN + ptLen - 1 < envLen then
+                                let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
+                                openInto key32 nonceView (View.asReadOnly (View.ofArray aadArr)) ctView tagView outPlaintext
+                            else Error InvalidLength
+                        else Error InvalidLength

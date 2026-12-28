@@ -47,7 +47,7 @@ let selectCandidate (request: AeadRequirement) (candidates: ProviderFacts array)
             if matches request candidates.[i] then
                 foundIdx <- i
             i <- i + 1
-        if foundIdx <> -1 then
+        if foundIdx >= 0 && foundIdx < candidates.Length then
             Ok candidates.[foundIdx]
         else
             Error NoMatchingCandidate

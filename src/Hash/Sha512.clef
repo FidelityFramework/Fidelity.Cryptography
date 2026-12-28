@@ -66,31 +66,37 @@ module Sha512 : gradeZero =
           587496836; 1086792851; 365543100; 2618297676; 3409855158; 4234509866; 987167468; 1246189591 ]
 
     let initState (hHi: int array) (hLo: int array) : unit =
-        let mutable i = 0
-        while i < 8 do
-            hHi.[i] <- ivHi.[i]
-            hLo.[i] <- ivLo.[i]
-            i <- i + 1
+        if hHi.Length >= 8 && hLo.Length >= 8 then
+            let mutable i = 0
+            while i < 8 do
+                hHi.[i] <- ivHi.[i]
+                hLo.[i] <- ivLo.[i]
+                i <- i + 1
 
     let readWordBE (buf: int array) (off: int) : int =
-        (buf.[off] <<< 24)
-        ||| (buf.[off + 1] <<< 16)
-        ||| (buf.[off + 2] <<< 8)
-        ||| buf.[off + 3]
+        if off >= 0 && off + 4 <= buf.Length then
+            (buf.[off] <<< 24)
+            ||| (buf.[off + 1] <<< 16)
+            ||| (buf.[off + 2] <<< 8)
+            ||| buf.[off + 3]
+        else
+            0
 
     let writeWordBE (dst: int array) (off: int) (w: int) : unit =
-        dst.[off] <- (w >>> 24) &&& 255
-        dst.[off + 1] <- (w >>> 16) &&& 255
-        dst.[off + 2] <- (w >>> 8) &&& 255
-        dst.[off + 3] <- w &&& 255
+        if off >= 0 && off + 4 <= dst.Length then
+            dst.[off] <- (w >>> 24) &&& 255
+            dst.[off + 1] <- (w >>> 16) &&& 255
+            dst.[off + 2] <- (w >>> 8) &&& 255
+            dst.[off + 3] <- w &&& 255
 
     let writeDigestWords (hHi: int array) (hLo: int array) (dst: int array) (dstOff: int) (num32BitWords: int) : unit =
-        let mutable wIdx = 0
-        while wIdx < num32BitWords do
-            let lane = wIdx >>> 1
-            let word = if (wIdx &&& 1) = 0 then hHi.[lane] else hLo.[lane]
-            writeWordBE dst (dstOff + (wIdx <<< 2)) word
-            wIdx <- wIdx + 1
+        if hHi.Length >= 8 && hLo.Length >= 8 then
+            let mutable wIdx = 0
+            while wIdx < num32BitWords do
+                let lane = (wIdx >>> 1) &&& 7
+                let word = if (wIdx &&& 1) = 0 then hHi.[lane] else hLo.[lane]
+                writeWordBE dst (dstOff + (wIdx <<< 2)) word
+                wIdx <- wIdx + 1
 
     // FIPS 180-4 SHA-512 single-block (128-byte) compression in place.
     // Preconditions: hHi/hLo length >= 8, wHi/wLo length >= 80, block has 128 valid octets from offset.
@@ -101,123 +107,124 @@ module Sha512 : gradeZero =
         (wLo: int array)
         (block: int array)
         (offset: int) : unit =
-        let mutable i = 0
-        while i < 16 do
-            let bo = offset + (i <<< 3)
-            wHi.[i] <- readWordBE block bo
-            wLo.[i] <- readWordBE block (bo + 4)
-            i <- i + 1
+        if hHi.Length >= 8 && hLo.Length >= 8 && wHi.Length >= 80 && wLo.Length >= 80 && offset >= 0 && offset + 128 <= block.Length then
+            let mutable i = 0
+            while i < 16 do
+                let bo = offset + (i <<< 3)
+                wHi.[i] <- readWordBE block bo
+                wLo.[i] <- readWordBE block (bo + 4)
+                i <- i + 1
 
-        while i < 80 do
-            // s0 = ROTR(1) ^ ROTR(8) ^ SHR(7) of w[i - 15]
-            let xHi = wHi.[i - 15]
-            let xLo = wLo.[i - 15]
-            let s0Hi =
-                (((xHi >>> 1) ||| (xLo <<< 31))
-                 ^^^ ((xHi >>> 8) ||| (xLo <<< 24))
-                 ^^^ (xHi >>> 7)) &&& MASK32
-            let s0Lo =
-                (((xLo >>> 1) ||| (xHi <<< 31))
-                 ^^^ ((xLo >>> 8) ||| (xHi <<< 24))
-                 ^^^ ((xLo >>> 7) ||| (xHi <<< 25))) &&& MASK32
+            while i < 80 do
+                // s0 = ROTR(1) ^ ROTR(8) ^ SHR(7) of w[i - 15]
+                let xHi = wHi.[i - 15]
+                let xLo = wLo.[i - 15]
+                let s0Hi =
+                    (((xHi >>> 1) ||| (xLo <<< 31))
+                     ^^^ ((xHi >>> 8) ||| (xLo <<< 24))
+                     ^^^ (xHi >>> 7)) &&& MASK32
+                let s0Lo =
+                    (((xLo >>> 1) ||| (xHi <<< 31))
+                     ^^^ ((xLo >>> 8) ||| (xHi <<< 24))
+                     ^^^ ((xLo >>> 7) ||| (xHi <<< 25))) &&& MASK32
 
-            // s1 = ROTR(19) ^ ROTR(61) ^ SHR(6) of w[i - 2]
-            // Note ROTR(61) = ROTR(32 + 29): hi' = (lo >>> 29) | (hi <<< 3), lo' = (hi >>> 29) | (lo <<< 3)
-            let yHi = wHi.[i - 2]
-            let yLo = wLo.[i - 2]
-            let s1Hi =
-                (((yHi >>> 19) ||| (yLo <<< 13))
-                 ^^^ ((yLo >>> 29) ||| (yHi <<< 3))
-                 ^^^ (yHi >>> 6)) &&& MASK32
-            let s1Lo =
-                (((yLo >>> 19) ||| (yHi <<< 13))
-                 ^^^ ((yHi >>> 29) ||| (yLo <<< 3))
-                 ^^^ ((yLo >>> 6) ||| (yHi <<< 26))) &&& MASK32
+                // s1 = ROTR(19) ^ ROTR(61) ^ SHR(6) of w[i - 2]
+                // Note ROTR(61) = ROTR(32 + 29): hi' = (lo >>> 29) | (hi <<< 3), lo' = (hi >>> 29) | (lo <<< 3)
+                let yHi = wHi.[i - 2]
+                let yLo = wLo.[i - 2]
+                let s1Hi =
+                    (((yHi >>> 19) ||| (yLo <<< 13))
+                     ^^^ ((yLo >>> 29) ||| (yHi <<< 3))
+                     ^^^ (yHi >>> 6)) &&& MASK32
+                let s1Lo =
+                    (((yLo >>> 19) ||| (yHi <<< 13))
+                     ^^^ ((yHi >>> 29) ||| (yLo <<< 3))
+                     ^^^ ((yLo >>> 6) ||| (yHi <<< 26))) &&& MASK32
 
-            let loSum = wLo.[i - 16] + s0Lo + wLo.[i - 7] + s1Lo
-            wLo.[i] <- loSum &&& MASK32
-            wHi.[i] <- (wHi.[i - 16] + s0Hi + wHi.[i - 7] + s1Hi + (loSum >>> 32)) &&& MASK32
-            i <- i + 1
+                let loSum = wLo.[i - 16] + s0Lo + wLo.[i - 7] + s1Lo
+                wLo.[i] <- loSum &&& MASK32
+                wHi.[i] <- (wHi.[i - 16] + s0Hi + wHi.[i - 7] + s1Hi + (loSum >>> 32)) &&& MASK32
+                i <- i + 1
 
-        let mutable aHi = hHi.[0]
-        let mutable aLo = hLo.[0]
-        let mutable bHi = hHi.[1]
-        let mutable bLo = hLo.[1]
-        let mutable cHi = hHi.[2]
-        let mutable cLo = hLo.[2]
-        let mutable dHi = hHi.[3]
-        let mutable dLo = hLo.[3]
-        let mutable eHi = hHi.[4]
-        let mutable eLo = hLo.[4]
-        let mutable fHi = hHi.[5]
-        let mutable fLo = hLo.[5]
-        let mutable gHi = hHi.[6]
-        let mutable gLo = hLo.[6]
-        let mutable hhHi = hHi.[7]
-        let mutable hhLo = hLo.[7]
+            let mutable aHi = hHi.[0]
+            let mutable aLo = hLo.[0]
+            let mutable bHi = hHi.[1]
+            let mutable bLo = hLo.[1]
+            let mutable cHi = hHi.[2]
+            let mutable cLo = hLo.[2]
+            let mutable dHi = hHi.[3]
+            let mutable dLo = hLo.[3]
+            let mutable eHi = hHi.[4]
+            let mutable eLo = hLo.[4]
+            let mutable fHi = hHi.[5]
+            let mutable fLo = hLo.[5]
+            let mutable gHi = hHi.[6]
+            let mutable gLo = hLo.[6]
+            let mutable hhHi = hHi.[7]
+            let mutable hhLo = hLo.[7]
 
-        i <- 0
-        while i < 80 do
-            // S1 = ROTR(14) ^ ROTR(18) ^ ROTR(41) of e (41 = 32 + 9)
-            let S1Hi =
-                (((eHi >>> 14) ||| (eLo <<< 18))
-                 ^^^ ((eHi >>> 18) ||| (eLo <<< 14))
-                 ^^^ ((eLo >>> 9) ||| (eHi <<< 23))) &&& MASK32
-            let S1Lo =
-                (((eLo >>> 14) ||| (eHi <<< 18))
-                 ^^^ ((eLo >>> 18) ||| (eHi <<< 14))
-                 ^^^ ((eHi >>> 9) ||| (eLo <<< 23))) &&& MASK32
+            i <- 0
+            while i < 80 do
+                // S1 = ROTR(14) ^ ROTR(18) ^ ROTR(41) of e (41 = 32 + 9)
+                let S1Hi =
+                    (((eHi >>> 14) ||| (eLo <<< 18))
+                     ^^^ ((eHi >>> 18) ||| (eLo <<< 14))
+                     ^^^ ((eLo >>> 9) ||| (eHi <<< 23))) &&& MASK32
+                let S1Lo =
+                    (((eLo >>> 14) ||| (eHi <<< 18))
+                     ^^^ ((eLo >>> 18) ||| (eHi <<< 14))
+                     ^^^ ((eHi >>> 9) ||| (eLo <<< 23))) &&& MASK32
 
-            let chHi = ((eHi &&& fHi) ^^^ ((MASK32 ^^^ eHi) &&& gHi)) &&& MASK32
-            let chLo = ((eLo &&& fLo) ^^^ ((MASK32 ^^^ eLo) &&& gLo)) &&& MASK32
+                let chHi = ((eHi &&& fHi) ^^^ ((MASK32 ^^^ eHi) &&& gHi)) &&& MASK32
+                let chLo = ((eLo &&& fLo) ^^^ ((MASK32 ^^^ eLo) &&& gLo)) &&& MASK32
 
-            let t1LoSum = hhLo + S1Lo + chLo + kLo.[i] + wLo.[i]
-            let t1Lo = t1LoSum &&& MASK32
-            let t1Hi = (hhHi + S1Hi + chHi + kHi.[i] + wHi.[i] + (t1LoSum >>> 32)) &&& MASK32
+                let t1LoSum = hhLo + S1Lo + chLo + kLo.[i] + wLo.[i]
+                let t1Lo = t1LoSum &&& MASK32
+                let t1Hi = (hhHi + S1Hi + chHi + kHi.[i] + wHi.[i] + (t1LoSum >>> 32)) &&& MASK32
 
-            // S0 = ROTR(28) ^ ROTR(34) ^ ROTR(39) of a (34 = 32 + 2, 39 = 32 + 7)
-            let S0Hi =
-                (((aHi >>> 28) ||| (aLo <<< 4))
-                 ^^^ ((aLo >>> 2) ||| (aHi <<< 30))
-                 ^^^ ((aLo >>> 7) ||| (aHi <<< 25))) &&& MASK32
-            let S0Lo =
-                (((aLo >>> 28) ||| (aHi <<< 4))
-                 ^^^ ((aHi >>> 2) ||| (aLo <<< 30))
-                 ^^^ ((aHi >>> 7) ||| (aLo <<< 25))) &&& MASK32
+                // S0 = ROTR(28) ^ ROTR(34) ^ ROTR(39) of a (34 = 32 + 2, 39 = 32 + 7)
+                let S0Hi =
+                    (((aHi >>> 28) ||| (aLo <<< 4))
+                     ^^^ ((aLo >>> 2) ||| (aHi <<< 30))
+                     ^^^ ((aLo >>> 7) ||| (aHi <<< 25))) &&& MASK32
+                let S0Lo =
+                    (((aLo >>> 28) ||| (aHi <<< 4))
+                     ^^^ ((aHi >>> 2) ||| (aLo <<< 30))
+                     ^^^ ((aHi >>> 7) ||| (aLo <<< 25))) &&& MASK32
 
-            let majHi = ((aHi &&& bHi) ^^^ (aHi &&& cHi) ^^^ (bHi &&& cHi)) &&& MASK32
-            let majLo = ((aLo &&& bLo) ^^^ (aLo &&& cLo) ^^^ (bLo &&& cLo)) &&& MASK32
+                let majHi = ((aHi &&& bHi) ^^^ (aHi &&& cHi) ^^^ (bHi &&& cHi)) &&& MASK32
+                let majLo = ((aLo &&& bLo) ^^^ (aLo &&& cLo) ^^^ (bLo &&& cLo)) &&& MASK32
 
-            let t2LoSum = S0Lo + majLo
-            let t2Lo = t2LoSum &&& MASK32
-            let t2Hi = (S0Hi + majHi + (t2LoSum >>> 32)) &&& MASK32
+                let t2LoSum = S0Lo + majLo
+                let t2Lo = t2LoSum &&& MASK32
+                let t2Hi = (S0Hi + majHi + (t2LoSum >>> 32)) &&& MASK32
 
-            hhHi <- gHi; hhLo <- gLo
-            gHi <- fHi; gLo <- fLo
-            fHi <- eHi; fLo <- eLo
+                hhHi <- gHi; hhLo <- gLo
+                gHi <- fHi; gLo <- fLo
+                fHi <- eHi; fLo <- eLo
 
-            let newELoSum = dLo + t1Lo
-            eLo <- newELoSum &&& MASK32
-            eHi <- (dHi + t1Hi + (newELoSum >>> 32)) &&& MASK32
+                let newELoSum = dLo + t1Lo
+                eLo <- newELoSum &&& MASK32
+                eHi <- (dHi + t1Hi + (newELoSum >>> 32)) &&& MASK32
 
-            dHi <- cHi; dLo <- cLo
-            cHi <- bHi; cLo <- bLo
-            bHi <- aHi; bLo <- aLo
+                dHi <- cHi; dLo <- cLo
+                cHi <- bHi; cLo <- bLo
+                bHi <- aHi; bLo <- aLo
 
-            let newALoSum = t1Lo + t2Lo
-            aLo <- newALoSum &&& MASK32
-            aHi <- (t1Hi + t2Hi + (newALoSum >>> 32)) &&& MASK32
+                let newALoSum = t1Lo + t2Lo
+                aLo <- newALoSum &&& MASK32
+                aHi <- (t1Hi + t2Hi + (newALoSum >>> 32)) &&& MASK32
 
-            i <- i + 1
+                i <- i + 1
 
-        let s0 = hLo.[0] + aLo in hLo.[0] <- s0 &&& MASK32; hHi.[0] <- (hHi.[0] + aHi + (s0 >>> 32)) &&& MASK32
-        let s1 = hLo.[1] + bLo in hLo.[1] <- s1 &&& MASK32; hHi.[1] <- (hHi.[1] + bHi + (s1 >>> 32)) &&& MASK32
-        let s2 = hLo.[2] + cLo in hLo.[2] <- s2 &&& MASK32; hHi.[2] <- (hHi.[2] + cHi + (s2 >>> 32)) &&& MASK32
-        let s3 = hLo.[3] + dLo in hLo.[3] <- s3 &&& MASK32; hHi.[3] <- (hHi.[3] + dHi + (s3 >>> 32)) &&& MASK32
-        let s4 = hLo.[4] + eLo in hLo.[4] <- s4 &&& MASK32; hHi.[4] <- (hHi.[4] + eHi + (s4 >>> 32)) &&& MASK32
-        let s5 = hLo.[5] + fLo in hLo.[5] <- s5 &&& MASK32; hHi.[5] <- (hHi.[5] + fHi + (s5 >>> 32)) &&& MASK32
-        let s6 = hLo.[6] + gLo in hLo.[6] <- s6 &&& MASK32; hHi.[6] <- (hHi.[6] + gHi + (s6 >>> 32)) &&& MASK32
-        let s7 = hLo.[7] + hhLo in hLo.[7] <- s7 &&& MASK32; hHi.[7] <- (hHi.[7] + hhHi + (s7 >>> 32)) &&& MASK32
+            let s0 = hLo.[0] + aLo in hLo.[0] <- s0 &&& MASK32; hHi.[0] <- (hHi.[0] + aHi + (s0 >>> 32)) &&& MASK32
+            let s1 = hLo.[1] + bLo in hLo.[1] <- s1 &&& MASK32; hHi.[1] <- (hHi.[1] + bHi + (s1 >>> 32)) &&& MASK32
+            let s2 = hLo.[2] + cLo in hLo.[2] <- s2 &&& MASK32; hHi.[2] <- (hHi.[2] + cHi + (s2 >>> 32)) &&& MASK32
+            let s3 = hLo.[3] + dLo in hLo.[3] <- s3 &&& MASK32; hHi.[3] <- (hHi.[3] + dHi + (s3 >>> 32)) &&& MASK32
+            let s4 = hLo.[4] + eLo in hLo.[4] <- s4 &&& MASK32; hHi.[4] <- (hHi.[4] + eHi + (s4 >>> 32)) &&& MASK32
+            let s5 = hLo.[5] + fLo in hLo.[5] <- s5 &&& MASK32; hHi.[5] <- (hHi.[5] + fHi + (s5 >>> 32)) &&& MASK32
+            let s6 = hLo.[6] + gLo in hLo.[6] <- s6 &&& MASK32; hHi.[6] <- (hHi.[6] + gHi + (s6 >>> 32)) &&& MASK32
+            let s7 = hLo.[7] + hhLo in hLo.[7] <- s7 &&& MASK32; hHi.[7] <- (hHi.[7] + hhHi + (s7 >>> 32)) &&& MASK32
 
     let absorbView
         (hHi: int array)
@@ -227,10 +234,12 @@ module Sha512 : gradeZero =
         (block: int array)
         (posRef: int array)
         (src: ReadOnlyView<int>) : unit =
+        require (hHi.Length >= 8 && hLo.Length >= 8 && wHi.Length >= 80 && wLo.Length >= 80 && block.Length >= 128 && posRef.Length >= 1)
         let n = View.length src
-        let mutable pos = posRef.[0]
+        let mutable pos = posRef.[0] &&& 127
         let mutable i = 0
         while i < n do
+            invariant (0 <= i && i <= n && 0 <= pos && pos < 128)
             block.[pos] <- src.[i]
             pos <- pos + 1
             if pos = 128 then
@@ -248,16 +257,19 @@ module Sha512 : gradeZero =
         (pos: int)
         (totalBytes: int)
         (digest64: View<int>) : unit =
-        let mutable p = pos
+        require (hHi.Length >= 8 && hLo.Length >= 8 && wHi.Length >= 80 && wLo.Length >= 80 && block.Length >= 128 && View.length digest64 >= 64)
+        let mutable p = pos &&& 127
         block.[p] <- 128
         p <- p + 1
         if p > 112 then
             while p < 128 do
+                invariant (0 <= p && p <= 128)
                 block.[p] <- 0
                 p <- p + 1
             compressBlock hHi hLo wHi wLo block 0
             p <- 0
         while p < 120 do
+            invariant (0 <= p && p <= 120)
             block.[p] <- 0
             p <- p + 1
         // Total length in bits fits in 64 bits (totalBytes < 2^60).
@@ -300,11 +312,12 @@ module Sha512 : gradeZero =
                 let block : int array = Array.zeroCreate 128
                 let posRef : int array = Array.zeroCreate 1
                 if usePrehashed then
-                    let mutable i = 0
-                    while i < 8 do
-                        hHi.[i] <- preHi.[i]
-                        hLo.[i] <- preLo.[i]
-                        i <- i + 1
+                    if preHi.Length >= 8 && preLo.Length >= 8 then
+                        let mutable i = 0
+                        while i < 8 do
+                            hHi.[i] <- preHi.[i]
+                            hLo.[i] <- preLo.[i]
+                            i <- i + 1
                 else
                     initState hHi hLo
                 absorbView hHi hLo wHi wLo block posRef in1
@@ -346,15 +359,16 @@ module Sha512 : gradeZero =
         sha512Core true initHi initLo in1 in2 e digest64
 
     let addByteCount512 (meta: int array) (n: int) : unit =
-        let nLo = n &&& MASK32
-        let nHi = (n >>> 32) &&& MASK32
-        let s0 = meta.[1] + nLo
-        meta.[1] <- s0 &&& MASK32
-        let s1 = meta.[2] + nHi + (s0 >>> 32)
-        meta.[2] <- s1 &&& MASK32
-        let s2 = meta.[3] + (s1 >>> 32)
-        meta.[3] <- s2 &&& MASK32
-        meta.[4] <- (meta.[4] + (s2 >>> 32)) &&& MASK32
+        if meta.Length >= 5 then
+            let nLo = n &&& MASK32
+            let nHi = (n >>> 32) &&& MASK32
+            let s0 = meta.[1] + nLo
+            meta.[1] <- s0 &&& MASK32
+            let s1 = meta.[2] + nHi + (s0 >>> 32)
+            meta.[2] <- s1 &&& MASK32
+            let s2 = meta.[3] + (s1 >>> 32)
+            meta.[3] <- s2 &&& MASK32
+            meta.[4] <- (meta.[4] + (s2 >>> 32)) &&& MASK32
 
     let createState (_u: unit) : Sha512State =
         let hHi : int array = Array.zeroCreate 8
@@ -370,6 +384,9 @@ module Sha512 : gradeZero =
         Octets.zeroize (View.ofArray st.Meta)
 
     let updateState (st: Sha512State) (input: ReadOnlyView<int>) : Result<unit, HashError> =
+        if st.HHi.Length < 8 || st.HLo.Length < 8 || st.Block.Length < 128 || st.Meta.Length < 5 then
+            Error InvalidDigestLength
+        else
         let bad = Octets.findInvalidOctet input
         if bad <> -1 then
             Error (InvalidOctet bad)
@@ -386,7 +403,7 @@ module Sha512 : gradeZero =
             Ok ()
 
     let snapshotDigestInto (st: Sha512State) (digest64: View<int>) : Result<unit, HashError> =
-        if View.length digest64 <> 64 then
+        if View.length digest64 <> 64 || st.HHi.Length < 8 || st.HLo.Length < 8 || st.Block.Length < 128 || st.Meta.Length < 5 then
             Octets.zeroize digest64
             Error InvalidDigestLength
         else
@@ -400,9 +417,10 @@ module Sha512 : gradeZero =
                 hHi.[i] <- st.HHi.[i]
                 hLo.[i] <- st.HLo.[i]
                 i <- i + 1
-            let pos = st.Meta.[0]
+            let pos = st.Meta.[0] &&& 127
             i <- 0
             while i < pos do
+                invariant (0 <= i && i <= pos)
                 block.[i] <- st.Block.[i]
                 i <- i + 1
             let mutable p = pos
@@ -410,11 +428,13 @@ module Sha512 : gradeZero =
             p <- p + 1
             if p > 112 then
                 while p < 128 do
+                    invariant (0 <= p && p <= 128)
                     block.[p] <- 0
                     p <- p + 1
                 compressBlock hHi hLo wHi wLo block 0
                 p <- 0
             while p < 112 do
+                invariant (0 <= p && p <= 112)
                 block.[p] <- 0
                 p <- p + 1
             let b0 = st.Meta.[1]

@@ -434,7 +434,7 @@ module BfvEval : gradeZero =
 
     // Componentwise 2-component + 2-component addition -> separate owned 2-component ciphertext.
     let addCt2Ct2 (ctx: BfvPublicContext) (a: BfvCiphertext2) (b: BfvCiphertext2) : Result<BfvCiphertext2, BfvError> =
-        if not (ct2MatchesContext ctx a) || not (ct2MatchesContext ctx b) then
+        if not (ct2MatchesContext ctx a) || not (ct2MatchesContext ctx b) || ctx.Profile.DegreeN < 1 then
             Error InvalidBfvParameters
         else
             let n = ctx.Profile.DegreeN
@@ -454,11 +454,11 @@ module BfvEval : gradeZero =
     //   d2 = round(t * (lift(c1) * lift(c1)) / q) mod q
     // Preserves input ct 100% unmodified in separate owned output arrays.
     let squareCt2 (ctx: BfvPublicContext) (ct: BfvCiphertext2) : Result<BfvCiphertext3, BfvError> =
-        if not (ct2MatchesContext ctx ct) then
+        let p = ctx.Profile
+        let n = p.DegreeN
+        if not (ct2MatchesContext ctx ct) || n < 1 then
             Error InvalidBfvParameters
         else
-            let p = ctx.Profile
-            let n = p.DegreeN
             let t = p.PlaintextModulusT
             let q = p.CiphertextModulusQ
             let d0 : int array = Array.zeroCreate n
@@ -489,7 +489,7 @@ module BfvEval : gradeZero =
     // Padded 3-component + 2-component addition (ct2 padded with zero third component, FHE-ADL-S02).
     // Returns separate owned 3-component output without mutating either input.
     let addCt3Ct2 (ctx: BfvPublicContext) (ct3: BfvCiphertext3) (ct2: BfvCiphertext2) : Result<BfvCiphertext3, BfvError> =
-        if not (ct3MatchesContext ctx ct3) || not (ct2MatchesContext ctx ct2) then
+        if not (ct3MatchesContext ctx ct3) || not (ct2MatchesContext ctx ct2) || ctx.Profile.DegreeN < 1 then
             Error InvalidBfvParameters
         else
             let n = ctx.Profile.DegreeN

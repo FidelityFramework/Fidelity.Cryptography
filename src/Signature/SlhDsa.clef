@@ -51,11 +51,43 @@ module SlhDsa : gradeZero =
         | Ok _ -> true
         | Error _ -> false
 
+    let emptySliceArr : int array = Array.zeroCreate 0
+
+    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < View.length v then
+            View.slice lo hi v
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
+    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < a.Length then
+            View.slice lo hi (View.asReadOnly (View.ofArray a))
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
+    let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyRoToViewAt (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
     let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        let mutable i = 0
-        while i < len do
-            dst.[dstOff + i] <- src.[srcOff + i]
-            i <- i + 1
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= View.length dst && srcOff + len <= src.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
 
     let scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate =
         SlhDsaCore.scratchEstimateOf param
@@ -76,7 +108,7 @@ module SlhDsa : gradeZero =
         (rootOff: int) : unit =
         require (treeAdrs.Length >= 32 && leafAdrs.Length >= 32)
         let n = p.N
-        let a = p.A
+        let a = p.A &&& 31
         let numLeaves = 1 <<< a
         let maxIdx = numLeaves - 1
         let mutable idx = 0
@@ -131,7 +163,7 @@ module SlhDsa : gradeZero =
         (rootOff: int) : unit =
         require (wotsAdrs.Length >= 32 && treeAdrs.Length >= 32 && leafAdrs.Length >= 32 && pkAdrs.Length >= 32)
         let n = p.N
-        let th = p.TreeHeight
+        let th = p.TreeHeight &&& 31
         let numLeaves = 1 <<< th
         let maxIdx = numLeaves - 1
         SlhDsaCore.setType p treeAdrs ADRS_HASHTREE
@@ -149,7 +181,7 @@ module SlhDsa : gradeZero =
             let mutable j = 0
             while j < p.WotsLen do
                 SlhDsaCore.setChain p leafAdrs j
-                let step = if isTarget then wotsSteps.[j] else -1
+                let step = if isTarget && j >= 0 && j < wotsSteps.Length then wotsSteps.[j] else -1
                 SlhDsaCore.wotsChainGen ctx leafAdrs wotsPk (j * n) isTarget sigOut (sigWotsOff + j * n) step
                 j <- j + 1
             SlhDsaCore.thashNInto ctx pkAdrs p.WotsLen wotsPk current n
@@ -200,6 +232,7 @@ module SlhDsa : gradeZero =
             if b1 <> -1 then Error (InvalidSignOctet b1)
             elif b2 <> -1 then Error (InvalidSignOctet b2)
             elif b3 <> -1 then Error (InvalidSignOctet b3)
+            elif n < 16 || n > 32 || p.WotsBytes < 0 || p.AuthBytes < 0 || p.WotsLen < 0 then Error SignUnavailable
             else
                 let ctx = SlhDsaCore.createContext p pkSeedN true skSeedN
                 let topTreeAdrs : int array = Array.zeroCreate 32
@@ -217,15 +250,12 @@ module SlhDsa : gradeZero =
                 SlhDsaCore.setLayer p wotsAdrs (p.D - 1)
                 merkleSign p ctx wotsAdrs topTreeAdrs (-1) false dummySteps wotsPk stack current leafAdrs pkAdrs (View.ofArray dummySigArr) 0 0 rootOut 0
 
-                let mutable i = 0
-                while i < n do
-                    pkOut.[i] <- pkSeedN.[i]
-                    pkOut.[n + i] <- rootOut.[i]
-                    skOut.[i] <- skSeedN.[i]
-                    skOut.[n + i] <- skPrfN.[i]
-                    skOut.[2 * n + i] <- pkSeedN.[i]
-                    skOut.[3 * n + i] <- rootOut.[i]
-                    i <- i + 1
+                copyRoToViewAt pkSeedN 0 pkOut 0 n
+                copyArrToView pkOut n rootOut 0 n
+                copyRoToViewAt skSeedN 0 skOut 0 n
+                copyRoToViewAt skPrfN 0 skOut n n
+                copyRoToViewAt pkSeedN 0 skOut (2 * n) n
+                copyArrToView skOut (3 * n) rootOut 0 n
 
                 SlhDsaCore.cleanContext ctx
                 Octets.zeroize (View.ofArray topTreeAdrs)
@@ -254,10 +284,7 @@ module SlhDsa : gradeZero =
             if bad <> -1 then
                 Error (InvalidSignOctet bad)
             else
-                let mutable i = 0
-                while i < 2 * n do
-                    pkOut.[i] <- sk.[2 * n + i]
-                    i <- i + 1
+                copyRoToViewAt sk (2 * n) pkOut 0 (2 * n)
                 Ok ()
 
     // FIPS 205 Algorithm 19 (slh_sign_internal) with non-escaping N-byte optRand directly
@@ -283,11 +310,12 @@ module SlhDsa : gradeZero =
             else
                 let badR = Octets.findInvalidOctet optRand
                 if badR <> -1 then Error (InvalidSignOctet badR)
+                elif n < 16 || n > 32 || p.K < 1 || p.A < 1 || p.A > 30 || p.AuthBytes < 0 || p.WotsBytes < 0 || p.WotsLen < 0 || p.MdBytes < 0 || p.TreeHeight < 1 || p.TreeHeight > 30 then Error SignUnavailable
                 else
-                    let pkSeed = View.slice (2 * n) (3 * n - 1) sk
-                    let skSeed = View.slice 0 (n - 1) sk
-                    let skPrf = View.slice n (2 * n - 1) sk
-                    let pk = View.slice (2 * n) (4 * n - 1) sk
+                    let pkSeed = safeSliceRoView sk (2 * n) (3 * n - 1)
+                    let skSeed = safeSliceRoView sk 0 (n - 1)
+                    let skPrf = safeSliceRoView sk n (2 * n - 1)
+                    let pk = safeSliceRoView sk (2 * n) (4 * n - 1)
                     let ctx = SlhDsaCore.createContext p pkSeed true skSeed
                     let wotsAdrs : int array = Array.zeroCreate 32
                     let forsLeaf : int array = Array.zeroCreate 32
@@ -334,14 +362,15 @@ module SlhDsa : gradeZero =
                                 let mutable fi = 0
                                 while fi < p.K do
                                     let idxOffset = fi <<< p.A
+                                    let fIdx = if fi >= 0 && fi < indices.Length then indices.[fi] else 0
                                     SlhDsaCore.setType p forsTreeAdrs ADRS_FORSPRF
                                     SlhDsaCore.setTreeHeight p forsTreeAdrs 0
-                                    SlhDsaCore.setIndex p forsTreeAdrs (indices.[fi] + idxOffset)
+                                    SlhDsaCore.setIndex p forsTreeAdrs (fIdx + idxOffset)
                                     SlhDsaCore.prfInto ctx forsTreeAdrs current 0
                                     copyArrToView sigOut sigOff current 0 n
                                     sigOff <- sigOff + n
                                     SlhDsaCore.setType p forsTreeAdrs ADRS_FORSTREE
-                                    forsTreehash p ctx indices.[fi] idxOffset forsTreeAdrs forsLeaf forsStack current sigOut sigOff forsRoots (fi * n)
+                                    forsTreehash p ctx fIdx idxOffset forsTreeAdrs forsLeaf forsStack current sigOut sigOff forsRoots (fi * n)
                                     sigOff <- sigOff + p.A * n
                                     fi <- fi + 1
 
@@ -404,7 +433,7 @@ module SlhDsa : gradeZero =
         if View.length sk <> p.SecretKeyBytes then
             Error InvalidSecretKeyLength
         elif View.length optRand = 0 then
-            signInternalCore param sk mPrime (View.slice (2 * n) (3 * n - 1) sk) sigOut
+            signInternalCore param sk mPrime (safeSliceRoView sk (2 * n) (3 * n - 1)) sigOut
         else
             signInternalCore param sk mPrime optRand sigOut
 
@@ -422,7 +451,7 @@ module SlhDsa : gradeZero =
             Error InvalidSecretKeyLength
         else
             match optRandOpt with
-            | None -> signInternalCore param sk mPrime (View.slice (2 * n) (3 * n - 1) sk) sigOut
+            | None -> signInternalCore param sk mPrime (safeSliceRoView sk (2 * n) (3 * n - 1)) sigOut
             | Some rView -> signInternalCore param sk mPrime rView sigOut
 
     // FIPS 205 Algorithm 22 (slh_sign) with non-escaping ReadOnlyView optRand (0 bytes = deterministic, N bytes = hedged).
@@ -446,14 +475,8 @@ module SlhDsa : gradeZero =
                 let mPrime : int array = Array.zeroCreate (2 + ctxLen + msgLen)
                 mPrime.[0] <- 0
                 mPrime.[1] <- ctxLen
-                let mutable i = 0
-                while i < ctxLen do
-                    mPrime.[2 + i] <- ctx.[i]
-                    i <- i + 1
-                i <- 0
-                while i < msgLen do
-                    mPrime.[2 + ctxLen + i] <- msg.[i]
-                    i <- i + 1
+                copyRoToArrAt ctx 0 mPrime 2 ctxLen
+                copyRoToArrAt msg 0 mPrime (2 + ctxLen) msgLen
                 let res = signInternalWithOptRand param sk (View.asReadOnly (View.ofArray mPrime)) optRand sigOut
                 Octets.zeroize (View.ofArray mPrime)
                 res
@@ -479,14 +502,8 @@ module SlhDsa : gradeZero =
                 let mPrime : int array = Array.zeroCreate (2 + ctxLen + msgLen)
                 mPrime.[0] <- 0
                 mPrime.[1] <- ctxLen
-                let mutable i = 0
-                while i < ctxLen do
-                    mPrime.[2 + i] <- ctx.[i]
-                    i <- i + 1
-                i <- 0
-                while i < msgLen do
-                    mPrime.[2 + ctxLen + i] <- msg.[i]
-                    i <- i + 1
+                copyRoToArrAt ctx 0 mPrime 2 ctxLen
+                copyRoToArrAt msg 0 mPrime (2 + ctxLen) msgLen
                 let res = signInternal param sk (View.asReadOnly (View.ofArray mPrime)) optRandOpt sigOut
                 Octets.zeroize (View.ofArray mPrime)
                 res
@@ -517,18 +534,9 @@ module SlhDsa : gradeZero =
                 let mPrime : int array = Array.zeroCreate (2 + ctxLen + 11 + digLen)
                 mPrime.[0] <- 1
                 mPrime.[1] <- ctxLen
-                let mutable i = 0
-                while i < ctxLen do
-                    mPrime.[2 + i] <- ctx.[i]
-                    i <- i + 1
-                i <- 0
-                while i < 11 do
-                    mPrime.[2 + ctxLen + i] <- oid11.[i]
-                    i <- i + 1
-                i <- 0
-                while i < digLen do
-                    mPrime.[2 + ctxLen + 11 + i] <- digest.[i]
-                    i <- i + 1
+                copyRoToArrAt ctx 0 mPrime 2 ctxLen
+                copyRoToArrAt oid11 0 mPrime (2 + ctxLen) 11
+                copyRoToArrAt digest 0 mPrime (2 + ctxLen + 11) digLen
                 let res = signInternal param sk (View.asReadOnly (View.ofArray mPrime)) optRandOpt sigOut
                 Octets.zeroize (View.ofArray mPrime)
                 res
@@ -564,7 +572,7 @@ module SlhDsa : gradeZero =
                             if actualLen <> expectedLen then
                                 Error SignUnavailable
                             else
-                                let digView = View.slice 0 (actualLen - 1) (View.asReadOnly (View.ofArray digestBuf))
+                                let digView = safeSliceRoArr digestBuf 0 (actualLen - 1)
                                 signPreHashDigestInternal param (View.asReadOnly (View.ofArray oidBuf)) digView sk ctx optRandOpt sigOut
                 Octets.zeroize (View.ofArray oidBuf)
                 Octets.zeroize (View.ofArray digestBuf)
@@ -590,9 +598,9 @@ module SlhDsa : gradeZero =
                 Error InvalidSeedLength
             else
                 let ro = View.asReadOnly entropy3N
-                let skSeed = View.slice 0 (n - 1) ro
-                let skPrf = View.slice n (2 * n - 1) ro
-                let pkSeed = View.slice (2 * n) (3 * n - 1) ro
+                let skSeed = safeSliceRoView ro 0 (n - 1)
+                let skPrf = safeSliceRoView ro n (2 * n - 1)
+                let pkSeed = safeSliceRoView ro (2 * n) (3 * n - 1)
                 keygenInternal param skSeed skPrf pkSeed pkOut skOut
         Octets.zeroize entropy3N
         res

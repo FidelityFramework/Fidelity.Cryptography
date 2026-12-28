@@ -20,6 +20,28 @@ module HkdfSha512 : gradeZero =
     let literal MAX_OKM_LEN = 16320
     let literal MAX_INFO_LEN = 1024
 
+    let copyRoRangeToArr (src: ReadOnlyView<int>) (dst: int array) (len: int) : unit =
+        if len > 0 && len <= View.length src && len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let copyArrRangeToView (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[i]
+                i <- i + 1
+
+    let sliceInfoBuf (infoBuf: int array) (infoLen: int) (empty: int array) : ReadOnlyView<int> =
+        if infoLen > 0 && infoLen <= infoBuf.Length then
+            View.slice 0 (infoLen - 1) (View.asReadOnly (View.ofArray infoBuf))
+        else
+            View.asReadOnly (View.ofArray empty)
+
     let extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk64: View<int>) : Result<unit, CryptoError> =
         if View.length outPrk64 <> HASH_LEN then
             Octets.zeroize outPrk64
@@ -56,22 +78,15 @@ module HkdfSha512 : gradeZero =
                 Error (InvalidOctet badInfo)
             else
                 let prkCopy : int array = Array.zeroCreate HASH_LEN
-                let mutable cp = 0
-                while cp < HASH_LEN do
-                    prkCopy.[cp] <- prk64.[cp]
-                    cp <- cp + 1
+                copyRoRangeToArr prk64 prkCopy HASH_LEN
                 // Fixed statically bounded 1024-byte info staging buffer (zero variable caller-sized alloc).
                 let infoBuf : int array = Array.zeroCreate MAX_INFO_LEN
-                cp <- 0
-                while cp < infoLen do
-                    infoBuf.[cp] <- info.[cp]
-                    cp <- cp + 1
+                copyRoRangeToArr info infoBuf infoLen
                 let prkView = View.asReadOnly (View.ofArray prkCopy)
                 let empty : int array = Array.zeroCreate 0
-                let infoView =
-                    if infoLen = 0 then View.asReadOnly (View.ofArray empty)
-                    else View.slice 0 (infoLen - 1) (View.asReadOnly (View.ofArray infoBuf))
+                let infoView = sliceInfoBuf infoBuf infoLen empty
                 let tBlock : int array = Array.zeroCreate HASH_LEN
+                let prevBlock : int array = Array.zeroCreate HASH_LEN
                 let ctrByte : int array = Array.zeroCreate 1
                 let mutable written = 0
                 let mutable blockIdx = 1
@@ -81,21 +96,24 @@ module HkdfSha512 : gradeZero =
                     ctrByte.[0] <- blockIdx
                     let prevView =
                         if blockIdx = 1 then View.asReadOnly (View.ofArray empty)
-                        else View.asReadOnly (View.ofArray tBlock)
-                    match HmacSha512.compute3Into prkView prevView infoView (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock) with
+                        else View.asReadOnly (View.ofArray prevBlock)
+                    let r = HmacSha512.compute3Into prkView prevView infoView (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock)
+                    match r with
                     | Error err ->
                         errOpt <- Some err
                         stepOk <- false
                     | Ok () ->
+                        let mutable p = 0
+                        while p < HASH_LEN do
+                            prevBlock.[p] <- tBlock.[p]
+                            p <- p + 1
                         let rem = okmLen - written
                         let take = if rem < HASH_LEN then rem else HASH_LEN
-                        let mutable j = 0
-                        while j < take do
-                            outOkm.[written + j] <- tBlock.[j]
-                            j <- j + 1
+                        copyArrRangeToView tBlock outOkm written take
                         written <- written + take
                     blockIdx <- blockIdx + 1
                 Octets.zeroize (View.ofArray tBlock)
+                Octets.zeroize (View.ofArray prevBlock)
                 Octets.zeroize (View.ofArray prkCopy)
                 Octets.zeroize (View.ofArray infoBuf)
                 Octets.zeroize (View.ofArray ctrByte)

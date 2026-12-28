@@ -67,12 +67,14 @@ module Sha384 : gradeZero =
             Ok ()
 
     let writeWordBE (dst: int array) (off: int) (w: int) : unit =
+        require (0 <= off && off + 4 <= dst.Length)
         dst.[off] <- (w >>> 24) &&& 255
         dst.[off + 1] <- (w >>> 16) &&& 255
         dst.[off + 2] <- (w >>> 8) &&& 255
         dst.[off + 3] <- w &&& 255
 
     let addByteCount (meta: int array) (n: int) : unit =
+        require (meta.Length >= 5)
         let nLo = n &&& MASK32
         let nHi = (n >>> 32) &&& MASK32
         let s0 = meta.[META_B0] + nLo
@@ -91,10 +93,12 @@ module Sha384 : gradeZero =
         (block: int array)
         (meta: int array)
         (src: ReadOnlyView<int>) : unit =
+        require (hHi.Length >= 8 && hLo.Length >= 8 && wHi.Length >= 80 && wLo.Length >= 80 && block.Length >= BLOCK_LEN && meta.Length >= 5)
         let n = View.length src
-        let mutable pos = meta.[META_POS]
+        let mutable pos = meta.[META_POS] &&& 127
         let mutable i = 0
         while i < n do
+            invariant (0 <= i && i <= n && 0 <= pos && pos < BLOCK_LEN)
             block.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
@@ -112,16 +116,19 @@ module Sha384 : gradeZero =
         (block: int array)
         (meta: int array)
         (digest48: View<int>) : unit =
-        let mutable p = meta.[META_POS]
+        require (hHi.Length >= 8 && hLo.Length >= 8 && wHi.Length >= 80 && wLo.Length >= 80 && block.Length >= BLOCK_LEN && meta.Length >= 5 && View.length digest48 >= DIGEST_LEN)
+        let mutable p = meta.[META_POS] &&& 127
         block.[p] <- 128
         p <- p + 1
         if p > 112 then
             while p < BLOCK_LEN do
+                invariant (0 <= p && p <= BLOCK_LEN)
                 block.[p] <- 0
                 p <- p + 1
             Sha512.compressBlock hHi hLo wHi wLo block 0
             p <- 0
         while p < 112 do
+            invariant (0 <= p && p <= 112)
             block.[p] <- 0
             p <- p + 1
         // Full carry-aware FIPS 180-4 §5.1.2 128-bit bit-length = 8 * (b3*2^96 + b2*2^64 + b1*2^32 + b0) mod 2^128
@@ -217,6 +224,9 @@ module Sha384 : gradeZero =
         Octets.zeroize (View.ofArray st.Meta)
 
     let updateState (st: Sha384State) (input: ReadOnlyView<int>) : Result<unit, HashError> =
+        if st.HHi.Length < 8 || st.HLo.Length < 8 || st.Block.Length < BLOCK_LEN || st.Meta.Length < 5 then
+            Error InvalidDigestLength
+        else
         let bad = Octets.findInvalidOctet input
         if bad <> -1 then
             Error (InvalidOctet bad)
@@ -229,7 +239,7 @@ module Sha384 : gradeZero =
             Ok ()
 
     let snapshotDigestInto (st: Sha384State) (digest48: View<int>) : Result<unit, HashError> =
-        if View.length digest48 <> DIGEST_LEN then
+        if View.length digest48 <> DIGEST_LEN || st.HHi.Length < 8 || st.HLo.Length < 8 || st.Block.Length < BLOCK_LEN || st.Meta.Length < 5 then
             Octets.zeroize digest48
             Error InvalidDigestLength
         else
@@ -248,9 +258,10 @@ module Sha384 : gradeZero =
             while i < 5 do
                 meta.[i] <- st.Meta.[i]
                 i <- i + 1
-            let pos = meta.[META_POS]
+            let pos = meta.[META_POS] &&& 127
             i <- 0
             while i < pos do
+                invariant (0 <= i && i <= pos)
                 block.[i] <- st.Block.[i]
                 i <- i + 1
             finalizeStateInto hHi hLo wHi wLo block meta digest48

@@ -53,77 +53,84 @@ module Scrypt : gradeZero =
     let maxDkLen : int = MAX_DK_LEN
 
     let rotl32 (v: int) (k: int) : int =
+        require (1 <= k && k <= 31)
         (((v <<< k) ||| (v >>> (32 - k))) &&& W32)
 
     let loadLe32 (src: int array) (off: int) : int =
-        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        if off >= 0 && off + 3 < src.Length then
+            src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        else
+            0
 
     let storeLe32 (dst: int array) (off: int) (w: int) : unit =
-        dst.[off] <- w &&& 255
-        dst.[off + 1] <- (w >>> 8) &&& 255
-        dst.[off + 2] <- (w >>> 16) &&& 255
-        dst.[off + 3] <- (w >>> 24) &&& 255
+        if off >= 0 && off + 3 < dst.Length then
+            dst.[off] <- w &&& 255
+            dst.[off + 1] <- (w >>> 8) &&& 255
+            dst.[off + 2] <- (w >>> 16) &&& 255
+            dst.[off + 3] <- (w >>> 24) &&& 255
 
     let writeBe32 (dst: int array) (v: int) : unit =
-        dst.[0] <- (v >>> 24) &&& 255
-        dst.[1] <- (v >>> 16) &&& 255
-        dst.[2] <- (v >>> 8) &&& 255
-        dst.[3] <- v &&& 255
+        if dst.Length >= 4 then
+            dst.[0] <- (v >>> 24) &&& 255
+            dst.[1] <- (v >>> 16) &&& 255
+            dst.[2] <- (v >>> 8) &&& 255
+            dst.[3] <- v &&& 255
 
     // RFC 7914 §3: Salsa20/8 Core operating in-place on 16 unsigned 32-bit words in b16, using x16 scratch.
     let salsa20_8 (b16: int array) (x16: int array) : unit =
-        let mutable i = 0
-        while i < 16 do
-            x16.[i] <- b16.[i]
-            i <- i + 1
-        let mutable round = 0
-        while round < 4 do
-            // Odd round (columns)
-            x16.[4] <- x16.[4] ^^^ rotl32 ((x16.[0] + x16.[12]) &&& W32) 7
-            x16.[8] <- x16.[8] ^^^ rotl32 ((x16.[4] + x16.[0]) &&& W32) 9
-            x16.[12] <- x16.[12] ^^^ rotl32 ((x16.[8] + x16.[4]) &&& W32) 13
-            x16.[0] <- x16.[0] ^^^ rotl32 ((x16.[12] + x16.[8]) &&& W32) 18
+        if b16.Length >= 16 && x16.Length >= 16 then
+            let mutable i1 = 0
+            while i1 < 16 do
+                x16.[i1] <- b16.[i1]
+                i1 <- i1 + 1
+            let mutable round = 0
+            while round < 4 do
+                // Odd round (columns)
+                x16.[4] <- x16.[4] ^^^ rotl32 ((x16.[0] + x16.[12]) &&& W32) 7
+                x16.[8] <- x16.[8] ^^^ rotl32 ((x16.[4] + x16.[0]) &&& W32) 9
+                x16.[12] <- x16.[12] ^^^ rotl32 ((x16.[8] + x16.[4]) &&& W32) 13
+                x16.[0] <- x16.[0] ^^^ rotl32 ((x16.[12] + x16.[8]) &&& W32) 18
 
-            x16.[9] <- x16.[9] ^^^ rotl32 ((x16.[5] + x16.[1]) &&& W32) 7
-            x16.[13] <- x16.[13] ^^^ rotl32 ((x16.[9] + x16.[5]) &&& W32) 9
-            x16.[1] <- x16.[1] ^^^ rotl32 ((x16.[13] + x16.[9]) &&& W32) 13
-            x16.[5] <- x16.[5] ^^^ rotl32 ((x16.[1] + x16.[13]) &&& W32) 18
+                x16.[9] <- x16.[9] ^^^ rotl32 ((x16.[5] + x16.[1]) &&& W32) 7
+                x16.[13] <- x16.[13] ^^^ rotl32 ((x16.[9] + x16.[5]) &&& W32) 9
+                x16.[1] <- x16.[1] ^^^ rotl32 ((x16.[13] + x16.[9]) &&& W32) 13
+                x16.[5] <- x16.[5] ^^^ rotl32 ((x16.[1] + x16.[13]) &&& W32) 18
 
-            x16.[14] <- x16.[14] ^^^ rotl32 ((x16.[10] + x16.[6]) &&& W32) 7
-            x16.[2] <- x16.[2] ^^^ rotl32 ((x16.[14] + x16.[10]) &&& W32) 9
-            x16.[6] <- x16.[6] ^^^ rotl32 ((x16.[2] + x16.[14]) &&& W32) 13
-            x16.[10] <- x16.[10] ^^^ rotl32 ((x16.[6] + x16.[2]) &&& W32) 18
+                x16.[14] <- x16.[14] ^^^ rotl32 ((x16.[10] + x16.[6]) &&& W32) 7
+                x16.[2] <- x16.[2] ^^^ rotl32 ((x16.[14] + x16.[10]) &&& W32) 9
+                x16.[6] <- x16.[6] ^^^ rotl32 ((x16.[2] + x16.[14]) &&& W32) 13
+                x16.[10] <- x16.[10] ^^^ rotl32 ((x16.[6] + x16.[2]) &&& W32) 18
 
-            x16.[3] <- x16.[3] ^^^ rotl32 ((x16.[15] + x16.[11]) &&& W32) 7
-            x16.[7] <- x16.[7] ^^^ rotl32 ((x16.[3] + x16.[15]) &&& W32) 9
-            x16.[11] <- x16.[11] ^^^ rotl32 ((x16.[7] + x16.[3]) &&& W32) 13
-            x16.[15] <- x16.[15] ^^^ rotl32 ((x16.[11] + x16.[7]) &&& W32) 18
+                x16.[3] <- x16.[3] ^^^ rotl32 ((x16.[15] + x16.[11]) &&& W32) 7
+                x16.[7] <- x16.[7] ^^^ rotl32 ((x16.[3] + x16.[15]) &&& W32) 9
+                x16.[11] <- x16.[11] ^^^ rotl32 ((x16.[7] + x16.[3]) &&& W32) 13
+                x16.[15] <- x16.[15] ^^^ rotl32 ((x16.[11] + x16.[7]) &&& W32) 18
 
-            // Even round (rows)
-            x16.[1] <- x16.[1] ^^^ rotl32 ((x16.[0] + x16.[3]) &&& W32) 7
-            x16.[2] <- x16.[2] ^^^ rotl32 ((x16.[1] + x16.[0]) &&& W32) 9
-            x16.[3] <- x16.[3] ^^^ rotl32 ((x16.[2] + x16.[1]) &&& W32) 13
-            x16.[0] <- x16.[0] ^^^ rotl32 ((x16.[3] + x16.[2]) &&& W32) 18
+                // Even round (rows)
+                x16.[1] <- x16.[1] ^^^ rotl32 ((x16.[0] + x16.[3]) &&& W32) 7
+                x16.[2] <- x16.[2] ^^^ rotl32 ((x16.[1] + x16.[0]) &&& W32) 9
+                x16.[3] <- x16.[3] ^^^ rotl32 ((x16.[2] + x16.[1]) &&& W32) 13
+                x16.[0] <- x16.[0] ^^^ rotl32 ((x16.[3] + x16.[2]) &&& W32) 18
 
-            x16.[6] <- x16.[6] ^^^ rotl32 ((x16.[5] + x16.[4]) &&& W32) 7
-            x16.[7] <- x16.[7] ^^^ rotl32 ((x16.[6] + x16.[5]) &&& W32) 9
-            x16.[4] <- x16.[4] ^^^ rotl32 ((x16.[7] + x16.[6]) &&& W32) 13
-            x16.[5] <- x16.[5] ^^^ rotl32 ((x16.[4] + x16.[7]) &&& W32) 18
+                x16.[6] <- x16.[6] ^^^ rotl32 ((x16.[5] + x16.[4]) &&& W32) 7
+                x16.[7] <- x16.[7] ^^^ rotl32 ((x16.[6] + x16.[5]) &&& W32) 9
+                x16.[4] <- x16.[4] ^^^ rotl32 ((x16.[7] + x16.[6]) &&& W32) 13
+                x16.[5] <- x16.[5] ^^^ rotl32 ((x16.[4] + x16.[7]) &&& W32) 18
 
-            x16.[11] <- x16.[11] ^^^ rotl32 ((x16.[10] + x16.[9]) &&& W32) 7
-            x16.[8] <- x16.[8] ^^^ rotl32 ((x16.[11] + x16.[10]) &&& W32) 9
-            x16.[9] <- x16.[9] ^^^ rotl32 ((x16.[8] + x16.[11]) &&& W32) 13
-            x16.[10] <- x16.[10] ^^^ rotl32 ((x16.[9] + x16.[8]) &&& W32) 18
+                x16.[11] <- x16.[11] ^^^ rotl32 ((x16.[10] + x16.[9]) &&& W32) 7
+                x16.[8] <- x16.[8] ^^^ rotl32 ((x16.[11] + x16.[10]) &&& W32) 9
+                x16.[9] <- x16.[9] ^^^ rotl32 ((x16.[8] + x16.[11]) &&& W32) 13
+                x16.[10] <- x16.[10] ^^^ rotl32 ((x16.[9] + x16.[8]) &&& W32) 18
 
-            x16.[12] <- x16.[12] ^^^ rotl32 ((x16.[15] + x16.[14]) &&& W32) 7
-            x16.[13] <- x16.[13] ^^^ rotl32 ((x16.[12] + x16.[15]) &&& W32) 9
-            x16.[14] <- x16.[14] ^^^ rotl32 ((x16.[13] + x16.[12]) &&& W32) 13
-            x16.[15] <- x16.[15] ^^^ rotl32 ((x16.[14] + x16.[13]) &&& W32) 18
-            round <- round + 1
-        i <- 0
-        while i < 16 do
-            b16.[i] <- (b16.[i] + x16.[i]) &&& W32
-            i <- i + 1
+                x16.[12] <- x16.[12] ^^^ rotl32 ((x16.[15] + x16.[14]) &&& W32) 7
+                x16.[13] <- x16.[13] ^^^ rotl32 ((x16.[12] + x16.[15]) &&& W32) 9
+                x16.[14] <- x16.[14] ^^^ rotl32 ((x16.[13] + x16.[12]) &&& W32) 13
+                x16.[15] <- x16.[15] ^^^ rotl32 ((x16.[14] + x16.[13]) &&& W32) 18
+                round <- round + 1
+            let mutable i2 = 0
+            while i2 < 16 do
+                b16.[i2] <- (b16.[i2] + x16.[i2]) &&& W32
+                i2 <- i2 + 1
 
     // RFC 7914 §4: scryptBlockMix over 32-bit word arrays (2*r chunks of 16 words).
     let blockMix
@@ -134,27 +141,30 @@ module Scrypt : gradeZero =
         (salsaScratch16: int array) : unit =
         let twoR = r <<< 1
         let lastOff = (twoR - 1) <<< 4
-        let mutable k = 0
-        while k < 16 do
-            t16.[k] <- srcWords.[lastOff + k]
-            k <- k + 1
-        let mutable i = 0
-        while i < twoR do
-            let srcOff = i <<< 4
-            k <- 0
-            while k < 16 do
-                t16.[k] <- t16.[k] ^^^ srcWords.[srcOff + k]
-                k <- k + 1
-            salsa20_8 t16 salsaScratch16
-            let dstChunk =
-                if (i &&& 1) = 0 then i >>> 1
-                else r + (i >>> 1)
-            let dstOff = dstChunk <<< 4
-            k <- 0
-            while k < 16 do
-                dstWords.[dstOff + k] <- t16.[k]
-                k <- k + 1
-            i <- i + 1
+        if t16.Length >= 16 && r >= 1 && lastOff >= 0 && lastOff + 16 <= srcWords.Length then
+            let mutable k0 = 0
+            while k0 < 16 do
+                t16.[k0] <- srcWords.[lastOff + k0]
+                k0 <- k0 + 1
+            let mutable i = 0
+            while i < twoR do
+                let srcOff = i <<< 4
+                if srcOff >= 0 && srcOff + 16 <= srcWords.Length then
+                    let mutable k1 = 0
+                    while k1 < 16 do
+                        t16.[k1] <- t16.[k1] ^^^ srcWords.[srcOff + k1]
+                        k1 <- k1 + 1
+                salsa20_8 t16 salsaScratch16
+                let dstChunk =
+                    if (i &&& 1) = 0 then i >>> 1
+                    else r + (i >>> 1)
+                let dstOff = dstChunk <<< 4
+                if dstOff >= 0 && dstOff + 16 <= dstWords.Length then
+                    let mutable k2 = 0
+                    while k2 < 16 do
+                        dstWords.[dstOff + k2] <- t16.[k2]
+                        k2 <- k2 + 1
+                i <- i + 1
 
     // RFC 7914 §5: scryptROMix operating on one 128*r-byte lane inside bBytes at byteOff.
     let roMix
@@ -170,50 +180,58 @@ module Scrypt : gradeZero =
         let wordsPerBlock = r <<< 5
         let lastChunkWordOff = ((r <<< 1) - 1) <<< 4
         let nMask = nCost - 1
+        if wordsPerBlock > 0 && wordsPerBlock <= xWords.Length && wordsPerBlock <= yWords.Length && lastChunkWordOff >= 0 && lastChunkWordOff < xWords.Length then
+            // Load B[lane] into xWords (little-endian 32-bit words).
+            let mutable w0 = 0
+            while w0 < wordsPerBlock do
+                invariant (0 <= w0 && w0 <= wordsPerBlock)
+                xWords.[w0] <- loadLe32 bBytes (byteOff + (w0 <<< 2))
+                w0 <- w0 + 1
 
-        // Load B[lane] into xWords (little-endian 32-bit words).
-        let mutable w = 0
-        while w < wordsPerBlock do
-            xWords.[w] <- loadLe32 bBytes (byteOff + (w <<< 2))
-            w <- w + 1
+            // Step 1: Fill V[0..N-1] via BlockMix.
+            let mutable i1 = 0
+            while i1 < nCost do
+                let vOff = i1 * wordsPerBlock
+                if vOff >= 0 && vOff + wordsPerBlock <= vWords.Length then
+                    let mutable w1 = 0
+                    while w1 < wordsPerBlock do
+                        invariant (0 <= w1 && w1 <= wordsPerBlock)
+                        vWords.[vOff + w1] <- xWords.[w1]
+                        w1 <- w1 + 1
+                blockMix xWords yWords r t16 salsaScratch16
+                let mutable w2 = 0
+                while w2 < wordsPerBlock do
+                    invariant (0 <= w2 && w2 <= wordsPerBlock)
+                    xWords.[w2] <- yWords.[w2]
+                    w2 <- w2 + 1
+                i1 <- i1 + 1
 
-        // Step 1: Fill V[0..N-1] via BlockMix.
-        let mutable i = 0
-        while i < nCost do
-            let vOff = i * wordsPerBlock
-            w <- 0
-            while w < wordsPerBlock do
-                vWords.[vOff + w] <- xWords.[w]
-                w <- w + 1
-            blockMix xWords yWords r t16 salsaScratch16
-            w <- 0
-            while w < wordsPerBlock do
-                xWords.[w] <- yWords.[w]
-                w <- w + 1
-            i <- i + 1
+            // Step 2: Random-access mix using Integerify(X) mod N.
+            // N <= 2^20 < 2^32 and N is a power of 2, so low 32-bit word of the last 64B chunk masked with (N - 1) is exact.
+            let mutable i2 = 0
+            while i2 < nCost do
+                let j = xWords.[lastChunkWordOff] &&& nMask
+                let vOff = j * wordsPerBlock
+                if vOff >= 0 && vOff + wordsPerBlock <= vWords.Length then
+                    let mutable w3 = 0
+                    while w3 < wordsPerBlock do
+                        invariant (0 <= w3 && w3 <= wordsPerBlock)
+                        xWords.[w3] <- xWords.[w3] ^^^ vWords.[vOff + w3]
+                        w3 <- w3 + 1
+                blockMix xWords yWords r t16 salsaScratch16
+                let mutable w4 = 0
+                while w4 < wordsPerBlock do
+                    invariant (0 <= w4 && w4 <= wordsPerBlock)
+                    xWords.[w4] <- yWords.[w4]
+                    w4 <- w4 + 1
+                i2 <- i2 + 1
 
-        // Step 2: Random-access mix using Integerify(X) mod N.
-        // N <= 2^20 < 2^32 and N is a power of 2, so low 32-bit word of the last 64B chunk masked with (N - 1) is exact.
-        i <- 0
-        while i < nCost do
-            let j = xWords.[lastChunkWordOff] &&& nMask
-            let vOff = j * wordsPerBlock
-            w <- 0
-            while w < wordsPerBlock do
-                xWords.[w] <- xWords.[w] ^^^ vWords.[vOff + w]
-                w <- w + 1
-            blockMix xWords yWords r t16 salsaScratch16
-            w <- 0
-            while w < wordsPerBlock do
-                xWords.[w] <- yWords.[w]
-                w <- w + 1
-            i <- i + 1
-
-        // Store xWords back into B[lane] as little-endian bytes.
-        w <- 0
-        while w < wordsPerBlock do
-            storeLe32 bBytes (byteOff + (w <<< 2)) xWords.[w]
-            w <- w + 1
+            // Store xWords back into B[lane] as little-endian bytes.
+            let mutable w5 = 0
+            while w5 < wordsPerBlock do
+                invariant (0 <= w5 && w5 <= wordsPerBlock)
+                storeLe32 bBytes (byteOff + (w5 <<< 2)) xWords.[w5]
+                w5 <- w5 + 1
 
     // Private RFC 7914 §6 single-iteration PBKDF2-HMAC-SHA256 helper (not exported).
     let pbkdf2Sha256Iter1Into
@@ -239,13 +257,33 @@ module Scrypt : gradeZero =
             | Ok () ->
                 let rem = outLen - written
                 let take = if rem < 32 then rem else 32
-                let mutable k = 0
-                while k < take do
-                    outBuf.[written + k] <- u32.[k]
-                    k <- k + 1
+                if take > 0 && take <= u32.Length && written >= 0 && written + take <= outBuf.Length then
+                    let mutable k = 0
+                    while k < take do
+                        invariant (0 <= k && k <= take)
+                        outBuf.[written + k] <- u32.[k]
+                        k <- k + 1
                 written <- written + take
             blockIdx <- blockIdx + 1
         if hasErr then Error errVal else Ok ()
+
+    let copySaltToArr (src: ReadOnlyView<int>) (dst: int array) : unit =
+        let n = View.length src
+        if n <= dst.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let copyDkToView (src: int array) (dst: View<int>) : unit =
+        let n = View.length dst
+        if n <= src.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
 
     let deriveWithBudgetInto
         (password: ReadOnlyView<int>)
@@ -309,16 +347,20 @@ module Scrypt : gradeZero =
                             Error err
                         | Ok () ->
                             let saltBuf : int array = Array.zeroCreate saltLen
-                            let mutable si = 0
-                            while si < saltLen do
-                                saltBuf.[si] <- salt.[si]
-                                si <- si + 1
+                            copySaltToArr salt saltBuf
                             let saltRo = View.asReadOnly (View.ofArray saltBuf)
 
                             let bTotalBytes = p * blockBytes
-                            let wordsPerBlock = r <<< 5
+                            let wordsPerBlock = r * 32
+                            let vTotalWords = nCost * wordsPerBlock
+                            if bTotalBytes < 0 || wordsPerBlock < 0 || vTotalWords < 0 then
+                                Octets.zeroize (View.ofArray saltBuf)
+                                HmacSha256.zeroizeKeyPads keyPadsView
+                                Octets.zeroize outDk
+                                Error InvalidPublicInput
+                            else
                             let bBytes : int array = Array.zeroCreate bTotalBytes
-                            let vWords : int array = Array.zeroCreate (nCost * wordsPerBlock)
+                            let vWords : int array = Array.zeroCreate vTotalWords
                             let xWords : int array = Array.zeroCreate wordsPerBlock
                             let yWords : int array = Array.zeroCreate wordsPerBlock
                             let t16 : int array = Array.zeroCreate 16
@@ -340,10 +382,7 @@ module Scrypt : gradeZero =
 
                             match res with
                             | Ok () ->
-                                let mutable i = 0
-                                while i < dkLen do
-                                    outDk.[i] <- tmpDk.[i]
-                                    i <- i + 1
+                                copyDkToView tmpDk outDk
                             | Error _ ->
                                 Octets.zeroize outDk
 

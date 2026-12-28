@@ -54,18 +54,22 @@ module Blake2s : gradeZero =
     }
 
     let rotr32 (x: int) (n: int) : int =
+        require (1 <= n && n <= 31)
         ((x >>> n) ||| (x <<< (32 - n))) &&& W32
 
     let loadU32Le (src: int array) (off: int) : int =
+        require (0 <= off && off + 4 <= src.Length)
         src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
 
     let storeU32Le (dst: int array) (off: int) (w: int) : unit =
+        require (0 <= off && off + 4 <= dst.Length)
         dst.[off] <- w &&& 255
         dst.[off + 1] <- (w >>> 8) &&& 255
         dst.[off + 2] <- (w >>> 16) &&& 255
         dst.[off + 3] <- (w >>> 24) &&& 255
 
     let mixG (v: int array) (a: int) (b: int) (c: int) (d: int) (x: int) (y: int) : unit =
+        require (v.Length >= 16 && 0 <= a && a < 16 && 0 <= b && b < 16 && 0 <= c && c < 16 && 0 <= d && d < 16)
         let mutable va = (v.[a] + v.[b] + x) &&& W32
         let mutable vd = rotr32 (v.[d] ^^^ va) 16
         let mutable vc = (v.[c] + vd) &&& W32
@@ -80,6 +84,7 @@ module Blake2s : gradeZero =
         v.[d] <- vd
 
     let compress (st: Blake2sState) (isLast: bool) : unit =
+        require (st.H.Length >= 8 && st.Buf.Length >= BLOCK_LEN)
         let v : int array = Array.zeroCreate 16
         let m : int array = Array.zeroCreate 16
         let mutable i = 0
@@ -98,14 +103,14 @@ module Blake2s : gradeZero =
         let mutable r = 0
         while r < 10 do
             let sOff = r * 16
-            mixG v 0 4 8 12 m.[sigmaTable.[sOff]] m.[sigmaTable.[sOff + 1]]
-            mixG v 1 5 9 13 m.[sigmaTable.[sOff + 2]] m.[sigmaTable.[sOff + 3]]
-            mixG v 2 6 10 14 m.[sigmaTable.[sOff + 4]] m.[sigmaTable.[sOff + 5]]
-            mixG v 3 7 11 15 m.[sigmaTable.[sOff + 6]] m.[sigmaTable.[sOff + 7]]
-            mixG v 0 5 10 15 m.[sigmaTable.[sOff + 8]] m.[sigmaTable.[sOff + 9]]
-            mixG v 1 6 11 12 m.[sigmaTable.[sOff + 10]] m.[sigmaTable.[sOff + 11]]
-            mixG v 2 7 8 13 m.[sigmaTable.[sOff + 12]] m.[sigmaTable.[sOff + 13]]
-            mixG v 3 4 9 14 m.[sigmaTable.[sOff + 14]] m.[sigmaTable.[sOff + 15]]
+            mixG v 0 4 8 12 m.[sigmaTable.[sOff] &&& 15] m.[sigmaTable.[sOff + 1] &&& 15]
+            mixG v 1 5 9 13 m.[sigmaTable.[sOff + 2] &&& 15] m.[sigmaTable.[sOff + 3] &&& 15]
+            mixG v 2 6 10 14 m.[sigmaTable.[sOff + 4] &&& 15] m.[sigmaTable.[sOff + 5] &&& 15]
+            mixG v 3 7 11 15 m.[sigmaTable.[sOff + 6] &&& 15] m.[sigmaTable.[sOff + 7] &&& 15]
+            mixG v 0 5 10 15 m.[sigmaTable.[sOff + 8] &&& 15] m.[sigmaTable.[sOff + 9] &&& 15]
+            mixG v 1 6 11 12 m.[sigmaTable.[sOff + 10] &&& 15] m.[sigmaTable.[sOff + 11] &&& 15]
+            mixG v 2 7 8 13 m.[sigmaTable.[sOff + 12] &&& 15] m.[sigmaTable.[sOff + 13] &&& 15]
+            mixG v 3 4 9 14 m.[sigmaTable.[sOff + 14] &&& 15] m.[sigmaTable.[sOff + 15] &&& 15]
             r <- r + 1
         i <- 0
         while i < 8 do
@@ -162,7 +167,7 @@ module Blake2s : gradeZero =
                 Ok st
 
     let update (st: Blake2sState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
-        if st.Finalized then
+        if st.Finalized || st.H.Length < 8 || st.Buf.Length < BLOCK_LEN || st.BufPos < 0 || st.BufPos > BLOCK_LEN then
             Error InvalidPublicInput
         else
             let badIn = Octets.findInvalidOctet input
@@ -171,27 +176,32 @@ module Blake2s : gradeZero =
             else
                 let n = View.length input
                 let mutable i = 0
+                let mutable pos = st.BufPos
                 while i < n do
-                    if st.BufPos = BLOCK_LEN then
+                    invariant (0 <= i && i <= n && 0 <= pos && pos <= BLOCK_LEN)
+                    if pos = BLOCK_LEN then
+                        st.BufPos <- pos
                         addCounter st BLOCK_LEN
                         compress st false
-                        st.BufPos <- 0
-                    st.Buf.[st.BufPos] <- input.[i]
-                    st.BufPos <- st.BufPos + 1
+                        pos <- 0
+                    st.Buf.[pos] <- input.[i]
+                    pos <- pos + 1
                     i <- i + 1
+                st.BufPos <- pos
                 Ok ()
 
     let finalizeInto (st: Blake2sState) (outDigest: View<int>) : Result<unit, CryptoError> =
-        if st.Finalized then
+        if st.Finalized || st.H.Length < 8 || st.Buf.Length < BLOCK_LEN || st.BufPos < 0 || st.BufPos > BLOCK_LEN then
             Octets.zeroize outDigest
             Error InvalidPublicInput
-        elif View.length outDigest <> st.DigestLen then
+        elif st.DigestLen < 1 || st.DigestLen > MAX_DIGEST_LEN || View.length outDigest <> st.DigestLen then
             Octets.zeroize outDigest
             Error InvalidLength
         else
             addCounter st st.BufPos
             let mutable i = st.BufPos
             while i < BLOCK_LEN do
+                invariant (0 <= i && i <= BLOCK_LEN)
                 st.Buf.[i] <- 0
                 i <- i + 1
             compress st true
@@ -201,7 +211,9 @@ module Blake2s : gradeZero =
                 storeU32Le out32 (i * 4) st.H.[i]
                 i <- i + 1
             i <- 0
-            while i < st.DigestLen do
+            let dLen = st.DigestLen
+            while i < dLen do
+                invariant (0 <= i && i <= dLen)
                 outDigest.[i] <- out32.[i]
                 i <- i + 1
             Octets.zeroize (View.ofArray out32)
@@ -289,10 +301,10 @@ module Blake2s : gradeZero =
                     let outerOk =
                         if not innerOk then false
                         else
-                            i <- 0
-                            while i < BLOCK_LEN do
-                                padBlock.[i] <- kBlock.[i] ^^^ 92
-                                i <- i + 1
+                            let mutable j = 0
+                            while j < BLOCK_LEN do
+                                padBlock.[j] <- kBlock.[j] ^^^ 92
+                                j <- j + 1
                             match create 32 emptyView with
                             | Error _ -> false
                             | Ok st ->

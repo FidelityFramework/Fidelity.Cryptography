@@ -33,47 +33,57 @@ module ChaCha20Poly1305 : gradeZero =
     let literal C3 = 1797285236
 
     let rotl32 (x: int) (n: int) : int =
+        require (1 <= n && n <= 31)
         ((x <<< n) ||| (x >>> (32 - n))) &&& W32
 
     let loadU32LeView (src: ReadOnlyView<int>) (off: int) : int =
-        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        if off >= 0 && off + 4 <= View.length src then
+            src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        else
+            0
 
     let loadU32LeArray (src: int array) (off: int) : int =
-        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        if off >= 0 && off + 4 <= src.Length then
+            src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        else
+            0
 
     let storeU32LeArray (dst: int array) (off: int) (w: int) : unit =
-        dst.[off] <- w &&& 255
-        dst.[off + 1] <- (w >>> 8) &&& 255
-        dst.[off + 2] <- (w >>> 16) &&& 255
-        dst.[off + 3] <- (w >>> 24) &&& 255
+        if off >= 0 && off + 4 <= dst.Length then
+            dst.[off] <- w &&& 255
+            dst.[off + 1] <- (w >>> 8) &&& 255
+            dst.[off + 2] <- (w >>> 16) &&& 255
+            dst.[off + 3] <- (w >>> 24) &&& 255
 
     let storeU64LeArray (dst: int array) (off: int) (v: int) : unit =
-        dst.[off] <- v &&& 255
-        dst.[off + 1] <- (v >>> 8) &&& 255
-        dst.[off + 2] <- (v >>> 16) &&& 255
-        dst.[off + 3] <- (v >>> 24) &&& 255
-        dst.[off + 4] <- (v >>> 32) &&& 255
-        dst.[off + 5] <- (v >>> 40) &&& 255
-        dst.[off + 6] <- (v >>> 48) &&& 255
-        dst.[off + 7] <- (v >>> 56) &&& 255
+        if off >= 0 && off + 8 <= dst.Length then
+            dst.[off] <- v &&& 255
+            dst.[off + 1] <- (v >>> 8) &&& 255
+            dst.[off + 2] <- (v >>> 16) &&& 255
+            dst.[off + 3] <- (v >>> 24) &&& 255
+            dst.[off + 4] <- (v >>> 32) &&& 255
+            dst.[off + 5] <- (v >>> 40) &&& 255
+            dst.[off + 6] <- (v >>> 48) &&& 255
+            dst.[off + 7] <- (v >>> 56) &&& 255
 
     let quarterRound (st: int array) (a: int) (b: int) (c: int) (d: int) : unit =
-        let mutable va = st.[a]
-        let mutable vb = st.[b]
-        let mutable vc = st.[c]
-        let mutable vd = st.[d]
-        va <- (va + vb) &&& W32
-        vd <- rotl32 (vd ^^^ va) 16
-        vc <- (vc + vd) &&& W32
-        vb <- rotl32 (vb ^^^ vc) 12
-        va <- (va + vb) &&& W32
-        vd <- rotl32 (vd ^^^ va) 8
-        vc <- (vc + vd) &&& W32
-        vb <- rotl32 (vb ^^^ vc) 7
-        st.[a] <- va
-        st.[b] <- vb
-        st.[c] <- vc
-        st.[d] <- vd
+        if st.Length >= 16 && 0 <= a && a < 16 && 0 <= b && b < 16 && 0 <= c && c < 16 && 0 <= d && d < 16 then
+            let mutable va = st.[a]
+            let mutable vb = st.[b]
+            let mutable vc = st.[c]
+            let mutable vd = st.[d]
+            va <- (va + vb) &&& W32
+            vd <- rotl32 (vd ^^^ va) 16
+            vc <- (vc + vd) &&& W32
+            vb <- rotl32 (vb ^^^ vc) 12
+            va <- (va + vb) &&& W32
+            vd <- rotl32 (vd ^^^ va) 8
+            vc <- (vc + vd) &&& W32
+            vb <- rotl32 (vb ^^^ vc) 7
+            st.[a] <- va
+            st.[b] <- vb
+            st.[c] <- vc
+            st.[d] <- vd
 
     let chacha20BlockRaw (key32: ReadOnlyView<int>) (counter: int) (nonce12: ReadOnlyView<int>) (initSt: int array) (workSt: int array) (out64: int array) : unit =
         initSt.[0] <- C0
@@ -130,14 +140,35 @@ module ChaCha20Poly1305 : gradeZero =
                 let workSt : int array = Array.zeroCreate 16
                 let block64 : int array = Array.zeroCreate 64
                 chacha20BlockRaw key32 counter nonce12 initSt workSt block64
-                let mutable i = 0
-                while i < 64 do
-                    outBlock64.[i] <- block64.[i]
-                    i <- i + 1
+                copyBlock64ToView block64 outBlock64
                 Octets.zeroize (View.ofArray initSt)
                 Octets.zeroize (View.ofArray workSt)
                 Octets.zeroize (View.ofArray block64)
                 Ok ()
+
+    let copyBlock64ToView (src: int array) (dst: View<int>) : unit =
+        if src.Length >= 64 && View.length dst >= 64 then
+            let mutable i = 0
+            while i < 64 do
+                invariant (0 <= i && i <= 64)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let copyRoSliceToBlk16 (src: ReadOnlyView<int>) (off: int) (dst: int array) (len: int) : unit =
+        if off >= 0 && len > 0 && len <= dst.Length && off + len <= View.length src then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[off + i]
+                i <- i + 1
+
+    let xorBlockSlice (input: ReadOnlyView<int>) (block64: int array) (output: View<int>) (off: int) (take: int) : unit =
+        if off >= 0 && take > 0 && take <= block64.Length && off + take <= View.length input && off + take <= View.length output then
+            let mutable i = 0
+            while i < take do
+                invariant (0 <= i && i <= take)
+                output.[off + i] <- input.[off + i] ^^^ block64.[i]
+                i <- i + 1
 
     let chacha20XorRaw (key32: ReadOnlyView<int>) (initialCounter: int) (nonce12: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : Result<unit, CryptoError> =
         let len = View.length input
@@ -154,10 +185,7 @@ module ChaCha20Poly1305 : gradeZero =
                 chacha20BlockRaw key32 ctr nonce12 initSt workSt block64
                 let rem = len - off
                 let take = if rem < BLOCK_LEN then rem else BLOCK_LEN
-                let mutable i = 0
-                while i < take do
-                    output.[off + i] <- input.[off + i] ^^^ block64.[i]
-                    i <- i + 1
+                xorBlockSlice input block64 output off take
                 off <- off + take
                 ctr <- ctr + 1
             Octets.zeroize (View.ofArray initSt)
@@ -275,6 +303,7 @@ module ChaCha20Poly1305 : gradeZero =
         let len = View.length src
         let mutable off = 0
         while len - off >= 16 do
+            invariant (0 <= off && off <= len)
             let mutable i = 0
             while i < 16 do
                 blk16.[i] <- src.[off + i]
@@ -282,15 +311,12 @@ module ChaCha20Poly1305 : gradeZero =
             polyBlock pSt blk16 16777216
             off <- off + 16
         let rem = len - off
-        if rem > 0 then
-            let mutable i = 0
-            while i < 16 do
-                blk16.[i] <- 0
-                i <- i + 1
-            i <- 0
-            while i < rem do
-                blk16.[i] <- src.[off + i]
-                i <- i + 1
+        if rem > 0 && rem < 16 && blk16.Length >= 16 && off >= 0 && off + rem <= View.length src then
+            let mutable z = 0
+            while z < 16 do
+                blk16.[z] <- 0
+                z <- z + 1
+            copyRoSliceToBlk16 src off blk16 rem
             if pad16Zero then
                 polyBlock pSt blk16 16777216
             else

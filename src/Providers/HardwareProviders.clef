@@ -319,55 +319,103 @@ module HardwareProviders : gradeZero =
             v.[i] <- 0
             i <- i + 1
 
-    let ghashUpdateBytes (h16: int array) (y16: int array) (data: ReadOnlyView<int>) (len: int) : unit =
-        let mutable off = 0
-        while off < len do
-            let rem = len - off
-            let chunk = if rem >= 16 then 16 else rem
+    let emptyHwArr : int array = Array.zeroCreate 0
+
+    let safeSliceRoArr (arr: int array) (offset: int) (len: int) : ReadOnlyView<int> =
+        if offset >= 0 && len > 0 && offset + len <= arr.Length then
+            View.asReadOnly (View.slice offset (offset + len - 1) (View.ofArray arr))
+        else
+            View.asReadOnly (View.ofArray emptyHwArr)
+
+    let safeSliceRoView (src: ReadOnlyView<int>) (offset: int) (len: int) : ReadOnlyView<int> =
+        if offset >= 0 && len > 0 && offset + len <= View.length src then
+            View.slice offset (offset + len - 1) src
+        else
+            View.asReadOnly (View.ofArray emptyHwArr)
+
+    let safeSliceView (dst: View<int>) (offset: int) (len: int) : View<int> =
+        if offset >= 0 && len > 0 && offset + len <= View.length dst then
+            View.slice offset (offset + len - 1) dst
+        else
+            View.ofArray emptyHwArr
+
+    let zeroizeArrSlice (arr: int array) (offset: int) (len: int) : unit =
+        if offset >= 0 && len > 0 && offset + len <= arr.Length then
+            Octets.zeroize (View.slice offset (offset + len - 1) (View.ofArray arr))
+
+    let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
             let mutable i = 0
-            while i < chunk do
-                y16.[i] <- y16.[i] ^^^ (data.[off + i] &&& 255)
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
                 i <- i + 1
-            ghashMulInPlace h16 y16
-            off <- off + 16
+
+    let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if dstOff >= 0 && len > 0 && len <= src.Length && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[i]
+                i <- i + 1
+
+    let ghashUpdateBytes (h16: int array) (y16: int array) (data: ReadOnlyView<int>) (len: int) : unit =
+        let dataLen = View.length data
+        if h16.Length >= 16 && y16.Length >= 16 && len >= 0 && len <= dataLen then
+            let mutable off = 0
+            while off < len do
+                let rem = len - off
+                let chunk = if rem >= 16 then 16 else rem
+                let mutable i = 0
+                while i < chunk do
+                    let idx = off + i
+                    if idx >= 0 && idx < dataLen && i >= 0 && i < 16 then
+                        y16.[i] <- y16.[i] ^^^ (data.[idx] &&& 255)
+                    i <- i + 1
+                ghashMulInPlace h16 y16
+                off <- off + 16
 
     let ghashUpdateArr (h16: int array) (y16: int array) (data: int array) (offset: int) (len: int) : unit =
-        let mutable off = 0
-        while off < len do
-            let rem = len - off
-            let chunk = if rem >= 16 then 16 else rem
-            let mutable i = 0
-            while i < chunk do
-                y16.[i] <- y16.[i] ^^^ (data.[offset + off + i] &&& 255)
-                i <- i + 1
-            ghashMulInPlace h16 y16
-            off <- off + 16
+        if h16.Length >= 16 && y16.Length >= 16 && offset >= 0 && len >= 0 && offset + len <= data.Length then
+            let mutable off = 0
+            while off < len do
+                let rem = len - off
+                let chunk = if rem >= 16 then 16 else rem
+                let mutable i = 0
+                while i < chunk do
+                    let idx = offset + off + i
+                    if idx >= 0 && idx < data.Length && i >= 0 && i < 16 then
+                        y16.[i] <- y16.[i] ^^^ (data.[idx] &&& 255)
+                    i <- i + 1
+                ghashMulInPlace h16 y16
+                off <- off + 16
 
     let ghashFinishLengths (h16: int array) (y16: int array) (aadLen: int) (ctLen: int) : unit =
-        let aadBits = aadLen <<< 3
-        let ctBits = ctLen <<< 3
-        let lenBlk : int array = Array.zeroCreate 16
-        lenBlk.[0] <- (aadBits >>> 56) &&& 255
-        lenBlk.[1] <- (aadBits >>> 48) &&& 255
-        lenBlk.[2] <- (aadBits >>> 40) &&& 255
-        lenBlk.[3] <- (aadBits >>> 32) &&& 255
-        lenBlk.[4] <- (aadBits >>> 24) &&& 255
-        lenBlk.[5] <- (aadBits >>> 16) &&& 255
-        lenBlk.[6] <- (aadBits >>> 8) &&& 255
-        lenBlk.[7] <- aadBits &&& 255
-        lenBlk.[8] <- (ctBits >>> 56) &&& 255
-        lenBlk.[9] <- (ctBits >>> 48) &&& 255
-        lenBlk.[10] <- (ctBits >>> 40) &&& 255
-        lenBlk.[11] <- (ctBits >>> 32) &&& 255
-        lenBlk.[12] <- (ctBits >>> 24) &&& 255
-        lenBlk.[13] <- (ctBits >>> 16) &&& 255
-        lenBlk.[14] <- (ctBits >>> 8) &&& 255
-        lenBlk.[15] <- ctBits &&& 255
-        let mutable i = 0
-        while i < 16 do
-            y16.[i] <- y16.[i] ^^^ lenBlk.[i]
-            i <- i + 1
-        ghashMulInPlace h16 y16
+        if h16.Length >= 16 && y16.Length >= 16 then
+            let aadBits = aadLen <<< 3
+            let ctBits = ctLen <<< 3
+            let lenBlk : int array = Array.zeroCreate 16
+            lenBlk.[0] <- (aadBits >>> 56) &&& 255
+            lenBlk.[1] <- (aadBits >>> 48) &&& 255
+            lenBlk.[2] <- (aadBits >>> 40) &&& 255
+            lenBlk.[3] <- (aadBits >>> 32) &&& 255
+            lenBlk.[4] <- (aadBits >>> 24) &&& 255
+            lenBlk.[5] <- (aadBits >>> 16) &&& 255
+            lenBlk.[6] <- (aadBits >>> 8) &&& 255
+            lenBlk.[7] <- aadBits &&& 255
+            lenBlk.[8] <- (ctBits >>> 56) &&& 255
+            lenBlk.[9] <- (ctBits >>> 48) &&& 255
+            lenBlk.[10] <- (ctBits >>> 40) &&& 255
+            lenBlk.[11] <- (ctBits >>> 32) &&& 255
+            lenBlk.[12] <- (ctBits >>> 24) &&& 255
+            lenBlk.[13] <- (ctBits >>> 16) &&& 255
+            lenBlk.[14] <- (ctBits >>> 8) &&& 255
+            lenBlk.[15] <- ctBits &&& 255
+            let mutable i = 0
+            while i < 16 do
+                y16.[i] <- y16.[i] ^^^ lenBlk.[i]
+                i <- i + 1
+            ghashMulInPlace h16 y16
 
     // ═══════════════════════════════════════════════════════════════════════════
     // EK-RA6M5 SCE9 Protected-Key Provider & Ariel DMA State Machine (#31)
@@ -417,7 +465,7 @@ module HardwareProviders : gradeZero =
 
     let zeroDmaChannelStage (dev: Sce9Device) (ch: int) : unit =
         let off = ch * DMA_CH_STAGE_WORDS
-        Octets.zeroize (View.slice off (off + DMA_CH_STAGE_WORDS - 1) (View.ofArray dev.DmaStage))
+        zeroizeArrSlice dev.DmaStage off DMA_CH_STAGE_WORDS
 
     let initSce9Device (hukSeed32: ReadOnlyView<int>) : Result<Sce9Device, CryptoError> =
         if View.length hukSeed32 <> KEY_LEN then
@@ -455,30 +503,34 @@ module HardwareProviders : gradeZero =
 
     let sce9ActiveSlotCount (dev: Sce9Device) : int =
         let mutable cnt = 0
-        let mutable i = 0
-        while i < SCE9_MAX_SLOTS do
-            if dev.SlotOccupied.[i] <> 0 then cnt <- cnt + 1
-            i <- i + 1
+        if dev.SlotOccupied.Length >= SCE9_MAX_SLOTS then
+            let mutable i = 0
+            while i < SCE9_MAX_SLOTS do
+                if dev.SlotOccupied.[i] <> 0 then cnt <- cnt + 1
+                i <- i + 1
         cnt
 
     let sce9ActiveDmaCount (dev: Sce9Device) : int =
         let mutable cnt = 0
-        let mutable i = 0
-        while i < SCE9_MAX_DMA do
-            if dev.DmaStateCode.[i] = 1 then cnt <- cnt + 1
-            i <- i + 1
+        if dev.DmaStateCode.Length >= SCE9_MAX_DMA then
+            let mutable i = 0
+            while i < SCE9_MAX_DMA do
+                if dev.DmaStateCode.[i] = 1 then cnt <- cnt + 1
+                i <- i + 1
         cnt
 
     let sce9ChannelStagingZeroized (dev: Sce9Device) (ch: int) : bool =
         if ch < 0 || ch >= SCE9_MAX_DMA then false
         else
             let off = ch * DMA_CH_STAGE_WORDS
-            let mutable ok = true
-            let mutable i = 0
-            while i < DMA_CH_STAGE_WORDS && ok do
-                if dev.DmaStage.[off + i] <> 0 then ok <- false
-                i <- i + 1
-            ok
+            if off < 0 || off + DMA_CH_STAGE_WORDS > dev.DmaStage.Length then false
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while i < DMA_CH_STAGE_WORDS && ok do
+                    if dev.DmaStage.[off + i] <> 0 then ok <- false
+                    i <- i + 1
+                ok
 
     let sce9StagingZeroized (dev: Sce9Device) : bool =
         sce9ChannelStagingZeroized dev 0 && sce9ChannelStagingZeroized dev 1
@@ -493,7 +545,9 @@ module HardwareProviders : gradeZero =
         else
             let slot = keyRef.KeySlotId &&& SCE9_SLOT_MASK
             let tokSeq = keyRef.KeySlotId >>> 3
-            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+            if slot >= dev.SlotOccupied.Length || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotOrigin.Length || slot >= dev.SlotPurposeCode.Length then
+                Error StaleKeyReference
+            elif dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
                 Error StaleKeyReference
             else
                 match keyRef.Custody with
@@ -511,10 +565,11 @@ module HardwareProviders : gradeZero =
 
     let findFreeSce9Slot (dev: Sce9Device) : int =
         let mutable found = -1
-        let mutable i = 0
-        while i < SCE9_MAX_SLOTS && found < 0 do
-            if dev.SlotOccupied.[i] = 0 then found <- i
-            i <- i + 1
+        if dev.SlotOccupied.Length >= SCE9_MAX_SLOTS then
+            let mutable i = 0
+            while i < SCE9_MAX_SLOTS && found < 0 do
+                if dev.SlotOccupied.[i] = 0 then found <- i
+                i <- i + 1
         found
 
     let sce9DeriveHukWorkingSlot (dev: Sce9Device) (purpose: KeyPurpose) (domainLabel: ReadOnlyView<int>) : Result<KeyReference, CryptoError> =
@@ -528,7 +583,7 @@ module HardwareProviders : gradeZero =
                 Error (InvalidOctet bad)
             else
                 let slot = findFreeSce9Slot dev
-                if slot < 0 then
+                if slot < 0 || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotOccupied.Length || slot >= dev.SlotPurposeCode.Length || slot >= dev.SlotOrigin.Length then
                     Error ResourceExhausted
                 else
                     // Domain-separate HUK derivation by KeyPurpose (#31 B1):
@@ -543,10 +598,11 @@ module HardwareProviders : gradeZero =
                         Error e
                     | Ok () ->
                         let baseOff = slot * KEY_LEN
-                        let mutable i = 0
-                        while i < KEY_LEN do
-                            dev.SlotKeys.[baseOff + i] <- derived.[i]
-                            i <- i + 1
+                        if baseOff >= 0 && baseOff + KEY_LEN <= dev.SlotKeys.Length then
+                            let mutable i = 0
+                            while i < KEY_LEN do
+                                dev.SlotKeys.[baseOff + i] <- derived.[i]
+                                i <- i + 1
                         zeroArr derived
                         let newSeq = dev.SlotAllocSeq.[slot] + 1
                         dev.SlotAllocSeq.[slot] <- newSeq
@@ -577,14 +633,11 @@ module HardwareProviders : gradeZero =
                 Error (InvalidOctet bad)
             else
                 let slot = findFreeSce9Slot dev
-                if slot < 0 then
+                if slot < 0 || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotOccupied.Length || slot >= dev.SlotPurposeCode.Length || slot >= dev.SlotOrigin.Length then
                     Error ResourceExhausted
                 else
                     let baseOff = slot * KEY_LEN
-                    let mutable i = 0
-                    while i < KEY_LEN do
-                        dev.SlotKeys.[baseOff + i] <- key32.[i]
-                        i <- i + 1
+                    copyRoToArrAt key32 0 dev.SlotKeys baseOff KEY_LEN
                     let newSeq = dev.SlotAllocSeq.[slot] + 1
                     dev.SlotAllocSeq.[slot] <- newSeq
                     dev.SlotOccupied.[slot] <- 1
@@ -607,7 +660,8 @@ module HardwareProviders : gradeZero =
         else
             let slot = keyRef.KeySlotId &&& SCE9_SLOT_MASK
             let tokSeq = keyRef.KeySlotId >>> 3
-            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then Error StaleKeyReference
+            if slot >= dev.SlotOccupied.Length || slot >= dev.SlotAllocSeq.Length then Error StaleKeyReference
+            elif dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then Error StaleKeyReference
             else Error UnavailableCapability
 
     /// Authenticated misuse-resistant SIV-GCM key wrap under an exclusively HUK-derived `KdfRootKey` slot (#31 B1).
@@ -635,14 +689,17 @@ module HardwareProviders : gradeZero =
             | Error e -> Error e
             | Ok wrapSlot ->
                 // Custody invariant (#31 B1): wrapping key MUST be exclusively HUK-derived!
-                if dev.SlotOrigin.[wrapSlot] <> ORIGIN_HUK_DERIVED then
+                if wrapSlot < 0 || wrapSlot >= dev.SlotOrigin.Length || dev.SlotOrigin.[wrapSlot] <> ORIGIN_HUK_DERIVED then
                     Error UnavailableCapability
                 else
                     match validateSce9KeyRef dev targetKeyRef AeadSymmetricKey with
                     | Error e -> Error e
                     | Ok targetSlot ->
-                        let wrapKeyRo = View.asReadOnly (View.slice (wrapSlot * KEY_LEN) (wrapSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
-                        let targetKeyRo = View.asReadOnly (View.slice (targetSlot * KEY_LEN) (targetSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                        if targetSlot < 0 || targetSlot >= dev.SlotPurposeCode.Length || targetSlot >= dev.SlotOrigin.Length then
+                            Error StaleKeyReference
+                        else
+                        let wrapKeyRo = safeSliceRoArr dev.SlotKeys (wrapSlot * KEY_LEN) KEY_LEN
+                        let targetKeyRo = safeSliceRoArr dev.SlotKeys (targetSlot * KEY_LEN) KEY_LEN
                         let kSiv : int array = Array.zeroCreate KEY_LEN
                         let kEnc : int array = Array.zeroCreate KEY_LEN
                         let sivMac32 : int array = Array.zeroCreate KEY_LEN
@@ -656,14 +713,11 @@ module HardwareProviders : gradeZero =
                                 match HmacSha256.compute2Into (View.asReadOnly (View.ofArray kSiv)) (View.asReadOnly (View.ofArray sivPrefix)) targetKeyRo (View.ofArray sivMac32) with
                                 | Error e -> Error e
                                 | Ok () ->
-                                    let mutable ni = 0
-                                    while ni < NONCE_LEN do
-                                        outWrapped60.[ni] <- sivMac32.[ni]
-                                        ni <- ni + 1
-                                    let nonceRo = View.asReadOnly (View.slice 0 (NONCE_LEN - 1) (View.ofArray sivMac32))
+                                    copyArrToViewAt sivMac32 outWrapped60 0 NONCE_LEN
+                                    let nonceRo = safeSliceRoArr sivMac32 0 NONCE_LEN
                                     let wrapAad : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 86; 51; pCode; oCode ]
-                                    let ctOut = View.slice NONCE_LEN (NONCE_LEN + KEY_LEN - 1) outWrapped60
-                                    let tagOut = View.slice (NONCE_LEN + KEY_LEN) (NONCE_LEN + KEY_LEN + TAG_LEN - 1) outWrapped60
+                                    let ctOut = safeSliceView outWrapped60 NONCE_LEN KEY_LEN
+                                    let tagOut = safeSliceView outWrapped60 (NONCE_LEN + KEY_LEN) TAG_LEN
                                     Aes256Gcm.sealInto (View.asReadOnly (View.ofArray kEnc)) nonceRo (View.asReadOnly (View.ofArray wrapAad)) targetKeyRo ctOut tagOut
                         zeroArr kSiv
                         zeroArr kEnc
@@ -684,14 +738,14 @@ module HardwareProviders : gradeZero =
             match validateSce9KeyRef dev wrapKeyRef KdfRootKey with
             | Error e -> Error e
             | Ok wrapSlot ->
-                if dev.SlotOrigin.[wrapSlot] <> ORIGIN_HUK_DERIVED then
+                if wrapSlot < 0 || wrapSlot >= dev.SlotOrigin.Length || dev.SlotOrigin.[wrapSlot] <> ORIGIN_HUK_DERIVED then
                     Error UnavailableCapability
                 else
                     let dstSlot = findFreeSce9Slot dev
-                    if dstSlot < 0 then
+                    if dstSlot < 0 || dstSlot >= dev.SlotAllocSeq.Length || dstSlot >= dev.SlotOccupied.Length || dstSlot >= dev.SlotPurposeCode.Length || dstSlot >= dev.SlotOrigin.Length then
                         Error ResourceExhausted
                     else
-                        let wrapKeyRo = View.asReadOnly (View.slice (wrapSlot * KEY_LEN) (wrapSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                        let wrapKeyRo = safeSliceRoArr dev.SlotKeys (wrapSlot * KEY_LEN) KEY_LEN
                         let kSiv : int array = Array.zeroCreate KEY_LEN
                         let kEnc : int array = Array.zeroCreate KEY_LEN
                         match deriveWrapSubkeys wrapKeyRo kSiv kEnc with
@@ -701,9 +755,9 @@ module HardwareProviders : gradeZero =
                             Error e
                         | Ok () ->
                             let pCode = purposeToCode purpose
-                            let nonceRo = View.slice 0 (NONCE_LEN - 1) wrapped60
-                            let ctRo = View.slice NONCE_LEN (NONCE_LEN + KEY_LEN - 1) wrapped60
-                            let tagRo = View.slice (NONCE_LEN + KEY_LEN) (NONCE_LEN + KEY_LEN + TAG_LEN - 1) wrapped60
+                            let nonceRo = safeSliceRoView wrapped60 0 NONCE_LEN
+                            let ctRo = safeSliceRoView wrapped60 NONCE_LEN KEY_LEN
+                            let tagRo = safeSliceRoView wrapped60 (NONCE_LEN + KEY_LEN) TAG_LEN
                             let unwrapped : int array = Array.zeroCreate KEY_LEN
                             let mutable matchedOrigin = 0
                             let mutable tryOrig = 1
@@ -716,7 +770,7 @@ module HardwareProviders : gradeZero =
                                     let checkMac32 : int array = Array.zeroCreate KEY_LEN
                                     match HmacSha256.compute2Into (View.asReadOnly (View.ofArray kSiv)) (View.asReadOnly (View.ofArray sivPrefix)) (View.asReadOnly (View.ofArray unwrapped)) (View.ofArray checkMac32) with
                                     | Ok () ->
-                                        if Octets.constantTimeEqual (View.asReadOnly (View.slice 0 (NONCE_LEN - 1) (View.ofArray checkMac32))) nonceRo then
+                                        if Octets.constantTimeEqual (safeSliceRoArr checkMac32 0 NONCE_LEN) nonceRo then
                                             matchedOrigin <- tryOrig
                                     | Error _ -> ()
                                     zeroArr checkMac32
@@ -729,10 +783,11 @@ module HardwareProviders : gradeZero =
                                 Error AuthenticationFailed
                             else
                                 let dstOff = dstSlot * KEY_LEN
-                                let mutable i = 0
-                                while i < KEY_LEN do
-                                    dev.SlotKeys.[dstOff + i] <- unwrapped.[i]
-                                    i <- i + 1
+                                if dstOff >= 0 && dstOff + KEY_LEN <= dev.SlotKeys.Length then
+                                    let mutable i = 0
+                                    while i < KEY_LEN do
+                                        dev.SlotKeys.[dstOff + i] <- unwrapped.[i]
+                                        i <- i + 1
                                 zeroArr unwrapped
                                 let newSeq = dev.SlotAllocSeq.[dstSlot] + 1
                                 dev.SlotAllocSeq.[dstSlot] <- newSeq
@@ -763,21 +818,24 @@ module HardwareProviders : gradeZero =
         else
             let slot = keyRef.KeySlotId &&& SCE9_SLOT_MASK
             let tokSeq = keyRef.KeySlotId >>> 3
-            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+            if slot >= dev.SlotOccupied.Length || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotPurposeCode.Length || slot >= dev.SlotOrigin.Length then
+                Error StaleKeyReference
+            elif dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
                 Error StaleKeyReference
             else
                 // Refuse releasing a key slot referenced by an in-flight Ariel DMA transfer!
                 let mutable inUseByDma = false
-                let mutable d = 0
-                while d < SCE9_MAX_DMA do
-                    if dev.DmaStateCode.[d] = 1 && dev.DmaSlotIdx.[d] = slot then
-                        inUseByDma <- true
-                    d <- d + 1
+                if dev.DmaStateCode.Length >= SCE9_MAX_DMA && dev.DmaSlotIdx.Length >= SCE9_MAX_DMA then
+                    let mutable d = 0
+                    while d < SCE9_MAX_DMA do
+                        if dev.DmaStateCode.[d] = 1 && dev.DmaSlotIdx.[d] = slot then
+                            inUseByDma <- true
+                        d <- d + 1
                 if inUseByDma then
                     Error DeviceFault
                 else
                     let baseOff = slot * KEY_LEN
-                    Octets.zeroize (View.slice baseOff (baseOff + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                    zeroizeArrSlice dev.SlotKeys baseOff KEY_LEN
                     dev.SlotOccupied.[slot] <- 0
                     dev.SlotPurposeCode.[slot] <- 0
                     dev.SlotOrigin.[slot] <- ORIGIN_EMPTY
@@ -785,6 +843,8 @@ module HardwareProviders : gradeZero =
 
     let findDmaIndex (dev: Sce9Device) (xfer: DmaTransferHandle) : int =
         if xfer <= 0 || (xfer >>> 20) <> dev.InstanceId then
+            -1
+        elif dev.DmaToken.Length < SCE9_MAX_DMA || dev.DmaStateCode.Length < SCE9_MAX_DMA then
             -1
         else
             let mutable found = -1
@@ -806,11 +866,12 @@ module HardwareProviders : gradeZero =
             | Error e -> Error e
             | Ok slot ->
                 let mutable freeCh = -1
-                let mutable i = 0
-                while i < SCE9_MAX_DMA && freeCh < 0 do
-                    if dev.DmaStateCode.[i] = 0 then freeCh <- i
-                    i <- i + 1
-                if freeCh < 0 then
+                if dev.DmaStateCode.Length >= SCE9_MAX_DMA then
+                    let mutable i = 0
+                    while i < SCE9_MAX_DMA && freeCh < 0 do
+                        if dev.DmaStateCode.[i] = 0 then freeCh <- i
+                        i <- i + 1
+                if freeCh < 0 || freeCh >= dev.DmaStateCode.Length || freeCh >= dev.DmaToken.Length || freeCh >= dev.DmaSlotIdx.Length || freeCh >= dev.DmaBytes.Length then
                     Error ResourceExhausted
                 else
                     let seqNo = dev.NextDmaToken
@@ -821,17 +882,19 @@ module HardwareProviders : gradeZero =
                     dev.DmaSlotIdx.[freeCh] <- slot
                     dev.DmaBytes.[freeCh] <- transferBytes
                     // Populate this channel's disjoint staging slice
-                    dev.DmaStage.[freeCh * DMA_CH_STAGE_WORDS] <- 165
+                    let stgOff = freeCh * DMA_CH_STAGE_WORDS
+                    if stgOff >= 0 && stgOff < dev.DmaStage.Length then
+                        dev.DmaStage.[stgOff] <- 165
                     Ok tok
 
     let sce9DmaState (dev: Sce9Device) (xfer: DmaTransferHandle) : DmaTransferState =
         let idx = findDmaIndex dev xfer
-        if idx < 0 then DmaIdle
+        if idx < 0 || idx >= dev.DmaStateCode.Length then DmaIdle
         else dmaCodeToState dev.DmaStateCode.[idx]
 
     let sce9CompleteDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
         let idx = findDmaIndex dev xfer
-        if idx < 0 then Error StaleKeyReference
+        if idx < 0 || idx >= dev.DmaStateCode.Length then Error StaleKeyReference
         elif dev.DmaStateCode.[idx] <> 1 then Error InvalidPublicInput
         else
             zeroDmaChannelStage dev idx
@@ -840,7 +903,7 @@ module HardwareProviders : gradeZero =
 
     let sce9AbortDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
         let idx = findDmaIndex dev xfer
-        if idx < 0 then Error StaleKeyReference
+        if idx < 0 || idx >= dev.DmaStateCode.Length then Error StaleKeyReference
         elif dev.DmaStateCode.[idx] <> 1 then Error InvalidPublicInput
         else
             // Halt/drain ONLY this channel's staging slice + mark DmaAborted (#31 N2)
@@ -850,7 +913,7 @@ module HardwareProviders : gradeZero =
 
     let sce9TimeoutDma (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
         let idx = findDmaIndex dev xfer
-        if idx < 0 then Error StaleKeyReference
+        if idx < 0 || idx >= dev.DmaStateCode.Length then Error StaleKeyReference
         elif dev.DmaStateCode.[idx] <> 1 then Error InvalidPublicInput
         else
             // Halt/drain ONLY this channel's staging slice + mark DmaTimedOut (#31 N2)
@@ -860,7 +923,7 @@ module HardwareProviders : gradeZero =
 
     let sce9ReleaseDmaBuffer (dev: Sce9Device) (xfer: DmaTransferHandle) : Result<unit, CryptoError> =
         let idx = findDmaIndex dev xfer
-        if idx < 0 then Error StaleKeyReference
+        if idx < 0 || idx >= dev.DmaStateCode.Length || idx >= dev.DmaToken.Length || idx >= dev.DmaSlotIdx.Length || idx >= dev.DmaBytes.Length then Error StaleKeyReference
         elif dev.DmaStateCode.[idx] = 1 then
             // Canceling an awaiting computation does NOT establish DMA completion: MUST fail closed!
             Error DeviceFault
@@ -875,19 +938,21 @@ module HardwareProviders : gradeZero =
         if not dev.Zeroized then
             // Halt/drain all active Ariel DMA channels, wipe staging & volatile working slots, bump generation!
             zeroArr dev.DmaStage
-            let mutable d = 0
-            while d < SCE9_MAX_DMA do
-                if dev.DmaStateCode.[d] = 1 then
-                    dev.DmaStateCode.[d] <- 5 // DmaDrained by reset
-                d <- d + 1
+            if dev.DmaStateCode.Length >= SCE9_MAX_DMA then
+                let mutable d = 0
+                while d < SCE9_MAX_DMA do
+                    if dev.DmaStateCode.[d] = 1 then
+                        dev.DmaStateCode.[d] <- 5 // DmaDrained by reset
+                    d <- d + 1
             zeroArr dev.SlotKeys
-            let mutable s = 0
-            while s < SCE9_MAX_SLOTS do
-                dev.SlotOccupied.[s] <- 0
-                dev.SlotPurposeCode.[s] <- 0
-                dev.SlotOrigin.[s] <- ORIGIN_EMPTY
-                dev.SlotAllocSeq.[s] <- dev.SlotAllocSeq.[s] + 1
-                s <- s + 1
+            if dev.SlotOccupied.Length >= SCE9_MAX_SLOTS && dev.SlotPurposeCode.Length >= SCE9_MAX_SLOTS && dev.SlotOrigin.Length >= SCE9_MAX_SLOTS && dev.SlotAllocSeq.Length >= SCE9_MAX_SLOTS then
+                let mutable s = 0
+                while s < SCE9_MAX_SLOTS do
+                    dev.SlotOccupied.[s] <- 0
+                    dev.SlotPurposeCode.[s] <- 0
+                    dev.SlotOrigin.[s] <- ORIGIN_EMPTY
+                    dev.SlotAllocSeq.[s] <- dev.SlotAllocSeq.[s] + 1
+                    s <- s + 1
             dev.Generation <- dev.Generation + 1
 
     let sce9ZeroizeDevice (dev: Sce9Device) : unit =
@@ -903,10 +968,43 @@ module HardwareProviders : gradeZero =
     // Produces byte-for-byte AND error-for-error parity with Aes256Gcm.sealMbsEnvelopeWithRangeInto.
     // ═══════════════════════════════════════════════════════════════════════════
     let writeBe32 (dst: int array) (off: int) (v: int) : unit =
-        dst.[off] <- (v >>> 24) &&& 255
-        dst.[off + 1] <- (v >>> 16) &&& 255
-        dst.[off + 2] <- (v >>> 8) &&& 255
-        dst.[off + 3] <- v &&& 255
+        if off >= 0 && off + 4 <= dst.Length then
+            dst.[off] <- (v >>> 24) &&& 255
+            dst.[off + 1] <- (v >>> 16) &&& 255
+            dst.[off + 2] <- (v >>> 8) &&& 255
+            dst.[off + 3] <- v &&& 255
+
+    let xorCtrBlock (input: ReadOnlyView<int>) (ksBlk: int array) (outBuf: View<int>) (ctBlk: int array) (pos: int) (outOff: int) (take: int) (isEncrypt: bool) : unit =
+        if pos >= 0 && outOff >= 0 && take > 0 && take <= ksBlk.Length && take <= ctBlk.Length && pos + take <= View.length input && outOff + pos + take <= View.length outBuf then
+            let mutable b = 0
+            while b < take do
+                invariant (0 <= b && b <= take)
+                let inp = input.[pos + b]
+                let outByte = inp ^^^ (ksBlk.[b] &&& 255)
+                outBuf.[outOff + pos + b] <- outByte
+                ctBlk.[b] <- if isEncrypt then outByte else inp
+                b <- b + 1
+
+    let writeMbsHeaderView (outEnvelope: View<int>) (keyEpoch: int) (nonce12: int array) : unit =
+        if View.length outEnvelope >= 18 && nonce12.Length >= NONCE_LEN then
+            outEnvelope.[0] <- MBS_VERSION
+            outEnvelope.[1] <- MBS_SUITE_AES256_GCM
+            outEnvelope.[2] <- (keyEpoch >>> 24) &&& 255
+            outEnvelope.[3] <- (keyEpoch >>> 16) &&& 255
+            outEnvelope.[4] <- (keyEpoch >>> 8) &&& 255
+            outEnvelope.[5] <- keyEpoch &&& 255
+            let mutable ni = 0
+            while ni < NONCE_LEN do
+                invariant (0 <= ni && ni <= NONCE_LEN)
+                outEnvelope.[6 + ni] <- nonce12.[ni]
+                ni <- ni + 1
+
+    let checkMbsHeaderAndEpoch (envelope: ReadOnlyView<int>) (expectedEpoch: int) : int =
+        if View.length envelope < 6 then -1
+        elif envelope.[0] <> MBS_VERSION || envelope.[1] <> MBS_SUITE_AES256_GCM then -2
+        else
+            let envEpoch = (envelope.[2] <<< 24) ||| (envelope.[3] <<< 16) ||| (envelope.[4] <<< 8) ||| envelope.[5]
+            if envEpoch <> expectedEpoch then -3 else 0
 
     let sce9HybridGcmCore
         (slotKeyRo: ReadOnlyView<int>)
@@ -931,11 +1029,8 @@ module HardwareProviders : gradeZero =
         | Error _ -> ok <- false
         | Ok () -> ()
         // 2. AES-256 block: E_K(J0) where J0 = nonce12 || 0x00000001
-        let mutable i = 0
-        while i < NONCE_LEN do
-            j0.[i] <- nonce12.[i]
-            ctrBlk.[i] <- nonce12.[i]
-            i <- i + 1
+        copyRoToArrAt nonce12 0 j0 0 NONCE_LEN
+        copyRoToArrAt nonce12 0 ctrBlk 0 NONCE_LEN
         j0.[12] <- 0; j0.[13] <- 0; j0.[14] <- 0; j0.[15] <- 1
         if ok then
             match Aes256Gcm.aes256EncryptBlockInto slotKeyRo (View.asReadOnly (View.ofArray j0)) (View.ofArray eJ0) with
@@ -955,21 +1050,15 @@ module HardwareProviders : gradeZero =
                 let rem = inLen - pos
                 let take = if rem >= BLOCK_LEN then BLOCK_LEN else rem
                 let ctBlk : int array = Array.zeroCreate BLOCK_LEN
-                let mutable b = 0
-                while b < take do
-                    let inp = input.[pos + b]
-                    let outByte = inp ^^^ (ksBlk.[b] &&& 255)
-                    outBuf.[outOff + pos + b] <- outByte
-                    ctBlk.[b] <- if isEncrypt then outByte else inp
-                    b <- b + 1
+                xorCtrBlock input ksBlk outBuf ctBlk pos outOff take isEncrypt
                 ghashUpdateArr h16 ghashAcc ctBlk 0 take
                 zeroArr ctBlk
                 ctr <- ctr + 1
                 pos <- pos + take
         // 5. Finalize software GHASH with bit lengths and XOR with E_K(J0)
-        if ok then
+        if ok && outTag16.Length >= TAG_LEN then
             ghashFinishLengths h16 ghashAcc (View.length aad34) inLen
-            i <- 0
+            let mutable i = 0
             while i < TAG_LEN do
                 outTag16.[i] <- (ghashAcc.[i] ^^^ eJ0.[i]) &&& 255
                 i <- i + 1
@@ -1023,25 +1112,12 @@ module HardwareProviders : gradeZero =
                                 | Error e -> Error e
                                 | Ok () ->
                                     // Header: version(1) + suite(1) + epoch(4 BE) + nonce(12)
-                                    outEnvelope.[0] <- MBS_VERSION
-                                    outEnvelope.[1] <- MBS_SUITE_AES256_GCM
-                                    outEnvelope.[2] <- (id.KeyEpoch >>> 24) &&& 255
-                                    outEnvelope.[3] <- (id.KeyEpoch >>> 16) &&& 255
-                                    outEnvelope.[4] <- (id.KeyEpoch >>> 8) &&& 255
-                                    outEnvelope.[5] <- id.KeyEpoch &&& 255
-                                    let mutable ni = 0
-                                    while ni < NONCE_LEN do
-                                        outEnvelope.[6 + ni] <- nonce12.[ni]
-                                        ni <- ni + 1
-                                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                    writeMbsHeaderView outEnvelope id.KeyEpoch nonce12
+                                    let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
                                     match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) plaintext ptLen true outEnvelope 18 tag16 with
                                     | Error e -> Error e
                                     | Ok () ->
-                                        let tagOff = 18 + ptLen
-                                        let mutable ti = 0
-                                        while ti < TAG_LEN do
-                                            outEnvelope.[tagOff + ti] <- tag16.[ti]
-                                            ti <- ti + 1
+                                        copyArrToViewAt tag16 outEnvelope (18 + ptLen) TAG_LEN
                                         Ok ()
                         let _ =
                             match res with
@@ -1069,17 +1145,11 @@ module HardwareProviders : gradeZero =
             let badEnv = Octets.findInvalidOctet envelope
             if badEnv <> -1 then
                 Error (InvalidOctet badEnv)
-            elif envelope.[0] <> MBS_VERSION || envelope.[1] <> MBS_SUITE_AES256_GCM then
-                Error AuthenticationFailed
             else
-                let envEpoch =
-                    (envelope.[2] <<< 24)
-                    ||| (envelope.[3] <<< 16)
-                    ||| (envelope.[4] <<< 8)
-                    ||| envelope.[5]
-                if envEpoch <> id.KeyEpoch then
-                    // Exact parity with Aes256Gcm.clef:1539 (#31 B2): epoch mismatch -> StaleKeyReference!
-                    Error StaleKeyReference
+                let hdrStatus = checkMbsHeaderAndEpoch envelope id.KeyEpoch
+                if hdrStatus = -1 then Error InvalidLength
+                elif hdrStatus = -2 then Error AuthenticationFailed
+                elif hdrStatus = -3 then Error StaleKeyReference
                 else
                     match validateSce9KeyRef dev keyRef AeadSymmetricKey with
                     | Error e -> Error e
@@ -1092,31 +1162,25 @@ module HardwareProviders : gradeZero =
                             let nonce12 : int array = Array.zeroCreate NONCE_LEN
                             let compTag16 : int array = Array.zeroCreate TAG_LEN
                             let stagePt : int array = Array.zeroCreate (if ptLen > 0 then ptLen else 1)
-                            let mutable ni = 0
-                            while ni < NONCE_LEN do
-                                nonce12.[ni] <- envelope.[6 + ni]
-                                ni <- ni + 1
+                            copyRoToArrAt envelope 6 nonce12 0 NONCE_LEN
                             let res : Result<unit, CryptoError> =
                                 match Aes256Gcm.buildMbsTrustedAadInto id (View.ofArray aad34) with
                                 | Error e -> Error e
                                 | Ok () ->
-                                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                    let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
                                     let ctView =
-                                        if ptLen > 0 then View.slice 18 (18 + ptLen - 1) envelope
+                                        if ptLen > 0 then safeSliceRoView envelope 18 ptLen
                                         else View.asReadOnly (View.ofArray stagePt)
                                     match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) ctView ptLen false (View.ofArray stagePt) 0 compTag16 with
                                     | Error e -> Error e
                                     | Ok () ->
-                                        let expectedTag = View.slice (18 + ptLen) (18 + ptLen + TAG_LEN - 1) envelope
+                                        let expectedTag = safeSliceRoView envelope (18 + ptLen) TAG_LEN
                                         let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTag16)) expectedTag
                                         if not tagOk then
                                             // Authentication-before-release: unauthenticated staging erased, caller outPlaintext untouched!
                                             Error AuthenticationFailed
                                         else
-                                            let mutable i = 0
-                                            while i < ptLen do
-                                                outPlaintext.[i] <- stagePt.[i]
-                                                i <- i + 1
+                                            copyArrToViewAt stagePt outPlaintext 0 ptLen
                                             Ok ()
                             let _ =
                                 match res with
@@ -1169,12 +1233,13 @@ module HardwareProviders : gradeZero =
     let sweetPotatoResetDevice (dev: SweetPotatoDevice) : unit =
         if not dev.Zeroized then
             zeroArr dev.SlotKeys
-            let mutable i = 0
-            while i < S905X_MAX_SLOTS do
-                dev.SlotOccupied.[i] <- 0
-                dev.SlotPurposeCode.[i] <- 0
-                dev.SlotAllocSeq.[i] <- dev.SlotAllocSeq.[i] + 1
-                i <- i + 1
+            if dev.SlotOccupied.Length >= S905X_MAX_SLOTS && dev.SlotPurposeCode.Length >= S905X_MAX_SLOTS && dev.SlotAllocSeq.Length >= S905X_MAX_SLOTS then
+                let mutable i = 0
+                while i < S905X_MAX_SLOTS do
+                    dev.SlotOccupied.[i] <- 0
+                    dev.SlotPurposeCode.[i] <- 0
+                    dev.SlotAllocSeq.[i] <- dev.SlotAllocSeq.[i] + 1
+                    i <- i + 1
             dev.Generation <- dev.Generation + 1
 
     let sweetPotatoZeroizeDevice (dev: SweetPotatoDevice) : unit =
@@ -1192,7 +1257,9 @@ module HardwareProviders : gradeZero =
         else
             let slot = keyRef.KeySlotId &&& S905X_SLOT_MASK
             let tokSeq = keyRef.KeySlotId >>> 3
-            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+            if slot >= dev.SlotOccupied.Length || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotPurposeCode.Length then
+                Error StaleKeyReference
+            elif dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
                 Error StaleKeyReference
             elif dev.SlotPurposeCode.[slot] <> purposeToCode expectedPurpose then
                 Error InvalidPublicInput
@@ -1210,18 +1277,16 @@ module HardwareProviders : gradeZero =
                 Error (InvalidOctet bad)
             else
                 let mutable slot = -1
-                let mutable i = 0
-                while i < S905X_MAX_SLOTS && slot < 0 do
-                    if dev.SlotOccupied.[i] = 0 then slot <- i
-                    i <- i + 1
-                if slot < 0 then
+                if dev.SlotOccupied.Length >= S905X_MAX_SLOTS then
+                    let mutable i = 0
+                    while i < S905X_MAX_SLOTS && slot < 0 do
+                        if dev.SlotOccupied.[i] = 0 then slot <- i
+                        i <- i + 1
+                if slot < 0 || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotOccupied.Length || slot >= dev.SlotPurposeCode.Length then
                     Error ResourceExhausted
                 else
                     let baseOff = slot * KEY_LEN
-                    i <- 0
-                    while i < KEY_LEN do
-                        dev.SlotKeys.[baseOff + i] <- key32.[i]
-                        i <- i + 1
+                    copyRoToArrAt key32 0 dev.SlotKeys baseOff KEY_LEN
                     let newSeq = dev.SlotAllocSeq.[slot] + 1
                     dev.SlotAllocSeq.[slot] <- newSeq
                     dev.SlotOccupied.[slot] <- 1
@@ -1244,11 +1309,13 @@ module HardwareProviders : gradeZero =
         else
             let slot = keyRef.KeySlotId &&& S905X_SLOT_MASK
             let tokSeq = keyRef.KeySlotId >>> 3
-            if dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
+            if slot >= dev.SlotOccupied.Length || slot >= dev.SlotAllocSeq.Length || slot >= dev.SlotPurposeCode.Length then
+                Error StaleKeyReference
+            elif dev.SlotOccupied.[slot] = 0 || dev.SlotAllocSeq.[slot] <> tokSeq then
                 Error StaleKeyReference
             else
                 let baseOff = slot * KEY_LEN
-                Octets.zeroize (View.slice baseOff (baseOff + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                zeroizeArrSlice dev.SlotKeys baseOff KEY_LEN
                 dev.SlotOccupied.[slot] <- 0
                 dev.SlotPurposeCode.[slot] <- 0
                 Ok ()
@@ -1267,7 +1334,7 @@ module HardwareProviders : gradeZero =
             match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
             | Error e -> Error e
             | Ok slot ->
-                let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
                 Aes256Gcm.sealMbsEnvelopeWithRangeInto slotKeyRo range id plaintext outEnvelope
 
     let sweetPotatoOpenMbsInto
@@ -1283,5 +1350,5 @@ module HardwareProviders : gradeZero =
             match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
             | Error e -> Error e
             | Ok slot ->
-                let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
                 Aes256Gcm.openMbsEnvelopeInto slotKeyRo id envelope outPlaintext

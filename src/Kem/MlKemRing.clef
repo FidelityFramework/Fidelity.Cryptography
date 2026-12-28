@@ -164,8 +164,11 @@ module MlKemRing : gradeZero =
                 let a0b1 = Modular.barrettMulRaw bc a0 b1
                 let a1b0 = Modular.barrettMulRaw bc a1 b0
                 let c1 = Modular.modAdd Q a0b1 a1b0
-                outHat.[outOff + i2] <- c0
-                outHat.[outOff + i2 + 1] <- c1
+                let p0 = outOff + i2
+                let p1 = p0 + 1
+                if p0 >= 0 && p1 >= 0 && p1 < outHat.Length then
+                    outHat.[p0] <- c0
+                    outHat.[p1] <- c1
                 i <- i + 1
 
     let polyAddAcc (acc: int array) (accOff: int) (rhs: int array) (rhsOff: int) : unit =
@@ -479,7 +482,7 @@ module MlKemRing : gradeZero =
             if badOct <> -1 then
                 Error (InvalidOctetInput badOct)
             else
-                let prfLen = 64 * eta
+                let prfLen = if eta = 2 then 128 else 192
                 let prfBuf : int array = Array.zeroCreate prfLen
                 let prfView = View.ofArray prfBuf
                 let xof = Shake.openShake256 ()

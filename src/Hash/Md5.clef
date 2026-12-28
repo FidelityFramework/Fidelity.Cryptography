@@ -88,60 +88,66 @@ module Md5 : gradeZero =
         [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
 
     let rotl32 (x: int) (s: int) : int =
+        let sh = s &&& 31
         let u = x &&& MD5_WORD_MASK
-        (((u <<< s) &&& MD5_WORD_MASK) ||| (u >>> (32 - s))) &&& MD5_WORD_MASK
+        (((u <<< sh) &&& MD5_WORD_MASK) ||| (u >>> (32 - sh))) &&& MD5_WORD_MASK
 
     let readLe32 (buf: int array) (off: int) : int =
-        (buf.[off] &&& 255)
-        ||| ((buf.[off + 1] &&& 255) <<< 8)
-        ||| ((buf.[off + 2] &&& 255) <<< 16)
-        ||| ((buf.[off + 3] &&& 255) <<< 24)
+        if off >= 0 && off + 3 < buf.Length then
+            (buf.[off] &&& 255)
+            ||| ((buf.[off + 1] &&& 255) <<< 8)
+            ||| ((buf.[off + 2] &&& 255) <<< 16)
+            ||| ((buf.[off + 3] &&& 255) <<< 24)
+        else
+            0
 
     let writeLe32 (outBuf: int array) (off: int) (w: int) : unit =
-        outBuf.[off] <- w &&& 255
-        outBuf.[off + 1] <- (w >>> 8) &&& 255
-        outBuf.[off + 2] <- (w >>> 16) &&& 255
-        outBuf.[off + 3] <- (w >>> 24) &&& 255
+        if off >= 0 && off + 3 < outBuf.Length then
+            outBuf.[off] <- w &&& 255
+            outBuf.[off + 1] <- (w >>> 8) &&& 255
+            outBuf.[off + 2] <- (w >>> 16) &&& 255
+            outBuf.[off + 3] <- (w >>> 24) &&& 255
 
     let compressBlock (abcd: int array) (words: int array) (block: int array) (off: int) : unit =
-        let mutable i = 0
-        while i < 16 do
-            words.[i] <- readLe32 block (off + i * 4)
-            i <- i + 1
+        if abcd.Length >= 4 && words.Length >= 16 then
+            let mutable i1 = 0
+            while i1 < 16 do
+                words.[i1] <- readLe32 block (off + i1 * 4)
+                i1 <- i1 + 1
 
-        let mutable a = abcd.[0]
-        let mutable b = abcd.[1]
-        let mutable c = abcd.[2]
-        let mutable d = abcd.[3]
+            let mutable a = abcd.[0]
+            let mutable b = abcd.[1]
+            let mutable c = abcd.[2]
+            let mutable d = abcd.[3]
 
-        i <- 0
-        while i < 64 do
-            let mutable f = 0
-            let mutable g = 0
-            if i < 16 then
-                f <- ((b &&& c) ||| ((MD5_WORD_MASK ^^^ b) &&& d)) &&& MD5_WORD_MASK
-                g <- i
-            elif i < 32 then
-                f <- ((d &&& b) ||| ((MD5_WORD_MASK ^^^ d) &&& c)) &&& MD5_WORD_MASK
-                g <- (5 * i + 1) % 16
-            elif i < 48 then
-                f <- (b ^^^ c ^^^ d) &&& MD5_WORD_MASK
-                g <- (3 * i + 5) % 16
-            else
-                f <- (c ^^^ (b ||| (MD5_WORD_MASK ^^^ d))) &&& MD5_WORD_MASK
-                g <- (7 * i) % 16
-            let sum = (a + f + kTable.[i] + words.[g]) &&& MD5_WORD_MASK
-            let nextB = (b + rotl32 sum sTable.[i]) &&& MD5_WORD_MASK
-            a <- d
-            d <- c
-            c <- b
-            b <- nextB
-            i <- i + 1
+            let mutable i2 = 0
+            while i2 < 64 do
+                let mutable f = 0
+                let mutable g = 0
+                if i2 < 16 then
+                    f <- ((b &&& c) ||| ((MD5_WORD_MASK ^^^ b) &&& d)) &&& MD5_WORD_MASK
+                    g <- i2 &&& 15
+                elif i2 < 32 then
+                    f <- ((d &&& b) ||| ((MD5_WORD_MASK ^^^ d) &&& c)) &&& MD5_WORD_MASK
+                    g <- (5 * i2 + 1) &&& 15
+                elif i2 < 48 then
+                    f <- (b ^^^ c ^^^ d) &&& MD5_WORD_MASK
+                    g <- (3 * i2 + 5) &&& 15
+                else
+                    f <- (c ^^^ (b ||| (MD5_WORD_MASK ^^^ d))) &&& MD5_WORD_MASK
+                    g <- (7 * i2) &&& 15
+                let sum = (a + f + kTable.[i2] + words.[g &&& 15]) &&& MD5_WORD_MASK
+                let nextB = (b + rotl32 sum sTable.[i2]) &&& MD5_WORD_MASK
+                a <- d
+                d <- c
+                c <- b
+                b <- nextB
+                i2 <- i2 + 1
 
-        abcd.[0] <- (abcd.[0] + a) &&& MD5_WORD_MASK
-        abcd.[1] <- (abcd.[1] + b) &&& MD5_WORD_MASK
-        abcd.[2] <- (abcd.[2] + c) &&& MD5_WORD_MASK
-        abcd.[3] <- (abcd.[3] + d) &&& MD5_WORD_MASK
+            abcd.[0] <- (abcd.[0] + a) &&& MD5_WORD_MASK
+            abcd.[1] <- (abcd.[1] + b) &&& MD5_WORD_MASK
+            abcd.[2] <- (abcd.[2] + c) &&& MD5_WORD_MASK
+            abcd.[3] <- (abcd.[3] + d) &&& MD5_WORD_MASK
 
     /// RFC 1321 §3.2 exact modulo-2^64 bit-length counter (2^61 bytes == 2^64 bits), overflow-free in signed 64-bit arithmetic.
     let advanceByteCountMod61 (totalBytesMod: int) (addLen: int) : int =
@@ -199,34 +205,37 @@ module Md5 : gradeZero =
 
     let updateValidated (st: Md5State) (input: int array) (off: int) (len: int) : unit =
         let abcd = st.AbcdBuf
-        abcd.[0] <- st.A
-        abcd.[1] <- st.B
-        abcd.[2] <- st.C
-        abcd.[3] <- st.D
-        let mutable pos = off
-        let endPos = off + len
-        while pos < endPos do
-            if st.BlockLen = 0 && endPos - pos >= MD5_BLOCK_LEN then
-                compressBlock abcd st.Words input pos
-                pos <- pos + MD5_BLOCK_LEN
-            else
-                let remIn = endPos - pos
-                let remBlock = MD5_BLOCK_LEN - st.BlockLen
-                let take = if remIn < remBlock then remIn else remBlock
-                let mutable k = 0
-                while k < take do
-                    st.Block.[st.BlockLen + k] <- input.[pos + k]
-                    k <- k + 1
-                st.BlockLen <- st.BlockLen + take
-                pos <- pos + take
-                if st.BlockLen = MD5_BLOCK_LEN then
-                    compressBlock abcd st.Words st.Block 0
-                    st.BlockLen <- 0
-        st.A <- abcd.[0]
-        st.B <- abcd.[1]
-        st.C <- abcd.[2]
-        st.D <- abcd.[3]
-        st.TotalBytesMod <- advanceByteCountMod61 st.TotalBytesMod len
+        if abcd.Length >= 4 && off >= 0 && len >= 0 && off + len <= input.Length then
+            abcd.[0] <- st.A
+            abcd.[1] <- st.B
+            abcd.[2] <- st.C
+            abcd.[3] <- st.D
+            let mutable pos = off
+            let endPos = off + len
+            while pos < endPos do
+                if st.BlockLen = 0 && endPos - pos >= MD5_BLOCK_LEN then
+                    compressBlock abcd st.Words input pos
+                    pos <- pos + MD5_BLOCK_LEN
+                else
+                    let bl = st.BlockLen &&& 63
+                    let remIn = endPos - pos
+                    let remBlock = MD5_BLOCK_LEN - bl
+                    let take = if remIn < remBlock then remIn else remBlock
+                    if bl >= 0 && bl + take <= st.Block.Length && pos >= 0 && pos + take <= input.Length then
+                        let mutable k = 0
+                        while k < take do
+                            st.Block.[bl + k] <- input.[pos + k]
+                            k <- k + 1
+                    st.BlockLen <- bl + take
+                    pos <- pos + take
+                    if st.BlockLen = MD5_BLOCK_LEN then
+                        compressBlock abcd st.Words st.Block 0
+                        st.BlockLen <- 0
+            st.A <- abcd.[0]
+            st.B <- abcd.[1]
+            st.C <- abcd.[2]
+            st.D <- abcd.[3]
+            st.TotalBytesMod <- advanceByteCountMod61 st.TotalBytesMod len
 
     let lastInvalidOctetIndex (st: Md5State) : int =
         st.LastInvalidOctet
@@ -248,6 +257,8 @@ module Md5 : gradeZero =
     let finalizeInto (st: Md5State) (digest: int array) : Md5Status =
         if digest.Length <> MD5_DIGEST_LEN then
             Md5Status.InvalidDigestLength
+        elif st.AbcdBuf.Length < 4 || st.PadBuf.Length < MD5_BLOCK_LEN || st.Block.Length < MD5_BLOCK_LEN then
+            Md5Status.InvalidSlice
         else
             let abcd = st.AbcdBuf
             abcd.[0] <- st.A
@@ -255,21 +266,22 @@ module Md5 : gradeZero =
             abcd.[2] <- st.C
             abcd.[3] <- st.D
             let pad = st.PadBuf
-            let mutable i = 0
-            while i < MD5_BLOCK_LEN do
-                pad.[i] <- 0
-                i <- i + 1
-            i <- 0
-            while i < st.BlockLen do
-                pad.[i] <- st.Block.[i]
-                i <- i + 1
-            pad.[st.BlockLen] <- 128
-            if st.BlockLen >= 56 then
+            let mutable i1 = 0
+            while i1 < MD5_BLOCK_LEN do
+                pad.[i1] <- 0
+                i1 <- i1 + 1
+            let bl = st.BlockLen &&& 63
+            let mutable i2 = 0
+            while i2 < bl do
+                pad.[i2] <- st.Block.[i2]
+                i2 <- i2 + 1
+            pad.[bl] <- 128
+            if bl >= 56 then
                 compressBlock abcd st.Words pad 0
-                i <- 0
-                while i < MD5_BLOCK_LEN do
-                    pad.[i] <- 0
-                    i <- i + 1
+                let mutable i3 = 0
+                while i3 < MD5_BLOCK_LEN do
+                    pad.[i3] <- 0
+                    i3 <- i3 + 1
             // Exact RFC 1321 §3.2 64-bit bit-length modulo 2^64 via single shared checked encoder
             let encRes = encodeBitLengthMod64At st.TotalBytesMod pad 56
             if encRes <> Md5Status.Ok then

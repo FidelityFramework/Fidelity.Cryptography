@@ -101,7 +101,7 @@ module FnDsaVerify : gradeZero =
     // Pure Barrett multiplications only: zero hardware division, zero floating point.
     let fillTwiddles (param: FnDsaParameterSet) (gm: int array) (igmHalf: int array) : unit =
         let p = fnDsaParamsOf param
-        let n = p.N
+        let n = if p.N = 512 then 512 else 1024
         let logn = p.LogN
         let b = barrettFor param
         let zeta = zetaFor param
@@ -115,64 +115,73 @@ module FnDsaVerify : gradeZero =
             powZeta.[k] <- Modular.barrettMulRaw b powZeta.[k - 1] zeta
             powInvZetaHalf.[k] <- Modular.barrettMulRaw b powInvZetaHalf.[k - 1] invZeta
             k <- k + 1
-        let mutable idx = 0
-        while idx < n do
-            let rev = bitRev logn idx
-            gm.[idx] <- powZeta.[rev]
-            igmHalf.[idx] <- powInvZetaHalf.[rev]
-            idx <- idx + 1
+        if gm.Length >= n && igmHalf.Length >= n then
+            let mutable idx = 0
+            while idx < n do
+                invariant (0 <= idx && idx <= n)
+                let rev = bitRev logn idx
+                if rev >= 0 && rev < n then
+                    gm.[idx] <- powZeta.[rev]
+                    igmHalf.[idx] <- powInvZetaHalf.[rev]
+                idx <- idx + 1
 
     // In-place Cooley-Tukey forward negacyclic NTT over Z_12289[X]/(X^n + 1).
     // Requires canonical coefficients in [0, 12288] and exact bit-reversed gm[0..n-1].
     let nttForwardArray (logn: int) (n: int) (b: BarrettLimbContract) (gm: int array) (d: int array) : unit =
-        let mutable t = n
-        let mutable lm = 0
-        while lm < logn do
-            let m = 1 <<< lm
-            let ht = t >>> 1
-            let mutable j0 = 0
-            let mutable i = 0
-            while i < m do
-                let s = gm.[i + m]
-                let mutable j = 0
-                while j < ht do
-                    let j1 = j0 + j
-                    let j2 = j1 + ht
-                    let x1 = d.[j1]
-                    let x2 = Modular.barrettMulRaw b d.[j2] s
-                    d.[j1] <- Modular.modAdd FN_Q x1 x2
-                    d.[j2] <- Modular.modSub FN_Q x1 x2
-                    j <- j + 1
-                j0 <- j0 + t
-                i <- i + 1
-            t <- ht
-            lm <- lm + 1
+        if logn >= 1 && logn <= 10 then
+            let mutable t = n
+            let mutable lm = 0
+            while lm < logn do
+                let m = 1 <<< lm
+                let ht = t >>> 1
+                let mutable j0 = 0
+                let mutable i = 0
+                while i < m do
+                    let gIdx = i + m
+                    let s = if gIdx >= 0 && gIdx < gm.Length then gm.[gIdx] else 0
+                    let mutable j = 0
+                    while j < ht do
+                        let j1 = j0 + j
+                        let j2 = j1 + ht
+                        if j1 >= 0 && j2 >= 0 && j1 < d.Length && j2 < d.Length then
+                            let x1 = d.[j1]
+                            let x2 = Modular.barrettMulRaw b d.[j2] s
+                            d.[j1] <- Modular.modAdd FN_Q x1 x2
+                            d.[j2] <- Modular.modSub FN_Q x1 x2
+                        j <- j + 1
+                    j0 <- j0 + t
+                    i <- i + 1
+                t <- ht
+                lm <- lm + 1
 
     // In-place Gentleman-Sande inverse negacyclic NTT over Z_12289[X]/(X^n + 1).
     // Folds the 1/n scaling factor via halfModQ and pre-halved igmHalf[0..n-1].
     let nttInverseArray (logn: int) (b: BarrettLimbContract) (igmHalf: int array) (d: int array) : unit =
-        let mutable t = 1
-        let mutable lm = 0
-        while lm < logn do
-            let hm = 1 <<< (logn - 1 - lm)
-            let dt = t <<< 1
-            let mutable j0 = 0
-            let mutable i = 0
-            while i < hm do
-                let s = igmHalf.[i + hm]
-                let mutable j = 0
-                while j < t do
-                    let j1 = j0 + j
-                    let j2 = j1 + t
-                    let x1 = d.[j1]
-                    let x2 = d.[j2]
-                    d.[j1] <- halfModQ (Modular.modAdd FN_Q x1 x2)
-                    d.[j2] <- Modular.barrettMulRaw b (Modular.modSub FN_Q x1 x2) s
-                    j <- j + 1
-                j0 <- j0 + dt
-                i <- i + 1
-            t <- dt
-            lm <- lm + 1
+        if logn >= 1 && logn <= 10 then
+            let mutable t = 1
+            let mutable lm = 0
+            while lm < logn do
+                let hm = 1 <<< ((logn - 1 - lm) &&& 15)
+                let dt = t <<< 1
+                let mutable j0 = 0
+                let mutable i = 0
+                while i < hm do
+                    let gIdx = i + hm
+                    let s = if gIdx >= 0 && gIdx < igmHalf.Length then igmHalf.[gIdx] else 0
+                    let mutable j = 0
+                    while j < t do
+                        let j1 = j0 + j
+                        let j2 = j1 + t
+                        if j1 >= 0 && j2 >= 0 && j1 < d.Length && j2 < d.Length then
+                            let x1 = d.[j1]
+                            let x2 = d.[j2]
+                            d.[j1] <- halfModQ (Modular.modAdd FN_Q x1 x2)
+                            d.[j2] <- Modular.barrettMulRaw b (Modular.modSub FN_Q x1 x2) s
+                        j <- j + 1
+                    j0 <- j0 + dt
+                    i <- i + 1
+                t <- dt
+                lm <- lm + 1
 
     let validateCanonicalPoly (n: int) (poly: View<int>) : bool =
         if View.length poly <> n then
@@ -189,42 +198,52 @@ module FnDsaVerify : gradeZero =
 
     let nttForward (param: FnDsaParameterSet) (poly: View<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if not (validateCanonicalPoly p.N poly) then
+        let n = if p.N = 512 then 512 else 1024
+        if View.length poly <> n then
+            MalformedPublicKey
+        elif not (validateCanonicalPoly n poly) then
             MalformedPublicKey
         else
             let b = barrettFor param
-            let gm = Array.zeroCreate p.N
-            let igm = Array.zeroCreate p.N
+            let gm = Array.zeroCreate n
+            let igm = Array.zeroCreate n
             fillTwiddles param gm igm
-            let work = Array.zeroCreate p.N
+            let work = Array.zeroCreate n
             let mutable i = 0
-            while i < p.N do
+            while i < n do
+                invariant (0 <= i && i <= n)
                 work.[i] <- poly.[i]
                 i <- i + 1
-            nttForwardArray p.LogN p.N b gm work
+            nttForwardArray p.LogN n b gm work
             let mutable j = 0
-            while j < p.N do
+            while j < n do
+                invariant (0 <= j && j <= n)
                 poly.[j] <- work.[j]
                 j <- j + 1
             SignatureValid
 
     let nttInverse (param: FnDsaParameterSet) (poly: View<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if not (validateCanonicalPoly p.N poly) then
+        let n = if p.N = 512 then 512 else 1024
+        if View.length poly <> n then
+            MalformedPublicKey
+        elif not (validateCanonicalPoly n poly) then
             MalformedPublicKey
         else
             let b = barrettFor param
-            let gm = Array.zeroCreate p.N
-            let igm = Array.zeroCreate p.N
+            let gm = Array.zeroCreate n
+            let igm = Array.zeroCreate n
             fillTwiddles param gm igm
-            let work = Array.zeroCreate p.N
+            let work = Array.zeroCreate n
             let mutable i = 0
-            while i < p.N do
+            while i < n do
+                invariant (0 <= i && i <= n)
                 work.[i] <- poly.[i]
                 i <- i + 1
             nttInverseArray p.LogN b igm work
             let mutable j = 0
-            while j < p.N do
+            while j < n do
+                invariant (0 <= j && j <= n)
                 poly.[j] <- work.[j]
                 j <- j + 1
             SignatureValid
@@ -242,7 +261,8 @@ module FnDsaVerify : gradeZero =
     //   FalconRound3 : header = logn, MSB-first 14-bit packed h in coefficient domain (Falcon R3 modq_decode)
     let decodePublicKeyIntoArray (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (outArr: int array) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length pk <> p.PublicKeyBytes || not (checkOctets pk) then
+        let pkLen = View.length pk
+        if pkLen <> p.PublicKeyBytes || pkLen < 1 || outArr.Length < p.N || not (checkOctets pk) then
             MalformedPublicKey
         elif pk.[0] <> p.LogN then
             MalformedPublicKey
@@ -253,61 +273,69 @@ module FnDsaVerify : gradeZero =
             match profile with
             | FnDsaIpdV1 ->
                 while i < p.N && ok do
-                    let d0 = pk.[j]
-                    let d1 = pk.[j + 1]
-                    let d2 = pk.[j + 2]
-                    let d3 = pk.[j + 3]
-                    let d4 = pk.[j + 4]
-                    let d5 = pk.[j + 5]
-                    let d6 = pk.[j + 6]
-                    let h0 = (d0 ||| (d1 <<< 8)) &&& 16383
-                    let h1 = ((d1 >>> 6) ||| (d2 <<< 2) ||| (d3 <<< 10)) &&& 16383
-                    let h2 = ((d3 >>> 4) ||| (d4 <<< 4) ||| (d5 <<< 12)) &&& 16383
-                    let h3 = (d5 >>> 2) ||| (d6 <<< 6)
-                    if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
-                        ok <- false
+                    if j >= 0 && j + 6 < pkLen && i >= 0 && i + 3 < outArr.Length then
+                        let d0 = pk.[j]
+                        let d1 = pk.[j + 1]
+                        let d2 = pk.[j + 2]
+                        let d3 = pk.[j + 3]
+                        let d4 = pk.[j + 4]
+                        let d5 = pk.[j + 5]
+                        let d6 = pk.[j + 6]
+                        let h0 = (d0 ||| (d1 <<< 8)) &&& 16383
+                        let h1 = ((d1 >>> 6) ||| (d2 <<< 2) ||| (d3 <<< 10)) &&& 16383
+                        let h2 = ((d3 >>> 4) ||| (d4 <<< 4) ||| (d5 <<< 12)) &&& 16383
+                        let h3 = (d5 >>> 2) ||| (d6 <<< 6)
+                        if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
+                            ok <- false
+                        else
+                            outArr.[i] <- h0
+                            outArr.[i + 1] <- h1
+                            outArr.[i + 2] <- h2
+                            outArr.[i + 3] <- h3
                     else
-                        outArr.[i] <- h0
-                        outArr.[i + 1] <- h1
-                        outArr.[i + 2] <- h2
-                        outArr.[i + 3] <- h3
+                        ok <- false
                     i <- i + 4
                     j <- j + 7
             | FalconRound3 ->
                 while i < p.N && ok do
-                    let d0 = pk.[j]
-                    let d1 = pk.[j + 1]
-                    let d2 = pk.[j + 2]
-                    let d3 = pk.[j + 3]
-                    let d4 = pk.[j + 4]
-                    let d5 = pk.[j + 5]
-                    let d6 = pk.[j + 6]
-                    let h0 = (d0 <<< 6) ||| (d1 >>> 2)
-                    let h1 = ((d1 &&& 3) <<< 12) ||| (d2 <<< 4) ||| (d3 >>> 4)
-                    let h2 = ((d3 &&& 15) <<< 10) ||| (d4 <<< 2) ||| (d5 >>> 6)
-                    let h3 = ((d5 &&& 63) <<< 8) ||| d6
-                    if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
-                        ok <- false
+                    if j >= 0 && j + 6 < pkLen && i >= 0 && i + 3 < outArr.Length then
+                        let d0 = pk.[j]
+                        let d1 = pk.[j + 1]
+                        let d2 = pk.[j + 2]
+                        let d3 = pk.[j + 3]
+                        let d4 = pk.[j + 4]
+                        let d5 = pk.[j + 5]
+                        let d6 = pk.[j + 6]
+                        let h0 = (d0 <<< 6) ||| (d1 >>> 2)
+                        let h1 = ((d1 &&& 3) <<< 12) ||| (d2 <<< 4) ||| (d3 >>> 4)
+                        let h2 = ((d3 &&& 15) <<< 10) ||| (d4 <<< 2) ||| (d5 >>> 6)
+                        let h3 = ((d5 &&& 63) <<< 8) ||| d6
+                        if h0 >= FN_Q || h1 >= FN_Q || h2 >= FN_Q || h3 >= FN_Q then
+                            ok <- false
+                        else
+                            outArr.[i] <- h0
+                            outArr.[i + 1] <- h1
+                            outArr.[i + 2] <- h2
+                            outArr.[i + 3] <- h3
                     else
-                        outArr.[i] <- h0
-                        outArr.[i + 1] <- h1
-                        outArr.[i + 2] <- h2
-                        outArr.[i + 3] <- h3
+                        ok <- false
                     i <- i + 4
                     j <- j + 7
             if ok then SignatureValid else MalformedPublicKey
 
     let decodePublicKey (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (outPoly: View<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length outPoly <> p.N then
+        let n = if p.N = 512 then 512 else 1024
+        if View.length outPoly <> n then
             MalformedPublicKey
         else
-            let tmp = Array.zeroCreate p.N
+            let tmp = Array.zeroCreate n
             let res = decodePublicKeyIntoArray param profile pk tmp
             match res with
             | SignatureValid ->
                 let mutable i = 0
-                while i < p.N do
+                while i < n do
+                    invariant (0 <= i && i <= n)
                     outPoly.[i] <- tmp.[i]
                     i <- i + 1
                 SignatureValid
@@ -322,63 +350,71 @@ module FnDsaVerify : gradeZero =
     //   - rejects non-canonical "-0" (m == 0 && sign == 1)
     //   - rejects any non-zero trailing padding bits or bytes
     let decodeSigIpdIntoArrays (p: FnDsaParams) (sig: ReadOnlyView<int>) (nonceOut: int array) (s2Out: int array) : VerifyOutcome =
-        let mutable k = 0
-        while k < FN_NONCE_LEN do
-            nonceOut.[k] <- sig.[1 + k]
-            k <- k + 1
+        let sigLen = View.length sig
         let dLen = p.SignatureBytes
-        let mutable j = 1 + FN_NONCE_LEN
-        let mutable acc = 0
-        let mutable accLen = 0
-        let mutable i = 0
-        let mutable ok = true
-        while i < p.N && ok do
-            if j >= dLen then
-                ok <- false
-            else
-                acc <- acc ||| (sig.[j] <<< accLen)
-                j <- j + 1
-                let signBit = acc &&& 1
-                let low7 = (acc >>> 1) &&& 127
-                acc <- acc >>> 8
-                if acc = 0 then
-                    if j >= dLen then
-                        ok <- false
-                    else
-                        acc <- acc ||| (sig.[j] <<< accLen)
-                        j <- j + 1
-                        accLen <- accLen + 8
-                        if acc = 0 then
-                            ok <- false
-                if ok then
-                    // Count trailing zeros of guaranteed non-zero acc (fits in 15 bits).
-                    let mutable tz = 0
-                    while (acc &&& 1) = 0 do
-                        acc <- acc >>> 1
-                        tz <- tz + 1
-                    acc <- acc >>> 1
-                    accLen <- accLen - (tz + 1)
-                    let mag = low7 + (tz <<< 7)
-                    if mag > FN_B_INF_IPD then
-                        ok <- false
-                    elif mag = 0 && signBit <> 0 then
-                        // Reject non-canonical "-0".
-                        ok <- false
-                    else
-                        let signedVal = if signBit <> 0 then 0 - mag else mag
-                        s2Out.[i] <- signedVal
-            i <- i + 1
-        if not ok then
-            MalformedSignature
-        elif acc <> 0 then
+        if sigLen < 1 + FN_NONCE_LEN || dLen > sigLen || nonceOut.Length < FN_NONCE_LEN || s2Out.Length < p.N then
             MalformedSignature
         else
-            let mutable padOk = true
-            while j < dLen && padOk do
-                if sig.[j] <> 0 then
-                    padOk <- false
-                j <- j + 1
-            if padOk then SignatureValid else MalformedSignature
+            let mutable k = 0
+            while k < FN_NONCE_LEN do
+                invariant (0 <= k && k <= FN_NONCE_LEN)
+                nonceOut.[k] <- sig.[1 + k]
+                k <- k + 1
+            let mutable j = 1 + FN_NONCE_LEN
+            let mutable acc = 0
+            let mutable accLen = 0
+            let mutable i = 0
+            let mutable ok = true
+            while i < p.N && ok do
+                if j < 0 || j >= dLen then
+                    ok <- false
+                else
+                    acc <- acc ||| (sig.[j] <<< (accLen &&& 31))
+                    j <- j + 1
+                    let signBit = acc &&& 1
+                    let low7 = (acc >>> 1) &&& 127
+                    acc <- acc >>> 8
+                    if acc = 0 then
+                        if j < 0 || j >= dLen then
+                            ok <- false
+                        else
+                            acc <- acc ||| (sig.[j] <<< (accLen &&& 31))
+                            j <- j + 1
+                            accLen <- accLen + 8
+                            if acc = 0 then
+                                ok <- false
+                    if ok then
+                        // Count trailing zeros of guaranteed non-zero acc (fits in 15 bits).
+                        let mutable tz = 0
+                        while (acc &&& 1) = 0 do
+                            acc <- acc >>> 1
+                            tz <- tz + 1
+                        acc <- acc >>> 1
+                        accLen <- accLen - (tz + 1)
+                        let mag = low7 + (tz <<< 7)
+                        if mag > FN_B_INF_IPD then
+                            ok <- false
+                        elif mag = 0 && signBit <> 0 then
+                            // Reject non-canonical "-0".
+                            ok <- false
+                        else
+                            let signedVal = if signBit <> 0 then 0 - mag else mag
+                            if i >= 0 && i < s2Out.Length then
+                                s2Out.[i] <- signedVal
+                            else
+                                ok <- false
+                i <- i + 1
+            if not ok then
+                MalformedSignature
+            elif acc <> 0 then
+                MalformedSignature
+            else
+                let mutable padOk = true
+                while j >= 0 && j < dLen && padOk do
+                    if sig.[j] <> 0 then
+                        padOk <- false
+                    j <- j + 1
+                if padOk then SignatureValid else MalformedSignature
 
     // Decode Falcon Round-3 padded signature (MSB-first Golomb-Rice, fxp-falcon-py encoding.py / Falcon R3 spec).
     // Strictly enforces:
@@ -387,77 +423,89 @@ module FnDsaVerify : gradeZero =
     //   - rejects non-canonical "-0" (m == 0 && sign == 1)
     //   - rejects any non-zero trailing padding bits or bytes
     let decodeSigRound3IntoArrays (p: FnDsaParams) (sig: ReadOnlyView<int>) (nonceOut: int array) (s2Out: int array) : VerifyOutcome =
-        let mutable k = 0
-        while k < FN_NONCE_LEN do
-            nonceOut.[k] <- sig.[1 + k]
-            k <- k + 1
+        let sigLen = View.length sig
         let dLen = p.SignatureBytes
-        let mutable j = 1 + FN_NONCE_LEN
-        let mutable acc = 0
-        let mutable accLen = 0
-        let mutable i = 0
-        let mutable ok = true
-        while i < p.N && ok do
-            if j >= dLen then
-                ok <- false
-            else
-                // Mask acc to its live accLen bits (< 8) before shifting so acc stays bounded in [0, 2^15 - 1] (#45).
-                let liveMask = (1 <<< accLen) - 1
-                acc <- ((acc &&& liveMask) <<< 8) ||| sig.[j]
-                j <- j + 1
-                let b8 = (acc >>> accLen) &&& 255
-                acc <- acc &&& liveMask
-                let signBit = (b8 >>> 7) &&& 1
-                let low7 = b8 &&& 127
-                let mutable high = 0
-                let mutable foundOne = false
-                while (not foundOne) && ok do
-                    if accLen = 0 then
-                        if j >= dLen then
-                            ok <- false
-                        else
-                            acc <- sig.[j]
-                            j <- j + 1
-                            accLen <- 8
-                    if ok then
-                        accLen <- accLen - 1
-                        let bit = (acc >>> accLen) &&& 1
-                        acc <- acc &&& ((1 <<< accLen) - 1)
-                        if bit = 1 then
-                            foundOne <- true
-                        else
-                            high <- high + 1
-                            if high > 16 then
-                                ok <- false
-                if ok then
-                    let mag = low7 + (high <<< 7)
-                    if mag > FN_B_INF_R3 then
-                        ok <- false
-                    elif mag = 0 && signBit <> 0 then
-                        // Reject non-canonical "-0".
-                        ok <- false
-                    else
-                        let signedVal = if signBit <> 0 then 0 - mag else mag
-                        s2Out.[i] <- signedVal
-            i <- i + 1
-        if not ok then
+        if sigLen < 1 + FN_NONCE_LEN || dLen > sigLen || nonceOut.Length < FN_NONCE_LEN || s2Out.Length < p.N then
             MalformedSignature
         else
-            // Check remaining low accLen bits in acc are all zero.
-            let remMask = (1 <<< accLen) - 1
-            if (acc &&& remMask) <> 0 then
+            let mutable k = 0
+            while k < FN_NONCE_LEN do
+                invariant (0 <= k && k <= FN_NONCE_LEN)
+                nonceOut.[k] <- sig.[1 + k]
+                k <- k + 1
+            let mutable j = 1 + FN_NONCE_LEN
+            let mutable acc = 0
+            let mutable accLen = 0
+            let mutable i = 0
+            let mutable ok = true
+            while i < p.N && ok do
+                if j < 0 || j >= dLen then
+                    ok <- false
+                else
+                    // Mask acc to its live accLen bits (< 8) before shifting so acc stays bounded in [0, 2^15 - 1] (#45).
+                    let al = accLen &&& 31
+                    let liveMask = (1 <<< al) - 1
+                    acc <- ((acc &&& liveMask) <<< 8) ||| sig.[j]
+                    j <- j + 1
+                    let b8 = (acc >>> al) &&& 255
+                    acc <- acc &&& liveMask
+                    let signBit = (b8 >>> 7) &&& 1
+                    let low7 = b8 &&& 127
+                    let mutable high = 0
+                    let mutable foundOne = false
+                    while (not foundOne) && ok do
+                        if accLen = 0 then
+                            if j < 0 || j >= dLen then
+                                ok <- false
+                            else
+                                acc <- sig.[j]
+                                j <- j + 1
+                                accLen <- 8
+                        if ok then
+                            accLen <- accLen - 1
+                            let al2 = accLen &&& 31
+                            let bit = (acc >>> al2) &&& 1
+                            acc <- acc &&& ((1 <<< al2) - 1)
+                            if bit = 1 then
+                                foundOne <- true
+                            else
+                                high <- high + 1
+                                if high > 16 then
+                                    ok <- false
+                    if ok then
+                        let mag = low7 + (high <<< 7)
+                        if mag > FN_B_INF_R3 then
+                            ok <- false
+                        elif mag = 0 && signBit <> 0 then
+                            // Reject non-canonical "-0".
+                            ok <- false
+                        else
+                            let signedVal = if signBit <> 0 then 0 - mag else mag
+                            if i >= 0 && i < s2Out.Length then
+                                s2Out.[i] <- signedVal
+                            else
+                                ok <- false
+                i <- i + 1
+            if not ok then
                 MalformedSignature
             else
-                let mutable padOk = true
-                while j < dLen && padOk do
-                    if sig.[j] <> 0 then
-                        padOk <- false
-                    j <- j + 1
-                if padOk then SignatureValid else MalformedSignature
+                // Check remaining low accLen bits in acc are all zero.
+                let remMask = (1 <<< (accLen &&& 31)) - 1
+                if (acc &&& remMask) <> 0 then
+                    MalformedSignature
+                else
+                    let mutable padOk = true
+                    while j >= 0 && j < dLen && padOk do
+                        if sig.[j] <> 0 then
+                            padOk <- false
+                        j <- j + 1
+                    if padOk then SignatureValid else MalformedSignature
 
     let decodeSignatureIntoArrays (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (sig: ReadOnlyView<int>) (nonceOut: int array) (s2Out: int array) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length sig <> p.SignatureBytes || not (checkOctets sig) then
+        if View.length sig < 1 then
+            MalformedSignature
+        elif View.length sig <> p.SignatureBytes || not (checkOctets sig) then
             MalformedSignature
         elif sig.[0] <> FN_SIG_HDR_BASE + p.LogN then
             MalformedSignature
@@ -468,20 +516,23 @@ module FnDsaVerify : gradeZero =
 
     let decodeSignature (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (sig: ReadOnlyView<int>) (outNonce: View<int>) (outS2: View<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length outNonce <> FN_NONCE_LEN || View.length outS2 <> p.N then
+        let n = if p.N = 512 then 512 else 1024
+        if View.length outNonce <> FN_NONCE_LEN || View.length outS2 <> n then
             MalformedSignature
         else
             let nonceArr = Array.zeroCreate FN_NONCE_LEN
-            let s2Arr = Array.zeroCreate p.N
+            let s2Arr = Array.zeroCreate n
             let res = decodeSignatureIntoArrays param profile sig nonceArr s2Arr
             match res with
             | SignatureValid ->
                 let mutable k = 0
                 while k < FN_NONCE_LEN do
+                    invariant (0 <= k && k <= FN_NONCE_LEN)
                     outNonce.[k] <- nonceArr.[k]
                     k <- k + 1
                 let mutable i = 0
-                while i < p.N do
+                while i < n do
+                    invariant (0 <= i && i <= n)
                     outS2.[i] <- s2Arr.[i]
                     i <- i + 1
                 SignatureValid
@@ -522,7 +573,7 @@ module FnDsaVerify : gradeZero =
                             match Keccak.squeezeInto st sbufView with
                             | Ok () -> j <- 0
                             | Error _ -> ok <- false
-                        if ok then
+                        if ok && j >= 0 && j + 1 < FN_SHAKE256_RATE then
                             let b0 = sbuf.[j]
                             let b1 = sbuf.[j + 1]
                             j <- j + 2
@@ -530,22 +581,27 @@ module FnDsaVerify : gradeZero =
                                 if isLittleEndian then b0 ||| (b1 <<< 8)
                                 else (b0 <<< 8) ||| b1
                             if w < FN_REJ_LIMIT then
-                                outC.[i] <- Modular.barrettReduceRaw b w
+                                if i >= 0 && i < outC.Length then
+                                    outC.[i] <- Modular.barrettReduceRaw b w
+                                else
+                                    ok <- false
                                 i <- i + 1
                     Keccak.zeroize st
                     if ok then SignatureValid else MalformedSignature
 
     let hashToPointIpd (param: FnDsaParameterSet) (nonce: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (outC: View<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length mu64 <> FN_HASH_LEN || View.length outC <> p.N then
+        let n = if p.N = 512 then 512 else 1024
+        if View.length mu64 <> FN_HASH_LEN || View.length outC <> n then
             MalformedSignature
         else
-            let cArr = Array.zeroCreate p.N
+            let cArr = Array.zeroCreate n
             let res = hashToPointCore param true nonce mu64 cArr
             match res with
             | SignatureValid ->
                 let mutable i = 0
-                while i < p.N do
+                while i < n do
+                    invariant (0 <= i && i <= n)
                     outC.[i] <- cArr.[i]
                     i <- i + 1
                 SignatureValid
@@ -555,15 +611,17 @@ module FnDsaVerify : gradeZero =
 
     let hashToPointRound3 (param: FnDsaParameterSet) (nonce: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outC: View<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length outC <> p.N then
+        let n = if p.N = 512 then 512 else 1024
+        if View.length outC <> n then
             MalformedSignature
         else
-            let cArr = Array.zeroCreate p.N
+            let cArr = Array.zeroCreate n
             let res = hashToPointCore param false nonce msg cArr
             match res with
             | SignatureValid ->
                 let mutable i = 0
-                while i < p.N do
+                while i < n do
+                    invariant (0 <= i && i <= n)
                     outC.[i] <- cArr.[i]
                     i <- i + 1
                 SignatureValid
@@ -574,7 +632,11 @@ module FnDsaVerify : gradeZero =
     // Compute 64-byte hashed verifying key hvk = SHAKE256(vk, 64) for FnDsaIpdV1.
     let computeHashedPublicKeyIntoArray (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (hvkOut: int array) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        if View.length pk <> p.PublicKeyBytes || not (checkOctets pk) || pk.[0] <> p.LogN then
+        if View.length pk < 1 then
+            MalformedPublicKey
+        elif View.length pk <> p.PublicKeyBytes || not (checkOctets pk) then
+            MalformedPublicKey
+        elif pk.[0] <> p.LogN then
             MalformedPublicKey
         else
             let st = Keccak.createShake256 ()
@@ -600,6 +662,7 @@ module FnDsaVerify : gradeZero =
             | SignatureValid ->
                 let mutable i = 0
                 while i < FN_HASH_LEN do
+                    invariant (0 <= i && i <= FN_HASH_LEN)
                     outHvk64.[i] <- hvkArr.[i]
                     i <- i + 1
                 SignatureValid
@@ -703,6 +766,7 @@ module FnDsaVerify : gradeZero =
             | SignatureValid ->
                 let mutable i = 0
                 while i < FN_HASH_LEN do
+                    invariant (0 <= i && i <= FN_HASH_LEN)
                     outMu64.[i] <- muArr.[i]
                     i <- i + 1
                 SignatureValid
@@ -726,13 +790,17 @@ module FnDsaVerify : gradeZero =
         (gm: int array)
         (igmHalf: int array) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        let n = p.N
+        let n = if p.N = 512 then 512 else 1024
+        if hNtt.Length < n || s2.Length < n || c.Length < n then
+            MalformedSignature
+        else
         let b = barrettFor param
         let work = Array.zeroCreate n
         let mutable norm = 0
         let mutable overBound = false
         let mutable i = 0
         while i < n do
+            invariant (0 <= i && i <= n)
             let v = s2.[i]
             let sq = v * v
             if not overBound then
@@ -748,12 +816,14 @@ module FnDsaVerify : gradeZero =
         nttForwardArray p.LogN n b gm work
         let mutable k = 0
         while k < n do
+            invariant (0 <= k && k <= n)
             work.[k] <- Modular.barrettMulRaw b work.[k] hNtt.[k]
             k <- k + 1
         nttInverseArray p.LogN b igmHalf work
         let mutable bInfOk = true
         let mutable m = 0
         while m < n do
+            invariant (0 <= m && m <= n)
             let diff = Modular.modSub FN_Q c.[m] work.[m]
             // Center public canonical [0, 12288] to [-6144, 6144] (word-size-agnostic, #45).
             let s1m = if diff > FN_HALF_Q then diff - FN_Q else diff
@@ -777,22 +847,23 @@ module FnDsaVerify : gradeZero =
     // Verify FN-DSA IPD v1 signature given precomputed 64-byte external mu.
     let verifyIpdExternalMu (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (mu64: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
+        let n = if p.N = 512 then 512 else 1024
         if View.length mu64 <> FN_HASH_LEN || not (checkOctets mu64) then
             MalformedSignature
         else
-            let hNtt = Array.zeroCreate p.N
+            let hNtt = Array.zeroCreate n
             match decodePublicKeyIntoArray param FnDsaIpdV1 pk hNtt with
             | SignatureValid ->
                 let nonce = Array.zeroCreate FN_NONCE_LEN
-                let s2 = Array.zeroCreate p.N
+                let s2 = Array.zeroCreate n
                 match decodeSignatureIntoArrays param FnDsaIpdV1 sig nonce s2 with
                 | SignatureValid ->
-                    let c = Array.zeroCreate p.N
+                    let c = Array.zeroCreate n
                     let nonceView = View.asReadOnly (View.ofArray nonce)
                     match hashToPointCore param true nonceView mu64 c with
                     | SignatureValid ->
-                        let gm = Array.zeroCreate p.N
-                        let igmHalf = Array.zeroCreate p.N
+                        let gm = Array.zeroCreate n
+                        let igmHalf = Array.zeroCreate n
                         fillTwiddles param gm igmHalf
                         verifyAlgebraicCore param true hNtt s2 c gm igmHalf
                     | err -> err
@@ -836,23 +907,24 @@ module FnDsaVerify : gradeZero =
     // Verify Falcon Round-3 padded signature (falcon-r3 profile, fxp-falcon-py / Round-3 spec).
     let verifyRound3 (param: FnDsaParameterSet) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (sig: ReadOnlyView<int>) : VerifyOutcome =
         let p = fnDsaParamsOf param
-        let hCoeff = Array.zeroCreate p.N
+        let n = if p.N = 512 then 512 else 1024
+        let hCoeff = Array.zeroCreate n
         match decodePublicKeyIntoArray param FalconRound3 pk hCoeff with
         | SignatureValid ->
             let nonce = Array.zeroCreate FN_NONCE_LEN
-            let s2 = Array.zeroCreate p.N
+            let s2 = Array.zeroCreate n
             match decodeSignatureIntoArrays param FalconRound3 sig nonce s2 with
             | SignatureValid ->
-                let c = Array.zeroCreate p.N
+                let c = Array.zeroCreate n
                 let nonceView = View.asReadOnly (View.ofArray nonce)
                 match hashToPointCore param false nonceView msg c with
                 | SignatureValid ->
-                    let gm = Array.zeroCreate p.N
-                    let igmHalf = Array.zeroCreate p.N
+                    let gm = Array.zeroCreate n
+                    let igmHalf = Array.zeroCreate n
                     fillTwiddles param gm igmHalf
                     let b = barrettFor param
                     // Convert decoded Round-3 coefficient-domain h to NTT domain.
-                    nttForwardArray p.LogN p.N b gm hCoeff
+                    nttForwardArray p.LogN n b gm hCoeff
                     verifyAlgebraicCore param false hCoeff s2 c gm igmHalf
                 | err -> err
             | err -> err

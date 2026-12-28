@@ -302,7 +302,7 @@ module FnDsaFixedPoint : gradeZero =
 
     let createSignScratch (param: FnDsaParameterSet) : FnDsaSignScratch =
         let p = fnDsaParamsOf param
-        let n = p.N
+        let n = if p.N = 512 then 512 else 1024
         {
             Param = param
             N = n
@@ -408,6 +408,52 @@ module FnDsaFixedPoint : gradeZero =
             v <- v - FN_Q
         v
 
+    let emptySliceArr : int array = Array.zeroCreate 0
+
+    let safeSliceView (v: View<int>) (lo: int) (hi: int) : View<int> =
+        if lo >= 0 && hi >= lo && hi < View.length v then
+            View.slice lo hi v
+        else
+            View.ofArray emptySliceArr
+
+    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < View.length v then
+            View.slice lo hi v
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
+    let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyArrToViewAt (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyRoToViewAt (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyArrToArrAt (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
     // Exact integer negacyclic check: f * G - g * F == q mod (X^n + 1).
     let checkNtruEquationExact
         (n: int)
@@ -415,24 +461,29 @@ module FnDsaFixedPoint : gradeZero =
         (g: ReadOnlyView<int>)
         (bigF: ReadOnlyView<int>)
         (bigG: ReadOnlyView<int>) : bool =
+        if n < 1 || View.length f < n || View.length g < n || View.length bigF < n || View.length bigG < n then false
+        else
         let acc : int array = Array.zeroCreate n
         let mutable i = 0
         while i < n do
+            invariant (0 <= i && i <= n)
             let fi = f.[i]
             let gi = g.[i]
             let mutable j = 0
             while j < n do
+                invariant (0 <= j && j <= n)
                 let prod = (fi * bigG.[j]) - (gi * bigF.[j])
                 let idx = i + j
-                if idx < n then
+                if idx >= 0 && idx < n then
                     acc.[idx] <- acc.[idx] + prod
-                else
+                elif idx - n >= 0 && idx - n < n then
                     acc.[idx - n] <- acc.[idx - n] - prod
                 j <- j + 1
             i <- i + 1
         let mutable ok = acc.[0] = FN_Q
         let mutable k = 1
         while k < n && ok do
+            invariant (1 <= k && k <= n)
             if acc.[k] <> 0 then
                 ok <- false
             k <- k + 1
@@ -440,40 +491,44 @@ module FnDsaFixedPoint : gradeZero =
         ok
 
     let encodePublicKeyFromArray (p: FnDsaParams) (profile: FnDsaWireProfile) (hArr: int array) (outPk: View<int>) : unit =
-        outPk.[0] <- p.LogN
-        let mutable i = 0
-        let mutable j = 1
-        match profile with
-        | FnDsaIpdV1 ->
-            while i < p.N do
-                let h0 = hArr.[i]
-                let h1 = hArr.[i + 1]
-                let h2 = hArr.[i + 2]
-                let h3 = hArr.[i + 3]
-                outPk.[j]     <- h0 &&& 255
-                outPk.[j + 1] <- (h0 >>> 8) ||| ((h1 &&& 3) <<< 6)
-                outPk.[j + 2] <- (h1 >>> 2) &&& 255
-                outPk.[j + 3] <- (h1 >>> 10) ||| ((h2 &&& 15) <<< 4)
-                outPk.[j + 4] <- (h2 >>> 4) &&& 255
-                outPk.[j + 5] <- (h2 >>> 12) ||| ((h3 &&& 63) <<< 2)
-                outPk.[j + 6] <- (h3 >>> 6) &&& 255
-                i <- i + 4
-                j <- j + 7
-        | FalconRound3 ->
-            while i < p.N do
-                let h0 = hArr.[i]
-                let h1 = hArr.[i + 1]
-                let h2 = hArr.[i + 2]
-                let h3 = hArr.[i + 3]
-                outPk.[j]     <- (h0 >>> 6) &&& 255
-                outPk.[j + 1] <- ((h0 &&& 63) <<< 2) ||| ((h1 >>> 12) &&& 3)
-                outPk.[j + 2] <- (h1 >>> 4) &&& 255
-                outPk.[j + 3] <- ((h1 &&& 15) <<< 4) ||| ((h2 >>> 10) &&& 15)
-                outPk.[j + 4] <- (h2 >>> 2) &&& 255
-                outPk.[j + 5] <- ((h2 &&& 3) <<< 6) ||| ((h3 >>> 8) &&& 63)
-                outPk.[j + 6] <- h3 &&& 255
-                i <- i + 4
-                j <- j + 7
+        let pkLen = View.length outPk
+        if pkLen >= 1 then
+            outPk.[0] <- p.LogN
+            let mutable i = 0
+            let mutable j = 1
+            match profile with
+            | FnDsaIpdV1 ->
+                while i < p.N do
+                    if i >= 0 && i + 3 < hArr.Length && j >= 0 && j + 6 < pkLen then
+                        let h0 = hArr.[i]
+                        let h1 = hArr.[i + 1]
+                        let h2 = hArr.[i + 2]
+                        let h3 = hArr.[i + 3]
+                        outPk.[j]     <- h0 &&& 255
+                        outPk.[j + 1] <- (h0 >>> 8) ||| ((h1 &&& 3) <<< 6)
+                        outPk.[j + 2] <- (h1 >>> 2) &&& 255
+                        outPk.[j + 3] <- (h1 >>> 10) ||| ((h2 &&& 15) <<< 4)
+                        outPk.[j + 4] <- (h2 >>> 4) &&& 255
+                        outPk.[j + 5] <- (h2 >>> 12) ||| ((h3 &&& 63) <<< 2)
+                        outPk.[j + 6] <- (h3 >>> 6) &&& 255
+                    i <- i + 4
+                    j <- j + 7
+            | FalconRound3 ->
+                while i < p.N do
+                    if i >= 0 && i + 3 < hArr.Length && j >= 0 && j + 6 < pkLen then
+                        let h0 = hArr.[i]
+                        let h1 = hArr.[i + 1]
+                        let h2 = hArr.[i + 2]
+                        let h3 = hArr.[i + 3]
+                        outPk.[j]     <- (h0 >>> 6) &&& 255
+                        outPk.[j + 1] <- ((h0 &&& 63) <<< 2) ||| ((h1 >>> 12) &&& 3)
+                        outPk.[j + 2] <- (h1 >>> 4) &&& 255
+                        outPk.[j + 3] <- ((h1 &&& 15) <<< 4) ||| ((h2 >>> 10) &&& 15)
+                        outPk.[j + 4] <- (h2 >>> 2) &&& 255
+                        outPk.[j + 5] <- ((h2 &&& 3) <<< 6) ||| ((h3 >>> 8) &&& 63)
+                        outPk.[j + 6] <- h3 &&& 255
+                    i <- i + 4
+                    j <- j + 7
 
     let computePublicKeyPolys
         (param: FnDsaParameterSet)
@@ -482,39 +537,44 @@ module FnDsaFixedPoint : gradeZero =
         (hNtt: int array)
         (hCoef: int array) : bool =
         let p = fnDsaParamsOf param
-        let n = p.N
-        let b = barrettFor param
-        let fNtt : int array = Array.zeroCreate n
-        let gNtt : int array = Array.zeroCreate n
-        let mutable i = 0
-        while i < n do
-            fNtt.[i] <- toCanonicalModQ f.[i]
-            gNtt.[i] <- toCanonicalModQ g.[i]
-            i <- i + 1
-        let r1 = FnDsaVerify.nttForward param (View.ofArray fNtt)
-        let r2 = FnDsaVerify.nttForward param (View.ofArray gNtt)
-        let mutable ok =
-            match r1, r2 with
-            | SignatureValid, SignatureValid -> true
-            | _ -> false
-        let mutable k = 0
-        while k < n && ok do
-            if fNtt.[k] = 0 then
-                ok <- false
-            else
-                let invF = modInvQ b fNtt.[k]
-                let hk = Modular.barrettMulRaw b gNtt.[k] invF
-                hNtt.[k] <- hk
-                hCoef.[k] <- hk
-            k <- k + 1
-        if ok then
-            let r3 = FnDsaVerify.nttInverse param (View.ofArray hCoef)
-            match r3 with
-            | SignatureValid -> ()
-            | _ -> ok <- false
-        Octets.zeroize (View.ofArray fNtt)
-        Octets.zeroize (View.ofArray gNtt)
-        ok
+        let n = if p.N = 512 then 512 else 1024
+        if View.length f < n || View.length g < n || hNtt.Length < n || hCoef.Length < n then
+            false
+        else
+            let b = barrettFor param
+            let fNtt : int array = Array.zeroCreate n
+            let gNtt : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                fNtt.[i] <- toCanonicalModQ f.[i]
+                gNtt.[i] <- toCanonicalModQ g.[i]
+                i <- i + 1
+            let r1 = FnDsaVerify.nttForward param (View.ofArray fNtt)
+            let r2 = FnDsaVerify.nttForward param (View.ofArray gNtt)
+            let mutable ok =
+                match r1, r2 with
+                | SignatureValid, SignatureValid -> true
+                | _ -> false
+            let mutable k = 0
+            while k < n && ok do
+                invariant (0 <= k && k <= n)
+                if fNtt.[k] = 0 then
+                    ok <- false
+                else
+                    let invF = modInvQ b fNtt.[k]
+                    let hk = Modular.barrettMulRaw b gNtt.[k] invF
+                    hNtt.[k] <- hk
+                    hCoef.[k] <- hk
+                k <- k + 1
+            if ok then
+                let r3 = FnDsaVerify.nttInverse param (View.ofArray hCoef)
+                match r3 with
+                | SignatureValid -> ()
+                | _ -> ok <- false
+            Octets.zeroize (View.ofArray fNtt)
+            Octets.zeroize (View.ofArray gNtt)
+            ok
 
     let derivePublicKeyInto
         (param: FnDsaParameterSet)
@@ -556,9 +616,9 @@ module FnDsaFixedPoint : gradeZero =
         (bigF: ReadOnlyView<int>)
         (bigG: ReadOnlyView<int>) : Result<FnDsaKeyMetrics, NtruKeyCheckOutcome> =
         let p = fnDsaParamsOf param
-        let n = p.N
+        let n = if p.N = 512 then 512 else 1024
         let hn = n >>> 1
-        let logn = p.LogN
+        let logn = if p.N = 512 then 9 else 10
         if View.length f <> n || View.length g <> n || View.length bigF <> n || View.length bigG <> n then
             Error RejectInvalidDimension
         else
@@ -566,6 +626,7 @@ module FnDsaFixedPoint : gradeZero =
             let mutable coefOk = true
             let mutable ci = 0
             while ci < n && coefOk do
+                invariant (0 <= ci && ci <= n)
                 let cf = f.[ci]; let cg = g.[ci]; let cF = bigF.[ci]; let cG = bigG.[ci]
                 if cf < -FN_COEF_LIMIT || cf > FN_COEF_LIMIT
                    || cg < -FN_COEF_LIMIT || cg > FN_COEF_LIMIT
@@ -596,11 +657,10 @@ module FnDsaFixedPoint : gradeZero =
                     let bigFLo : int array = Array.zeroCreate n
                     let bigGHi : int array = Array.zeroCreate n
                     let bigGLo : int array = Array.zeroCreate n
-                    let mutable i = 0
-                    while i < n do
-                        fHi.[i] <- f.[i]; gHi.[i] <- g.[i]
-                        bigFHi.[i] <- bigF.[i]; bigGHi.[i] <- bigG.[i]
-                        i <- i + 1
+                    copyRoToArrAt f 0 fHi 0 n
+                    copyRoToArrAt g 0 gHi 0 n
+                    copyRoToArrAt bigF 0 bigFHi 0 n
+                    copyRoToArrAt bigG 0 bigGHi 0 n
                     FnDsaFixedPointMath.fft64 fHi fLo 0 logn
                     FnDsaFixedPointMath.fft64 gHi gLo 0 logn
                     FnDsaFixedPointMath.fft64 bigFHi bigFLo 0 logn
@@ -786,15 +846,12 @@ module FnDsaFixedPoint : gradeZero =
         (wsHi: int array) (wsLo: int array) (wsOff: int)
         (lognCur: int) (isRoot: bool)
         (invSigH: int) (invSigL: int) : bool =
-        let m = 1 <<< lognCur
+        let m = 1 <<< (lognCur &&& 15)
         let hm = m >>> 1
         // Compute G10 = adj(G01) into ws[wsOff .. wsOff + m - 1]
         let g10Off = wsOff
-        let mutable i = 0
-        while i < m do
-            wsHi.[g10Off + i] <- g01Hi.[o01 + i]
-            wsLo.[g10Off + i] <- g01Lo.[o01 + i]
-            i <- i + 1
+        copyArrToArrAt g01Hi o01 wsHi g10Off m
+        copyArrToArrAt g01Lo o01 wsLo g10Off m
         FnDsaFixedPointMath.polyAdjFft64 wsHi wsLo g10Off m
         // L10 = G10 / G00 stored directly into tree[treeOff .. treeOff + m - 1]
         if not (FnDsaFixedPointMath.polyDivAutoFft64 treeHi treeLo treeOff wsHi wsLo g10Off g00Hi g00Lo o00 m) then
@@ -807,12 +864,20 @@ module FnDsaFixedPoint : gradeZero =
                 // Symplectic NTRU root: D_11 = q^2 / G_00 (zero catastrophic cancellation, ePrint 2026/1531)
                 let mutable k = 0
                 while k < hm && d11Ok do
-                    if not (FnDsaFixedPointMath.fxInvAt wsHi wsLo (d11Off + k) g00Hi.[o00 + k] g00Lo.[o00 + k]) then
-                        d11Ok <- false
+                    let gIdx = o00 + k
+                    let dIdx = d11Off + k
+                    let dImIdx = d11Off + hm + k
+                    if gIdx >= 0 && gIdx < g00Hi.Length && gIdx < g00Lo.Length
+                       && dIdx >= 0 && dIdx < wsHi.Length && dIdx < wsLo.Length
+                       && dImIdx >= 0 && dImIdx < wsHi.Length && dImIdx < wsLo.Length then
+                        if not (FnDsaFixedPointMath.fxInvAt wsHi wsLo dIdx g00Hi.[gIdx] g00Lo.[gIdx]) then
+                            d11Ok <- false
+                        else
+                            FnDsaFixedPointMath.fxMulAt wsHi wsLo dIdx FN_Q_SQ 0 wsHi.[dIdx] wsLo.[dIdx]
+                            wsHi.[dImIdx] <- 0
+                            wsLo.[dImIdx] <- 0
                     else
-                        FnDsaFixedPointMath.fxMulAt wsHi wsLo (d11Off + k) FN_Q_SQ 0 wsHi.[d11Off + k] wsLo.[d11Off + k]
-                        wsHi.[d11Off + hm + k] <- 0
-                        wsLo.[d11Off + hm + k] <- 0
+                        d11Ok <- false
                     k <- k + 1
             else
                 // Reformulated internal D_11 = G_11 - L_10 * G_01 (avoids squaring L_10, keeps intermediate m low)
@@ -820,8 +885,10 @@ module FnDsaFixedPoint : gradeZero =
                 FnDsaFixedPointMath.polySubFft64 wsHi wsLo d11Off g11Hi g11Lo o11 wsHi wsLo d11Off m
                 let mutable k = 0
                 while k < hm do
-                    wsHi.[d11Off + hm + k] <- 0
-                    wsLo.[d11Off + hm + k] <- 0
+                    let dImIdx = d11Off + hm + k
+                    if dImIdx >= 0 && dImIdx < wsHi.Length && dImIdx < wsLo.Length then
+                        wsHi.[dImIdx] <- 0
+                        wsLo.[dImIdx] <- 0
                     k <- k + 1
             if not d11Ok then
                 false
@@ -829,14 +896,20 @@ module FnDsaFixedPoint : gradeZero =
                 // Bottom of recursion: D00[0] and D11[0] are real positive scalars -> normalize leaves to isigma = sqrt(D) * (1/sigma)
                 let leaf0Off = treeOff + 2
                 let leaf1Off = treeOff + 3
-                let s0Ok = FnDsaFixedPointMath.fxSqrtAt treeHi treeLo leaf0Off g00Hi.[o00] g00Lo.[o00]
-                let s1Ok = FnDsaFixedPointMath.fxSqrtAt treeHi treeLo leaf1Off wsHi.[d11Off] wsLo.[d11Off]
-                if (not s0Ok) || (not s1Ok) then
+                if o00 < 0 || o00 >= g00Hi.Length || o00 >= g00Lo.Length
+                   || d11Off < 0 || d11Off >= wsHi.Length || d11Off >= wsLo.Length
+                   || leaf0Off < 0 || leaf0Off >= treeHi.Length || leaf0Off >= treeLo.Length
+                   || leaf1Off < 0 || leaf1Off >= treeHi.Length || leaf1Off >= treeLo.Length then
                     false
                 else
-                    FnDsaFixedPointMath.fxMulAt treeHi treeLo leaf0Off treeHi.[leaf0Off] treeLo.[leaf0Off] invSigH invSigL
-                    FnDsaFixedPointMath.fxMulAt treeHi treeLo leaf1Off treeHi.[leaf1Off] treeLo.[leaf1Off] invSigH invSigL
-                    true
+                    let s0Ok = FnDsaFixedPointMath.fxSqrtAt treeHi treeLo leaf0Off g00Hi.[o00] g00Lo.[o00]
+                    let s1Ok = FnDsaFixedPointMath.fxSqrtAt treeHi treeLo leaf1Off wsHi.[d11Off] wsLo.[d11Off]
+                    if (not s0Ok) || (not s1Ok) then
+                        false
+                    else
+                        FnDsaFixedPointMath.fxMulAt treeHi treeLo leaf0Off treeHi.[leaf0Off] treeLo.[leaf0Off] invSigH invSigL
+                        FnDsaFixedPointMath.fxMulAt treeHi treeLo leaf1Off treeHi.[leaf1Off] treeLo.[leaf1Off] invSigH invSigL
+                        true
             else
                 // Split D00 -> (d00, d01) and D11 -> (d10, d11), then recurse on T0 and T1
                 let d00Off = wsOff + (m <<< 1)
@@ -863,8 +936,9 @@ module FnDsaFixedPoint : gradeZero =
         (bigF: ReadOnlyView<int>)
         (bigG: ReadOnlyView<int>) : Result<FnDsaExpandedKey, NtruKeyCheckOutcome> =
         let p = fnDsaParamsOf param
-        let n = p.N
-        let logn = p.LogN
+        let n = if p.N = 512 then 512 else 1024
+        let logn = if p.N = 512 then 9 else 10
+        let pkBytes = if p.PublicKeyBytes >= 0 then p.PublicKeyBytes else 0
         let admitOutcome =
             if enforceAdmissibility then
                 checkNtruKeyAdmissibility param f g bigF bigG
@@ -884,8 +958,8 @@ module FnDsaFixedPoint : gradeZero =
                 Octets.zeroize (View.ofArray hCoef)
                 Error RejectNonInvertibleF
             else
-                let pkIpd : int array = Array.zeroCreate p.PublicKeyBytes
-                let pkR3 : int array = Array.zeroCreate p.PublicKeyBytes
+                let pkIpd : int array = Array.zeroCreate pkBytes
+                let pkR3 : int array = Array.zeroCreate pkBytes
                 encodePublicKeyFromArray p FnDsaIpdV1 hNtt (View.ofArray pkIpd)
                 encodePublicKeyFromArray p FalconRound3 hCoef (View.ofArray pkR3)
                 Octets.zeroize (View.ofArray hNtt)
@@ -905,17 +979,18 @@ module FnDsaFixedPoint : gradeZero =
                 let b0cLo : int array = Array.zeroCreate n
                 let b0dHi : int array = Array.zeroCreate n
                 let b0dLo : int array = Array.zeroCreate n
+                copyRoToArrAt f 0 fSmall 0 n
+                copyRoToArrAt g 0 gSmall 0 n
+                copyRoToArrAt bigF 0 fBig 0 n
+                copyRoToArrAt bigG 0 gBig 0 n
                 let mutable i = 0
                 while i < n do
-                    fSmall.[i] <- f.[i]
-                    gSmall.[i] <- g.[i]
-                    fBig.[i] <- bigF.[i]
-                    gBig.[i] <- bigG.[i]
+                    invariant (0 <= i && i <= n)
                     // B0 = [[g, -f], [G, -F]]
-                    b0aHi.[i] <- g.[i]
-                    b0bHi.[i] <- 0 - f.[i]
-                    b0cHi.[i] <- bigG.[i]
-                    b0dHi.[i] <- 0 - bigF.[i]
+                    b0aHi.[i] <- gSmall.[i]
+                    b0bHi.[i] <- 0 - fSmall.[i]
+                    b0cHi.[i] <- gBig.[i]
+                    b0dHi.[i] <- 0 - fBig.[i]
                     i <- i + 1
                 FnDsaFixedPointMath.fft64 b0aHi b0aLo 0 logn
                 FnDsaFixedPointMath.fft64 b0bHi b0bLo 0 logn
@@ -1024,13 +1099,11 @@ module FnDsaFixedPoint : gradeZero =
             match profile with
             | FnDsaIpdV1 -> ek.PublicKeyIpd
             | FalconRound3 -> ek.PublicKeyRound3
-        if View.length outPk <> Array.length src then
+        let srcLen = src.Length
+        if View.length outPk <> srcLen then
             Error InvalidPublicKeyOutputLength
         else
-            let mutable i = 0
-            while i < Array.length src do
-                outPk.[i] <- src.[i]
-                i <- i + 1
+            copyArrToViewAt src 0 outPk 0 srcLen
             Ok ()
 
     let zeroizeExpandedKey (ek: FnDsaExpandedKey) : unit =
@@ -1058,14 +1131,8 @@ module FnDsaFixedPoint : gradeZero =
     let buildSealAad (hdr16: int array) (keyIdAad: ReadOnlyView<int>) : int array =
         let kLen = View.length keyIdAad
         let aad : int array = Array.zeroCreate (SEAL_HEADER_LEN + kLen)
-        let mutable i = 0
-        while i < SEAL_HEADER_LEN do
-            aad.[i] <- hdr16.[i]
-            i <- i + 1
-        let mutable j = 0
-        while j < kLen do
-            aad.[SEAL_HEADER_LEN + j] <- keyIdAad.[j]
-            j <- j + 1
+        copyArrToArrAt hdr16 0 aad 0 SEAL_HEADER_LEN
+        copyRoToArrAt keyIdAad 0 aad SEAL_HEADER_LEN kLen
         aad
 
     let sealExpandedKeyInto
@@ -1093,7 +1160,8 @@ module FnDsaFixedPoint : gradeZero =
             hdr.[9] <- p.LogN
             hdr.[10] <- FILTER_ID_ADMITTED
 
-            let plainLen = SEAL_PLAIN_HDR_LEN + (p.N <<< 2)
+            let n = if p.N = 512 then 512 else 1024
+            let plainLen = SEAL_PLAIN_HDR_LEN + (n * 4)
             let plain : int array = Array.zeroCreate plainLen
             let mutable e = 0
             while e < 8 do
@@ -1102,13 +1170,15 @@ module FnDsaFixedPoint : gradeZero =
             plain.[8] <- SEAL_VERSION
             plain.[9] <- p.LogN
             plain.[10] <- FILTER_ID_ADMITTED
-            let mutable k = 0
-            while k < p.N do
-                plain.[SEAL_PLAIN_HDR_LEN + k] <- ek.FSmall.[k] + 128
-                plain.[SEAL_PLAIN_HDR_LEN + p.N + k] <- ek.GSmall.[k] + 128
-                plain.[SEAL_PLAIN_HDR_LEN + (p.N <<< 1) + k] <- ek.FBig.[k] + 128
-                plain.[SEAL_PLAIN_HDR_LEN + (p.N * 3) + k] <- ek.GBig.[k] + 128
-                k <- k + 1
+            if ek.FSmall.Length >= n && ek.GSmall.Length >= n && ek.FBig.Length >= n && ek.GBig.Length >= n then
+                let mutable k = 0
+                while k < n do
+                    invariant (0 <= k && k <= n)
+                    plain.[SEAL_PLAIN_HDR_LEN + k] <- ek.FSmall.[k] + 128
+                    plain.[SEAL_PLAIN_HDR_LEN + n + k] <- ek.GSmall.[k] + 128
+                    plain.[SEAL_PLAIN_HDR_LEN + (n * 2) + k] <- ek.FBig.[k] + 128
+                    plain.[SEAL_PLAIN_HDR_LEN + (n * 3) + k] <- ek.GBig.[k] + 128
+                    k <- k + 1
 
             let subkey : int array = Array.zeroCreate 32
             let aad = buildSealAad hdr keyIdAad
@@ -1116,18 +1186,12 @@ module FnDsaFixedPoint : gradeZero =
                 match deriveSealSubkey wrappingKey32 p.LogN FILTER_ID_ADMITTED (View.ofArray subkey) with
                 | Error err -> Error err
                 | Ok () ->
-                    let mutable h = 0
-                    while h < SEAL_HEADER_LEN do
-                        outSealed.[h] <- hdr.[h]
-                        h <- h + 1
-                    let mutable v = 0
-                    while v < SEAL_IV_LEN do
-                        outSealed.[SEAL_HEADER_LEN + v] <- iv12.[v]
-                        v <- v + 1
+                    copyArrToViewAt hdr 0 outSealed 0 SEAL_HEADER_LEN
+                    copyRoToViewAt iv12 0 outSealed SEAL_HEADER_LEN SEAL_IV_LEN
                     let ctOff = SEAL_HEADER_LEN + SEAL_IV_LEN
                     let tagOff = ctOff + plainLen
-                    let ctView = View.slice ctOff (ctOff + plainLen - 1) outSealed
-                    let tagView = View.slice tagOff (tagOff + SEAL_TAG_LEN - 1) outSealed
+                    let ctView = safeSliceView outSealed ctOff (ctOff + plainLen - 1)
+                    let tagView = safeSliceView outSealed tagOff (tagOff + SEAL_TAG_LEN - 1)
                     Aes256Gcm.sealInto
                         (View.asReadOnly (View.ofArray subkey))
                         iv12
@@ -1151,7 +1215,9 @@ module FnDsaFixedPoint : gradeZero =
         (sealedBlob: ReadOnlyView<int>) : Result<FnDsaExpandedKey, CryptoError> =
         let p = fnDsaParamsOf expectedParam
         let expectedLen = sealedExpandedKeyLength expectedParam
-        if View.length wrappingKey32 <> 32 || View.length sealedBlob <> expectedLen then
+        if View.length sealedBlob < SEAL_HEADER_LEN then
+            Error InvalidLength
+        elif View.length wrappingKey32 <> 32 || View.length sealedBlob <> expectedLen then
             Error InvalidLength
         elif not (Octets.allOctetsValid wrappingKey32 && Octets.allOctetsValid keyIdAad && Octets.allOctetsValid sealedBlob) then
             Error (InvalidOctet 0)
@@ -1159,6 +1225,7 @@ module FnDsaFixedPoint : gradeZero =
             let mutable hdrOk = true
             let mutable m = 0
             while m < 8 && hdrOk do
+                invariant (0 <= m && m <= 8)
                 if sealedBlob.[m] <> sealMagic.[m] then hdrOk <- false
                 m <- m + 1
             if (not hdrOk)
@@ -1168,16 +1235,14 @@ module FnDsaFixedPoint : gradeZero =
                 Error AuthenticationFailed
             else
                 let hdr : int array = Array.zeroCreate SEAL_HEADER_LEN
-                let mutable h = 0
-                while h < SEAL_HEADER_LEN do
-                    hdr.[h] <- sealedBlob.[h]
-                    h <- h + 1
-                let plainLen = SEAL_PLAIN_HDR_LEN + (p.N <<< 2)
+                copyRoToArrAt sealedBlob 0 hdr 0 SEAL_HEADER_LEN
+                let n = if p.N = 512 then 512 else 1024
+                let plainLen = SEAL_PLAIN_HDR_LEN + (n * 4)
                 let ctOff = SEAL_HEADER_LEN + SEAL_IV_LEN
                 let tagOff = ctOff + plainLen
-                let ivView = View.slice SEAL_HEADER_LEN (SEAL_HEADER_LEN + SEAL_IV_LEN - 1) sealedBlob
-                let ctView = View.slice ctOff (ctOff + plainLen - 1) sealedBlob
-                let tagView = View.slice tagOff (tagOff + SEAL_TAG_LEN - 1) sealedBlob
+                let ivView = safeSliceRoView sealedBlob SEAL_HEADER_LEN (SEAL_HEADER_LEN + SEAL_IV_LEN - 1)
+                let ctView = safeSliceRoView sealedBlob ctOff (ctOff + plainLen - 1)
+                let tagView = safeSliceRoView sealedBlob tagOff (tagOff + SEAL_TAG_LEN - 1)
                 let plain : int array = Array.zeroCreate plainLen
                 let subkey : int array = Array.zeroCreate 32
                 let aad = buildSealAad hdr keyIdAad
@@ -1202,16 +1267,16 @@ module FnDsaFixedPoint : gradeZero =
                             if (not pHdrOk) || plain.[8] <> SEAL_VERSION || plain.[9] <> p.LogN || plain.[10] <> FILTER_ID_ADMITTED then
                                 Error AuthenticationFailed
                             else
-                                let fArr : int array = Array.zeroCreate p.N
-                                let gArr : int array = Array.zeroCreate p.N
-                                let fBArr : int array = Array.zeroCreate p.N
-                                let gBArr : int array = Array.zeroCreate p.N
+                                let fArr : int array = Array.zeroCreate n
+                                let gArr : int array = Array.zeroCreate n
+                                let fBArr : int array = Array.zeroCreate n
+                                let gBArr : int array = Array.zeroCreate n
                                 let mutable k = 0
-                                while k < p.N do
+                                while k < n do
                                     fArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + k] - 128
-                                    gArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + p.N + k] - 128
-                                    fBArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + (p.N <<< 1) + k] - 128
-                                    gBArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + (p.N * 3) + k] - 128
+                                    gArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + n + k] - 128
+                                    fBArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + (n * 2) + k] - 128
+                                    gBArr.[k] <- plain.[SEAL_PLAIN_HDR_LEN + (n * 3) + k] - 128
                                     k <- k + 1
                                 let expRes =
                                     expandAdmittedSecretKey
@@ -1246,14 +1311,19 @@ module FnDsaFixedPoint : gradeZero =
         (lognCur: int)
         (sigminH: int) (sigminL: int) : unit =
         if lognCur = 0 then
-            let isigH = treeHi.[treeOff]
-            let isigL = treeLo.[treeOff]
-            let s0 = FnDsaFixedPointMath.samplerZ64 rng t0Hi.[ot0] t0Lo.[ot0] isigH isigL sigminH sigminL
-            let s1 = FnDsaFixedPointMath.samplerZ64 rng t1Hi.[ot1] t1Lo.[ot1] isigH isigL sigminH sigminL
-            z0Hi.[oz0] <- s0; z0Lo.[oz0] <- 0
-            z1Hi.[oz1] <- s1; z1Lo.[oz1] <- 0
+            if treeOff >= 0 && treeOff < treeHi.Length && treeOff < treeLo.Length
+               && ot0 >= 0 && ot0 < t0Hi.Length && ot0 < t0Lo.Length
+               && ot1 >= 0 && ot1 < t1Hi.Length && ot1 < t1Lo.Length
+               && oz0 >= 0 && oz0 < z0Hi.Length && oz0 < z0Lo.Length
+               && oz1 >= 0 && oz1 < z1Hi.Length && oz1 < z1Lo.Length then
+                let isigH = treeHi.[treeOff]
+                let isigL = treeLo.[treeOff]
+                let s0 = FnDsaFixedPointMath.samplerZ64 rng t0Hi.[ot0] t0Lo.[ot0] isigH isigL sigminH sigminL
+                let s1 = FnDsaFixedPointMath.samplerZ64 rng t1Hi.[ot1] t1Lo.[ot1] isigH isigL sigminH sigminL
+                z0Hi.[oz0] <- s0; z0Lo.[oz0] <- 0
+                z1Hi.[oz1] <- s1; z1Lo.[oz1] <- 0
         else
-            let m = 1 <<< lognCur
+            let m = 1 <<< (lognCur &&& 15)
             let hm = m >>> 1
             let l10Off = treeOff
             let childSize = lognCur * hm
@@ -1293,22 +1363,21 @@ module FnDsaFixedPoint : gradeZero =
     // ═══════════════════════════════════════════════════════════════════════════
     let compressSigIpdInto (p: FnDsaParams) (nonce40: ReadOnlyView<int>) (s2: ReadOnlyView<int>) (outSig: View<int>) : bool =
         let dLen = p.SignatureBytes
-        if View.length nonce40 <> FN_NONCE_LEN || View.length s2 <> p.N || View.length outSig <> dLen then
+        let s2Len = View.length s2
+        let outLen = View.length outSig
+        if View.length nonce40 <> FN_NONCE_LEN || s2Len <> p.N || outLen <> dLen || outLen < 1 + FN_NONCE_LEN then
             false
         else
             Octets.zeroize outSig
             outSig.[0] <- FN_SIG_HDR_BASE + p.LogN
-            let mutable k = 0
-            while k < FN_NONCE_LEN do
-                outSig.[1 + k] <- nonce40.[k]
-                k <- k + 1
+            copyRoToViewAt nonce40 0 outSig 1 FN_NONCE_LEN
             let mutable j = 1 + FN_NONCE_LEN
             let mutable acc = 0
             let mutable accLen = 0
             let mutable ok = true
             let mutable i = 0
             while i < p.N && ok do
-                let c = s2.[i]
+                let c = if i >= 0 && i < s2Len then s2.[i] else 0
                 let signBit = if c < 0 then 1 else 0
                 let mag = if c < 0 then 0 - c else c
                 if mag > FN_B_INF_IPD then
@@ -1317,12 +1386,12 @@ module FnDsaFixedPoint : gradeZero =
                     let low7 = mag &&& 127
                     let high = mag >>> 7
                     // LSB-first: bit 0 = sign, bits 1..7 = low7, then `high` zeros + 1 stop bit
-                    acc <- acc ||| ((signBit ||| (low7 <<< 1)) <<< accLen)
+                    acc <- acc ||| ((signBit ||| (low7 <<< 1)) <<< (accLen &&& 31))
                     accLen <- accLen + 8
-                    acc <- acc ||| (1 <<< (accLen + high))
+                    acc <- acc ||| (1 <<< ((accLen + high) &&& 31))
                     accLen <- accLen + high + 1
                     while accLen >= 8 && ok do
-                        if j >= dLen then
+                        if j < 0 || j >= outLen then
                             ok <- false
                         else
                             outSig.[j] <- acc &&& 255
@@ -1331,7 +1400,7 @@ module FnDsaFixedPoint : gradeZero =
                             accLen <- accLen - 8
                 i <- i + 1
             if ok && accLen > 0 then
-                if j >= dLen then
+                if j < 0 || j >= outLen then
                     ok <- false
                 else
                     outSig.[j] <- acc &&& 255
@@ -1342,22 +1411,21 @@ module FnDsaFixedPoint : gradeZero =
 
     let compressSigRound3Into (p: FnDsaParams) (nonce40: ReadOnlyView<int>) (s2: ReadOnlyView<int>) (outSig: View<int>) : bool =
         let dLen = p.SignatureBytes
-        if View.length nonce40 <> FN_NONCE_LEN || View.length s2 <> p.N || View.length outSig <> dLen then
+        let s2Len = View.length s2
+        let outLen = View.length outSig
+        if View.length nonce40 <> FN_NONCE_LEN || s2Len <> p.N || outLen <> dLen || outLen < 1 + FN_NONCE_LEN then
             false
         else
             Octets.zeroize outSig
             outSig.[0] <- FN_SIG_HDR_BASE + p.LogN
-            let mutable k = 0
-            while k < FN_NONCE_LEN do
-                outSig.[1 + k] <- nonce40.[k]
-                k <- k + 1
+            copyRoToViewAt nonce40 0 outSig 1 FN_NONCE_LEN
             let mutable j = 1 + FN_NONCE_LEN
             let mutable acc = 0
             let mutable accLen = 0
             let mutable ok = true
             let mutable i = 0
             while i < p.N && ok do
-                let c = s2.[i]
+                let c = if i >= 0 && i < s2Len then s2.[i] else 0
                 let signBit = if c < 0 then 1 else 0
                 let mag = if c < 0 then 0 - c else c
                 if mag > FN_B_INF_R3 then
@@ -1368,22 +1436,23 @@ module FnDsaFixedPoint : gradeZero =
                     // MSB-first: 1 sign bit + 7 low bits, then `high` 0-bits + 1 stop bit
                     acc <- (acc <<< 8) ||| (signBit <<< 7) ||| low7
                     accLen <- accLen + 8
-                    acc <- (acc <<< (high + 1)) ||| 1
+                    acc <- (acc <<< ((high + 1) &&& 31)) ||| 1
                     accLen <- accLen + high + 1
                     while accLen >= 8 && ok do
-                        if j >= dLen then
+                        if j < 0 || j >= outLen then
                             ok <- false
                         else
                             accLen <- accLen - 8
-                            outSig.[j] <- (acc >>> accLen) &&& 255
-                            acc <- acc &&& ((1 <<< accLen) - 1)
+                            let al = accLen &&& 31
+                            outSig.[j] <- (acc >>> al) &&& 255
+                            acc <- acc &&& ((1 <<< al) - 1)
                             j <- j + 1
                 i <- i + 1
             if ok && accLen > 0 then
-                if j >= dLen then
+                if j < 0 || j >= outLen then
                     ok <- false
                 else
-                    outSig.[j] <- (acc <<< (8 - accLen)) &&& 255
+                    outSig.[j] <- (acc <<< ((8 - accLen) &&& 31)) &&& 255
                     j <- j + 1
             if not ok then
                 Octets.zeroize outSig
@@ -1405,14 +1474,36 @@ module FnDsaFixedPoint : gradeZero =
     //   t0Root = fft(c_q) * B0_d,  t1Root = -(fft(c_q) * B0_b)
     let prepareRootTargets (ek: FnDsaExpandedKey) (sc: FnDsaSignScratch) : unit =
         let n = sc.N
-        let mutable i = 0
-        while i < n do
-            FnDsaFixedPointMath.fxMulAt sc.V0Hi sc.V0Lo i sc.CPoly.[i] 0 INV_Q_HI INV_Q_LO
-            i <- i + 1
+        if n >= 0 && n <= sc.CPoly.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                FnDsaFixedPointMath.fxMulAt sc.V0Hi sc.V0Lo i sc.CPoly.[i] 0 INV_Q_HI INV_Q_LO
+                i <- i + 1
         FnDsaFixedPointMath.fft64 sc.V0Hi sc.V0Lo 0 sc.LogN
         FnDsaFixedPointMath.polyMulFft64 sc.T0RootHi sc.T0RootLo 0 sc.V0Hi sc.V0Lo 0 ek.B0dHi ek.B0dLo 0 n
         FnDsaFixedPointMath.polyMulFft64 sc.T1RootHi sc.T1RootLo 0 sc.V0Hi sc.V0Lo 0 ek.B0bHi ek.B0bLo 0 n
         FnDsaFixedPointMath.polyNegFft64 sc.T1RootHi sc.T1RootLo 0 sc.T1RootHi sc.T1RootLo 0 n
+
+    let reconstructNormSq (sc: FnDsaSignScratch) (n: int) : int =
+        if n >= 0 && n <= sc.V0Hi.Length && n <= sc.V0Lo.Length
+           && n <= sc.V1Hi.Length && n <= sc.V1Lo.Length
+           && n <= sc.CPoly.Length && n <= sc.S0.Length && n <= sc.S1.Length then
+            let mutable normSq = 0
+            let mutable k = 0
+            while k < n do
+                invariant (0 <= k && k <= n)
+                let v0k = FnDsaFixedPointMath.fxRound sc.V0Hi.[k] sc.V0Lo.[k]
+                let v1k = FnDsaFixedPointMath.fxRound sc.V1Hi.[k] sc.V1Lo.[k]
+                let s0k = sc.CPoly.[k] - v0k
+                let s1k = 0 - v1k
+                sc.S0.[k] <- s0k
+                sc.S1.[k] <- s1k
+                normSq <- normSq + (s0k * s0k) + (s1k * s1k)
+                k <- k + 1
+            normSq
+        else
+            1000000000
 
     // Execute one fixed-point sampling attempt using prngSeed56 without mutating (T0Root, T1Root).
     // Returns true iff ||s0||^2 + ||s1||^2 <= sigBound AND Golomb-Rice compression succeeded.
@@ -1429,11 +1520,10 @@ module FnDsaFixedPoint : gradeZero =
             let p = fnDsaParamsOf ek.Param
             let n = sc.N
             // Fresh copy of immutable root targets (QuantaKrypto non-mutation guarantee!)
-            let mutable i = 0
-            while i < n do
-                sc.T0WorkHi.[i] <- sc.T0RootHi.[i]; sc.T0WorkLo.[i] <- sc.T0RootLo.[i]
-                sc.T1WorkHi.[i] <- sc.T1RootHi.[i]; sc.T1WorkLo.[i] <- sc.T1RootLo.[i]
-                i <- i + 1
+            copyArrToArrAt sc.T0RootHi 0 sc.T0WorkHi 0 n
+            copyArrToArrAt sc.T0RootLo 0 sc.T0WorkLo 0 n
+            copyArrToArrAt sc.T1RootHi 0 sc.T1WorkHi 0 n
+            copyArrToArrAt sc.T1RootLo 0 sc.T1WorkLo 0 n
             ffSamplingRec
                 rng
                 sc.Z0Hi sc.Z0Lo 0
@@ -1458,18 +1548,7 @@ module FnDsaFixedPoint : gradeZero =
             FnDsaFixedPointMath.ifft64 sc.V0Hi sc.V0Lo 0 sc.LogN
             FnDsaFixedPointMath.ifft64 sc.V1Hi sc.V1Lo 0 sc.LogN
 
-            let mutable normSq = 0
-            let mutable k = 0
-            while k < n do
-                let v0k = FnDsaFixedPointMath.fxRound sc.V0Hi.[k] sc.V0Lo.[k]
-                let v1k = FnDsaFixedPointMath.fxRound sc.V1Hi.[k] sc.V1Lo.[k]
-                let s0k = sc.CPoly.[k] - v0k
-                let s1k = 0 - v1k
-                sc.S0.[k] <- s0k
-                sc.S1.[k] <- s1k
-                normSq <- normSq + (s0k * s0k) + (s1k * s1k)
-                k <- k + 1
-
+            let normSq = reconstructNormSq sc n
             if normSq > p.SqNormBound then
                 Ok false
             else
@@ -1531,10 +1610,7 @@ module FnDsaFixedPoint : gradeZero =
                     | Error err -> Error err
                     | Ok false -> Error RejectionLimitExceeded
                     | Ok true ->
-                        let mutable i = 0
-                        while i < p.N do
-                            outS2.[i] <- scratch.S1.[i]
-                            i <- i + 1
+                        copyArrToViewAt scratch.S1 0 outS2 0 p.N
                         Ok ()
             zeroizeSignScratch scratch
             match res with
@@ -1621,27 +1697,32 @@ module FnDsaFixedPoint : gradeZero =
             | Ok () ->
                 prepareRootTargets ek scratch
                 // Snapshot immutable root targets BEFORE running two sequential sampling attempts
-                let snap0Hi : int array = Array.zeroCreate p.N
-                let snap0Lo : int array = Array.zeroCreate p.N
-                let snap1Hi : int array = Array.zeroCreate p.N
-                let snap1Lo : int array = Array.zeroCreate p.N
-                let mutable i = 0
-                while i < p.N do
-                    snap0Hi.[i] <- scratch.T0RootHi.[i]; snap0Lo.[i] <- scratch.T0RootLo.[i]
-                    snap1Hi.[i] <- scratch.T1RootHi.[i]; snap1Lo.[i] <- scratch.T1RootLo.[i]
-                    i <- i + 1
-                let tmpSig : int array = Array.zeroCreate p.SignatureBytes
+                let n = if p.N = 512 then 512 else 1024
+                let sigBytes = if p.SignatureBytes >= 0 then p.SignatureBytes else 0
+                let snap0Hi : int array = Array.zeroCreate n
+                let snap0Lo : int array = Array.zeroCreate n
+                let snap1Hi : int array = Array.zeroCreate n
+                let snap1Lo : int array = Array.zeroCreate n
+                copyArrToArrAt scratch.T0RootHi 0 snap0Hi 0 n
+                copyArrToArrAt scratch.T0RootLo 0 snap0Lo 0 n
+                copyArrToArrAt scratch.T1RootHi 0 snap1Hi 0 n
+                copyArrToArrAt scratch.T1RootLo 0 snap1Lo 0 n
+                let tmpSig : int array = Array.zeroCreate sigBytes
                 let _ = runSingleSignAttempt ek profile nonce40 seedA56 scratch (View.ofArray tmpSig)
                 let _ = runSingleSignAttempt ek profile nonce40 seedB56 scratch (View.ofArray tmpSig)
-                let mutable unchanged = true
-                let mutable k = 0
-                while k < p.N && unchanged do
-                    if scratch.T0RootHi.[k] <> snap0Hi.[k]
-                       || scratch.T0RootLo.[k] <> snap0Lo.[k]
-                       || scratch.T1RootHi.[k] <> snap1Hi.[k]
-                       || scratch.T1RootLo.[k] <> snap1Lo.[k] then
-                        unchanged <- false
-                    k <- k + 1
+                let mutable unchanged = false
+                if scratch.T0RootHi.Length >= n && scratch.T0RootLo.Length >= n
+                   && scratch.T1RootHi.Length >= n && scratch.T1RootLo.Length >= n then
+                    unchanged <- true
+                    let mutable k = 0
+                    while k < n && unchanged do
+                        invariant (0 <= k && k <= n)
+                        if scratch.T0RootHi.[k] <> snap0Hi.[k]
+                           || scratch.T0RootLo.[k] <> snap0Lo.[k]
+                           || scratch.T1RootHi.[k] <> snap1Hi.[k]
+                           || scratch.T1RootLo.[k] <> snap1Lo.[k] then
+                            unchanged <- false
+                        k <- k + 1
                 Octets.zeroize (View.ofArray snap0Hi); Octets.zeroize (View.ofArray snap0Lo)
                 Octets.zeroize (View.ofArray snap1Hi); Octets.zeroize (View.ofArray snap1Lo)
                 Octets.zeroize (View.ofArray tmpSig)

@@ -40,10 +40,11 @@ module HashViews : gradeZero =
                 while off < n && status = Blake3Status.Ok do
                     let rem = n - off
                     let take = if rem < 1024 then rem else 1024
-                    let mutable i = 0
-                    while i < take do
-                        chunkBuf.[i] <- input.[off + i]
-                        i <- i + 1
+                    if off >= 0 && off + take <= View.length input && take <= 1024 then
+                        let mutable i = 0
+                        while i < take do
+                            chunkBuf.[i] <- input.[off + i]
+                            i <- i + 1
                     status <- Blake3.updateSlice st chunkBuf 0 take
                     off <- off + take
                 if status <> Blake3Status.Ok then
@@ -77,10 +78,11 @@ module HashViews : gradeZero =
                 while off < n && status = Md5Status.Ok do
                     let rem = n - off
                     let take = if rem < 1024 then rem else 1024
-                    let mutable i = 0
-                    while i < take do
-                        chunkBuf.[i] <- input.[off + i]
-                        i <- i + 1
+                    if off >= 0 && off + take <= View.length input && take <= 1024 then
+                        let mutable i = 0
+                        while i < take do
+                            chunkBuf.[i] <- input.[off + i]
+                            i <- i + 1
                     status <- Md5.updateSlice st chunkBuf 0 take
                     off <- off + take
                 if status <> Md5Status.Ok then

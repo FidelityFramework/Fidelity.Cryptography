@@ -210,165 +210,190 @@ module BfvScale : gradeZero =
     // -------------------------------------------------------------------------
 
     let bigSetZero (limbs: int array) (off: int) : unit =
-        let mutable k = 0
-        while k < NUM_LIMBS do
-            limbs.[off + k] <- 0
-            k <- k + 1
+        if off >= 0 && off + NUM_LIMBS <= limbs.Length then
+            let mutable k = 0
+            while k < NUM_LIMBS do
+                invariant (0 <= k && k <= NUM_LIMBS)
+                limbs.[off + k] <- 0
+                k <- k + 1
 
     let bigIsZero (limbs: int array) (off: int) : bool =
-        let mutable z = true
-        let mutable k = 0
-        while k < NUM_LIMBS && z do
-            if limbs.[off + k] <> 0 then z <- false
-            k <- k + 1
-        z
+        if off >= 0 && off + NUM_LIMBS <= limbs.Length then
+            let mutable z = true
+            let mutable k = 0
+            while k < NUM_LIMBS && z do
+                invariant (0 <= k && k <= NUM_LIMBS)
+                if limbs.[off + k] <> 0 then z <- false
+                k <- k + 1
+            z
+        else
+            true
 
     let bigFromNonNegInt (v: int) (outLimbs: int array) (off: int) : unit =
         bigSetZero outLimbs off
-        let mutable x = v
-        let mutable k = 0
-        while x > 0 && k < NUM_LIMBS do
-            outLimbs.[off + k] <- x &&& LIMB_MASK
-            x <- x >>> LIMB_BITS
-            k <- k + 1
+        if off >= 0 && off + NUM_LIMBS <= outLimbs.Length then
+            let mutable x = v
+            let mutable k = 0
+            while x > 0 && k < NUM_LIMBS do
+                invariant (0 <= k && k <= NUM_LIMBS)
+                outLimbs.[off + k] <- x &&& LIMB_MASK
+                x <- x >>> LIMB_BITS
+                k <- k + 1
 
     // Exact product of two non-negative ints (each <= 2^54) into 7-limb radix-2^28 buffer (max 108 bits << 196 bits).
     let bigMulNonNegInts (a: int) (b: int) (outLimbs: int array) (off: int) : unit =
-        let a0 = a &&& LIMB_MASK
-        let a1 = a >>> LIMB_BITS
-        let b0 = b &&& LIMB_MASK
-        let b1 = b >>> LIMB_BITS
-        let p00 = a0 * b0
-        let p01 = a0 * b1
-        let p10 = a1 * b0
-        let p11 = a1 * b1
-        // Limb 0
-        let l0 = p00 &&& LIMB_MASK
-        let c0 = p00 >>> LIMB_BITS
-        // Limb 1: c0 + (p01 low) + (p10 low)
-        let s1 = c0 + (p01 &&& LIMB_MASK) + (p10 &&& LIMB_MASK)
-        let l1 = s1 &&& LIMB_MASK
-        let c1 = (s1 >>> LIMB_BITS) + (p01 >>> LIMB_BITS) + (p10 >>> LIMB_BITS)
-        // Limb 2: c1 + (p11 low)
-        let s2 = c1 + (p11 &&& LIMB_MASK)
-        let l2 = s2 &&& LIMB_MASK
-        let c2 = (s2 >>> LIMB_BITS) + (p11 >>> LIMB_BITS)
-        // Limb 3..5
-        let l3 = c2 &&& LIMB_MASK
-        let l4 = (c2 >>> LIMB_BITS) &&& LIMB_MASK
-        let l5 = (c2 >>> (LIMB_BITS + LIMB_BITS)) &&& LIMB_MASK
-        outLimbs.[off] <- l0
-        outLimbs.[off + 1] <- l1
-        outLimbs.[off + 2] <- l2
-        outLimbs.[off + 3] <- l3
-        outLimbs.[off + 4] <- l4
-        outLimbs.[off + 5] <- l5
-        outLimbs.[off + 6] <- 0
+        if off >= 0 && off + NUM_LIMBS <= outLimbs.Length then
+            let a0 = a &&& LIMB_MASK
+            let a1 = a >>> LIMB_BITS
+            let b0 = b &&& LIMB_MASK
+            let b1 = b >>> LIMB_BITS
+            let p00 = a0 * b0
+            let p01 = a0 * b1
+            let p10 = a1 * b0
+            let p11 = a1 * b1
+            // Limb 0
+            let l0 = p00 &&& LIMB_MASK
+            let c0 = p00 >>> LIMB_BITS
+            // Limb 1: c0 + (p01 low) + (p10 low)
+            let s1 = c0 + (p01 &&& LIMB_MASK) + (p10 &&& LIMB_MASK)
+            let l1 = s1 &&& LIMB_MASK
+            let c1 = (s1 >>> LIMB_BITS) + (p01 >>> LIMB_BITS) + (p10 >>> LIMB_BITS)
+            // Limb 2: c1 + (p11 low)
+            let s2 = c1 + (p11 &&& LIMB_MASK)
+            let l2 = s2 &&& LIMB_MASK
+            let c2 = (s2 >>> LIMB_BITS) + (p11 >>> LIMB_BITS)
+            // Limb 3..5
+            let l3 = c2 &&& LIMB_MASK
+            let l4 = (c2 >>> LIMB_BITS) &&& LIMB_MASK
+            let l5 = (c2 >>> (LIMB_BITS + LIMB_BITS)) &&& LIMB_MASK
+            outLimbs.[off] <- l0
+            outLimbs.[off + 1] <- l1
+            outLimbs.[off + 2] <- l2
+            outLimbs.[off + 3] <- l3
+            outLimbs.[off + 4] <- l4
+            outLimbs.[off + 5] <- l5
+            outLimbs.[off + 6] <- 0
 
     // Compare unsigned magnitudes a[aOff..+6] vs b[bOff..+6]: returns -1, 0, or 1.
     let bigCmpMag (a: int array) (aOff: int) (b: int array) (bOff: int) : int =
-        let mutable k = NUM_LIMBS - 1
-        let mutable res = 0
-        while k >= 0 && res = 0 do
-            let va = a.[aOff + k]
-            let vb = b.[bOff + k]
-            if va < vb then res <- -1
-            elif va > vb then res <- 1
-            k <- k - 1
-        res
+        if aOff >= 0 && aOff + NUM_LIMBS <= a.Length && bOff >= 0 && bOff + NUM_LIMBS <= b.Length then
+            let mutable k = NUM_LIMBS - 1
+            let mutable res = 0
+            while k >= 0 && res = 0 do
+                invariant (-1 <= k && k < NUM_LIMBS)
+                let va = a.[aOff + k]
+                let vb = b.[bOff + k]
+                if va < vb then res <- -1
+                elif va > vb then res <- 1
+                k <- k - 1
+            res
+        else
+            0
 
     // acc += addend (both unsigned 7-limb magnitudes)
     let bigAddMagInPlace (acc: int array) (aOff: int) (addend: int array) (bOff: int) : unit =
-        let mutable carry = 0
-        let mutable k = 0
-        while k < NUM_LIMBS do
-            let s = acc.[aOff + k] + addend.[bOff + k] + carry
-            acc.[aOff + k] <- s &&& LIMB_MASK
-            carry <- s >>> LIMB_BITS
-            k <- k + 1
+        if aOff >= 0 && aOff + NUM_LIMBS <= acc.Length && bOff >= 0 && bOff + NUM_LIMBS <= addend.Length then
+            let mutable carry = 0
+            let mutable k = 0
+            while k < NUM_LIMBS do
+                invariant (0 <= k && k <= NUM_LIMBS)
+                let s = acc.[aOff + k] + addend.[bOff + k] + carry
+                acc.[aOff + k] <- s &&& LIMB_MASK
+                carry <- s >>> LIMB_BITS
+                k <- k + 1
 
     // dst = bigA - bigB assuming bigA >= bigB (unsigned 7-limb magnitudes)
     let bigSubMagInto (dst: int array) (dOff: int) (a: int array) (aOff: int) (b: int array) (bOff: int) : unit =
-        let mutable borrow = 0
-        let mutable k = 0
-        while k < NUM_LIMBS do
-            let d = a.[aOff + k] - b.[bOff + k] - borrow
-            if d < 0 then
-                dst.[dOff + k] <- d + LIMB_BASE
-                borrow <- 1
-            else
-                dst.[dOff + k] <- d
-                borrow <- 0
-            k <- k + 1
+        if dOff >= 0 && dOff + NUM_LIMBS <= dst.Length && aOff >= 0 && aOff + NUM_LIMBS <= a.Length && bOff >= 0 && bOff + NUM_LIMBS <= b.Length then
+            let mutable borrow = 0
+            let mutable k = 0
+            while k < NUM_LIMBS do
+                invariant (0 <= k && k <= NUM_LIMBS)
+                let d = a.[aOff + k] - b.[bOff + k] - borrow
+                if d < 0 then
+                    dst.[dOff + k] <- d + LIMB_BASE
+                    borrow <- 1
+                else
+                    dst.[dOff + k] <- d
+                    borrow <- 0
+                k <- k + 1
 
     // Signed accumulation: (accLimbs[slot], accSigns[slot]) += (termSign, termLimbs[0..6])
     let bigSignedAccum (accLimbs: int array) (accSigns: int array) (slot: int) (termSign: int) (termLimbs: int array) : unit =
         if not (bigIsZero termLimbs 0) then
             let aOff = slot * NUM_LIMBS
-            if bigIsZero accLimbs aOff then
-                let mutable k = 0
-                while k < NUM_LIMBS do
-                    accLimbs.[aOff + k] <- termLimbs.[k]
-                    k <- k + 1
-                accSigns.[slot] <- termSign
-            elif accSigns.[slot] = termSign then
-                bigAddMagInPlace accLimbs aOff termLimbs 0
-            else
-                let cmp = bigCmpMag accLimbs aOff termLimbs 0
-                if cmp = 0 then
-                    bigSetZero accLimbs aOff
-                    accSigns.[slot] <- 0
-                elif cmp > 0 then
-                    bigSubMagInto accLimbs aOff accLimbs aOff termLimbs 0
-                else
-                    bigSubMagInto accLimbs aOff termLimbs 0 accLimbs aOff
+            if slot >= 0 && slot < accSigns.Length && aOff >= 0 && aOff + NUM_LIMBS <= accLimbs.Length && termLimbs.Length >= NUM_LIMBS then
+                if bigIsZero accLimbs aOff then
+                    let mutable k = 0
+                    while k < NUM_LIMBS do
+                        invariant (0 <= k && k <= NUM_LIMBS)
+                        accLimbs.[aOff + k] <- termLimbs.[k]
+                        k <- k + 1
                     accSigns.[slot] <- termSign
+                elif accSigns.[slot] = termSign then
+                    bigAddMagInPlace accLimbs aOff termLimbs 0
+                else
+                    let cmp = bigCmpMag accLimbs aOff termLimbs 0
+                    if cmp = 0 then
+                        bigSetZero accLimbs aOff
+                        accSigns.[slot] <- 0
+                    elif cmp > 0 then
+                        bigSubMagInto accLimbs aOff accLimbs aOff termLimbs 0
+                    else
+                        bigSubMagInto accLimbs aOff termLimbs 0 accLimbs aOff
+                        accSigns.[slot] <- termSign
 
     // Multiply unsigned 7-limb magnitude by non-negative scalar t (0 <= t <= 2^54) into dst (exact, zero overflow).
     let bigMulByScalarInto (src: int array) (sOff: int) (scalar: int) (dst: int array) (dOff: int) : unit =
         bigSetZero dst dOff
-        let sLo = scalar &&& LIMB_MASK
-        let sHi = scalar >>> LIMB_BITS
-        let mutable k = 0
-        let mutable carry = 0
-        while k < NUM_LIMBS do
-            let prod = src.[sOff + k] * sLo + carry
-            dst.[dOff + k] <- prod &&& LIMB_MASK
-            carry <- prod >>> LIMB_BITS
-            k <- k + 1
-        if sHi > 0 then
-            let hiBuf : int array = Array.zeroCreate NUM_LIMBS
-            k <- 0
-            carry <- 0
-            while k < NUM_LIMBS - 1 do
-                let prod = src.[sOff + k] * sHi + carry
-                hiBuf.[k + 1] <- prod &&& LIMB_MASK
+        if sOff >= 0 && sOff + NUM_LIMBS <= src.Length && dOff >= 0 && dOff + NUM_LIMBS <= dst.Length then
+            let sLo = scalar &&& LIMB_MASK
+            let sHi = scalar >>> LIMB_BITS
+            let mutable k = 0
+            let mutable carry = 0
+            while k < NUM_LIMBS do
+                let prod = src.[sOff + k] * sLo + carry
+                dst.[dOff + k] <- prod &&& LIMB_MASK
                 carry <- prod >>> LIMB_BITS
                 k <- k + 1
-            bigAddMagInPlace dst dOff hiBuf 0
-            Octets.zeroize (View.ofArray hiBuf)
+            if sHi > 0 then
+                let hiBuf : int array = Array.zeroCreate NUM_LIMBS
+                let mutable j = 0
+                let mutable c2 = 0
+                while j < NUM_LIMBS - 1 do
+                    let prod = src.[sOff + j] * sHi + c2
+                    hiBuf.[j + 1] <- prod &&& LIMB_MASK
+                    c2 <- prod >>> LIMB_BITS
+                    j <- j + 1
+                bigAddMagInPlace dst dOff hiBuf 0
+                Octets.zeroize (View.ofArray hiBuf)
 
     // Extract bit b (0 <= b < 196) of unsigned 7-limb magnitude without division.
     let bigGetBit (limbs: int array) (off: int) (limbIdx: int) (bitInLimb: int) : int =
-        (limbs.[off + limbIdx] >>> bitInLimb) &&& 1
+        if off >= 0 && limbIdx >= 0 && off + limbIdx < limbs.Length && bitInLimb >= 0 && bitInLimb < 64 then
+            (limbs.[off + limbIdx] >>> bitInLimb) &&& 1
+        else
+            0
 
     // Exact binary long division of unsigned 7-limb magnitude by positive q <= 2^54 (ZERO hardware div/idiv!).
     // Writes 7-limb quotient into quotOut[0..6] and returns exact scalar remainder r in [0, q-1].
     let bigDivModByQ (numLimbs: int array) (nOff: int) (q: int) (quotOut: int array) : int =
         bigSetZero quotOut 0
         let mutable rem = 0
-        let mutable limbIdx = NUM_LIMBS - 1
-        while limbIdx >= 0 do
-            let mutable bitPos = LIMB_BITS - 1
-            while bitPos >= 0 do
-                let bit = bigGetBit numLimbs nOff limbIdx bitPos
-                // rem is always < q <= 2^54, so (rem <<< 1) ||| bit < 2^55 << 2^63!
-                rem <- (rem <<< 1) ||| bit
-                if rem >= q then
-                    rem <- rem - q
-                    quotOut.[limbIdx] <- quotOut.[limbIdx] ||| (1 <<< bitPos)
-                bitPos <- bitPos - 1
-            limbIdx <- limbIdx - 1
+        if quotOut.Length >= NUM_LIMBS then
+            let mutable limbIdx = NUM_LIMBS - 1
+            while limbIdx >= 0 do
+                invariant (-1 <= limbIdx && limbIdx < NUM_LIMBS)
+                let mutable bitPos = LIMB_BITS - 1
+                while bitPos >= 0 do
+                    let bit = bigGetBit numLimbs nOff limbIdx bitPos
+                    // rem is always < q <= 2^54, so (rem <<< 1) ||| bit < 2^55 << 2^63!
+                    rem <- (rem <<< 1) ||| bit
+                    if rem >= q then
+                        rem <- rem - q
+                        quotOut.[limbIdx] <- quotOut.[limbIdx] ||| (1 <<< bitPos)
+                    bitPos <- bitPos - 1
+                limbIdx <- limbIdx - 1
         rem
 
     // Reduce unsigned 7-limb quotient modulo q <= 2^54 (zero hardware div/idiv).
@@ -513,13 +538,16 @@ module BfvScale : gradeZero =
 
     // Exact bit-length of unsigned 7-limb magnitude (0 -> 0; positive x -> floor(log2(x)) + 1).
     let bigBitLength (limbs: int array) (off: int) : int =
-        let mutable k = NUM_LIMBS - 1
-        let mutable topIdx = -1
-        while k >= 0 && topIdx = -1 do
-            if limbs.[off + k] <> 0 then topIdx <- k
-            k <- k - 1
-        if topIdx = -1 then 0
-        else topIdx * LIMB_BITS + BfvRing.bitLengthPositive limbs.[off + topIdx]
+        if off >= 0 && off + NUM_LIMBS <= limbs.Length then
+            let mutable k = NUM_LIMBS - 1
+            let mutable topIdx = -1
+            while k >= 0 && topIdx = -1 do
+                if limbs.[off + k] <> 0 then topIdx <- k
+                k <- k - 1
+            if topIdx < 0 then 0
+            else topIdx * LIMB_BITS + BfvRing.bitLengthPositive limbs.[off + topIdx]
+        else
+            0
 
     // Cited security-table rows for ternary secret (sigma = 3.19, lambda = 128-bit classical security):
     //   - HeStandard2018Table1Classical128: HomomorphicEncryption.org Standard v1.1 (2018), Table 1 (128-bit classical).

@@ -348,33 +348,54 @@ module MerkleTree : gradeZero =
         budget.MaxProofNodes > 0 && budget.MaxProofNodes <= HARD_MAX_PROOF_NODES
         && budget.MaxLeafPayloadBytes > 0 && budget.MaxLeafPayloadBytes <= HARD_MAX_LEAF_BYTES
 
+    let emptySliceArr : int array = Array.zeroCreate 0
+
+    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < View.length v then
+            View.slice lo hi v
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
+    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < a.Length then
+            View.slice lo hi (View.asReadOnly (View.ofArray a))
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
     let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
-        let mutable i = 0
-        while i < len do
-            dst.[dstOff + i] <- src.[srcOff + i]
-            i <- i + 1
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
 
     let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        let mutable i = 0
-        while i < len do
-            dst.[dstOff + i] <- src.[srcOff + i]
-            i <- i + 1
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= View.length dst && srcOff + len <= src.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
 
     let copyArrToArr (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        let mutable i = 0
-        while i < len do
-            dst.[dstOff + i] <- src.[srcOff + i]
-            i <- i + 1
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= src.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
 
     let storeU64Be (dst: int array) (off: int) (v: int) : unit =
-        dst.[off] <- (v >>> 56) &&& 255
-        dst.[off + 1] <- (v >>> 48) &&& 255
-        dst.[off + 2] <- (v >>> 40) &&& 255
-        dst.[off + 3] <- (v >>> 32) &&& 255
-        dst.[off + 4] <- (v >>> 24) &&& 255
-        dst.[off + 5] <- (v >>> 16) &&& 255
-        dst.[off + 6] <- (v >>> 8) &&& 255
-        dst.[off + 7] <- v &&& 255
+        if off >= 0 && off + 8 <= dst.Length then
+            dst.[off] <- (v >>> 56) &&& 255
+            dst.[off + 1] <- (v >>> 48) &&& 255
+            dst.[off + 2] <- (v >>> 40) &&& 255
+            dst.[off + 3] <- (v >>> 32) &&& 255
+            dst.[off + 4] <- (v >>> 24) &&& 255
+            dst.[off + 5] <- (v >>> 16) &&& 255
+            dst.[off + 6] <- (v >>> 8) &&& 255
+            dst.[off + 7] <- v &&& 255
 
     // Zero-div exact power-of-2 bit ceiling for 1 <= x <= MAX_TREE_SIZE: smallest 2^k >= x.
     // Bounded by MAX_TREE_SIZE (2^48) so left-shift can never overflow signed 64-bit int (<= 48 iterations).
@@ -410,17 +431,17 @@ module MerkleTree : gradeZero =
             while tmp > 1 do
                 tmp <- tmp >>> 1
                 split <- split + 1
-            let midMask = 0 - (1 <<< split)
+            let midMask = 0 - (1 <<< (split &&& 63))
             let mid = last &&& midMask
             let mutable b = split - 1
             let mutable leftSplit = 0
             let mutable foundZero = false
             while b >= 0 && not foundZero do
-                if ((startIdx >>> b) &&& 1) = 0 then
+                if ((startIdx >>> (b &&& 63)) &&& 1) = 0 then
                     leftSplit <- b + 1
                     foundZero <- true
                 b <- b - 1
-            let leftMask = 0 - (1 <<< leftSplit)
+            let leftMask = 0 - (1 <<< (leftSplit &&& 63))
             let leftStart = startIdx &&& leftMask
             Ok { IsSingle = false; LeftStart = leftStart; LeftEnd = mid; RightStart = mid; RightEnd = endIdx }
 
@@ -1010,9 +1031,9 @@ module MerkleTree : gradeZero =
                     let mutable idx = startIdx
                     while idx < endIdx && not hasErr do
                         copyRoToArr stackHashes (top <<< 5) leafHashesFlat (idx <<< 5) HASH_LEN
-                        stackHeights.[top] <- 0
+                        stackHeights.[top &&& 63] <- 0
                         top <- top + 1
-                        while top >= 2 && stackHeights.[top - 1] = stackHeights.[top - 2] && not hasErr do
+                        while top >= 2 && stackHeights.[(top - 1) &&& 63] = stackHeights.[(top - 2) &&& 63] && not hasErr do
                             copyArrToArr leftBuf 0 stackHashes ((top - 2) <<< 5) HASH_LEN
                             copyArrToArr rightBuf 0 stackHashes ((top - 1) <<< 5) HASH_LEN
                             match combineNodesArr useDomain domain suite logIdArr leftBuf rightBuf merged with
@@ -1021,7 +1042,7 @@ module MerkleTree : gradeZero =
                                 firstErr <- e
                             | Ok () ->
                                 copyArrToArr stackHashes ((top - 2) <<< 5) merged 0 HASH_LEN
-                                stackHeights.[top - 2] <- stackHeights.[top - 2] + 1
+                                stackHeights.[(top - 2) &&& 63] <- stackHeights.[(top - 2) &&& 63] + 1
                                 top <- top - 1
                         idx <- idx + 1
                     while top >= 2 && not hasErr do
@@ -1357,32 +1378,38 @@ module MerkleTree : gradeZero =
                                 let mutable writeIdx = 0
                                 let mutable readIdx = 0
                                 let mutable alreadyPresent = false
+                                let idsLen = state.RetainedLandmarkIds.Length
+                                let startsLen = state.RetainedLandmarkStarts.Length
+                                let endsLen = state.RetainedLandmarkEnds.Length
                                 while readIdx < state.RetainedLandmarkCount do
-                                    let lid = state.RetainedLandmarkIds.[readIdx]
-                                    if lid >= newMinAcceptedLandmarkId then
-                                        if lid = newLandmarkId then alreadyPresent <- true
-                                        if writeIdx <> readIdx then
-                                            state.RetainedLandmarkIds.[writeIdx] <- lid
-                                            state.RetainedLandmarkStarts.[writeIdx] <- state.RetainedLandmarkStarts.[readIdx]
-                                            state.RetainedLandmarkEnds.[writeIdx] <- state.RetainedLandmarkEnds.[readIdx]
-                                            copyArrToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) state.RetainedLandmarkRootsFlat (readIdx <<< 5) HASH_LEN
-                                        writeIdx <- writeIdx + 1
+                                    if readIdx >= 0 && readIdx < idsLen && readIdx < startsLen && readIdx < endsLen then
+                                        let lid = state.RetainedLandmarkIds.[readIdx]
+                                        if lid >= newMinAcceptedLandmarkId then
+                                            if lid = newLandmarkId then alreadyPresent <- true
+                                            if writeIdx <> readIdx && writeIdx >= 0 && writeIdx < idsLen && writeIdx < startsLen && writeIdx < endsLen then
+                                                state.RetainedLandmarkIds.[writeIdx] <- lid
+                                                state.RetainedLandmarkStarts.[writeIdx] <- state.RetainedLandmarkStarts.[readIdx]
+                                                state.RetainedLandmarkEnds.[writeIdx] <- state.RetainedLandmarkEnds.[readIdx]
+                                                copyArrToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) state.RetainedLandmarkRootsFlat (readIdx <<< 5) HASH_LEN
+                                            writeIdx <- writeIdx + 1
                                     readIdx <- readIdx + 1
                                 if not alreadyPresent then
                                     if writeIdx = MAX_RETAINED_LANDMARKS then
                                         let mutable sh = 1
                                         while sh < MAX_RETAINED_LANDMARKS do
-                                            state.RetainedLandmarkIds.[sh - 1] <- state.RetainedLandmarkIds.[sh]
-                                            state.RetainedLandmarkStarts.[sh - 1] <- state.RetainedLandmarkStarts.[sh]
-                                            state.RetainedLandmarkEnds.[sh - 1] <- state.RetainedLandmarkEnds.[sh]
-                                            copyArrToArr state.RetainedLandmarkRootsFlat ((sh - 1) <<< 5) state.RetainedLandmarkRootsFlat (sh <<< 5) HASH_LEN
+                                            if sh < idsLen && sh < startsLen && sh < endsLen then
+                                                state.RetainedLandmarkIds.[sh - 1] <- state.RetainedLandmarkIds.[sh]
+                                                state.RetainedLandmarkStarts.[sh - 1] <- state.RetainedLandmarkStarts.[sh]
+                                                state.RetainedLandmarkEnds.[sh - 1] <- state.RetainedLandmarkEnds.[sh]
+                                                copyArrToArr state.RetainedLandmarkRootsFlat ((sh - 1) <<< 5) state.RetainedLandmarkRootsFlat (sh <<< 5) HASH_LEN
                                             sh <- sh + 1
                                         writeIdx <- MAX_RETAINED_LANDMARKS - 1
-                                    state.RetainedLandmarkIds.[writeIdx] <- newLandmarkId
-                                    state.RetainedLandmarkStarts.[writeIdx] <- newLandmarkStart
-                                    state.RetainedLandmarkEnds.[writeIdx] <- newLandmarkEnd
-                                    copyRoToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) newLandmarkRoot32 0 HASH_LEN
-                                    writeIdx <- writeIdx + 1
+                                    if writeIdx >= 0 && writeIdx < idsLen && writeIdx < startsLen && writeIdx < endsLen then
+                                        state.RetainedLandmarkIds.[writeIdx] <- newLandmarkId
+                                        state.RetainedLandmarkStarts.[writeIdx] <- newLandmarkStart
+                                        state.RetainedLandmarkEnds.[writeIdx] <- newLandmarkEnd
+                                        copyRoToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) newLandmarkRoot32 0 HASH_LEN
+                                        writeIdx <- writeIdx + 1
                                 state.RetainedLandmarkCount <- writeIdx
                                 state.CurrentEpoch <- newEpoch
                                 state.CurrentTreeSize <- newTreeSize
@@ -1415,17 +1442,18 @@ module MerkleTree : gradeZero =
             // Stale or future landmark MUST fail closed with StaleKeyReference (zero silent downgrade).
             Error StaleKeyReference
         else
+            let idsLen = state.RetainedLandmarkIds.Length
             let mutable foundIdx = -1
             let mutable li = 0
-            while li < state.RetainedLandmarkCount && foundIdx = -1 do
-                if state.RetainedLandmarkIds.[li] = presentedLandmarkId then
+            while li < state.RetainedLandmarkCount && li < idsLen && foundIdx = -1 do
+                if li >= 0 && state.RetainedLandmarkIds.[li] = presentedLandmarkId then
                     foundIdx <- li
                 li <- li + 1
-            if foundIdx = -1 then
+            if foundIdx < 0 || foundIdx >= state.RetainedLandmarkStarts.Length || foundIdx >= state.RetainedLandmarkEnds.Length then
                 Error StaleKeyReference
             else
                 let rootOff = foundIdx <<< 5
-                let lmkRootView = View.asReadOnly (View.slice rootOff (rootOff + HASH_LEN - 1) (View.ofArray state.RetainedLandmarkRootsFlat))
+                let lmkRootView = safeSliceRoArr state.RetainedLandmarkRootsFlat rootOff (rootOff + HASH_LEN - 1)
                 verifyDomainSubtreeInclusion
                     state.Domain
                     state.HashSuite
@@ -1483,20 +1511,23 @@ module MerkleTree : gradeZero =
     // =========================================================================
 
     let loadU64BeNonNeg (src: ReadOnlyView<int>) (off: int) : Result<int, CryptoError> =
-        let b0 = src.[off]
-        if b0 >= 128 then
-            Error InvalidPublicInput
+        if off < 0 || off + 8 > View.length src then
+            Error InvalidLength
         else
-            let v =
-                (b0 <<< 56)
-                ||| (src.[off + 1] <<< 48)
-                ||| (src.[off + 2] <<< 40)
-                ||| (src.[off + 3] <<< 32)
-                ||| (src.[off + 4] <<< 24)
-                ||| (src.[off + 5] <<< 16)
-                ||| (src.[off + 6] <<< 8)
-                ||| src.[off + 7]
-            Ok v
+            let b0 = src.[off]
+            if b0 >= 128 then
+                Error InvalidPublicInput
+            else
+                let v =
+                    (b0 <<< 56)
+                    ||| (src.[off + 1] <<< 48)
+                    ||| (src.[off + 2] <<< 40)
+                    ||| (src.[off + 3] <<< 32)
+                    ||| (src.[off + 4] <<< 24)
+                    ||| (src.[off + 5] <<< 16)
+                    ||| (src.[off + 6] <<< 8)
+                    ||| src.[off + 7]
+                Ok v
 
     let verifyPlantsCosignerSig (alg: WalletAnchorAlgorithm) (pk: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) : bool =
         let emptyCtx : int array = Array.zeroCreate 0
@@ -1551,13 +1582,13 @@ module MerkleTree : gradeZero =
                     buf.[pos] <- plantsCosignedLabel.[i]
                     pos <- pos + 1
                     i <- i + 1
-                buf.[pos] <- cLen
+                if pos >= 0 && pos < total then buf.[pos] <- cLen
                 pos <- pos + 1
                 copyRoToArr buf pos cosignerName 0 cLen
                 pos <- pos + cLen
                 storeU64Be buf pos timestamp
                 pos <- pos + 8
-                buf.[pos] <- oLen
+                if pos >= 0 && pos < total then buf.[pos] <- oLen
                 pos <- pos + 1
                 copyRoToArr buf pos logOrigin 0 oLen
                 pos <- pos + oLen
@@ -1601,26 +1632,26 @@ module MerkleTree : gradeZero =
             elif badH <> -1 then Error (InvalidOctet badH)
             else
                 // 1. Check exact 12-byte label = "subtree/v1\n\0"
-                let labelView = View.slice 0 (PLANTS_LABEL_LEN - 1) presentedCosignedMsg
+                let labelView = safeSliceRoView presentedCosignedMsg 0 (PLANTS_LABEL_LEN - 1)
                 if not (Octets.constantTimeEqual labelView (View.asReadOnly (View.ofArray plantsCosignedLabel))) then
                     Error InvalidPublicInput
                 else
                     // 2. Parse cosigner_name<1..255>, timestamp(8), log_origin<1..255>, start(8), end(8), subtree_hash(32)
-                    let cLen = presentedCosignedMsg.[PLANTS_LABEL_LEN]
+                    let cLen = if PLANTS_LABEL_LEN < msgLen then presentedCosignedMsg.[PLANTS_LABEL_LEN] else 0
                     let tsOff = PLANTS_LABEL_LEN + 1 + cLen
                     if cLen < 1 || tsOff + 9 > msgLen then
                         Error InvalidPublicInput
                     else
                         let oLenOff = tsOff + 8
-                        let oLen = presentedCosignedMsg.[oLenOff]
+                        let oLen = if oLenOff >= 0 && oLenOff < msgLen then presentedCosignedMsg.[oLenOff] else 0
                         let startOff = oLenOff + 1 + oLen
                         let endOff = startOff + 8
                         let hashOff = endOff + 8
                         if oLen < 1 || hashOff + HASH_LEN <> msgLen then
                             Error InvalidPublicInput
                         else
-                            let cView = View.slice (PLANTS_LABEL_LEN + 1) (tsOff - 1) presentedCosignedMsg
-                            let oView = View.slice (oLenOff + 1) (startOff - 1) presentedCosignedMsg
+                            let cView = safeSliceRoView presentedCosignedMsg (PLANTS_LABEL_LEN + 1) (tsOff - 1)
+                            let oView = safeSliceRoView presentedCosignedMsg (oLenOff + 1) (startOff - 1)
                             if cLen <> expCLen || oLen <> expOLen
                                || not (Octets.constantTimeEqual cView expectedCosignerName)
                                || not (Octets.constantTimeEqual oView expectedLogOrigin) then
@@ -1635,7 +1666,7 @@ module MerkleTree : gradeZero =
                                     if ts <> 0 || not (isValidSubtree msgStart msgEnd) || msgStart <> expectedStart || msgEnd <> expectedEnd then
                                         Error InvalidPublicInput
                                     else
-                                        let hView = View.slice hashOff (hashOff + HASH_LEN - 1) presentedCosignedMsg
+                                        let hView = safeSliceRoView presentedCosignedMsg hashOff (hashOff + HASH_LEN - 1)
                                         if not (Octets.constantTimeEqual hView expectedSubtreeHash32) then
                                             Error AuthenticationFailed
                                         elif not (verifyPlantsCosignerSig cosignerAlg cosignerPk presentedCosignedMsg cosignerSig) then

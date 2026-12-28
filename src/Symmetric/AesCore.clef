@@ -174,265 +174,271 @@ module AesCore : gradeZero =
 
     // Constant-time Boyar-Peralta (2012) 16-lane bitsliced AES forward SubBytes over q[0..7] (q[0]=LSB..q[7]=MSB).
     let bitsliceSboxInPlace (q: int array) : unit =
-        let u0 = q.[7]
-        let u1 = q.[6]
-        let u2 = q.[5]
-        let u3 = q.[4]
-        let u4 = q.[3]
-        let u5 = q.[2]
-        let u6 = q.[1]
-        let u7 = q.[0]
+        if q.Length >= 8 then
+            let u0 = q.[7]
+            let u1 = q.[6]
+            let u2 = q.[5]
+            let u3 = q.[4]
+            let u4 = q.[3]
+            let u5 = q.[2]
+            let u6 = q.[1]
+            let u7 = q.[0]
 
-        let y14 = u3 ^^^ u5
-        let y13 = u0 ^^^ u6
-        let y9 = u0 ^^^ u3
-        let y8 = u0 ^^^ u5
-        let t0 = u1 ^^^ u2
-        let y1 = t0 ^^^ u7
-        let y4 = y1 ^^^ u3
-        let y12 = y13 ^^^ y14
-        let y2 = y1 ^^^ u0
-        let y5 = y1 ^^^ u6
-        let y3 = y5 ^^^ y8
-        let t1 = u4 ^^^ y12
-        let y15 = t1 ^^^ u5
-        let y20 = t1 ^^^ u1
-        let y6 = y15 ^^^ u7
-        let y10 = y15 ^^^ t0
-        let y11 = y20 ^^^ y9
-        let y7 = u7 ^^^ y11
-        let y17 = y10 ^^^ y11
-        let y19 = y10 ^^^ y8
-        let y16 = t0 ^^^ y11
-        let y21 = y13 ^^^ y16
-        let y18 = u0 ^^^ y16
+            let y14 = u3 ^^^ u5
+            let y13 = u0 ^^^ u6
+            let y9 = u0 ^^^ u3
+            let y8 = u0 ^^^ u5
+            let t0 = u1 ^^^ u2
+            let y1 = t0 ^^^ u7
+            let y4 = y1 ^^^ u3
+            let y12 = y13 ^^^ y14
+            let y2 = y1 ^^^ u0
+            let y5 = y1 ^^^ u6
+            let y3 = y5 ^^^ y8
+            let t1 = u4 ^^^ y12
+            let y15 = t1 ^^^ u5
+            let y20 = t1 ^^^ u1
+            let y6 = y15 ^^^ u7
+            let y10 = y15 ^^^ t0
+            let y11 = y20 ^^^ y9
+            let y7 = u7 ^^^ y11
+            let y17 = y10 ^^^ y11
+            let y19 = y10 ^^^ y8
+            let y16 = t0 ^^^ y11
+            let y21 = y13 ^^^ y16
+            let y18 = u0 ^^^ y16
 
-        let t2 = y12 &&& y15
-        let t3 = y3 &&& y6
-        let t4 = t3 ^^^ t2
-        let t5 = y4 &&& u7
-        let t6 = t5 ^^^ t2
-        let t7 = y13 &&& y16
-        let t8 = y5 &&& y1
-        let t9 = t8 ^^^ t7
-        let t10 = y2 &&& y7
-        let t11 = t10 ^^^ t7
-        let t12 = y9 &&& y11
-        let t13 = y14 &&& y17
-        let t14 = t13 ^^^ t12
-        let t15 = y8 &&& y10
-        let t16 = t15 ^^^ t12
-        let t17 = t4 ^^^ t14
-        let t18 = t6 ^^^ t16
-        let t19 = t9 ^^^ t14
-        let t20 = t11 ^^^ t16
-        let t21 = t17 ^^^ y20
-        let t22 = t18 ^^^ y19
-        let t23 = t19 ^^^ y21
-        let t24 = t20 ^^^ y18
+            let t2 = y12 &&& y15
+            let t3 = y3 &&& y6
+            let t4 = t3 ^^^ t2
+            let t5 = y4 &&& u7
+            let t6 = t5 ^^^ t2
+            let t7 = y13 &&& y16
+            let t8 = y5 &&& y1
+            let t9 = t8 ^^^ t7
+            let t10 = y2 &&& y7
+            let t11 = t10 ^^^ t7
+            let t12 = y9 &&& y11
+            let t13 = y14 &&& y17
+            let t14 = t13 ^^^ t12
+            let t15 = y8 &&& y10
+            let t16 = t15 ^^^ t12
+            let t17 = t4 ^^^ t14
+            let t18 = t6 ^^^ t16
+            let t19 = t9 ^^^ t14
+            let t20 = t11 ^^^ t16
+            let t21 = t17 ^^^ y20
+            let t22 = t18 ^^^ y19
+            let t23 = t19 ^^^ y21
+            let t24 = t20 ^^^ y18
 
-        let t25 = t21 ^^^ t22
-        let t26 = t21 &&& t23
-        let t27 = t24 ^^^ t26
-        let t28 = t25 &&& t27
-        let t29 = t28 ^^^ t22
-        let t30 = t23 ^^^ t24
-        let t31 = t22 ^^^ t26
-        let t32 = t31 &&& t30
-        let t33 = t32 ^^^ t24
-        let t34 = t23 ^^^ t33
-        let t35 = t27 ^^^ t33
-        let t36 = t24 &&& t35
-        let t37 = t36 ^^^ t34
-        let t38 = t27 ^^^ t36
-        let t39 = t29 &&& t38
-        let t40 = t25 ^^^ t39
-        let t41 = t40 ^^^ t37
-        let t42 = t29 ^^^ t33
-        let t43 = t29 ^^^ t40
-        let t44 = t33 ^^^ t37
-        let t45 = t42 ^^^ t41
+            let t25 = t21 ^^^ t22
+            let t26 = t21 &&& t23
+            let t27 = t24 ^^^ t26
+            let t28 = t25 &&& t27
+            let t29 = t28 ^^^ t22
+            let t30 = t23 ^^^ t24
+            let t31 = t22 ^^^ t26
+            let t32 = t31 &&& t30
+            let t33 = t32 ^^^ t24
+            let t34 = t23 ^^^ t33
+            let t35 = t27 ^^^ t33
+            let t36 = t24 &&& t35
+            let t37 = t36 ^^^ t34
+            let t38 = t27 ^^^ t36
+            let t39 = t29 &&& t38
+            let t40 = t25 ^^^ t39
+            let t41 = t40 ^^^ t37
+            let t42 = t29 ^^^ t33
+            let t43 = t29 ^^^ t40
+            let t44 = t33 ^^^ t37
+            let t45 = t42 ^^^ t41
 
-        let z0 = t44 &&& y15
-        let z1 = t37 &&& y6
-        let z2 = t33 &&& u7
-        let z3 = t43 &&& y16
-        let z4 = t40 &&& y1
-        let z5 = t29 &&& y7
-        let z6 = t42 &&& y11
-        let z7 = t45 &&& y17
-        let z8 = t41 &&& y10
-        let z9 = t44 &&& y12
-        let z10 = t37 &&& y3
-        let z11 = t33 &&& y4
-        let z12 = t43 &&& y13
-        let z13 = t40 &&& y5
-        let z14 = t29 &&& y2
-        let z15 = t42 &&& y9
-        let z16 = t45 &&& y14
-        let z17 = t41 &&& y8
+            let z0 = t44 &&& y15
+            let z1 = t37 &&& y6
+            let z2 = t33 &&& u7
+            let z3 = t43 &&& y16
+            let z4 = t40 &&& y1
+            let z5 = t29 &&& y7
+            let z6 = t42 &&& y11
+            let z7 = t45 &&& y17
+            let z8 = t41 &&& y10
+            let z9 = t44 &&& y12
+            let z10 = t37 &&& y3
+            let z11 = t33 &&& y4
+            let z12 = t43 &&& y13
+            let z13 = t40 &&& y5
+            let z14 = t29 &&& y2
+            let z15 = t42 &&& y9
+            let z16 = t45 &&& y14
+            let z17 = t41 &&& y8
 
-        let t46 = z15 ^^^ z16
-        let t47 = z10 ^^^ z11
-        let t48 = z5 ^^^ z13
-        let t49 = z9 ^^^ z10
-        let t50 = z2 ^^^ z12
-        let t51 = z2 ^^^ z5
-        let t52 = z7 ^^^ z8
-        let t53 = z0 ^^^ z3
-        let t54 = z6 ^^^ z7
-        let t55 = z16 ^^^ z17
-        let t56 = z12 ^^^ t48
-        let t57 = t50 ^^^ t53
-        let t58 = z4 ^^^ t46
-        let t59 = z3 ^^^ t54
-        let t60 = t46 ^^^ t57
-        let t61 = z14 ^^^ t57
-        let t62 = t52 ^^^ t58
-        let t63 = t49 ^^^ t58
-        let t64 = z4 ^^^ t59
-        let t65 = t61 ^^^ t62
-        let t66 = z1 ^^^ t63
+            let t46 = z15 ^^^ z16
+            let t47 = z10 ^^^ z11
+            let t48 = z5 ^^^ z13
+            let t49 = z9 ^^^ z10
+            let t50 = z2 ^^^ z12
+            let t51 = z2 ^^^ z5
+            let t52 = z7 ^^^ z8
+            let t53 = z0 ^^^ z3
+            let t54 = z6 ^^^ z7
+            let t55 = z16 ^^^ z17
+            let t56 = z12 ^^^ t48
+            let t57 = t50 ^^^ t53
+            let t58 = z4 ^^^ t46
+            let t59 = z3 ^^^ t54
+            let t60 = t46 ^^^ t57
+            let t61 = z14 ^^^ t57
+            let t62 = t52 ^^^ t58
+            let t63 = t49 ^^^ t58
+            let t64 = z4 ^^^ t59
+            let t65 = t61 ^^^ t62
+            let t66 = z1 ^^^ t63
 
-        let s0 = (t59 ^^^ t63) &&& MASK16
-        let s6 = ((t56 ^^^ t62) ^^^ MASK16) &&& MASK16
-        let s7 = ((t48 ^^^ t60) ^^^ MASK16) &&& MASK16
-        let t67 = t64 ^^^ t65
-        let s3 = (t53 ^^^ t66) &&& MASK16
-        let s4 = (t51 ^^^ t66) &&& MASK16
-        let s5 = (t47 ^^^ t65) &&& MASK16
-        let s1 = ((t64 ^^^ s3) ^^^ MASK16) &&& MASK16
-        let s2 = ((t55 ^^^ t67) ^^^ MASK16) &&& MASK16
+            let s0 = (t59 ^^^ t63) &&& MASK16
+            let s6 = ((t56 ^^^ t62) ^^^ MASK16) &&& MASK16
+            let s7 = ((t48 ^^^ t60) ^^^ MASK16) &&& MASK16
+            let t67 = t64 ^^^ t65
+            let s3 = (t53 ^^^ t66) &&& MASK16
+            let s4 = (t51 ^^^ t66) &&& MASK16
+            let s5 = (t47 ^^^ t65) &&& MASK16
+            let s1 = ((t64 ^^^ s3) ^^^ MASK16) &&& MASK16
+            let s2 = ((t55 ^^^ t67) ^^^ MASK16) &&& MASK16
 
-        q.[0] <- s7
-        q.[1] <- s6
-        q.[2] <- s5
-        q.[3] <- s4
-        q.[4] <- s3
-        q.[5] <- s2
-        q.[6] <- s1
-        q.[7] <- s0
+            q.[0] <- s7
+            q.[1] <- s6
+            q.[2] <- s5
+            q.[3] <- s4
+            q.[4] <- s3
+            q.[5] <- s2
+            q.[6] <- s1
+            q.[7] <- s0
 
     // Constant-time 16-lane bitsliced GF(2^8) squaring mod (x^8 + x^4 + x^3 + x + 1).
     let gfSqInto (src: int array) (dst: int array) : unit =
-        let a0 = src.[0]
-        let a1 = src.[1]
-        let a2 = src.[2]
-        let a3 = src.[3]
-        let a4 = src.[4]
-        let a5 = src.[5]
-        let a6 = src.[6]
-        let a7 = src.[7]
-        dst.[0] <- (a0 ^^^ a4 ^^^ a6) &&& MASK16
-        dst.[1] <- (a4 ^^^ a6 ^^^ a7) &&& MASK16
-        dst.[2] <- (a1 ^^^ a5) &&& MASK16
-        dst.[3] <- (a4 ^^^ a5 ^^^ a6 ^^^ a7) &&& MASK16
-        dst.[4] <- (a2 ^^^ a4 ^^^ a7) &&& MASK16
-        dst.[5] <- (a5 ^^^ a6) &&& MASK16
-        dst.[6] <- (a3 ^^^ a5) &&& MASK16
-        dst.[7] <- (a6 ^^^ a7) &&& MASK16
+        if src.Length >= 8 && dst.Length >= 8 then
+            let a0 = src.[0]
+            let a1 = src.[1]
+            let a2 = src.[2]
+            let a3 = src.[3]
+            let a4 = src.[4]
+            let a5 = src.[5]
+            let a6 = src.[6]
+            let a7 = src.[7]
+            dst.[0] <- (a0 ^^^ a4 ^^^ a6) &&& MASK16
+            dst.[1] <- (a4 ^^^ a6 ^^^ a7) &&& MASK16
+            dst.[2] <- (a1 ^^^ a5) &&& MASK16
+            dst.[3] <- (a4 ^^^ a5 ^^^ a6 ^^^ a7) &&& MASK16
+            dst.[4] <- (a2 ^^^ a4 ^^^ a7) &&& MASK16
+            dst.[5] <- (a5 ^^^ a6) &&& MASK16
+            dst.[6] <- (a3 ^^^ a5) &&& MASK16
+            dst.[7] <- (a6 ^^^ a7) &&& MASK16
 
     // Constant-time 16-lane bitsliced GF(2^8) multiplication mod (x^8 + x^4 + x^3 + x + 1) with zero allocation.
     let gfMulInto (sc: AesScratch) (a: int array) (b: int array) (dst: int array) : unit =
         let ta = sc.InvTmpA
         let tp = sc.InvTmpP
-        let mutable i = 0
-        while i < 8 do
-            ta.[i] <- a.[i]
-            tp.[i] <- 0
-            i <- i + 1
-        let mutable k = 0
-        while k < 8 do
-            let bk = b.[k]
-            tp.[0] <- tp.[0] ^^^ (ta.[0] &&& bk)
-            tp.[1] <- tp.[1] ^^^ (ta.[1] &&& bk)
-            tp.[2] <- tp.[2] ^^^ (ta.[2] &&& bk)
-            tp.[3] <- tp.[3] ^^^ (ta.[3] &&& bk)
-            tp.[4] <- tp.[4] ^^^ (ta.[4] &&& bk)
-            tp.[5] <- tp.[5] ^^^ (ta.[5] &&& bk)
-            tp.[6] <- tp.[6] ^^^ (ta.[6] &&& bk)
-            tp.[7] <- tp.[7] ^^^ (ta.[7] &&& bk)
-            let hi = ta.[7]
-            ta.[7] <- ta.[6]
-            ta.[6] <- ta.[5]
-            ta.[5] <- ta.[4]
-            ta.[4] <- (ta.[3] ^^^ hi) &&& MASK16
-            ta.[3] <- (ta.[2] ^^^ hi) &&& MASK16
-            ta.[2] <- ta.[1]
-            ta.[1] <- (ta.[0] ^^^ hi) &&& MASK16
-            ta.[0] <- hi
-            k <- k + 1
-        i <- 0
-        while i < 8 do
-            dst.[i] <- tp.[i] &&& MASK16
-            i <- i + 1
+        if ta.Length >= 8 && tp.Length >= 8 && a.Length >= 8 && b.Length >= 8 && dst.Length >= 8 then
+            let mutable i1 = 0
+            while i1 < 8 do
+                ta.[i1] <- a.[i1]
+                tp.[i1] <- 0
+                i1 <- i1 + 1
+            let mutable k = 0
+            while k < 8 do
+                let bk = b.[k]
+                tp.[0] <- tp.[0] ^^^ (ta.[0] &&& bk)
+                tp.[1] <- tp.[1] ^^^ (ta.[1] &&& bk)
+                tp.[2] <- tp.[2] ^^^ (ta.[2] &&& bk)
+                tp.[3] <- tp.[3] ^^^ (ta.[3] &&& bk)
+                tp.[4] <- tp.[4] ^^^ (ta.[4] &&& bk)
+                tp.[5] <- tp.[5] ^^^ (ta.[5] &&& bk)
+                tp.[6] <- tp.[6] ^^^ (ta.[6] &&& bk)
+                tp.[7] <- tp.[7] ^^^ (ta.[7] &&& bk)
+                let hi = ta.[7]
+                ta.[7] <- ta.[6]
+                ta.[6] <- ta.[5]
+                ta.[5] <- ta.[4]
+                ta.[4] <- (ta.[3] ^^^ hi) &&& MASK16
+                ta.[3] <- (ta.[2] ^^^ hi) &&& MASK16
+                ta.[2] <- ta.[1]
+                ta.[1] <- (ta.[0] ^^^ hi) &&& MASK16
+                ta.[0] <- hi
+                k <- k + 1
+            let mutable i2 = 0
+            while i2 < 8 do
+                dst.[i2] <- tp.[i2] &&& MASK16
+                i2 <- i2 + 1
 
     // Constant-time 16-lane bitsliced AES Inverse SubBytes: S^{-1}(y) = (A^{-1}(y))^{254} in GF(2^8).
     // ZERO lookup tables, ZERO secret-indexed loads, ZERO branches, ZERO heap allocation.
     let bitsliceInvSboxInPlace (sc: AesScratch) (q: int array) : unit =
-        let y0 = q.[0]
-        let y1 = q.[1]
-        let y2 = q.[2]
-        let y3 = q.[3]
-        let y4 = q.[4]
-        let y5 = q.[5]
-        let y6 = q.[6]
-        let y7 = q.[7]
-        // Inverse affine map A^{-1}(y) with constant 0x05 (bits 0 and 2 inverted).
-        q.[0] <- (y2 ^^^ y5 ^^^ y7 ^^^ MASK16) &&& MASK16
-        q.[1] <- (y3 ^^^ y6 ^^^ y0) &&& MASK16
-        q.[2] <- (y4 ^^^ y7 ^^^ y1 ^^^ MASK16) &&& MASK16
-        q.[3] <- (y5 ^^^ y0 ^^^ y2) &&& MASK16
-        q.[4] <- (y6 ^^^ y1 ^^^ y3) &&& MASK16
-        q.[5] <- (y7 ^^^ y2 ^^^ y4) &&& MASK16
-        q.[6] <- (y0 ^^^ y3 ^^^ y5) &&& MASK16
-        q.[7] <- (y1 ^^^ y4 ^^^ y6) &&& MASK16
+        if q.Length >= 8 then
+            let y0 = q.[0]
+            let y1 = q.[1]
+            let y2 = q.[2]
+            let y3 = q.[3]
+            let y4 = q.[4]
+            let y5 = q.[5]
+            let y6 = q.[6]
+            let y7 = q.[7]
+            // Inverse affine map A^{-1}(y) with constant 0x05 (bits 0 and 2 inverted).
+            q.[0] <- (y2 ^^^ y5 ^^^ y7 ^^^ MASK16) &&& MASK16
+            q.[1] <- (y3 ^^^ y6 ^^^ y0) &&& MASK16
+            q.[2] <- (y4 ^^^ y7 ^^^ y1 ^^^ MASK16) &&& MASK16
+            q.[3] <- (y5 ^^^ y0 ^^^ y2) &&& MASK16
+            q.[4] <- (y6 ^^^ y1 ^^^ y3) &&& MASK16
+            q.[5] <- (y7 ^^^ y2 ^^^ y4) &&& MASK16
+            q.[6] <- (y0 ^^^ y3 ^^^ y5) &&& MASK16
+            q.[7] <- (y1 ^^^ y4 ^^^ y6) &&& MASK16
 
-        // Compute x^{254} = x^2 * x^4 * x^8 * x^16 * x^32 * x^64 * x^128 using 7 squarings + 4 muls.
-        gfSqInto q sc.InvX2                           // x^2
-        gfMulInto sc sc.InvX2 q sc.InvX3              // x^3
-        gfSqInto sc.InvX3 sc.InvAcc                   // x^6
-        gfSqInto sc.InvAcc sc.InvX12                  // x^12
-        gfMulInto sc sc.InvX12 sc.InvX3 sc.InvAcc     // x^15
-        gfSqInto sc.InvAcc sc.InvAcc                  // x^30
-        gfSqInto sc.InvAcc sc.InvAcc                  // x^60
-        gfSqInto sc.InvAcc sc.InvAcc                  // x^120
-        gfSqInto sc.InvAcc sc.InvAcc                  // x^240
-        gfMulInto sc sc.InvAcc sc.InvX12 sc.InvAcc    // x^252
-        gfMulInto sc sc.InvAcc sc.InvX2 q             // x^254
+            // Compute x^{254} = x^2 * x^4 * x^8 * x^16 * x^32 * x^64 * x^128 using 7 squarings + 4 muls.
+            gfSqInto q sc.InvX2                           // x^2
+            gfMulInto sc sc.InvX2 q sc.InvX3              // x^3
+            gfSqInto sc.InvX3 sc.InvAcc                   // x^6
+            gfSqInto sc.InvAcc sc.InvX12                  // x^12
+            gfMulInto sc sc.InvX12 sc.InvX3 sc.InvAcc     // x^15
+            gfSqInto sc.InvAcc sc.InvAcc                  // x^30
+            gfSqInto sc.InvAcc sc.InvAcc                  // x^60
+            gfSqInto sc.InvAcc sc.InvAcc                  // x^120
+            gfSqInto sc.InvAcc sc.InvAcc                  // x^240
+            gfMulInto sc sc.InvAcc sc.InvX12 sc.InvAcc    // x^252
+            gfMulInto sc sc.InvAcc sc.InvX2 q             // x^254
 
     let pack16Bytes (src: int array) (off: int) (q: int array) : unit =
-        let mutable b = 0
-        while b < 8 do
-            q.[b] <- 0
-            b <- b + 1
-        let mutable i = 0
-        while i < 16 do
-            let v = src.[off + i]
-            let bitMask = 1 <<< i
-            q.[0] <- q.[0] ||| (bitMask &&& (0 - (v &&& 1)))
-            q.[1] <- q.[1] ||| (bitMask &&& (0 - ((v >>> 1) &&& 1)))
-            q.[2] <- q.[2] ||| (bitMask &&& (0 - ((v >>> 2) &&& 1)))
-            q.[3] <- q.[3] ||| (bitMask &&& (0 - ((v >>> 3) &&& 1)))
-            q.[4] <- q.[4] ||| (bitMask &&& (0 - ((v >>> 4) &&& 1)))
-            q.[5] <- q.[5] ||| (bitMask &&& (0 - ((v >>> 5) &&& 1)))
-            q.[6] <- q.[6] ||| (bitMask &&& (0 - ((v >>> 6) &&& 1)))
-            q.[7] <- q.[7] ||| (bitMask &&& (0 - ((v >>> 7) &&& 1)))
-            i <- i + 1
+        if off >= 0 && off + 16 <= src.Length && q.Length >= 8 then
+            let mutable b = 0
+            while b < 8 do
+                q.[b] <- 0
+                b <- b + 1
+            let mutable i = 0
+            while i < 16 do
+                let v = src.[off + i]
+                let bitMask = 1 <<< i
+                q.[0] <- q.[0] ||| (bitMask &&& (0 - (v &&& 1)))
+                q.[1] <- q.[1] ||| (bitMask &&& (0 - ((v >>> 1) &&& 1)))
+                q.[2] <- q.[2] ||| (bitMask &&& (0 - ((v >>> 2) &&& 1)))
+                q.[3] <- q.[3] ||| (bitMask &&& (0 - ((v >>> 3) &&& 1)))
+                q.[4] <- q.[4] ||| (bitMask &&& (0 - ((v >>> 4) &&& 1)))
+                q.[5] <- q.[5] ||| (bitMask &&& (0 - ((v >>> 5) &&& 1)))
+                q.[6] <- q.[6] ||| (bitMask &&& (0 - ((v >>> 6) &&& 1)))
+                q.[7] <- q.[7] ||| (bitMask &&& (0 - ((v >>> 7) &&& 1)))
+                i <- i + 1
 
     let unpack16Bytes (q: int array) (dst: int array) : unit =
-        let mutable i = 0
-        while i < 16 do
-            let b0 = (q.[0] >>> i) &&& 1
-            let b1 = (q.[1] >>> i) &&& 1
-            let b2 = (q.[2] >>> i) &&& 1
-            let b3 = (q.[3] >>> i) &&& 1
-            let b4 = (q.[4] >>> i) &&& 1
-            let b5 = (q.[5] >>> i) &&& 1
-            let b6 = (q.[6] >>> i) &&& 1
-            let b7 = (q.[7] >>> i) &&& 1
-            dst.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
-            i <- i + 1
+        if q.Length >= 8 && dst.Length >= 16 then
+            let mutable i = 0
+            while i < 16 do
+                let b0 = (q.[0] >>> i) &&& 1
+                let b1 = (q.[1] >>> i) &&& 1
+                let b2 = (q.[2] >>> i) &&& 1
+                let b3 = (q.[3] >>> i) &&& 1
+                let b4 = (q.[4] >>> i) &&& 1
+                let b5 = (q.[5] >>> i) &&& 1
+                let b6 = (q.[6] >>> i) &&& 1
+                let b7 = (q.[7] >>> i) &&& 1
+                dst.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
+                i <- i + 1
 
     let bitsliceSboxByte (b: int) : int =
         let q : int array = Array.zeroCreate 8
@@ -472,36 +478,53 @@ module AesCore : gradeZero =
         res
 
     let subWord4InPlace (tmp4: int array) (qTmp: int array) : unit =
-        let mutable b = 0
-        while b < 8 do
-            qTmp.[b] <- 0
-            b <- b + 1
-        let mutable i = 0
-        while i < 4 do
-            let v = tmp4.[i]
-            let bitMask = 1 <<< i
-            qTmp.[0] <- qTmp.[0] ||| (bitMask &&& (0 - (v &&& 1)))
-            qTmp.[1] <- qTmp.[1] ||| (bitMask &&& (0 - ((v >>> 1) &&& 1)))
-            qTmp.[2] <- qTmp.[2] ||| (bitMask &&& (0 - ((v >>> 2) &&& 1)))
-            qTmp.[3] <- qTmp.[3] ||| (bitMask &&& (0 - ((v >>> 3) &&& 1)))
-            qTmp.[4] <- qTmp.[4] ||| (bitMask &&& (0 - ((v >>> 4) &&& 1)))
-            qTmp.[5] <- qTmp.[5] ||| (bitMask &&& (0 - ((v >>> 5) &&& 1)))
-            qTmp.[6] <- qTmp.[6] ||| (bitMask &&& (0 - ((v >>> 6) &&& 1)))
-            qTmp.[7] <- qTmp.[7] ||| (bitMask &&& (0 - ((v >>> 7) &&& 1)))
-            i <- i + 1
-        bitsliceSboxInPlace qTmp
-        i <- 0
-        while i < 4 do
-            let b0 = (qTmp.[0] >>> i) &&& 1
-            let b1 = (qTmp.[1] >>> i) &&& 1
-            let b2 = (qTmp.[2] >>> i) &&& 1
-            let b3 = (qTmp.[3] >>> i) &&& 1
-            let b4 = (qTmp.[4] >>> i) &&& 1
-            let b5 = (qTmp.[5] >>> i) &&& 1
-            let b6 = (qTmp.[6] >>> i) &&& 1
-            let b7 = (qTmp.[7] >>> i) &&& 1
-            tmp4.[i] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
-            i <- i + 1
+        if tmp4.Length >= 4 && qTmp.Length >= 8 then
+            let mutable b = 0
+            while b < 8 do
+                qTmp.[b] <- 0
+                b <- b + 1
+            let mutable i1 = 0
+            while i1 < 4 do
+                let v = tmp4.[i1]
+                let bitMask = 1 <<< i1
+                qTmp.[0] <- qTmp.[0] ||| (bitMask &&& (0 - (v &&& 1)))
+                qTmp.[1] <- qTmp.[1] ||| (bitMask &&& (0 - ((v >>> 1) &&& 1)))
+                qTmp.[2] <- qTmp.[2] ||| (bitMask &&& (0 - ((v >>> 2) &&& 1)))
+                qTmp.[3] <- qTmp.[3] ||| (bitMask &&& (0 - ((v >>> 3) &&& 1)))
+                qTmp.[4] <- qTmp.[4] ||| (bitMask &&& (0 - ((v >>> 4) &&& 1)))
+                qTmp.[5] <- qTmp.[5] ||| (bitMask &&& (0 - ((v >>> 5) &&& 1)))
+                qTmp.[6] <- qTmp.[6] ||| (bitMask &&& (0 - ((v >>> 6) &&& 1)))
+                qTmp.[7] <- qTmp.[7] ||| (bitMask &&& (0 - ((v >>> 7) &&& 1)))
+                i1 <- i1 + 1
+            bitsliceSboxInPlace qTmp
+            let mutable i2 = 0
+            while i2 < 4 do
+                let b0 = (qTmp.[0] >>> i2) &&& 1
+                let b1 = (qTmp.[1] >>> i2) &&& 1
+                let b2 = (qTmp.[2] >>> i2) &&& 1
+                let b3 = (qTmp.[3] >>> i2) &&& 1
+                let b4 = (qTmp.[4] >>> i2) &&& 1
+                let b5 = (qTmp.[5] >>> i2) &&& 1
+                let b6 = (qTmp.[6] >>> i2) &&& 1
+                let b7 = (qTmp.[7] >>> i2) &&& 1
+                tmp4.[i2] <- b0 ||| (b1 <<< 1) ||| (b2 <<< 2) ||| (b3 <<< 3) ||| (b4 <<< 4) ||| (b5 <<< 5) ||| (b6 <<< 6) ||| (b7 <<< 7)
+                i2 <- i2 + 1
+
+    let copyKeyToBuf (src: ReadOnlyView<int>) (dst: int array) (len: int) : unit =
+        if len > 0 && len <= View.length src && len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let copyArrToViewLen (src: int array) (dst: View<int>) (len: int) : unit =
+        if len > 0 && len <= src.Length && len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[i]
+                i <- i + 1
 
     // Unified FIPS 197 AES-128 / AES-192 / AES-256 key expansion into preallocated scratch.
     // Records sc.Nr internally (10, 12, or 14) and wipes sc cleanly on any validation error.
@@ -516,25 +539,27 @@ module AesCore : gradeZero =
                 zeroizeScratch sc
                 Error (InvalidOctet badK)
             else
-                let nk = kLen >>> 2
+                let nk = if kLen = 16 then 4 elif kLen = 24 then 6 else 8
                 let nr = nk + 6
                 let totalWords = (nr + 1) * 4
                 let wBytes = sc.WBytes240
                 let tmp4 = sc.Tmp4
                 let qTmp = sc.QTmp8
                 let rks = sc.Rks120
+                if wBytes.Length < 240 || tmp4.Length < 4 || qTmp.Length < 8 || rks.Length < 120 then
+                    zeroizeScratch sc
+                    Error InvalidLength
+                else
                 Octets.zeroize (View.ofArray rks)
-                let mutable i = 0
-                while i < kLen do
-                    wBytes.[i] <- key.[i]
-                    i <- i + 1
+                copyKeyToBuf key wBytes kLen
                 let mutable wordIdx = nk
                 while wordIdx < totalWords do
                     let prevOff = (wordIdx - 1) * 4
-                    tmp4.[0] <- wBytes.[prevOff]
-                    tmp4.[1] <- wBytes.[prevOff + 1]
-                    tmp4.[2] <- wBytes.[prevOff + 2]
-                    tmp4.[3] <- wBytes.[prevOff + 3]
+                    if prevOff >= 0 && prevOff + 4 <= 240 then
+                        tmp4.[0] <- wBytes.[prevOff]
+                        tmp4.[1] <- wBytes.[prevOff + 1]
+                        tmp4.[2] <- wBytes.[prevOff + 2]
+                        tmp4.[3] <- wBytes.[prevOff + 3]
                     let rem = wordIdx % nk
                     if rem = 0 then
                         let t0 = tmp4.[0]
@@ -543,24 +568,26 @@ module AesCore : gradeZero =
                         tmp4.[2] <- tmp4.[3]
                         tmp4.[3] <- t0
                         subWord4InPlace tmp4 qTmp
-                        tmp4.[0] <- tmp4.[0] ^^^ rconTable.[(wordIdx / nk) - 1]
+                        tmp4.[0] <- tmp4.[0] ^^^ rconTable.[((wordIdx / nk) - 1) &&& 15]
                     elif nk = 8 && rem = 4 then
                         subWord4InPlace tmp4 qTmp
                     let curOff = wordIdx * 4
                     let backOff = (wordIdx - nk) * 4
-                    wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
-                    wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
-                    wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
-                    wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
+                    if curOff >= 0 && curOff + 4 <= 240 && backOff >= 0 && backOff + 4 <= 240 then
+                        wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
+                        wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
+                        wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
+                        wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
                     wordIdx <- wordIdx + 1
                 let mutable r = 0
                 while r <= nr do
                     pack16Bytes wBytes (r * 16) qTmp
                     let rkOff = r * 8
-                    let mutable b = 0
-                    while b < 8 do
-                        rks.[rkOff + b] <- qTmp.[b]
-                        b <- b + 1
+                    if rkOff >= 0 && rkOff + 8 <= 120 then
+                        let mutable b = 0
+                        while b < 8 do
+                            rks.[rkOff + b] <- qTmp.[b]
+                            b <- b + 1
                     r <- r + 1
                 Octets.zeroize (View.ofArray wBytes)
                 Octets.zeroize (View.ofArray tmp4)
@@ -569,81 +596,84 @@ module AesCore : gradeZero =
                 Ok ()
 
     let shiftRowsInPlace (q: int array) : unit =
-        let mutable b = 0
-        while b < 8 do
-            let x = q.[b]
-            q.[b] <-
-                (x &&& 4369)
-                ||| ((x &&& 8736) >>> 4) ||| ((x &&& 2) <<< 12)
-                ||| ((x &&& 17408) >>> 8) ||| ((x &&& 68) <<< 8)
-                ||| ((x &&& 32768) >>> 12) ||| ((x &&& 2184) <<< 4)
-            b <- b + 1
+        if q.Length >= 8 then
+            let mutable b = 0
+            while b < 8 do
+                let x = q.[b]
+                q.[b] <-
+                    (x &&& 4369)
+                    ||| ((x &&& 8736) >>> 4) ||| ((x &&& 2) <<< 12)
+                    ||| ((x &&& 17408) >>> 8) ||| ((x &&& 68) <<< 8)
+                    ||| ((x &&& 32768) >>> 12) ||| ((x &&& 2184) <<< 4)
+                b <- b + 1
 
     let invShiftRowsInPlace (q: int array) : unit =
-        let mutable b = 0
-        while b < 8 do
-            let x = q.[b]
-            q.[b] <-
-                (x &&& 4369)
-                ||| ((x &&& 546) <<< 4) ||| ((x &&& 8192) >>> 12)
-                ||| ((x &&& 68) <<< 8) ||| ((x &&& 17408) >>> 8)
-                ||| ((x &&& 34944) >>> 4) ||| ((x &&& 8) <<< 12)
-            b <- b + 1
+        if q.Length >= 8 then
+            let mutable b = 0
+            while b < 8 do
+                let x = q.[b]
+                q.[b] <-
+                    (x &&& 4369)
+                    ||| ((x &&& 546) <<< 4) ||| ((x &&& 8192) >>> 12)
+                    ||| ((x &&& 68) <<< 8) ||| ((x &&& 17408) >>> 8)
+                    ||| ((x &&& 34944) >>> 4) ||| ((x &&& 8) <<< 12)
+                b <- b + 1
 
     let mixColumnsInPlace (q: int array) : unit =
-        let q0 = q.[0]
-        let q1 = q.[1]
-        let q2 = q.[2]
-        let q3 = q.[3]
-        let q4 = q.[4]
-        let q5 = q.[5]
-        let q6 = q.[6]
-        let q7 = q.[7]
+        if q.Length >= 8 then
+            let q0 = q.[0]
+            let q1 = q.[1]
+            let q2 = q.[2]
+            let q3 = q.[3]
+            let q4 = q.[4]
+            let q5 = q.[5]
+            let q6 = q.[6]
+            let q7 = q.[7]
 
-        let r1_0 = ((q0 &&& 61166) >>> 1) ||| ((q0 &&& 4369) <<< 3)
-        let r1_1 = ((q1 &&& 61166) >>> 1) ||| ((q1 &&& 4369) <<< 3)
-        let r1_2 = ((q2 &&& 61166) >>> 1) ||| ((q2 &&& 4369) <<< 3)
-        let r1_3 = ((q3 &&& 61166) >>> 1) ||| ((q3 &&& 4369) <<< 3)
-        let r1_4 = ((q4 &&& 61166) >>> 1) ||| ((q4 &&& 4369) <<< 3)
-        let r1_5 = ((q5 &&& 61166) >>> 1) ||| ((q5 &&& 4369) <<< 3)
-        let r1_6 = ((q6 &&& 61166) >>> 1) ||| ((q6 &&& 4369) <<< 3)
-        let r1_7 = ((q7 &&& 61166) >>> 1) ||| ((q7 &&& 4369) <<< 3)
+            let r1_0 = ((q0 &&& 61166) >>> 1) ||| ((q0 &&& 4369) <<< 3)
+            let r1_1 = ((q1 &&& 61166) >>> 1) ||| ((q1 &&& 4369) <<< 3)
+            let r1_2 = ((q2 &&& 61166) >>> 1) ||| ((q2 &&& 4369) <<< 3)
+            let r1_3 = ((q3 &&& 61166) >>> 1) ||| ((q3 &&& 4369) <<< 3)
+            let r1_4 = ((q4 &&& 61166) >>> 1) ||| ((q4 &&& 4369) <<< 3)
+            let r1_5 = ((q5 &&& 61166) >>> 1) ||| ((q5 &&& 4369) <<< 3)
+            let r1_6 = ((q6 &&& 61166) >>> 1) ||| ((q6 &&& 4369) <<< 3)
+            let r1_7 = ((q7 &&& 61166) >>> 1) ||| ((q7 &&& 4369) <<< 3)
 
-        let r2_0 = ((q0 &&& 52428) >>> 2) ||| ((q0 &&& 13107) <<< 2)
-        let r2_1 = ((q1 &&& 52428) >>> 2) ||| ((q1 &&& 13107) <<< 2)
-        let r2_2 = ((q2 &&& 52428) >>> 2) ||| ((q2 &&& 13107) <<< 2)
-        let r2_3 = ((q3 &&& 52428) >>> 2) ||| ((q3 &&& 13107) <<< 2)
-        let r2_4 = ((q4 &&& 52428) >>> 2) ||| ((q4 &&& 13107) <<< 2)
-        let r2_5 = ((q5 &&& 52428) >>> 2) ||| ((q5 &&& 13107) <<< 2)
-        let r2_6 = ((q6 &&& 52428) >>> 2) ||| ((q6 &&& 13107) <<< 2)
-        let r2_7 = ((q7 &&& 52428) >>> 2) ||| ((q7 &&& 13107) <<< 2)
+            let r2_0 = ((q0 &&& 52428) >>> 2) ||| ((q0 &&& 13107) <<< 2)
+            let r2_1 = ((q1 &&& 52428) >>> 2) ||| ((q1 &&& 13107) <<< 2)
+            let r2_2 = ((q2 &&& 52428) >>> 2) ||| ((q2 &&& 13107) <<< 2)
+            let r2_3 = ((q3 &&& 52428) >>> 2) ||| ((q3 &&& 13107) <<< 2)
+            let r2_4 = ((q4 &&& 52428) >>> 2) ||| ((q4 &&& 13107) <<< 2)
+            let r2_5 = ((q5 &&& 52428) >>> 2) ||| ((q5 &&& 13107) <<< 2)
+            let r2_6 = ((q6 &&& 52428) >>> 2) ||| ((q6 &&& 13107) <<< 2)
+            let r2_7 = ((q7 &&& 52428) >>> 2) ||| ((q7 &&& 13107) <<< 2)
 
-        let r3_0 = ((q0 &&& 34952) >>> 3) ||| ((q0 &&& 30583) <<< 1)
-        let r3_1 = ((q1 &&& 34952) >>> 3) ||| ((q1 &&& 30583) <<< 1)
-        let r3_2 = ((q2 &&& 34952) >>> 3) ||| ((q2 &&& 30583) <<< 1)
-        let r3_3 = ((q3 &&& 34952) >>> 3) ||| ((q3 &&& 30583) <<< 1)
-        let r3_4 = ((q4 &&& 34952) >>> 3) ||| ((q4 &&& 30583) <<< 1)
-        let r3_5 = ((q5 &&& 34952) >>> 3) ||| ((q5 &&& 30583) <<< 1)
-        let r3_6 = ((q6 &&& 34952) >>> 3) ||| ((q6 &&& 30583) <<< 1)
-        let r3_7 = ((q7 &&& 34952) >>> 3) ||| ((q7 &&& 30583) <<< 1)
+            let r3_0 = ((q0 &&& 34952) >>> 3) ||| ((q0 &&& 30583) <<< 1)
+            let r3_1 = ((q1 &&& 34952) >>> 3) ||| ((q1 &&& 30583) <<< 1)
+            let r3_2 = ((q2 &&& 34952) >>> 3) ||| ((q2 &&& 30583) <<< 1)
+            let r3_3 = ((q3 &&& 34952) >>> 3) ||| ((q3 &&& 30583) <<< 1)
+            let r3_4 = ((q4 &&& 34952) >>> 3) ||| ((q4 &&& 30583) <<< 1)
+            let r3_5 = ((q5 &&& 34952) >>> 3) ||| ((q5 &&& 30583) <<< 1)
+            let r3_6 = ((q6 &&& 34952) >>> 3) ||| ((q6 &&& 30583) <<< 1)
+            let r3_7 = ((q7 &&& 34952) >>> 3) ||| ((q7 &&& 30583) <<< 1)
 
-        let d0 = q0 ^^^ r1_0
-        let d1 = q1 ^^^ r1_1
-        let d2 = q2 ^^^ r1_2
-        let d3 = q3 ^^^ r1_3
-        let d4 = q4 ^^^ r1_4
-        let d5 = q5 ^^^ r1_5
-        let d6 = q6 ^^^ r1_6
-        let d7 = q7 ^^^ r1_7
+            let d0 = q0 ^^^ r1_0
+            let d1 = q1 ^^^ r1_1
+            let d2 = q2 ^^^ r1_2
+            let d3 = q3 ^^^ r1_3
+            let d4 = q4 ^^^ r1_4
+            let d5 = q5 ^^^ r1_5
+            let d6 = q6 ^^^ r1_6
+            let d7 = q7 ^^^ r1_7
 
-        q.[0] <- d7 ^^^ r1_0 ^^^ r2_0 ^^^ r3_0
-        q.[1] <- (d0 ^^^ d7) ^^^ r1_1 ^^^ r2_1 ^^^ r3_1
-        q.[2] <- d1 ^^^ r1_2 ^^^ r2_2 ^^^ r3_2
-        q.[3] <- (d2 ^^^ d7) ^^^ r1_3 ^^^ r2_3 ^^^ r3_3
-        q.[4] <- (d3 ^^^ d7) ^^^ r1_4 ^^^ r2_4 ^^^ r3_4
-        q.[5] <- d4 ^^^ r1_5 ^^^ r2_5 ^^^ r3_5
-        q.[6] <- d5 ^^^ r1_6 ^^^ r2_6 ^^^ r3_6
-        q.[7] <- d6 ^^^ r1_7 ^^^ r2_7 ^^^ r3_7
+            q.[0] <- d7 ^^^ r1_0 ^^^ r2_0 ^^^ r3_0
+            q.[1] <- (d0 ^^^ d7) ^^^ r1_1 ^^^ r2_1 ^^^ r3_1
+            q.[2] <- d1 ^^^ r1_2 ^^^ r2_2 ^^^ r3_2
+            q.[3] <- (d2 ^^^ d7) ^^^ r1_3 ^^^ r2_3 ^^^ r3_3
+            q.[4] <- (d3 ^^^ d7) ^^^ r1_4 ^^^ r2_4 ^^^ r3_4
+            q.[5] <- d4 ^^^ r1_5 ^^^ r2_5 ^^^ r3_5
+            q.[6] <- d5 ^^^ r1_6 ^^^ r2_6 ^^^ r3_6
+            q.[7] <- d6 ^^^ r1_7 ^^^ r2_7 ^^^ r3_7
 
     // Exact inverse of MixColumns: MixColumns^4 = I in GF(2^8)[x]/(x^4 + 1).
     let invMixColumnsInPlace (q: int array) : unit =
@@ -653,14 +683,15 @@ module AesCore : gradeZero =
 
     let addRoundKeyInPlace (q: int array) (rks: int array) (round: int) : unit =
         let off = round * 8
-        q.[0] <- q.[0] ^^^ rks.[off]
-        q.[1] <- q.[1] ^^^ rks.[off + 1]
-        q.[2] <- q.[2] ^^^ rks.[off + 2]
-        q.[3] <- q.[3] ^^^ rks.[off + 3]
-        q.[4] <- q.[4] ^^^ rks.[off + 4]
-        q.[5] <- q.[5] ^^^ rks.[off + 5]
-        q.[6] <- q.[6] ^^^ rks.[off + 6]
-        q.[7] <- q.[7] ^^^ rks.[off + 7]
+        if q.Length >= 8 && off >= 0 && off + 8 <= rks.Length then
+            q.[0] <- q.[0] ^^^ rks.[off]
+            q.[1] <- q.[1] ^^^ rks.[off + 1]
+            q.[2] <- q.[2] ^^^ rks.[off + 2]
+            q.[3] <- q.[3] ^^^ rks.[off + 3]
+            q.[4] <- q.[4] ^^^ rks.[off + 4]
+            q.[5] <- q.[5] ^^^ rks.[off + 5]
+            q.[6] <- q.[6] ^^^ rks.[off + 6]
+            q.[7] <- q.[7] ^^^ rks.[off + 7]
 
     let encryptBlockWithScratch (sc: AesScratch) (inBlock16: int array) (outBlock16: int array) : unit =
         let nr = sc.Nr
@@ -730,15 +761,9 @@ module AesCore : gradeZero =
                     Octets.zeroize outBlock16
                     Error e
                 | Ok () ->
-                    let mutable i = 0
-                    while i < 16 do
-                        sc.Blk16.[i] <- block16.[i]
-                        i <- i + 1
+                    copyKeyToBuf block16 sc.Blk16 16
                     encryptBlockWithScratch sc sc.Blk16 sc.Ks16
-                    i <- 0
-                    while i < 16 do
-                        outBlock16.[i] <- sc.Ks16.[i]
-                        i <- i + 1
+                    copyArrToViewLen sc.Ks16 outBlock16 16
                     zeroizeScratch sc
                     Ok ()
 
@@ -759,15 +784,9 @@ module AesCore : gradeZero =
                     Octets.zeroize outBlock16
                     Error e
                 | Ok () ->
-                    let mutable i = 0
-                    while i < 16 do
-                        sc.Blk16.[i] <- block16.[i]
-                        i <- i + 1
+                    copyKeyToBuf block16 sc.Blk16 16
                     decryptBlockWithScratch sc sc.Blk16 sc.Ks16
-                    i <- 0
-                    while i < 16 do
-                        outBlock16.[i] <- sc.Ks16.[i]
-                        i <- i + 1
+                    copyArrToViewLen sc.Ks16 outBlock16 16
                     zeroizeScratch sc
                     Ok ()
 
@@ -892,11 +911,20 @@ module AesCore : gradeZero =
             Octets.zeroize (View.ofArray out16)
             Octets.zeroize (View.ofArray tmp16)
 
+    let copyRoSliceToBlk (src: ReadOnlyView<int>) (off: int) (dst: int array) (len: int) : unit =
+        if off >= 0 && len > 0 && len <= dst.Length && off + len <= View.length src then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[off + i]
+                i <- i + 1
+
     let ghashUpdateView (yW: int array) (hW: int array) (blk16: int array) (zW: int array) (vW: int array) (src: ReadOnlyView<int>) : unit =
         if yW.Length >= 4 && hW.Length >= 4 && blk16.Length >= 16 && zW.Length >= 4 && vW.Length >= 4 then
             let len = View.length src
             let mutable off = 0
             while len - off >= 16 do
+                invariant (0 <= off && off <= len)
                 let mutable i = 0
                 while i < 16 do
                     blk16.[i] <- src.[off + i]
@@ -904,15 +932,12 @@ module AesCore : gradeZero =
                 ghashBlockBytes yW hW blk16 zW vW
                 off <- off + 16
             let rem = len - off
-            if rem > 0 then
-                let mutable i = 0
-                while i < 16 do
-                    blk16.[i] <- 0
-                    i <- i + 1
-                i <- 0
-                while i < rem do
-                    blk16.[i] <- src.[off + i]
-                    i <- i + 1
+            if rem > 0 && rem < 16 && off >= 0 && off + rem <= View.length src then
+                let mutable z = 0
+                while z < 16 do
+                    blk16.[z] <- 0
+                    z <- z + 1
+                copyRoSliceToBlk src off blk16 rem
                 ghashBlockBytes yW hW blk16 zW vW
             Octets.zeroize (View.ofArray blk16)
             Octets.zeroize (View.ofArray zW)
@@ -930,24 +955,26 @@ module AesCore : gradeZero =
     let initGcmSubkey (sc: AesScratch) : unit =
         Octets.zeroize (View.ofArray sc.Blk16)
         encryptBlockWithScratch sc sc.Blk16 sc.Ks16
-        sc.HW4.[0] <- loadU32BeArray sc.Ks16 0
-        sc.HW4.[1] <- loadU32BeArray sc.Ks16 4
-        sc.HW4.[2] <- loadU32BeArray sc.Ks16 8
-        sc.HW4.[3] <- loadU32BeArray sc.Ks16 12
+        if sc.HW4.Length >= 4 then
+            sc.HW4.[0] <- loadU32BeArray sc.Ks16 0
+            sc.HW4.[1] <- loadU32BeArray sc.Ks16 4
+            sc.HW4.[2] <- loadU32BeArray sc.Ks16 8
+            sc.HW4.[3] <- loadU32BeArray sc.Ks16 12
         Octets.zeroize (View.ofArray sc.Ks16)
 
     let computeJ0 (sc: AesScratch) (iv: ReadOnlyView<int>) : unit =
         let ivLen = View.length iv
-        if ivLen = 12 then
+        if ivLen = 12 && sc.J0_16.Length >= 16 then
             let mutable i = 0
             while i < 12 do
+                invariant (0 <= i && i <= 12)
                 sc.J0_16.[i] <- iv.[i]
                 i <- i + 1
             sc.J0_16.[12] <- 0
             sc.J0_16.[13] <- 0
             sc.J0_16.[14] <- 0
             sc.J0_16.[15] <- 1
-        else
+        elif sc.Blk16.Length >= 16 && sc.YW4.Length >= 4 then
             Octets.zeroize (View.ofArray sc.YW4)
             ghashUpdateView sc.YW4 sc.HW4 sc.Blk16 sc.GhashZ4 sc.GhashV4 iv
             let mutable i = 0
@@ -963,29 +990,32 @@ module AesCore : gradeZero =
             Octets.zeroize (View.ofArray sc.YW4)
             Octets.zeroize (View.ofArray sc.Blk16)
 
+    let xorKsBlock (tmpIn: int array) (ks16: int array) (output: View<int>) (off: int) (take: int) : unit =
+        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= tmpIn.Length && off + take <= View.length output then
+            let mutable k = 0
+            while k < take do
+                invariant (0 <= k && k <= take)
+                output.[off + k] <- tmpIn.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+
     // Overlap-safe GCTR: snapshots input into private tmpIn before writing output so partially overlapping
     // input/output views (e.g., output shifted +1 byte after input) never overwrite unread input bytes.
     let gctrXorInto (sc: AesScratch) (input: ReadOnlyView<int>) (output: View<int>) : unit =
         let len = View.length input
         let tmpIn : int array = Array.zeroCreate len
-        let mutable i = 0
-        while i < len do
-            tmpIn.[i] <- input.[i]
-            i <- i + 1
-        i <- 0
-        while i < 16 do
-            sc.Ctr16.[i] <- sc.J0_16.[i]
-            i <- i + 1
+        copyKeyToBuf input tmpIn len
+        if sc.Ctr16.Length >= 16 && sc.J0_16.Length >= 16 then
+            let mutable i = 0
+            while i < 16 do
+                sc.Ctr16.[i] <- sc.J0_16.[i]
+                i <- i + 1
         let mutable off = 0
         while off < len do
             inc32InPlace sc.Ctr16
             encryptBlockWithScratch sc sc.Ctr16 sc.Ks16
             let rem = len - off
             let take = if rem < 16 then rem else 16
-            let mutable k = 0
-            while k < take do
-                output.[off + k] <- tmpIn.[off + k] ^^^ sc.Ks16.[k]
-                k <- k + 1
+            xorKsBlock tmpIn sc.Ks16 output off take
             Octets.zeroize (View.ofArray sc.Ks16)
             off <- off + take
         Octets.zeroize (View.ofArray tmpIn)
@@ -999,14 +1029,16 @@ module AesCore : gradeZero =
         storeU64BeArray sc.Blk16 8 ((View.length ct) <<< 3)
         ghashBlockBytes sc.YW4 sc.HW4 sc.Blk16 sc.GhashZ4 sc.GhashV4
         encryptBlockWithScratch sc sc.J0_16 sc.EJ0_16
-        storeU32BeArray sc.Blk16 0 sc.YW4.[0]
-        storeU32BeArray sc.Blk16 4 sc.YW4.[1]
-        storeU32BeArray sc.Blk16 8 sc.YW4.[2]
-        storeU32BeArray sc.Blk16 12 sc.YW4.[3]
-        let mutable i = 0
-        while i < 16 do
-            sc.Tag16.[i] <- sc.Blk16.[i] ^^^ sc.EJ0_16.[i]
-            i <- i + 1
+        if sc.YW4.Length >= 4 then
+            storeU32BeArray sc.Blk16 0 sc.YW4.[0]
+            storeU32BeArray sc.Blk16 4 sc.YW4.[1]
+            storeU32BeArray sc.Blk16 8 sc.YW4.[2]
+            storeU32BeArray sc.Blk16 12 sc.YW4.[3]
+        if sc.Tag16.Length >= 16 && sc.Blk16.Length >= 16 && sc.EJ0_16.Length >= 16 then
+            let mutable i = 0
+            while i < 16 do
+                sc.Tag16.[i] <- sc.Blk16.[i] ^^^ sc.EJ0_16.[i]
+                i <- i + 1
         Octets.zeroize (View.ofArray sc.YW4)
         Octets.zeroize (View.ofArray sc.Blk16)
         Octets.zeroize (View.ofArray sc.EJ0_16)
@@ -1062,14 +1094,8 @@ module AesCore : gradeZero =
                     computeJ0 sc iv
                     gctrXorInto sc plaintext (View.ofArray tmpCt)
                     computeGcmTag sc aad (View.asReadOnly (View.ofArray tmpCt))
-                    let mutable i = 0
-                    while i < ptLen do
-                        outCiphertext.[i] <- tmpCt.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < 16 do
-                        outTag16.[i] <- sc.Tag16.[i]
-                        i <- i + 1
+                    copyArrToViewLen tmpCt outCiphertext ptLen
+                    copyArrToViewLen sc.Tag16 outTag16 16
                     Octets.zeroize (View.ofArray tmpCt)
                     zeroizeScratch sc
                     Ok ()

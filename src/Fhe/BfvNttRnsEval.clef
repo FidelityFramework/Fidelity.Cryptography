@@ -369,8 +369,9 @@ module BfvNttRnsEval : gradeZero =
                 let mutable i = 0
                 while i < degreeN do
                     let br = bitReverse i logN
-                    psiBr.[br] <- cur
-                    psiInvBr.[br] <- curInv
+                    if br >= 0 && br < degreeN then
+                        psiBr.[br] <- cur
+                        psiInvBr.[br] <- curInv
                     cur <- mulModPlan modulusP barrettMu isT65537 cur zeta2N
                     curInv <- mulModPlan modulusP barrettMu isT65537 curInv zetaInv
                     i <- i + 1
@@ -390,16 +391,19 @@ module BfvNttRnsEval : gradeZero =
 
     // Branchless full-pass canonical validation over [0, p-1] (zero secret-dependent branches).
     let findFirstNonCanonical (n: int) (p: int) (v: ReadOnlyView<int>) : int =
-        let pMinus1 = p - 1
-        let mutable badIdx = -1
-        let mutable i = 0
-        while i < n do
-            let x = v.[i]
-            let isBad = (x >>> 63) ||| ((pMinus1 - x) >>> 63)
-            let isFirst = isBad &&& (badIdx >>> 63)
-            badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
-            i <- i + 1
-        badIdx
+        if n < 0 || n > View.length v then 0
+        else
+            let pMinus1 = p - 1
+            let mutable badIdx = -1
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                let x = v.[i]
+                let isBad = (x >>> 63) ||| ((pMinus1 - x) >>> 63)
+                let isFirst = isBad &&& (badIdx >>> 63)
+                badIdx <- (i &&& isFirst) ||| (badIdx &&& (~~~isFirst))
+                i <- i + 1
+            badIdx
 
     // In-place Cooley-Tukey merged-twist forward negacyclic NTT (untiled reference).
     let nttForwardRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
@@ -408,24 +412,27 @@ module BfvNttRnsEval : gradeZero =
         let mu = plan.BarrettMu
         let isT = plan.IsT65537
         let psi = plan.PsiBr
-        let mutable m = 1
-        let mutable halfLen = n >>> 1
-        while halfLen >= 1 do
-            let step = halfLen <<< 1
-            let mutable start = 0
-            while start < n do
-                let w = psi.[m]
-                m <- m + 1
-                let mutable j = start
-                let limit = start + halfLen
-                while j < limit do
-                    let u = buf.[j]
-                    let v = mulModPlan p mu isT buf.[j + halfLen] w
-                    buf.[j] <- ctAddMod p u v
-                    buf.[j + halfLen] <- ctSubMod p u v
-                    j <- j + 1
-                start <- start + step
-            halfLen <- halfLen >>> 1
+        if n >= 1 && n <= buf.Length then
+            let mutable m = 1
+            let mutable halfLen = n >>> 1
+            while halfLen >= 1 do
+                let step = halfLen <<< 1
+                let mutable start = 0
+                while start < n do
+                    let w = if m >= 0 && m < psi.Length then psi.[m] else 0
+                    m <- m + 1
+                    let mutable j = start
+                    let limit = start + halfLen
+                    while j < limit do
+                        let j2 = j + halfLen
+                        if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                            let u = buf.[j]
+                            let v = mulModPlan p mu isT buf.[j2] w
+                            buf.[j] <- ctAddMod p u v
+                            buf.[j2] <- ctSubMod p u v
+                        j <- j + 1
+                    start <- start + step
+                halfLen <- halfLen >>> 1
 
     // In-place Gentleman-Sande merged-twist inverse negacyclic NTT (untiled reference).
     let nttInverseRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
@@ -434,31 +441,35 @@ module BfvNttRnsEval : gradeZero =
         let mu = plan.BarrettMu
         let isT = plan.IsT65537
         let psiInv = plan.PsiInvBr
-        let mutable halfLen = 1
-        let mutable stageShift = 1
-        while halfLen < n do
-            let step = halfLen <<< 1
-            let mutable m = n >>> stageShift
-            let mutable start = 0
-            while start < n do
-                let w = psiInv.[m]
-                m <- m + 1
-                let mutable j = start
-                let limit = start + halfLen
-                while j < limit do
-                    let u = buf.[j]
-                    let v = buf.[j + halfLen]
-                    buf.[j] <- ctAddMod p u v
-                    buf.[j + halfLen] <- mulModPlan p mu isT (ctSubMod p u v) w
-                    j <- j + 1
-                start <- start + step
-            halfLen <- step
-            stageShift <- stageShift + 1
-        let nInv = plan.NInv
-        let mutable i = 0
-        while i < n do
-            buf.[i] <- mulModPlan p mu isT buf.[i] nInv
-            i <- i + 1
+        if n >= 1 && n <= buf.Length then
+            let mutable halfLen = 1
+            let mutable stageShift = 1
+            while halfLen < n do
+                let step = halfLen <<< 1
+                let mutable m = n >>> (stageShift &&& 63)
+                let mutable start = 0
+                while start < n do
+                    let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
+                    m <- m + 1
+                    let mutable j = start
+                    let limit = start + halfLen
+                    while j < limit do
+                        let j2 = j + halfLen
+                        if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                            let u = buf.[j]
+                            let v = buf.[j2]
+                            buf.[j] <- ctAddMod p u v
+                            buf.[j2] <- mulModPlan p mu isT (ctSubMod p u v) w
+                        j <- j + 1
+                    start <- start + step
+                halfLen <- step
+                stageShift <- stageShift + 1
+            let nInv = plan.NInv
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                buf.[i] <- mulModPlan p mu isT buf.[i] nInv
+                i <- i + 1
 
     // Cache-aware L1-tiled forward negacyclic NTT (bit-for-bit identical to nttForwardRawInPlace):
     //   1. Outer stages (halfLen >= L1_TILE_N/2): full-array passes.
@@ -469,53 +480,58 @@ module BfvNttRnsEval : gradeZero =
         let mu = plan.BarrettMu
         let isT = plan.IsT65537
         let psi = plan.PsiBr
-        let tileW = if n < L1_TILE_N then n else L1_TILE_N
-        let tileHalf = tileW >>> 1
-        // 1. Outer stages (step > tileW, i.e., halfLen >= tileW)
-        let mutable stageShift = plan.LogN
-        let mutable halfLen = n >>> 1
-        while halfLen >= tileW do
-            let step = halfLen <<< 1
-            let mutable start = 0
-            while start < n do
-                let m = (n + start) >>> stageShift
-                let w = psi.[m]
-                let mutable j = start
-                let limit = start + halfLen
-                while j < limit do
-                    let u = buf.[j]
-                    let v = mulModPlan p mu isT buf.[j + halfLen] w
-                    buf.[j] <- ctAddMod p u v
-                    buf.[j + halfLen] <- ctSubMod p u v
-                    j <- j + 1
-                start <- start + step
-            halfLen <- halfLen >>> 1
-            stageShift <- stageShift - 1
-        // 2. L1-resident tiled inner stages
-        let innerStartShift = stageShift
-        let mutable tileStart = 0
-        while tileStart < n do
-            let tileEnd = tileStart + tileW
-            let mutable h = tileHalf
-            let mutable sh = innerStartShift
-            while h >= 1 do
-                let step = h <<< 1
-                let mutable start = tileStart
-                while start < tileEnd do
-                    let m = (n + start) >>> sh
-                    let w = psi.[m]
+        if n >= 1 && n <= buf.Length then
+            let tileW = if n < L1_TILE_N then n else L1_TILE_N
+            let tileHalf = tileW >>> 1
+            // 1. Outer stages (step > tileW, i.e., halfLen >= tileW)
+            let mutable stageShift = plan.LogN
+            let mutable halfLen = n >>> 1
+            while halfLen >= tileW do
+                let step = halfLen <<< 1
+                let mutable start = 0
+                while start < n do
+                    let m = (n + start) >>> (stageShift &&& 63)
+                    let w = if m >= 0 && m < psi.Length then psi.[m] else 0
                     let mutable j = start
-                    let limit = start + h
+                    let limit = start + halfLen
                     while j < limit do
-                        let u = buf.[j]
-                        let v = mulModPlan p mu isT buf.[j + h] w
-                        buf.[j] <- ctAddMod p u v
-                        buf.[j + h] <- ctSubMod p u v
+                        let j2 = j + halfLen
+                        if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                            let u = buf.[j]
+                            let v = mulModPlan p mu isT buf.[j2] w
+                            buf.[j] <- ctAddMod p u v
+                            buf.[j2] <- ctSubMod p u v
                         j <- j + 1
                     start <- start + step
-                h <- h >>> 1
-                sh <- sh - 1
-            tileStart <- tileStart + tileW
+                halfLen <- halfLen >>> 1
+                stageShift <- stageShift - 1
+            // 2. L1-resident tiled inner stages
+            let innerStartShift = stageShift
+            let mutable tileStart = 0
+            while tileStart < n do
+                let tileEnd = tileStart + tileW
+                let mutable h = tileHalf
+                let mutable sh = innerStartShift
+                while h >= 1 do
+                    let step = h <<< 1
+                    let mutable start = tileStart
+                    while start < tileEnd do
+                        let m = (n + start) >>> (sh &&& 63)
+                        let w = if m >= 0 && m < psi.Length then psi.[m] else 0
+                        let mutable j = start
+                        let limit = start + h
+                        while j < limit do
+                            let j2 = j + h
+                            if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                                let u = buf.[j]
+                                let v = mulModPlan p mu isT buf.[j2] w
+                                buf.[j] <- ctAddMod p u v
+                                buf.[j2] <- ctSubMod p u v
+                            j <- j + 1
+                        start <- start + step
+                    h <- h >>> 1
+                    sh <- sh - 1
+                tileStart <- tileStart + tileW
 
     // Cache-aware L1-tiled inverse negacyclic NTT (bit-for-bit identical to nttInverseRawInPlace):
     //   1. Inner stages first (tile-by-tile over 1 KiB L1-resident slices).
@@ -526,69 +542,79 @@ module BfvNttRnsEval : gradeZero =
         let mu = plan.BarrettMu
         let isT = plan.IsT65537
         let psiInv = plan.PsiInvBr
-        let tileW = if n < L1_TILE_N then n else L1_TILE_N
-        let tileHalf = tileW >>> 1
-        // 1. L1-resident tiled inner stages (h = 1 .. tileHalf)
-        let mutable tileStart = 0
-        while tileStart < n do
-            let tileEnd = tileStart + tileW
-            let mutable h = 1
-            let mutable sh = 1
-            while h <= tileHalf do
-                let step = h <<< 1
-                let mutable start = tileStart
-                while start < tileEnd do
-                    let m = (n + start) >>> sh
-                    let w = psiInv.[m]
+        if n >= 1 && n <= buf.Length then
+            let tileW = if n < L1_TILE_N then n else L1_TILE_N
+            let tileHalf = tileW >>> 1
+            // 1. L1-resident tiled inner stages (h = 1 .. tileHalf)
+            let mutable tileStart = 0
+            while tileStart < n do
+                let tileEnd = tileStart + tileW
+                let mutable h = 1
+                let mutable sh = 1
+                while h <= tileHalf do
+                    let step = h <<< 1
+                    let mutable start = tileStart
+                    while start < tileEnd do
+                        let m = (n + start) >>> (sh &&& 63)
+                        let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
+                        let mutable j = start
+                        let limit = start + h
+                        while j < limit do
+                            let j2 = j + h
+                            if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                                let u = buf.[j]
+                                let v = buf.[j2]
+                                buf.[j] <- ctAddMod p u v
+                                buf.[j2] <- mulModPlan p mu isT (ctSubMod p u v) w
+                            j <- j + 1
+                        start <- start + step
+                    h <- step
+                    sh <- sh + 1
+                tileStart <- tileStart + tileW
+            // 2. Outer stages (halfLen = tileW .. n/2)
+            let mutable halfLen = tileW
+            let mutable stageShift = (log2PowerOfTwo tileW) + 1
+            while halfLen < n do
+                let step = halfLen <<< 1
+                let mutable start = 0
+                while start < n do
+                    let m = (n + start) >>> (stageShift &&& 63)
+                    let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
                     let mutable j = start
-                    let limit = start + h
+                    let limit = start + halfLen
                     while j < limit do
-                        let u = buf.[j]
-                        let v = buf.[j + h]
-                        buf.[j] <- ctAddMod p u v
-                        buf.[j + h] <- mulModPlan p mu isT (ctSubMod p u v) w
+                        let j2 = j + halfLen
+                        if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                            let u = buf.[j]
+                            let v = buf.[j2]
+                            buf.[j] <- ctAddMod p u v
+                            buf.[j2] <- mulModPlan p mu isT (ctSubMod p u v) w
                         j <- j + 1
                     start <- start + step
-                h <- step
-                sh <- sh + 1
-            tileStart <- tileStart + tileW
-        // 2. Outer stages (halfLen = tileW .. n/2)
-        let mutable halfLen = tileW
-        let mutable stageShift = (log2PowerOfTwo tileW) + 1
-        while halfLen < n do
-            let step = halfLen <<< 1
-            let mutable start = 0
-            while start < n do
-                let m = (n + start) >>> stageShift
-                let w = psiInv.[m]
-                let mutable j = start
-                let limit = start + halfLen
-                while j < limit do
-                    let u = buf.[j]
-                    let v = buf.[j + halfLen]
-                    buf.[j] <- ctAddMod p u v
-                    buf.[j + halfLen] <- mulModPlan p mu isT (ctSubMod p u v) w
-                    j <- j + 1
-                start <- start + step
-            halfLen <- step
-            stageShift <- stageShift + 1
-        let nInv = plan.NInv
-        let mutable i = 0
-        while i < n do
-            buf.[i] <- mulModPlan p mu isT buf.[i] nInv
-            i <- i + 1
+                halfLen <- step
+                stageShift <- stageShift + 1
+            let nInv = plan.NInv
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                buf.[i] <- mulModPlan p mu isT buf.[i] nInv
+                i <- i + 1
 
     let copyRoToArrN (n: int) (src: ReadOnlyView<int>) (dst: int array) : unit =
-        let mutable i = 0
-        while i < n do
-            dst.[i] <- src.[i]
-            i <- i + 1
+        if n > 0 && n <= View.length src && n <= dst.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
 
     let copyArrToViewN (n: int) (src: int array) (dst: View<int>) : unit =
-        let mutable i = 0
-        while i < n do
-            dst.[i] <- src.[i]
-            i <- i + 1
+        if n > 0 && n <= src.Length && n <= View.length dst then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
 
     let nttTransformCore (tiled: bool) (forward: bool) (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
         let n = plan.DegreeN
@@ -633,36 +659,39 @@ module BfvNttRnsEval : gradeZero =
         let isT = plan.IsT65537
         let s1 = if isT then 16 else 29
         let psi = plan.PsiBr
-        let mutable m = 1
-        let mutable halfLen = n >>> 1
-        while halfLen >= 4 do
-            let step = halfLen <<< 1
-            let blk = halfLen >>> 2
-            let mutable start = 0
-            while start < n do
-                let w = psi.[m]
-                m <- m + 1
-                let vOff = start + 4 * blk
-                if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
-                    Simd.barrettButterflyFwd4 buf start vOff blk w p mu s1 30
-                start <- start + step
-            halfLen <- halfLen >>> 1
-        while halfLen >= 1 do
-            let step = halfLen <<< 1
-            let mutable start = 0
-            while start < n do
-                let w = psi.[m]
-                m <- m + 1
-                let mutable j = start
-                let limit = start + halfLen
-                while j < limit do
-                    let u = buf.[j]
-                    let v = mulModPlan p mu isT buf.[j + halfLen] w
-                    buf.[j] <- ctAddMod p u v
-                    buf.[j + halfLen] <- ctSubMod p u v
-                    j <- j + 1
-                start <- start + step
-            halfLen <- halfLen >>> 1
+        if n >= 1 && n <= buf.Length then
+            let mutable m = 1
+            let mutable halfLen = n >>> 1
+            while halfLen >= 4 do
+                let step = halfLen <<< 1
+                let blk = halfLen >>> 2
+                let mutable start = 0
+                while start < n do
+                    let w = if m >= 0 && m < psi.Length then psi.[m] else 0
+                    m <- m + 1
+                    let vOff = start + 4 * blk
+                    if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
+                        Simd.barrettButterflyFwd4 buf start vOff blk w p mu s1 30
+                    start <- start + step
+                halfLen <- halfLen >>> 1
+            while halfLen >= 1 do
+                let step = halfLen <<< 1
+                let mutable start = 0
+                while start < n do
+                    let w = if m >= 0 && m < psi.Length then psi.[m] else 0
+                    m <- m + 1
+                    let mutable j = start
+                    let limit = start + halfLen
+                    while j < limit do
+                        let j2 = j + halfLen
+                        if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                            let u = buf.[j]
+                            let v = mulModPlan p mu isT buf.[j2] w
+                            buf.[j] <- ctAddMod p u v
+                            buf.[j2] <- ctSubMod p u v
+                        j <- j + 1
+                    start <- start + step
+                halfLen <- halfLen >>> 1
 
     // 4-wide AVX2 machine-SIMD Gentleman-Sande inverse negacyclic NTT (#76):
     //   Stages halfLen = 1, 2 use scalar branchless Barrett butterflies;
@@ -675,48 +704,52 @@ module BfvNttRnsEval : gradeZero =
         let isT = plan.IsT65537
         let s1 = if isT then 16 else 29
         let psiInv = plan.PsiInvBr
-        let mutable halfLen = 1
-        let mutable stageShift = 1
-        while halfLen < n && halfLen < 4 do
-            let step = halfLen <<< 1
-            let mutable m = n >>> stageShift
-            let mutable start = 0
-            while start < n do
-                let w = psiInv.[m]
-                m <- m + 1
-                let mutable j = start
-                let limit = start + halfLen
-                while j < limit do
-                    let u = buf.[j]
-                    let v = buf.[j + halfLen]
-                    buf.[j] <- ctAddMod p u v
-                    buf.[j + halfLen] <- mulModPlan p mu isT (ctSubMod p u v) w
-                    j <- j + 1
-                start <- start + step
-            halfLen <- step
-            stageShift <- stageShift + 1
-        while halfLen < n do
-            let step = halfLen <<< 1
-            let blk = halfLen >>> 2
-            let mutable m = n >>> stageShift
-            let mutable start = 0
-            while start < n do
-                let w = psiInv.[m]
-                m <- m + 1
-                let vOff = start + 4 * blk
-                if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
-                    Simd.barrettButterflyInv4 buf start vOff blk w p mu s1 30
-                start <- start + step
-            halfLen <- step
-            stageShift <- stageShift + 1
-        let nInv = plan.NInv
-        let nBlk = n >>> 2
-        if nBlk >= 0 && 4 * nBlk <= buf.Length && p > 0 && p < 1073741824 then
-            Simd.barrettScale4 buf 0 buf 0 nBlk nInv p mu s1 30
-        let mutable i = nBlk <<< 2
-        while i < n do
-            buf.[i] <- mulModPlan p mu isT buf.[i] nInv
-            i <- i + 1
+        if n >= 1 && n <= buf.Length then
+            let mutable halfLen = 1
+            let mutable stageShift = 1
+            while halfLen < n && halfLen < 4 do
+                let step = halfLen <<< 1
+                let mutable m = n >>> (stageShift &&& 63)
+                let mutable start = 0
+                while start < n do
+                    let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
+                    m <- m + 1
+                    let mutable j = start
+                    let limit = start + halfLen
+                    while j < limit do
+                        let j2 = j + halfLen
+                        if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                            let u = buf.[j]
+                            let v = buf.[j2]
+                            buf.[j] <- ctAddMod p u v
+                            buf.[j2] <- mulModPlan p mu isT (ctSubMod p u v) w
+                        j <- j + 1
+                    start <- start + step
+                halfLen <- step
+                stageShift <- stageShift + 1
+            while halfLen < n do
+                let step = halfLen <<< 1
+                let blk = halfLen >>> 2
+                let mutable m = n >>> (stageShift &&& 63)
+                let mutable start = 0
+                while start < n do
+                    let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
+                    m <- m + 1
+                    let vOff = start + 4 * blk
+                    if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
+                        Simd.barrettButterflyInv4 buf start vOff blk w p mu s1 30
+                    start <- start + step
+                halfLen <- step
+                stageShift <- stageShift + 1
+            let nInv = plan.NInv
+            let nBlk = n >>> 2
+            if nBlk >= 0 && 4 * nBlk <= buf.Length && p > 0 && p < 1073741824 then
+                Simd.barrettScale4 buf 0 buf 0 nBlk nInv p mu s1 30
+            let mutable i = nBlk <<< 2
+            while i < n do
+                if i >= 0 && i < buf.Length then
+                    buf.[i] <- mulModPlan p mu isT buf.[i] nInv
+                i <- i + 1
 
     // L1-tiled + 4-wide AVX2 machine-SIMD forward NTT (used to benchmark tiled+SIMD vs untiled+SIMD at N=8192 per #76 item 3).
     let nttForwardTiledSimdRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
@@ -726,60 +759,63 @@ module BfvNttRnsEval : gradeZero =
         let isT = plan.IsT65537
         let s1 = if isT then 16 else 29
         let psi = plan.PsiBr
-        let tileW = if n < L1_TILE_N then n else L1_TILE_N
-        let tileHalf = tileW >>> 1
-        let mutable stageShift = plan.LogN
-        let mutable halfLen = n >>> 1
-        while halfLen >= tileW do
-            let step = halfLen <<< 1
-            let blk = halfLen >>> 2
-            let mutable start = 0
-            while start < n do
-                let m = (n + start) >>> stageShift
-                let w = psi.[m]
-                let vOff = start + 4 * blk
-                if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
-                    Simd.barrettButterflyFwd4 buf start vOff blk w p mu s1 30
-                start <- start + step
-            halfLen <- halfLen >>> 1
-            stageShift <- stageShift - 1
-        let innerStartShift = stageShift
-        let mutable tileStart = 0
-        while tileStart < n do
-            let tileEnd = tileStart + tileW
-            let mutable h = tileHalf
-            let mutable sh = innerStartShift
-            while h >= 4 do
-                let step = h <<< 1
-                let blk = h >>> 2
-                let mutable start = tileStart
-                while start < tileEnd do
-                    let m = (n + start) >>> sh
-                    let w = psi.[m]
+        if n >= 1 && n <= buf.Length then
+            let tileW = if n < L1_TILE_N then n else L1_TILE_N
+            let tileHalf = tileW >>> 1
+            let mutable stageShift = plan.LogN
+            let mutable halfLen = n >>> 1
+            while halfLen >= tileW do
+                let step = halfLen <<< 1
+                let blk = halfLen >>> 2
+                let mutable start = 0
+                while start < n do
+                    let m = (n + start) >>> (stageShift &&& 63)
+                    let w = if m >= 0 && m < psi.Length then psi.[m] else 0
                     let vOff = start + 4 * blk
                     if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
                         Simd.barrettButterflyFwd4 buf start vOff blk w p mu s1 30
                     start <- start + step
-                h <- h >>> 1
-                sh <- sh - 1
-            while h >= 1 do
-                let step = h <<< 1
-                let mutable start = tileStart
-                while start < tileEnd do
-                    let m = (n + start) >>> sh
-                    let w = psi.[m]
-                    let mutable j = start
-                    let limit = start + h
-                    while j < limit do
-                        let u = buf.[j]
-                        let v = mulModPlan p mu isT buf.[j + h] w
-                        buf.[j] <- ctAddMod p u v
-                        buf.[j + h] <- ctSubMod p u v
-                        j <- j + 1
-                    start <- start + step
-                h <- h >>> 1
-                sh <- sh - 1
-            tileStart <- tileStart + tileW
+                halfLen <- halfLen >>> 1
+                stageShift <- stageShift - 1
+            let innerStartShift = stageShift
+            let mutable tileStart = 0
+            while tileStart < n do
+                let tileEnd = tileStart + tileW
+                let mutable h = tileHalf
+                let mutable sh = innerStartShift
+                while h >= 4 do
+                    let step = h <<< 1
+                    let blk = h >>> 2
+                    let mutable start = tileStart
+                    while start < tileEnd do
+                        let m = (n + start) >>> (sh &&& 63)
+                        let w = if m >= 0 && m < psi.Length then psi.[m] else 0
+                        let vOff = start + 4 * blk
+                        if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
+                            Simd.barrettButterflyFwd4 buf start vOff blk w p mu s1 30
+                        start <- start + step
+                    h <- h >>> 1
+                    sh <- sh - 1
+                while h >= 1 do
+                    let step = h <<< 1
+                    let mutable start = tileStart
+                    while start < tileEnd do
+                        let m = (n + start) >>> (sh &&& 63)
+                        let w = if m >= 0 && m < psi.Length then psi.[m] else 0
+                        let mutable j = start
+                        let limit = start + h
+                        while j < limit do
+                            let j2 = j + h
+                            if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                                let u = buf.[j]
+                                let v = mulModPlan p mu isT buf.[j2] w
+                                buf.[j] <- ctAddMod p u v
+                                buf.[j2] <- ctSubMod p u v
+                            j <- j + 1
+                        start <- start + step
+                    h <- h >>> 1
+                    sh <- sh - 1
+                tileStart <- tileStart + tileW
 
     // L1-tiled + 4-wide AVX2 machine-SIMD inverse NTT (for #76 item 3 comparison at N=8192).
     let nttInverseTiledSimdRawInPlace (plan: BfvNttPlan) (buf: int array) : unit =
@@ -789,67 +825,71 @@ module BfvNttRnsEval : gradeZero =
         let isT = plan.IsT65537
         let s1 = if isT then 16 else 29
         let psiInv = plan.PsiInvBr
-        let tileW = if n < L1_TILE_N then n else L1_TILE_N
-        let tileHalf = tileW >>> 1
-        let mutable tileStart = 0
-        while tileStart < n do
-            let tileEnd = tileStart + tileW
-            let mutable h = 1
-            let mutable sh = 1
-            while h <= tileHalf && h < 4 do
-                let step = h <<< 1
-                let mutable start = tileStart
-                while start < tileEnd do
-                    let m = (n + start) >>> sh
-                    let w = psiInv.[m]
-                    let mutable j = start
-                    let limit = start + h
-                    while j < limit do
-                        let u = buf.[j]
-                        let v = buf.[j + h]
-                        buf.[j] <- ctAddMod p u v
-                        buf.[j + h] <- mulModPlan p mu isT (ctSubMod p u v) w
-                        j <- j + 1
-                    start <- start + step
-                h <- step
-                sh <- sh + 1
-            while h <= tileHalf do
-                let step = h <<< 1
-                let blk = h >>> 2
-                let mutable start = tileStart
-                while start < tileEnd do
-                    let m = (n + start) >>> sh
-                    let w = psiInv.[m]
+        if n >= 1 && n <= buf.Length then
+            let tileW = if n < L1_TILE_N then n else L1_TILE_N
+            let tileHalf = tileW >>> 1
+            let mutable tileStart = 0
+            while tileStart < n do
+                let tileEnd = tileStart + tileW
+                let mutable h = 1
+                let mutable sh = 1
+                while h <= tileHalf && h < 4 do
+                    let step = h <<< 1
+                    let mutable start = tileStart
+                    while start < tileEnd do
+                        let m = (n + start) >>> (sh &&& 63)
+                        let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
+                        let mutable j = start
+                        let limit = start + h
+                        while j < limit do
+                            let j2 = j + h
+                            if j >= 0 && j < buf.Length && j2 >= 0 && j2 < buf.Length then
+                                let u = buf.[j]
+                                let v = buf.[j2]
+                                buf.[j] <- ctAddMod p u v
+                                buf.[j2] <- mulModPlan p mu isT (ctSubMod p u v) w
+                            j <- j + 1
+                        start <- start + step
+                    h <- step
+                    sh <- sh + 1
+                while h <= tileHalf do
+                    let step = h <<< 1
+                    let blk = h >>> 2
+                    let mutable start = tileStart
+                    while start < tileEnd do
+                        let m = (n + start) >>> (sh &&& 63)
+                        let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
+                        let vOff = start + 4 * blk
+                        if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
+                            Simd.barrettButterflyInv4 buf start vOff blk w p mu s1 30
+                        start <- start + step
+                    h <- step
+                    sh <- sh + 1
+                tileStart <- tileStart + tileW
+            let mutable halfLen = tileW
+            let mutable stageShift = (log2PowerOfTwo tileW) + 1
+            while halfLen < n do
+                let step = halfLen <<< 1
+                let blk = halfLen >>> 2
+                let mutable start = 0
+                while start < n do
+                    let m = (n + start) >>> (stageShift &&& 63)
+                    let w = if m >= 0 && m < psiInv.Length then psiInv.[m] else 0
                     let vOff = start + 4 * blk
                     if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
                         Simd.barrettButterflyInv4 buf start vOff blk w p mu s1 30
                     start <- start + step
-                h <- step
-                sh <- sh + 1
-            tileStart <- tileStart + tileW
-        let mutable halfLen = tileW
-        let mutable stageShift = (log2PowerOfTwo tileW) + 1
-        while halfLen < n do
-            let step = halfLen <<< 1
-            let blk = halfLen >>> 2
-            let mutable start = 0
-            while start < n do
-                let m = (n + start) >>> stageShift
-                let w = psiInv.[m]
-                let vOff = start + 4 * blk
-                if start >= 0 && blk >= 0 && start + 4 * blk <= buf.Length && vOff >= 0 && vOff + 4 * blk <= buf.Length && start + 4 * blk <= vOff && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 then
-                    Simd.barrettButterflyInv4 buf start vOff blk w p mu s1 30
-                start <- start + step
-            halfLen <- step
-            stageShift <- stageShift + 1
-        let nInv = plan.NInv
-        let nBlk = n >>> 2
-        if nBlk >= 0 && 4 * nBlk <= buf.Length && p > 0 && p < 1073741824 then
-            Simd.barrettScale4 buf 0 buf 0 nBlk nInv p mu s1 30
-        let mutable i = nBlk <<< 2
-        while i < n do
-            buf.[i] <- mulModPlan p mu isT buf.[i] nInv
-            i <- i + 1
+                halfLen <- step
+                stageShift <- stageShift + 1
+            let nInv = plan.NInv
+            let nBlk = n >>> 2
+            if nBlk >= 0 && 4 * nBlk <= buf.Length && p > 0 && p < 1073741824 then
+                Simd.barrettScale4 buf 0 buf 0 nBlk nInv p mu s1 30
+            let mutable i = nBlk <<< 2
+            while i < n do
+                if i >= 0 && i < buf.Length then
+                    buf.[i] <- mulModPlan p mu isT buf.[i] nInv
+                i <- i + 1
 
     let nttTransformSimdCore (tiled: bool) (forward: bool) (plan: BfvNttPlan) (src: ReadOnlyView<int>) (dst: View<int>) : Result<unit, BfvError> =
         let n = plan.DegreeN
@@ -907,7 +947,8 @@ module BfvNttRnsEval : gradeZero =
                     Simd.barrettMulVec4 fa 0 fa 0 fb 0 nBlk p mu s1 30
                 let mutable i = nBlk <<< 2
                 while i < n do
-                    fa.[i] <- mulModPlan p mu isT fa.[i] fb.[i]
+                    if i >= 0 && i < fa.Length && i < fb.Length then
+                        fa.[i] <- mulModPlan p mu isT fa.[i] fb.[i]
                     i <- i + 1
                 if tiled then nttInverseTiledSimdRawInPlace plan fa
                 else nttInverseSimdRawInPlace plan fa
@@ -1062,7 +1103,7 @@ module BfvNttRnsEval : gradeZero =
             Ok 0
         else
             let logN = log2PowerOfTwo degreeN
-            Ok (((totalInputs - 1) >>> logN) + 1)
+            Ok (((totalInputs - 1) >>> (logN &&& 63)) + 1)
 
     // Built-in BEHZ RNS profiles (4-limb Q = 120b, 6-limb B = 180b, m_sk = 30b, t = 65537).
     // N=64 and N=256 are explicitly VerificationOnlyNonAdmitted (MaxSecureLog2Q = 0, DeterministicInternalOnly).
@@ -1184,23 +1225,25 @@ module BfvNttRnsEval : gradeZero =
 
     // BEHZ ePrint 2018/117 FastBconv(Q -> B U {m_sk}) on a single 4-limb residue tuple.
     let fastBasisConvQToBskScalarRaw (x0: int) (x1: int) (x2: int) (x3: int) (outBsk7: View<int>) : unit =
-        let xi0 = barrettMulMod30 qPrimes.[0] qMus.[0] x0 qHatInv.[0]
-        let xi1 = barrettMulMod30 qPrimes.[1] qMus.[1] x1 qHatInv.[1]
-        let xi2 = barrettMulMod30 qPrimes.[2] qMus.[2] x2 qHatInv.[2]
-        let xi3 = barrettMulMod30 qPrimes.[3] qMus.[3] x3 qHatInv.[3]
-        let mutable j = 0
-        while j < BSK_LIMBS do
-            let pj = bskPrimes.[j]
-            let muj = bskMus.[j]
-            let row = j <<< 2
-            let t0 = barrettMulMod30 pj muj xi0 qHatModBsk.[row]
-            let t1 = barrettMulMod30 pj muj xi1 qHatModBsk.[row + 1]
-            let t2 = barrettMulMod30 pj muj xi2 qHatModBsk.[row + 2]
-            let t3 = barrettMulMod30 pj muj xi3 qHatModBsk.[row + 3]
-            let s01 = ctAddMod pj t0 t1
-            let s23 = ctAddMod pj t2 t3
-            outBsk7.[j] <- ctAddMod pj s01 s23
-            j <- j + 1
+        if View.length outBsk7 >= BSK_LIMBS then
+            let xi0 = barrettMulMod30 qPrimes.[0] qMus.[0] x0 qHatInv.[0]
+            let xi1 = barrettMulMod30 qPrimes.[1] qMus.[1] x1 qHatInv.[1]
+            let xi2 = barrettMulMod30 qPrimes.[2] qMus.[2] x2 qHatInv.[2]
+            let xi3 = barrettMulMod30 qPrimes.[3] qMus.[3] x3 qHatInv.[3]
+            let mutable j = 0
+            while j < BSK_LIMBS do
+                invariant (0 <= j && j <= BSK_LIMBS)
+                let pj = bskPrimes.[j]
+                let muj = bskMus.[j]
+                let row = j * 4
+                let t0 = barrettMulMod30 pj muj xi0 qHatModBsk.[row]
+                let t1 = barrettMulMod30 pj muj xi1 qHatModBsk.[row + 1]
+                let t2 = barrettMulMod30 pj muj xi2 qHatModBsk.[row + 2]
+                let t3 = barrettMulMod30 pj muj xi3 qHatModBsk.[row + 3]
+                let s01 = ctAddMod pj t0 t1
+                let s23 = ctAddMod pj t2 t3
+                outBsk7.[j] <- ctAddMod pj s01 s23
+                j <- j + 1
 
     let fastBasisConvQToBskScalarInto (xQ4: ReadOnlyView<int>) (outBsk7: View<int>) : Result<unit, BfvError> =
         if View.length xQ4 <> Q_LIMBS || View.length outBsk7 <> BSK_LIMBS then
@@ -1209,6 +1252,7 @@ module BfvNttRnsEval : gradeZero =
             let mutable bad = -1
             let mutable i = 0
             while i < Q_LIMBS && bad = -1 do
+                invariant (0 <= i && i <= Q_LIMBS)
                 let v = xQ4.[i]
                 if v < 0 || v >= qPrimes.[i] then bad <- i
                 i <- i + 1
@@ -1219,52 +1263,54 @@ module BfvNttRnsEval : gradeZero =
 
     // BEHZ ePrint 2018/117 Algorithm 1 FastBconvSK(B U {m_sk} -> Q): exact basis conversion eliminating alpha_B*B!
     let fastBasisConvBskToQExactScalarRaw (w0: int) (w1: int) (w2: int) (w3: int) (w4: int) (w5: int) (wMsk: int) (outQ4: View<int>) : unit =
-        let xi0 = barrettMulMod30 bPrimes.[0] bMus.[0] w0 bHatInv.[0]
-        let xi1 = barrettMulMod30 bPrimes.[1] bMus.[1] w1 bHatInv.[1]
-        let xi2 = barrettMulMod30 bPrimes.[2] bMus.[2] w2 bHatInv.[2]
-        let xi3 = barrettMulMod30 bPrimes.[3] bMus.[3] w3 bHatInv.[3]
-        let xi4 = barrettMulMod30 bPrimes.[4] bMus.[4] w4 bHatInv.[4]
-        let xi5 = barrettMulMod30 bPrimes.[5] bMus.[5] w5 bHatInv.[5]
+        if View.length outQ4 >= Q_LIMBS then
+            let xi0 = barrettMulMod30 bPrimes.[0] bMus.[0] w0 bHatInv.[0]
+            let xi1 = barrettMulMod30 bPrimes.[1] bMus.[1] w1 bHatInv.[1]
+            let xi2 = barrettMulMod30 bPrimes.[2] bMus.[2] w2 bHatInv.[2]
+            let xi3 = barrettMulMod30 bPrimes.[3] bMus.[3] w3 bHatInv.[3]
+            let xi4 = barrettMulMod30 bPrimes.[4] bMus.[4] w4 bHatInv.[4]
+            let xi5 = barrettMulMod30 bPrimes.[5] bMus.[5] w5 bHatInv.[5]
 
-        // 1. Evaluate FastBconv(w_B, B, {m_sk})
-        let m0 = barrettMulMod30 M_SK_PRIME M_SK_MU xi0 bHatModMsk.[0]
-        let m1 = barrettMulMod30 M_SK_PRIME M_SK_MU xi1 bHatModMsk.[1]
-        let m2 = barrettMulMod30 M_SK_PRIME M_SK_MU xi2 bHatModMsk.[2]
-        let m3 = barrettMulMod30 M_SK_PRIME M_SK_MU xi3 bHatModMsk.[3]
-        let m4 = barrettMulMod30 M_SK_PRIME M_SK_MU xi4 bHatModMsk.[4]
-        let m5 = barrettMulMod30 M_SK_PRIME M_SK_MU xi5 bHatModMsk.[5]
-        let ms01 = ctAddMod M_SK_PRIME m0 m1
-        let ms23 = ctAddMod M_SK_PRIME m2 m3
-        let ms45 = ctAddMod M_SK_PRIME m4 m5
-        let wAtMsk = ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME ms01 ms23) ms45
+            // 1. Evaluate FastBconv(w_B, B, {m_sk})
+            let m0 = barrettMulMod30 M_SK_PRIME M_SK_MU xi0 bHatModMsk.[0]
+            let m1 = barrettMulMod30 M_SK_PRIME M_SK_MU xi1 bHatModMsk.[1]
+            let m2 = barrettMulMod30 M_SK_PRIME M_SK_MU xi2 bHatModMsk.[2]
+            let m3 = barrettMulMod30 M_SK_PRIME M_SK_MU xi3 bHatModMsk.[3]
+            let m4 = barrettMulMod30 M_SK_PRIME M_SK_MU xi4 bHatModMsk.[4]
+            let m5 = barrettMulMod30 M_SK_PRIME M_SK_MU xi5 bHatModMsk.[5]
+            let ms01 = ctAddMod M_SK_PRIME m0 m1
+            let ms23 = ctAddMod M_SK_PRIME m2 m3
+            let ms45 = ctAddMod M_SK_PRIME m4 m5
+            let wAtMsk = ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME ms01 ms23) ms45
 
-        // 2. alpha_sk = [(wAtMsk - wMsk) * B^{-1}]_{m_sk} centered into (-m_sk/2, m_sk/2]
-        let diffMsk = ctSubMod M_SK_PRIME wAtMsk wMsk
-        let alphaRaw = barrettMulMod30 M_SK_PRIME M_SK_MU diffMsk B_INV_MOD_MSK
-        let halfMsk = M_SK_PRIME >>> 1
-        let isNegMask = (halfMsk - alphaRaw) >>> 63
-        let alphaCentered = alphaRaw - (M_SK_PRIME &&& isNegMask)
+            // 2. alpha_sk = [(wAtMsk - wMsk) * B^{-1}]_{m_sk} centered into (-m_sk/2, m_sk/2]
+            let diffMsk = ctSubMod M_SK_PRIME wAtMsk wMsk
+            let alphaRaw = barrettMulMod30 M_SK_PRIME M_SK_MU diffMsk B_INV_MOD_MSK
+            let halfMsk = M_SK_PRIME >>> 1
+            let isNegMask = (halfMsk - alphaRaw) >>> 63
+            let alphaCentered = alphaRaw - (M_SK_PRIME &&& isNegMask)
 
-        // 3. For each q_i in Q: out_i = (FastBconv(w_B, B, {q_i}) - alphaCentered * B) mod q_i
-        let mutable i = 0
-        while i < Q_LIMBS do
-            let qi = qPrimes.[i]
-            let mui = qMus.[i]
-            let row = i * B_LIMBS
-            let q0 = barrettMulMod30 qi mui xi0 bHatModQ.[row]
-            let q1 = barrettMulMod30 qi mui xi1 bHatModQ.[row + 1]
-            let q2 = barrettMulMod30 qi mui xi2 bHatModQ.[row + 2]
-            let q3 = barrettMulMod30 qi mui xi3 bHatModQ.[row + 3]
-            let q4 = barrettMulMod30 qi mui xi4 bHatModQ.[row + 4]
-            let q5 = barrettMulMod30 qi mui xi5 bHatModQ.[row + 5]
-            let qs01 = ctAddMod qi q0 q1
-            let qs23 = ctAddMod qi q2 q3
-            let qs45 = ctAddMod qi q4 q5
-            let wAtQi = ctAddMod qi (ctAddMod qi qs01 qs23) qs45
-            let aModQi = alphaCentered + (qi &&& (alphaCentered >>> 63))
-            let corr = barrettMulMod30 qi mui aModQi bModQ.[i]
-            outQ4.[i] <- ctSubMod qi wAtQi corr
-            i <- i + 1
+            // 3. For each q_i in Q: out_i = (FastBconv(w_B, B, {q_i}) - alphaCentered * B) mod q_i
+            let mutable i = 0
+            while i < Q_LIMBS do
+                invariant (0 <= i && i <= Q_LIMBS)
+                let qi = qPrimes.[i]
+                let mui = qMus.[i]
+                let row = i * B_LIMBS
+                let q0 = barrettMulMod30 qi mui xi0 bHatModQ.[row]
+                let q1 = barrettMulMod30 qi mui xi1 bHatModQ.[row + 1]
+                let q2 = barrettMulMod30 qi mui xi2 bHatModQ.[row + 2]
+                let q3 = barrettMulMod30 qi mui xi3 bHatModQ.[row + 3]
+                let q4 = barrettMulMod30 qi mui xi4 bHatModQ.[row + 4]
+                let q5 = barrettMulMod30 qi mui xi5 bHatModQ.[row + 5]
+                let qs01 = ctAddMod qi q0 q1
+                let qs23 = ctAddMod qi q2 q3
+                let qs45 = ctAddMod qi q4 q5
+                let wAtQi = ctAddMod qi (ctAddMod qi qs01 qs23) qs45
+                let aModQi = alphaCentered + (qi &&& (alphaCentered >>> 63))
+                let corr = barrettMulMod30 qi mui aModQi bModQ.[i]
+                outQ4.[i] <- ctSubMod qi wAtQi corr
+                i <- i + 1
 
     let fastBasisConvBskToQExactScalarInto (wB6: ReadOnlyView<int>) (wMsk: int) (outQ4: View<int>) : Result<unit, BfvError> =
         if View.length wB6 <> B_LIMBS || View.length outQ4 <> Q_LIMBS then
@@ -1275,6 +1321,7 @@ module BfvNttRnsEval : gradeZero =
             let mutable bad = -1
             let mutable j = 0
             while j < B_LIMBS && bad = -1 do
+                invariant (0 <= j && j <= B_LIMBS)
                 let v = wB6.[j]
                 if v < 0 || v >= bPrimes.[j] then bad <- j
                 j <- j + 1
@@ -1285,102 +1332,119 @@ module BfvNttRnsEval : gradeZero =
 
     // Polynomial-level BEHZ FastBconv(Q -> Bsk): inFlatQ (4*N) -> outFlatBsk (7*N).
     let fastBasisConvPolyQToBsk (n: int) (inFlatQ: int array) (outFlatBsk: int array) : unit =
-        let xi0 : int array = Array.zeroCreate n
-        let xi1 : int array = Array.zeroCreate n
-        let xi2 : int array = Array.zeroCreate n
-        let xi3 : int array = Array.zeroCreate n
+        let n = if n < 0 then 0 else n
         let o1 = n
-        let o2 = n + n
-        let o3 = o2 + n
-        let mutable idx = 0
-        while idx < n do
-            xi0.[idx] <- barrettMulMod30 qPrimes.[0] qMus.[0] inFlatQ.[idx] qHatInv.[0]
-            xi1.[idx] <- barrettMulMod30 qPrimes.[1] qMus.[1] inFlatQ.[o1 + idx] qHatInv.[1]
-            xi2.[idx] <- barrettMulMod30 qPrimes.[2] qMus.[2] inFlatQ.[o2 + idx] qHatInv.[2]
-            xi3.[idx] <- barrettMulMod30 qPrimes.[3] qMus.[3] inFlatQ.[o3 + idx] qHatInv.[3]
-            idx <- idx + 1
-        let mutable j = 0
-        while j < BSK_LIMBS do
-            let pj = bskPrimes.[j]
-            let muj = bskMus.[j]
-            let row = j <<< 2
-            let c0 = qHatModBsk.[row]
-            let c1 = qHatModBsk.[row + 1]
-            let c2 = qHatModBsk.[row + 2]
-            let c3 = qHatModBsk.[row + 3]
-            let dstOff = j * n
-            let mutable k = 0
-            while k < n do
-                let t0 = barrettMulMod30 pj muj xi0.[k] c0
-                let t1 = barrettMulMod30 pj muj xi1.[k] c1
-                let t2 = barrettMulMod30 pj muj xi2.[k] c2
-                let t3 = barrettMulMod30 pj muj xi3.[k] c3
-                outFlatBsk.[dstOff + k] <- ctAddMod pj (ctAddMod pj t0 t1) (ctAddMod pj t2 t3)
-                k <- k + 1
-            j <- j + 1
+        let o2 = 2 * n
+        let o3 = 3 * n
+        if o1 >= 0 && o2 >= 0 && o3 >= 0 && o1 + n <= inFlatQ.Length && o2 + n <= inFlatQ.Length && o3 + n <= inFlatQ.Length && outFlatBsk.Length >= BSK_LIMBS * n then
+            let xi0 : int array = Array.zeroCreate n
+            let xi1 : int array = Array.zeroCreate n
+            let xi2 : int array = Array.zeroCreate n
+            let xi3 : int array = Array.zeroCreate n
+            let mutable idx = 0
+            while idx < n do
+                invariant (0 <= idx && idx <= n)
+                xi0.[idx] <- barrettMulMod30 qPrimes.[0] qMus.[0] inFlatQ.[idx] qHatInv.[0]
+                xi1.[idx] <- barrettMulMod30 qPrimes.[1] qMus.[1] inFlatQ.[o1 + idx] qHatInv.[1]
+                xi2.[idx] <- barrettMulMod30 qPrimes.[2] qMus.[2] inFlatQ.[o2 + idx] qHatInv.[2]
+                xi3.[idx] <- barrettMulMod30 qPrimes.[3] qMus.[3] inFlatQ.[o3 + idx] qHatInv.[3]
+                idx <- idx + 1
+            let mutable j = 0
+            while j < BSK_LIMBS do
+                invariant (0 <= j && j <= BSK_LIMBS)
+                let pj = bskPrimes.[j]
+                let muj = bskMus.[j]
+                let row = j * 4
+                let c0 = qHatModBsk.[row]
+                let c1 = qHatModBsk.[row + 1]
+                let c2 = qHatModBsk.[row + 2]
+                let c3 = qHatModBsk.[row + 3]
+                let dstOff = j * n
+                if dstOff >= 0 && dstOff + n <= outFlatBsk.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        let t0 = barrettMulMod30 pj muj xi0.[k] c0
+                        let t1 = barrettMulMod30 pj muj xi1.[k] c1
+                        let t2 = barrettMulMod30 pj muj xi2.[k] c2
+                        let t3 = barrettMulMod30 pj muj xi3.[k] c3
+                        outFlatBsk.[dstOff + k] <- ctAddMod pj (ctAddMod pj t0 t1) (ctAddMod pj t2 t3)
+                        k <- k + 1
+                j <- j + 1
 
     // Polynomial-level BEHZ Algorithm 1 FastBconvSK(Bsk -> Q): wFlatBsk (7*N) -> outFlatQ (4*N).
     let fastBasisConvPolyBskToQExact (n: int) (wFlatBsk: int array) (outFlatQ: int array) : unit =
-        let xi : int array = Array.zeroCreate (B_LIMBS * n)
-        let mutable j = 0
-        while j < B_LIMBS do
-            let pj = bPrimes.[j]
-            let muj = bMus.[j]
-            let invj = bHatInv.[j]
-            let off = j * n
-            let mutable k = 0
-            while k < n do
-                xi.[off + k] <- barrettMulMod30 pj muj wFlatBsk.[off + k] invj
-                k <- k + 1
-            j <- j + 1
-        let mskOff = B_LIMBS * n
-        let halfMsk = M_SK_PRIME >>> 1
-        let alphaArr : int array = Array.zeroCreate n
-        let mutable k = 0
-        while k < n do
-            let m0 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[k] bHatModMsk.[0]
-            let m1 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[n + k] bHatModMsk.[1]
-            let m2 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[(n <<< 1) + k] bHatModMsk.[2]
-            let m3 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[3 * n + k] bHatModMsk.[3]
-            let m4 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[(n <<< 2) + k] bHatModMsk.[4]
-            let m5 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[5 * n + k] bHatModMsk.[5]
-            let wAtMsk = ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME m0 m1) (ctAddMod M_SK_PRIME m2 m3)) (ctAddMod M_SK_PRIME m4 m5)
-            let diffMsk = ctSubMod M_SK_PRIME wAtMsk wFlatBsk.[mskOff + k]
-            let alphaRaw = barrettMulMod30 M_SK_PRIME M_SK_MU diffMsk B_INV_MOD_MSK
-            let isNegMask = (halfMsk - alphaRaw) >>> 63
-            alphaArr.[k] <- alphaRaw - (M_SK_PRIME &&& isNegMask)
-            k <- k + 1
-        let mutable i = 0
-        while i < Q_LIMBS do
-            let qi = qPrimes.[i]
-            let mui = qMus.[i]
-            let row = i * B_LIMBS
-            let b0 = bHatModQ.[row]
-            let b1 = bHatModQ.[row + 1]
-            let b2 = bHatModQ.[row + 2]
-            let b3 = bHatModQ.[row + 3]
-            let b4 = bHatModQ.[row + 4]
-            let b5 = bHatModQ.[row + 5]
-            let biModQi = bModQ.[i]
-            let dstOff = i * n
-            let mutable idx = 0
-            while idx < n do
-                let q0 = barrettMulMod30 qi mui xi.[idx] b0
-                let q1 = barrettMulMod30 qi mui xi.[n + idx] b1
-                let q2 = barrettMulMod30 qi mui xi.[(n <<< 1) + idx] b2
-                let q3 = barrettMulMod30 qi mui xi.[3 * n + idx] b3
-                let q4 = barrettMulMod30 qi mui xi.[(n <<< 2) + idx] b4
-                let q5 = barrettMulMod30 qi mui xi.[5 * n + idx] b5
-                let wAtQi = ctAddMod qi (ctAddMod qi (ctAddMod qi q0 q1) (ctAddMod qi q2 q3)) (ctAddMod qi q4 q5)
-                let a = alphaArr.[idx]
-                let aModQi = a + (qi &&& (a >>> 63))
-                let corr = barrettMulMod30 qi mui aModQi biModQi
-                outFlatQ.[dstOff + idx] <- ctSubMod qi wAtQi corr
-                idx <- idx + 1
-            i <- i + 1
+        let n = if n < 0 then 0 else n
+        if wFlatBsk.Length >= BSK_LIMBS * n && outFlatQ.Length >= Q_LIMBS * n then
+            let xi : int array = Array.zeroCreate (B_LIMBS * n)
+            let mutable j = 0
+            while j < B_LIMBS do
+                invariant (0 <= j && j <= B_LIMBS)
+                let pj = bPrimes.[j]
+                let muj = bMus.[j]
+                let invj = bHatInv.[j]
+                let off = j * n
+                if off >= 0 && off + n <= xi.Length && off + n <= wFlatBsk.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        xi.[off + k] <- barrettMulMod30 pj muj wFlatBsk.[off + k] invj
+                        k <- k + 1
+                j <- j + 1
+            let mskOff = 6 * n
+            let halfMsk = M_SK_PRIME >>> 1
+            let alphaArr : int array = Array.zeroCreate n
+            if xi.Length >= 6 * n && mskOff >= 0 && mskOff + n <= wFlatBsk.Length then
+                let mutable k = 0
+                while k < n do
+                    invariant (0 <= k && k <= n)
+                    let m0 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[k] bHatModMsk.[0]
+                    let m1 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[n + k] bHatModMsk.[1]
+                    let m2 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[2 * n + k] bHatModMsk.[2]
+                    let m3 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[3 * n + k] bHatModMsk.[3]
+                    let m4 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[4 * n + k] bHatModMsk.[4]
+                    let m5 = barrettMulMod30 M_SK_PRIME M_SK_MU xi.[5 * n + k] bHatModMsk.[5]
+                    let wAtMsk = ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME (ctAddMod M_SK_PRIME m0 m1) (ctAddMod M_SK_PRIME m2 m3)) (ctAddMod M_SK_PRIME m4 m5)
+                    let diffMsk = ctSubMod M_SK_PRIME wAtMsk wFlatBsk.[mskOff + k]
+                    let alphaRaw = barrettMulMod30 M_SK_PRIME M_SK_MU diffMsk B_INV_MOD_MSK
+                    let isNegMask = (halfMsk - alphaRaw) >>> 63
+                    alphaArr.[k] <- alphaRaw - (M_SK_PRIME &&& isNegMask)
+                    k <- k + 1
+                let mutable i = 0
+                while i < Q_LIMBS do
+                    invariant (0 <= i && i <= Q_LIMBS)
+                    let qi = qPrimes.[i]
+                    let mui = qMus.[i]
+                    let row = i * B_LIMBS
+                    let b0 = bHatModQ.[row]
+                    let b1 = bHatModQ.[row + 1]
+                    let b2 = bHatModQ.[row + 2]
+                    let b3 = bHatModQ.[row + 3]
+                    let b4 = bHatModQ.[row + 4]
+                    let b5 = bHatModQ.[row + 5]
+                    let biModQi = bModQ.[i]
+                    let dstOff = i * n
+                    if dstOff >= 0 && dstOff + n <= outFlatQ.Length then
+                        let mutable idx = 0
+                        while idx < n do
+                            invariant (0 <= idx && idx <= n)
+                            let q0 = barrettMulMod30 qi mui xi.[idx] b0
+                            let q1 = barrettMulMod30 qi mui xi.[n + idx] b1
+                            let q2 = barrettMulMod30 qi mui xi.[2 * n + idx] b2
+                            let q3 = barrettMulMod30 qi mui xi.[3 * n + idx] b3
+                            let q4 = barrettMulMod30 qi mui xi.[4 * n + idx] b4
+                            let q5 = barrettMulMod30 qi mui xi.[5 * n + idx] b5
+                            let wAtQi = ctAddMod qi (ctAddMod qi (ctAddMod qi q0 q1) (ctAddMod qi q2 q3)) (ctAddMod qi q4 q5)
+                            let a = alphaArr.[idx]
+                            let aModQi = a + (qi &&& (a >>> 63))
+                            let corr = barrettMulMod30 qi mui aModQi biModQi
+                            outFlatQ.[dstOff + idx] <- ctSubMod qi wAtQi corr
+                            idx <- idx + 1
+                    i <- i + 1
 
     // 4-wide AVX2 machine-SIMD polynomial-level BEHZ FastBconv(Q -> Bsk): inFlatQ (4*N) -> outFlatBsk (7*N) (#76).
     let fastBasisConvPolyQToBskSimd (n: int) (inFlatQ: int array) (outFlatBsk: int array) : unit =
+        let n = if n < 0 then 0 else n
         let blk = n >>> 2
         if blk <= 0 || (blk <<< 2) <> n then
             fastBasisConvPolyQToBsk n inFlatQ outFlatBsk
@@ -1423,6 +1487,7 @@ module BfvNttRnsEval : gradeZero =
 
     // 4-wide AVX2 machine-SIMD polynomial-level BEHZ Algorithm 1 FastBconvSK(Bsk -> Q): wFlatBsk (7*N) -> outFlatQ (4*N) (#76).
     let fastBasisConvPolyBskToQExactSimd (n: int) (wFlatBsk: int array) (outFlatQ: int array) : unit =
+        let n = if n < 0 then 0 else n
         let blk = n >>> 2
         if blk <= 0 || (blk <<< 2) <> n then
             fastBasisConvPolyBskToQExact n wFlatBsk outFlatQ
@@ -1452,9 +1517,11 @@ module BfvNttRnsEval : gradeZero =
                     Simd.barrettMac4 wAtMskArr 0 xi off blk bHatModMsk.[bIdx] M_SK_PRIME M_SK_MU 29 30
                 bIdx <- bIdx + 1
             let mutable k = 0
-            while k < n do
-                diffMskArr.[k] <- ctSubMod M_SK_PRIME wAtMskArr.[k] wFlatBsk.[mskOff + k]
-                k <- k + 1
+            if mskOff >= 0 && mskOff + n <= wFlatBsk.Length then
+                while k < n do
+                    invariant (0 <= k && k <= n)
+                    diffMskArr.[k] <- ctSubMod M_SK_PRIME wAtMskArr.[k] wFlatBsk.[mskOff + k]
+                    k <- k + 1
             if 4 * blk <= alphaRawArr.Length && 4 * blk <= diffMskArr.Length then
                 Simd.barrettScale4 alphaRawArr 0 diffMskArr 0 blk B_INV_MOD_MSK M_SK_PRIME M_SK_MU 29 30
             k <- 0
@@ -1488,90 +1555,106 @@ module BfvNttRnsEval : gradeZero =
                     idx <- idx + 1
                 if 4 * blk <= corrArr.Length && 4 * blk <= aModQiArr.Length && qi > 0 && qi < 1073741824 then
                     Simd.barrettScale4 corrArr 0 aModQiArr 0 blk biModQi qi mui 29 30
-                idx <- 0
-                while idx < n do
-                    outFlatQ.[dstOff + idx] <- ctSubMod qi wAtQiArr.[idx] corrArr.[idx]
-                    idx <- idx + 1
+                if dstOff >= 0 && dstOff + n <= outFlatQ.Length then
+                    idx <- 0
+                    while idx < n do
+                        invariant (0 <= idx && idx <= n)
+                        outFlatQ.[dstOff + idx] <- ctSubMod qi wAtQiArr.[idx] corrArr.[idx]
+                        idx <- idx + 1
                 i <- i + 1
 
     // Scalar reference BEHZ ePrint 2018/117 Algorithm 2 (preserved for separate scalar vs machine-SIMD benchmarking per #76).
     let behzMulScaleRoundPolyScalar (ctx: BfvRnsPublicContext) (aFlatQ: int array) (bFlatQ: int array) (multT: int) (outFlatQ: int array) : unit =
-        let n = ctx.Profile.DegreeN
-        let aBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        let bBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        fastBasisConvPolyQToBsk n aFlatQ aBsk
-        fastBasisConvPolyQToBsk n bFlatQ bBsk
+        let n = if ctx.Profile.DegreeN < 0 then 0 else ctx.Profile.DegreeN
+        if ctx.PlansQ.Length >= Q_LIMBS && ctx.PlansBsk.Length >= BSK_LIMBS && aFlatQ.Length >= Q_LIMBS * n && bFlatQ.Length >= Q_LIMBS * n then
+            let aBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            let bBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            fastBasisConvPolyQToBsk n aFlatQ aBsk
+            fastBasisConvPolyQToBsk n bFlatQ bBsk
 
-        let yQ : int array = Array.zeroCreate (Q_LIMBS * n)
-        let yBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        let tmpA : int array = Array.zeroCreate n
-        let tmpB : int array = Array.zeroCreate n
+            let yQ : int array = Array.zeroCreate (Q_LIMBS * n)
+            let yBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            let tmpA : int array = Array.zeroCreate n
+            let tmpB : int array = Array.zeroCreate n
 
-        let mutable i = 0
-        while i < Q_LIMBS do
-            let plan = ctx.PlansQ.[i]
-            let qi = qPrimes.[i]
-            let mui = qMus.[i]
-            let off = i * n
-            let mutable k = 0
-            while k < n do
-                tmpA.[k] <- aFlatQ.[off + k]
-                tmpB.[k] <- bFlatQ.[off + k]
-                k <- k + 1
-            nttForwardRawInPlace plan tmpA
-            nttForwardRawInPlace plan tmpB
-            k <- 0
-            while k < n do
-                tmpA.[k] <- barrettMulMod30 qi mui tmpA.[k] tmpB.[k]
-                k <- k + 1
-            nttInverseRawInPlace plan tmpA
-            k <- 0
-            while k < n do
-                yQ.[off + k] <- barrettMulMod30 qi mui tmpA.[k] multT
-                k <- k + 1
-            i <- i + 1
+            let mutable i = 0
+            while i < Q_LIMBS do
+                invariant (0 <= i && i <= Q_LIMBS)
+                let plan = ctx.PlansQ.[i]
+                let qi = qPrimes.[i]
+                let mui = qMus.[i]
+                let off = i * n
+                if off >= 0 && off + n <= aFlatQ.Length && off + n <= bFlatQ.Length && off + n <= yQ.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        tmpA.[k] <- aFlatQ.[off + k]
+                        tmpB.[k] <- bFlatQ.[off + k]
+                        k <- k + 1
+                    nttForwardRawInPlace plan tmpA
+                    nttForwardRawInPlace plan tmpB
+                    k <- 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        tmpA.[k] <- barrettMulMod30 qi mui tmpA.[k] tmpB.[k]
+                        k <- k + 1
+                    nttInverseRawInPlace plan tmpA
+                    k <- 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        yQ.[off + k] <- barrettMulMod30 qi mui tmpA.[k] multT
+                        k <- k + 1
+                i <- i + 1
 
-        let mutable j = 0
-        while j < BSK_LIMBS do
-            let plan = ctx.PlansBsk.[j]
-            let pj = bskPrimes.[j]
-            let muj = bskMus.[j]
-            let off = j * n
-            let mutable k = 0
-            while k < n do
-                tmpA.[k] <- aBsk.[off + k]
-                tmpB.[k] <- bBsk.[off + k]
-                k <- k + 1
-            nttForwardRawInPlace plan tmpA
-            nttForwardRawInPlace plan tmpB
-            k <- 0
-            while k < n do
-                tmpA.[k] <- barrettMulMod30 pj muj tmpA.[k] tmpB.[k]
-                k <- k + 1
-            nttInverseRawInPlace plan tmpA
-            k <- 0
-            while k < n do
-                yBsk.[off + k] <- barrettMulMod30 pj muj tmpA.[k] multT
-                k <- k + 1
-            j <- j + 1
+            let mutable j = 0
+            while j < BSK_LIMBS do
+                invariant (0 <= j && j <= BSK_LIMBS)
+                let plan = ctx.PlansBsk.[j]
+                let pj = bskPrimes.[j]
+                let muj = bskMus.[j]
+                let off = j * n
+                if off >= 0 && off + n <= aBsk.Length && off + n <= bBsk.Length && off + n <= yBsk.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        tmpA.[k] <- aBsk.[off + k]
+                        tmpB.[k] <- bBsk.[off + k]
+                        k <- k + 1
+                    nttForwardRawInPlace plan tmpA
+                    nttForwardRawInPlace plan tmpB
+                    k <- 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        tmpA.[k] <- barrettMulMod30 pj muj tmpA.[k] tmpB.[k]
+                        k <- k + 1
+                    nttInverseRawInPlace plan tmpA
+                    k <- 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        yBsk.[off + k] <- barrettMulMod30 pj muj tmpA.[k] multT
+                        k <- k + 1
+                j <- j + 1
 
-        let rBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        fastBasisConvPolyQToBsk n yQ rBsk
-        let wBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        j <- 0
-        while j < BSK_LIMBS do
-            let pj = bskPrimes.[j]
-            let muj = bskMus.[j]
-            let qInvj = qInvModBsk.[j]
-            let off = j * n
-            let mutable k = 0
-            while k < n do
-                let diff = ctSubMod pj yBsk.[off + k] rBsk.[off + k]
-                wBsk.[off + k] <- barrettMulMod30 pj muj diff qInvj
-                k <- k + 1
-            j <- j + 1
+            let rBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            fastBasisConvPolyQToBsk n yQ rBsk
+            let wBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            j <- 0
+            while j < BSK_LIMBS do
+                invariant (0 <= j && j <= BSK_LIMBS)
+                let pj = bskPrimes.[j]
+                let muj = bskMus.[j]
+                let qInvj = qInvModBsk.[j]
+                let off = j * n
+                if off >= 0 && off + n <= wBsk.Length && off + n <= yBsk.Length && off + n <= rBsk.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        let diff = ctSubMod pj yBsk.[off + k] rBsk.[off + k]
+                        wBsk.[off + k] <- barrettMulMod30 pj muj diff qInvj
+                        k <- k + 1
+                j <- j + 1
 
-        fastBasisConvPolyBskToQExact n wBsk outFlatQ
+            fastBasisConvPolyBskToQExact n wBsk outFlatQ
 
     // Full BEHZ ePrint 2018/117 Algorithm 2 RNS polynomial multiply + scale by multT/Q (4-wide AVX2 machine-SIMD, #76):
     //   1. Extend aFlatQ, bFlatQ from Q (4 limbs) -> Bsk (7 limbs) via fastBasisConvPolyQToBskSimd.
@@ -1579,73 +1662,79 @@ module BfvNttRnsEval : gradeZero =
     //   3. FastFloor: rBsk = FastBconv(yQ -> Bsk); wBsk = (yBsk - rBsk) * Q^{-1} mod Bsk (Simd.barrettScale4).
     //   4. FastBconvSK: exact conversion wBsk -> outFlatQ (4 limbs) via fastBasisConvPolyBskToQExactSimd.
     let behzMulScaleRoundPoly (ctx: BfvRnsPublicContext) (aFlatQ: int array) (bFlatQ: int array) (multT: int) (outFlatQ: int array) : unit =
-        let n = ctx.Profile.DegreeN
-        let blk = n >>> 2
-        let aBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        let bBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        fastBasisConvPolyQToBskSimd n aFlatQ aBsk
-        fastBasisConvPolyQToBskSimd n bFlatQ bBsk
+        let n = if ctx.Profile.DegreeN < 0 then 0 else ctx.Profile.DegreeN
+        if ctx.PlansQ.Length >= Q_LIMBS && ctx.PlansBsk.Length >= BSK_LIMBS && aFlatQ.Length >= Q_LIMBS * n && bFlatQ.Length >= Q_LIMBS * n then
+            let blk = n >>> 2
+            let aBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            let bBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            fastBasisConvPolyQToBskSimd n aFlatQ aBsk
+            fastBasisConvPolyQToBskSimd n bFlatQ bBsk
 
-        let yQ : int array = Array.zeroCreate (Q_LIMBS * n)
-        let yBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        let tmpA : int array = Array.zeroCreate n
-        let tmpB : int array = Array.zeroCreate n
+            let yQ : int array = Array.zeroCreate (Q_LIMBS * n)
+            let yBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            let tmpA : int array = Array.zeroCreate n
+            let tmpB : int array = Array.zeroCreate n
 
-        let mutable i = 0
-        while i < Q_LIMBS do
-            let plan = ctx.PlansQ.[i]
-            let qi = qPrimes.[i]
-            let mui = qMus.[i]
-            let off = i * n
-            Array.blit aFlatQ off tmpA 0 n
-            Array.blit bFlatQ off tmpB 0 n
-            nttForwardSimdRawInPlace plan tmpA
-            nttForwardSimdRawInPlace plan tmpB
-            if blk >= 0 && 4 * blk <= tmpA.Length && 4 * blk <= tmpB.Length && qi > 0 && qi < 1073741824 then
-                Simd.barrettMulVec4 tmpA 0 tmpA 0 tmpB 0 blk qi mui 29 30
-            nttInverseSimdRawInPlace plan tmpA
-            if off >= 0 && blk >= 0 && off + 4 * blk <= yQ.Length && 4 * blk <= tmpA.Length && qi > 0 && qi < 1073741824 then
-                Simd.barrettScale4 yQ off tmpA 0 blk multT qi mui 29 30
-            i <- i + 1
+            let mutable i = 0
+            while i < Q_LIMBS do
+                invariant (0 <= i && i <= Q_LIMBS)
+                let plan = ctx.PlansQ.[i]
+                let qi = qPrimes.[i]
+                let mui = qMus.[i]
+                let off = i * n
+                Array.blit aFlatQ off tmpA 0 n
+                Array.blit bFlatQ off tmpB 0 n
+                nttForwardSimdRawInPlace plan tmpA
+                nttForwardSimdRawInPlace plan tmpB
+                if blk >= 0 && 4 * blk <= tmpA.Length && 4 * blk <= tmpB.Length && qi > 0 && qi < 1073741824 then
+                    Simd.barrettMulVec4 tmpA 0 tmpA 0 tmpB 0 blk qi mui 29 30
+                nttInverseSimdRawInPlace plan tmpA
+                if off >= 0 && blk >= 0 && off + 4 * blk <= yQ.Length && 4 * blk <= tmpA.Length && qi > 0 && qi < 1073741824 then
+                    Simd.barrettScale4 yQ off tmpA 0 blk multT qi mui 29 30
+                i <- i + 1
 
-        let mutable j = 0
-        while j < BSK_LIMBS do
-            let plan = ctx.PlansBsk.[j]
-            let pj = bskPrimes.[j]
-            let muj = bskMus.[j]
-            let off = j * n
-            Array.blit aBsk off tmpA 0 n
-            Array.blit bBsk off tmpB 0 n
-            nttForwardSimdRawInPlace plan tmpA
-            nttForwardSimdRawInPlace plan tmpB
-            if blk >= 0 && 4 * blk <= tmpA.Length && 4 * blk <= tmpB.Length && pj > 0 && pj < 1073741824 then
-                Simd.barrettMulVec4 tmpA 0 tmpA 0 tmpB 0 blk pj muj 29 30
-            nttInverseSimdRawInPlace plan tmpA
-            if off >= 0 && blk >= 0 && off + 4 * blk <= yBsk.Length && 4 * blk <= tmpA.Length && pj > 0 && pj < 1073741824 then
-                Simd.barrettScale4 yBsk off tmpA 0 blk multT pj muj 29 30
-            j <- j + 1
+            let mutable j = 0
+            while j < BSK_LIMBS do
+                invariant (0 <= j && j <= BSK_LIMBS)
+                let plan = ctx.PlansBsk.[j]
+                let pj = bskPrimes.[j]
+                let muj = bskMus.[j]
+                let off = j * n
+                Array.blit aBsk off tmpA 0 n
+                Array.blit bBsk off tmpB 0 n
+                nttForwardSimdRawInPlace plan tmpA
+                nttForwardSimdRawInPlace plan tmpB
+                if blk >= 0 && 4 * blk <= tmpA.Length && 4 * blk <= tmpB.Length && pj > 0 && pj < 1073741824 then
+                    Simd.barrettMulVec4 tmpA 0 tmpA 0 tmpB 0 blk pj muj 29 30
+                nttInverseSimdRawInPlace plan tmpA
+                if off >= 0 && blk >= 0 && off + 4 * blk <= yBsk.Length && 4 * blk <= tmpA.Length && pj > 0 && pj < 1073741824 then
+                    Simd.barrettScale4 yBsk off tmpA 0 blk multT pj muj 29 30
+                j <- j + 1
 
-        let rBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        fastBasisConvPolyQToBskSimd n yQ rBsk
-        let wBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
-        j <- 0
-        while j < BSK_LIMBS do
-            let pj = bskPrimes.[j]
-            let muj = bskMus.[j]
-            let qInvj = qInvModBsk.[j]
-            let off = j * n
-            let mutable k = 0
-            while k < n do
-                tmpA.[k] <- ctSubMod pj yBsk.[off + k] rBsk.[off + k]
-                k <- k + 1
-            if off >= 0 && blk >= 0 && off + 4 * blk <= wBsk.Length && 4 * blk <= tmpA.Length && pj > 0 && pj < 1073741824 then
-                Simd.barrettScale4 wBsk off tmpA 0 blk qInvj pj muj 29 30
-            j <- j + 1
+            let rBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            fastBasisConvPolyQToBskSimd n yQ rBsk
+            let wBsk : int array = Array.zeroCreate (BSK_LIMBS * n)
+            j <- 0
+            while j < BSK_LIMBS do
+                invariant (0 <= j && j <= BSK_LIMBS)
+                let pj = bskPrimes.[j]
+                let muj = bskMus.[j]
+                let qInvj = qInvModBsk.[j]
+                let off = j * n
+                if off >= 0 && off + n <= yBsk.Length && off + n <= rBsk.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        tmpA.[k] <- ctSubMod pj yBsk.[off + k] rBsk.[off + k]
+                        k <- k + 1
+                if off >= 0 && blk >= 0 && off + 4 * blk <= wBsk.Length && 4 * blk <= tmpA.Length && pj > 0 && pj < 1073741824 then
+                    Simd.barrettScale4 wBsk off tmpA 0 blk qInvj pj muj 29 30
+                j <- j + 1
 
-        fastBasisConvPolyBskToQExactSimd n wBsk outFlatQ
+            fastBasisConvPolyBskToQExactSimd n wBsk outFlatQ
 
     let validateFlatQCanonical (n: int) (v: ReadOnlyView<int>) : Result<unit, BfvError> =
-        if View.length v <> Q_LIMBS * n then
+        if n < 0 || View.length v <> Q_LIMBS * n then
             Error InvalidBfvLength
         else
             let mutable bad = -1
@@ -1653,18 +1742,20 @@ module BfvNttRnsEval : gradeZero =
             while i < Q_LIMBS && bad = -1 do
                 let qi = qPrimes.[i]
                 let off = i * n
-                let mutable k = 0
-                while k < n && bad = -1 do
-                    let c = v.[off + k]
-                    if c < 0 || c >= qi then bad <- off + k
-                    k <- k + 1
+                if off >= 0 && off + n <= View.length v then
+                    let mutable k = 0
+                    while k < n && bad = -1 do
+                        invariant (0 <= k && k <= n)
+                        let c = v.[off + k]
+                        if c < 0 || c >= qi then bad <- off + k
+                        k <- k + 1
                 i <- i + 1
             if bad <> -1 then Error (NonCanonicalCoefficient bad)
             else Ok ()
 
     let validateFlatRlkCanonical (n: int) (v: ReadOnlyView<int>) : Result<unit, BfvError> =
         let stride = Q_LIMBS * n
-        if View.length v <> Q_LIMBS * stride then
+        if n < 0 || View.length v <> Q_LIMBS * stride then
             Error InvalidBfvLength
         else
             let mutable bad = -1
@@ -1675,11 +1766,13 @@ module BfvNttRnsEval : gradeZero =
                 while i < Q_LIMBS && bad = -1 do
                     let qi = qPrimes.[i]
                     let off = gOff + i * n
-                    let mutable k = 0
-                    while k < n && bad = -1 do
-                        let c = v.[off + k]
-                        if c < 0 || c >= qi then bad <- off + k
-                        k <- k + 1
+                    if off >= 0 && off + n <= View.length v then
+                        let mutable k = 0
+                        while k < n && bad = -1 do
+                            invariant (0 <= k && k <= n)
+                            let c = v.[off + k]
+                            if c < 0 || c >= qi then bad <- off + k
+                            k <- k + 1
                     i <- i + 1
                 g <- g + 1
             if bad <> -1 then Error (NonCanonicalCoefficient bad)
@@ -1732,7 +1825,7 @@ module BfvNttRnsEval : gradeZero =
         (bFlatQ: ReadOnlyView<int>)
         (multT: int)
         (outFlatQ: View<int>) : Result<unit, BfvError> =
-        let n = ctx.Profile.DegreeN
+        let n = if ctx.Profile.DegreeN < 0 then 0 else ctx.Profile.DegreeN
         if multT <= 0 || multT > (T_65537 + T_65537) then
             Error InvalidBfvParameters
         elif View.length outFlatQ <> Q_LIMBS * n then
@@ -1788,17 +1881,17 @@ module BfvNttRnsEval : gradeZero =
     let rnsContextRlk1NttFlat (ctx: BfvRnsPublicContext) : ReadOnlyView<int> = View.asReadOnly (View.ofArray ctx.Rlk1NttFlat)
 
     let rnsContextPk0Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError> =
-        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        let n = ctx.Profile.DegreeN
+        let off = limbIdx * n
+        if limbIdx < 0 || limbIdx >= Q_LIMBS || n < 1 || off < 0 || off + n > ctx.Pk0Flat.Length then Error InvalidBfvParameters
         else
-            let n = ctx.Profile.DegreeN
-            let off = limbIdx * n
             Ok (View.asReadOnly (View.slice off (off + n - 1) (View.ofArray ctx.Pk0Flat)))
 
     let rnsContextPk1Limb (ctx: BfvRnsPublicContext) (limbIdx: int) : Result<ReadOnlyView<int>, BfvError> =
-        if limbIdx < 0 || limbIdx >= Q_LIMBS then Error InvalidBfvParameters
+        let n = ctx.Profile.DegreeN
+        let off = limbIdx * n
+        if limbIdx < 0 || limbIdx >= Q_LIMBS || n < 1 || off < 0 || off + n > ctx.Pk1Flat.Length then Error InvalidBfvParameters
         else
-            let n = ctx.Profile.DegreeN
-            let off = limbIdx * n
             Ok (View.asReadOnly (View.slice off (off + n - 1) (View.ofArray ctx.Pk1Flat)))
 
     let createRnsCiphertext2
@@ -1876,16 +1969,21 @@ module BfvNttRnsEval : gradeZero =
         && ct.PlaintextModulusT = ctx.Profile.PlaintextModulusT
 
     let addFlatQNew (n: int) (a: int array) (b: int array) : int array =
+        let n = if n < 0 then 0 else n
         let out : int array = Array.zeroCreate (Q_LIMBS * n)
-        let mutable i = 0
-        while i < Q_LIMBS do
-            let qi = qPrimes.[i]
-            let off = i * n
-            let mutable k = 0
-            while k < n do
-                out.[off + k] <- ctAddMod qi a.[off + k] b.[off + k]
-                k <- k + 1
-            i <- i + 1
+        if a.Length >= Q_LIMBS * n && b.Length >= Q_LIMBS * n then
+            let mutable i = 0
+            while i < Q_LIMBS do
+                invariant (0 <= i && i <= Q_LIMBS)
+                let qi = qPrimes.[i]
+                let off = i * n
+                if off >= 0 && off + n <= out.Length && off + n <= a.Length && off + n <= b.Length then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        out.[off + k] <- ctAddMod qi a.[off + k] b.[off + k]
+                        k <- k + 1
+                i <- i + 1
         out
 
     let rnsAddCt2Ct2 (ctx: BfvRnsPublicContext) (a: BfvRnsCiphertext2) (b: BfvRnsCiphertext2) : Result<BfvRnsCiphertext2, BfvError> =
@@ -1922,7 +2020,7 @@ module BfvNttRnsEval : gradeZero =
         if not (ct2MatchesRnsCtx ctx ct) then
             Error InvalidBfvParameters
         else
-            let n = ctx.Profile.DegreeN
+            let n = if ctx.Profile.DegreeN < 0 then 0 else ctx.Profile.DegreeN
             let t = ctx.Profile.PlaintextModulusT
             let d0 : int array = Array.zeroCreate (Q_LIMBS * n)
             let d1 : int array = Array.zeroCreate (Q_LIMBS * n)
@@ -1948,7 +2046,7 @@ module BfvNttRnsEval : gradeZero =
         if not (ct3MatchesRnsCtx ctx ct3) then
             Error InvalidBfvParameters
         else
-            let n = ctx.Profile.DegreeN
+            let n = if ctx.Profile.DegreeN < 0 then 0 else ctx.Profile.DegreeN
             let blk = n >>> 2
             let stride = Q_LIMBS * n
             let f0 : int array = copyIntArray ct3.C0Flat
@@ -1960,59 +2058,68 @@ module BfvNttRnsEval : gradeZero =
             let prod0 : int array = Array.zeroCreate n
             let prod1 : int array = Array.zeroCreate n
 
-            let mutable k = 0
-            while k < Q_LIMBS do
-                let qk = qPrimes.[k]
-                let halfQk = qk >>> 1
-                let kOff = k * n
-                let mutable idx = 0
-                while idx < n do
-                    let v = ct3.C2Flat.[kOff + idx]
-                    let isNegMask = (halfQk - v) >>> 63
-                    signedK.[idx] <- v - (qk &&& isNegMask)
-                    idx <- idx + 1
-                let rlkBase = k * stride
+            if ctx.PlansQ.Length >= Q_LIMBS && ct3.C2Flat.Length >= stride && f0.Length >= stride && f1.Length >= stride then
+                let mutable k = 0
+                while k < Q_LIMBS do
+                    let qk = qPrimes.[k]
+                    let halfQk = qk >>> 1
+                    let kOff = k * n
+                    if kOff >= 0 && kOff + n <= ct3.C2Flat.Length then
+                        let mutable idx = 0
+                        while idx < n do
+                            invariant (0 <= idx && idx <= n)
+                            let v = ct3.C2Flat.[kOff + idx]
+                            let isNegMask = (halfQk - v) >>> 63
+                            signedK.[idx] <- v - (qk &&& isNegMask)
+                            idx <- idx + 1
+                    let rlkBase = k * stride
+                    let mutable i = 0
+                    while i < Q_LIMBS do
+                        invariant (0 <= i && i <= Q_LIMBS)
+                        let qi = qPrimes.[i]
+                        let mui = qMus.[i]
+                        let plan = ctx.PlansQ.[i]
+                        let iOff = i * n
+                        let rlkOff = rlkBase + iOff
+                        let mutable idx = 0
+                        while idx < n do
+                            let sv = signedK.[idx]
+                            liftedNtt.[idx] <- sv + (qi &&& (sv >>> 63))
+                            idx <- idx + 1
+                        nttForwardSimdRawInPlace plan liftedNtt
+                        if blk >= 0 && rlkOff >= 0 && 4 * blk <= prod0.Length && 4 * blk <= prod1.Length && 4 * blk <= liftedNtt.Length && rlkOff + 4 * blk <= ctx.Rlk0NttFlat.Length && rlkOff + 4 * blk <= ctx.Rlk1NttFlat.Length && qi > 0 && qi < 1073741824 then
+                            Simd.barrettMulVec4 prod0 0 liftedNtt 0 ctx.Rlk0NttFlat rlkOff blk qi mui 29 30
+                            Simd.barrettMulVec4 prod1 0 liftedNtt 0 ctx.Rlk1NttFlat rlkOff blk qi mui 29 30
+                        if iOff >= 0 && iOff + n <= acc0Ntt.Length && iOff + n <= acc1Ntt.Length then
+                            idx <- 0
+                            while idx < n do
+                                invariant (0 <= idx && idx <= n)
+                                acc0Ntt.[iOff + idx] <- ctAddMod qi acc0Ntt.[iOff + idx] prod0.[idx]
+                                acc1Ntt.[iOff + idx] <- ctAddMod qi acc1Ntt.[iOff + idx] prod1.[idx]
+                                idx <- idx + 1
+                        i <- i + 1
+                    k <- k + 1
+
+                let tmp0 : int array = Array.zeroCreate n
+                let tmp1 : int array = Array.zeroCreate n
                 let mutable i = 0
                 while i < Q_LIMBS do
+                    invariant (0 <= i && i <= Q_LIMBS)
                     let qi = qPrimes.[i]
-                    let mui = qMus.[i]
                     let plan = ctx.PlansQ.[i]
                     let iOff = i * n
-                    let rlkOff = rlkBase + iOff
-                    idx <- 0
-                    while idx < n do
-                        let sv = signedK.[idx]
-                        liftedNtt.[idx] <- sv + (qi &&& (sv >>> 63))
-                        idx <- idx + 1
-                    nttForwardSimdRawInPlace plan liftedNtt
-                    if blk >= 0 && rlkOff >= 0 && 4 * blk <= prod0.Length && 4 * blk <= prod1.Length && 4 * blk <= liftedNtt.Length && rlkOff + 4 * blk <= ctx.Rlk0NttFlat.Length && rlkOff + 4 * blk <= ctx.Rlk1NttFlat.Length && qi > 0 && qi < 1073741824 then
-                        Simd.barrettMulVec4 prod0 0 liftedNtt 0 ctx.Rlk0NttFlat rlkOff blk qi mui 29 30
-                        Simd.barrettMulVec4 prod1 0 liftedNtt 0 ctx.Rlk1NttFlat rlkOff blk qi mui 29 30
-                    idx <- 0
-                    while idx < n do
-                        acc0Ntt.[iOff + idx] <- ctAddMod qi acc0Ntt.[iOff + idx] prod0.[idx]
-                        acc1Ntt.[iOff + idx] <- ctAddMod qi acc1Ntt.[iOff + idx] prod1.[idx]
-                        idx <- idx + 1
+                    Array.blit acc0Ntt iOff tmp0 0 n
+                    Array.blit acc1Ntt iOff tmp1 0 n
+                    nttInverseSimdRawInPlace plan tmp0
+                    nttInverseSimdRawInPlace plan tmp1
+                    if iOff >= 0 && iOff + n <= f0.Length && iOff + n <= f1.Length then
+                        let mutable idx = 0
+                        while idx < n do
+                            invariant (0 <= idx && idx <= n)
+                            f0.[iOff + idx] <- ctAddMod qi f0.[iOff + idx] tmp0.[idx]
+                            f1.[iOff + idx] <- ctAddMod qi f1.[iOff + idx] tmp1.[idx]
+                            idx <- idx + 1
                     i <- i + 1
-                k <- k + 1
-
-            let tmp0 : int array = Array.zeroCreate n
-            let tmp1 : int array = Array.zeroCreate n
-            let mutable i = 0
-            while i < Q_LIMBS do
-                let qi = qPrimes.[i]
-                let plan = ctx.PlansQ.[i]
-                let iOff = i * n
-                Array.blit acc0Ntt iOff tmp0 0 n
-                Array.blit acc1Ntt iOff tmp1 0 n
-                nttInverseSimdRawInPlace plan tmp0
-                nttInverseSimdRawInPlace plan tmp1
-                let mutable idx = 0
-                while idx < n do
-                    f0.[iOff + idx] <- ctAddMod qi f0.[iOff + idx] tmp0.[idx]
-                    f1.[iOff + idx] <- ctAddMod qi f1.[iOff + idx] tmp1.[idx]
-                    idx <- idx + 1
-                i <- i + 1
 
             Ok {
                 ProfileId = ct3.ProfileId
@@ -2028,7 +2135,7 @@ module BfvNttRnsEval : gradeZero =
         if not (ct2MatchesRnsCtx ctx ct) then
             Error InvalidBfvParameters
         else
-            let n = ctx.Profile.DegreeN
+            let n = if ctx.Profile.DegreeN < 0 then 0 else ctx.Profile.DegreeN
             let t = ctx.Profile.PlaintextModulusT
             let d0 : int array = Array.zeroCreate (Q_LIMBS * n)
             let d1 : int array = Array.zeroCreate (Q_LIMBS * n)
@@ -2043,58 +2150,67 @@ module BfvNttRnsEval : gradeZero =
             let acc1Ntt : int array = Array.zeroCreate (Q_LIMBS * n)
             let signedK : int array = Array.zeroCreate n
             let liftedNtt : int array = Array.zeroCreate n
-            let mutable k = 0
-            while k < Q_LIMBS do
-                let qk = qPrimes.[k]
-                let halfQk = qk >>> 1
-                let kOff = k * n
-                let mutable idx = 0
-                while idx < n do
-                    let v = d2.[kOff + idx]
-                    let isNegMask = (halfQk - v) >>> 63
-                    signedK.[idx] <- v - (qk &&& isNegMask)
-                    idx <- idx + 1
-                let rlkBase = k * stride
+            if ctx.PlansQ.Length >= Q_LIMBS && f0.Length >= stride && f1.Length >= stride then
+                let mutable k = 0
+                while k < Q_LIMBS do
+                    let qk = qPrimes.[k]
+                    let halfQk = qk >>> 1
+                    let kOff = k * n
+                    if kOff >= 0 && kOff + n <= d2.Length then
+                        let mutable idx = 0
+                        while idx < n do
+                            invariant (0 <= idx && idx <= n)
+                            let v = d2.[kOff + idx]
+                            let isNegMask = (halfQk - v) >>> 63
+                            signedK.[idx] <- v - (qk &&& isNegMask)
+                            idx <- idx + 1
+                    let rlkBase = k * stride
+                    let mutable i = 0
+                    while i < Q_LIMBS do
+                        invariant (0 <= i && i <= Q_LIMBS)
+                        let qi = qPrimes.[i]
+                        let mui = qMus.[i]
+                        let plan = ctx.PlansQ.[i]
+                        let iOff = i * n
+                        let rlkOff = rlkBase + iOff
+                        let mutable idx = 0
+                        while idx < n do
+                            let sv = signedK.[idx]
+                            liftedNtt.[idx] <- sv + (qi &&& (sv >>> 63))
+                            idx <- idx + 1
+                        nttForwardRawInPlace plan liftedNtt
+                        if rlkOff >= 0 && rlkOff + n <= ctx.Rlk0NttFlat.Length && rlkOff + n <= ctx.Rlk1NttFlat.Length && iOff >= 0 && iOff + n <= acc0Ntt.Length && iOff + n <= acc1Ntt.Length then
+                            idx <- 0
+                            while idx < n do
+                                invariant (0 <= idx && idx <= n)
+                                let lv = liftedNtt.[idx]
+                                let p0 = barrettMulMod30 qi mui lv ctx.Rlk0NttFlat.[rlkOff + idx]
+                                let p1 = barrettMulMod30 qi mui lv ctx.Rlk1NttFlat.[rlkOff + idx]
+                                acc0Ntt.[iOff + idx] <- ctAddMod qi acc0Ntt.[iOff + idx] p0
+                                acc1Ntt.[iOff + idx] <- ctAddMod qi acc1Ntt.[iOff + idx] p1
+                                idx <- idx + 1
+                        i <- i + 1
+                    k <- k + 1
+                let tmp0 : int array = Array.zeroCreate n
+                let tmp1 : int array = Array.zeroCreate n
                 let mutable i = 0
                 while i < Q_LIMBS do
+                    invariant (0 <= i && i <= Q_LIMBS)
                     let qi = qPrimes.[i]
-                    let mui = qMus.[i]
                     let plan = ctx.PlansQ.[i]
                     let iOff = i * n
-                    let rlkOff = rlkBase + iOff
-                    idx <- 0
-                    while idx < n do
-                        let sv = signedK.[idx]
-                        liftedNtt.[idx] <- sv + (qi &&& (sv >>> 63))
-                        idx <- idx + 1
-                    nttForwardRawInPlace plan liftedNtt
-                    idx <- 0
-                    while idx < n do
-                        let lv = liftedNtt.[idx]
-                        let p0 = barrettMulMod30 qi mui lv ctx.Rlk0NttFlat.[rlkOff + idx]
-                        let p1 = barrettMulMod30 qi mui lv ctx.Rlk1NttFlat.[rlkOff + idx]
-                        acc0Ntt.[iOff + idx] <- ctAddMod qi acc0Ntt.[iOff + idx] p0
-                        acc1Ntt.[iOff + idx] <- ctAddMod qi acc1Ntt.[iOff + idx] p1
-                        idx <- idx + 1
+                    Array.blit acc0Ntt iOff tmp0 0 n
+                    Array.blit acc1Ntt iOff tmp1 0 n
+                    nttInverseRawInPlace plan tmp0
+                    nttInverseRawInPlace plan tmp1
+                    if iOff >= 0 && iOff + n <= f0.Length && iOff + n <= f1.Length then
+                        let mutable idx = 0
+                        while idx < n do
+                            invariant (0 <= idx && idx <= n)
+                            f0.[iOff + idx] <- ctAddMod qi f0.[iOff + idx] tmp0.[idx]
+                            f1.[iOff + idx] <- ctAddMod qi f1.[iOff + idx] tmp1.[idx]
+                            idx <- idx + 1
                     i <- i + 1
-                k <- k + 1
-            let tmp0 : int array = Array.zeroCreate n
-            let tmp1 : int array = Array.zeroCreate n
-            let mutable i = 0
-            while i < Q_LIMBS do
-                let qi = qPrimes.[i]
-                let plan = ctx.PlansQ.[i]
-                let iOff = i * n
-                Array.blit acc0Ntt iOff tmp0 0 n
-                Array.blit acc1Ntt iOff tmp1 0 n
-                nttInverseRawInPlace plan tmp0
-                nttInverseRawInPlace plan tmp1
-                let mutable idx = 0
-                while idx < n do
-                    f0.[iOff + idx] <- ctAddMod qi f0.[iOff + idx] tmp0.[idx]
-                    f1.[iOff + idx] <- ctAddMod qi f1.[iOff + idx] tmp1.[idx]
-                    idx <- idx + 1
-                i <- i + 1
             Ok {
                 ProfileId = ct.ProfileId
                 KeySetId = ct.KeySetId

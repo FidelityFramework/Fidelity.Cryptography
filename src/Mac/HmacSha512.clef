@@ -33,12 +33,14 @@ module HmacSha512 : gradeZero =
     let keyPadWordCount = KEY_PAD_WORD_COUNT
 
     let writeWordBE (dst: int array) (off: int) (w: int) : unit =
+        require (0 <= off && off + 4 <= dst.Length)
         dst.[off] <- (w >>> 24) &&& 255
         dst.[off + 1] <- (w >>> 16) &&& 255
         dst.[off + 2] <- (w >>> 8) &&& 255
         dst.[off + 3] <- w &&& 255
 
     let addByteCount (meta: int array) (n: int) : unit =
+        require (meta.Length >= 5)
         let nLo = n &&& MASK32
         let nHi = (n >>> 32) &&& MASK32
         let s0 = meta.[1] + nLo
@@ -50,9 +52,11 @@ module HmacSha512 : gradeZero =
         meta.[4] <- (meta.[4] + (s2 >>> 32)) &&& MASK32
 
     let absorbArray (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (buf: int array) (meta: int array) (src: int array) (len: int) : unit =
-        let mutable pos = meta.[0]
+        require (buf.Length >= BLOCK_LEN && meta.Length >= 5 && 0 <= len && len <= src.Length)
+        let mutable pos = meta.[0] &&& 127
         let mutable i = 0
         while i < len do
+            invariant (0 <= i && i <= len && 0 <= pos && pos < BLOCK_LEN)
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
@@ -63,10 +67,12 @@ module HmacSha512 : gradeZero =
         addByteCount meta len
 
     let absorbView (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (buf: int array) (meta: int array) (src: ReadOnlyView<int>) : unit =
+        require (buf.Length >= BLOCK_LEN && meta.Length >= 5)
         let n = View.length src
-        let mutable pos = meta.[0]
+        let mutable pos = meta.[0] &&& 127
         let mutable i = 0
         while i < n do
+            invariant (0 <= i && i <= n && 0 <= pos && pos < BLOCK_LEN)
             buf.[pos] <- src.[i]
             pos <- pos + 1
             if pos = BLOCK_LEN then
@@ -77,16 +83,19 @@ module HmacSha512 : gradeZero =
         addByteCount meta n
 
     let finalizeSha512Array (hHi: int array) (hLo: int array) (wHi: int array) (wLo: int array) (buf: int array) (meta: int array) (out64: int array) : unit =
-        let mutable pos = meta.[0]
+        require (buf.Length >= BLOCK_LEN && meta.Length >= 5)
+        let mutable pos = meta.[0] &&& 127
         buf.[pos] <- 128
         pos <- pos + 1
         if pos > 112 then
             while pos < BLOCK_LEN do
+                invariant (0 <= pos && pos <= BLOCK_LEN)
                 buf.[pos] <- 0
                 pos <- pos + 1
             Sha512.compressBlock hHi hLo wHi wLo buf 0
             pos <- 0
         while pos < 112 do
+            invariant (0 <= pos && pos <= 112)
             buf.[pos] <- 0
             pos <- pos + 1
         let b0 = meta.[1]
@@ -99,6 +108,50 @@ module HmacSha512 : gradeZero =
         writeWordBE buf 124 ((b0 <<< 3) &&& MASK32)
         Sha512.compressBlock hHi hLo wHi wLo buf 0
         Sha512.writeDigestWords hHi hLo out64 0 16
+
+    let copyKeyPrefix128 (key: ReadOnlyView<int>) (keyBlock: int array) : unit =
+        let keyLen = View.length key
+        let mutable ki = 0
+        while ki < keyLen && ki < BLOCK_LEN do
+            invariant (0 <= ki && ki <= keyLen)
+            if ki < keyBlock.Length then
+                keyBlock.[ki &&& 127] <- key.[ki]
+            ki <- ki + 1
+
+    let copyOut64 (src: int array) (dst: View<int>) : unit =
+        if src.Length >= DIGEST_LEN && View.length dst >= DIGEST_LEN then
+            let mutable i = 0
+            while i < DIGEST_LEN do
+                invariant (0 <= i && i <= DIGEST_LEN)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let writePads33 (ipadHHi: int array) (ipadHLo: int array) (opadHHi: int array) (opadHLo: int array) (outPads33: View<int>) : unit =
+        if ipadHHi.Length >= 8 && ipadHLo.Length >= 8 && opadHHi.Length >= 8 && opadHLo.Length >= 8 && View.length outPads33 >= KEY_PAD_WORD_COUNT then
+            let mutable i = 0
+            while i < 8 do
+                invariant (0 <= i && i <= 8)
+                outPads33.[i] <- ipadHHi.[i]
+                outPads33.[8 + i] <- ipadHLo.[i]
+                outPads33.[16 + i] <- opadHHi.[i]
+                outPads33.[24 + i] <- opadHLo.[i]
+                i <- i + 1
+            outPads33.[32] <- PAD_ACTIVE_SENTINEL
+
+    let loadPadPair33 (pads33: View<int>) (hiOff: int) (loOff: int) (hHi: int array) (hLo: int array) : unit =
+        if hiOff >= 0 && hiOff + 8 <= View.length pads33 && loOff >= 0 && loOff + 8 <= View.length pads33 && hHi.Length >= 8 && hLo.Length >= 8 then
+            let mutable i = 0
+            while i < 8 do
+                invariant (0 <= i && i <= 8)
+                hHi.[i] <- pads33.[hiOff + i]
+                hLo.[i] <- pads33.[loOff + i]
+                i <- i + 1
+
+    let isPadActive33 (pads33: View<int>) : bool =
+        if View.length pads33 = 33 then
+            pads33.[32] = PAD_ACTIVE_SENTINEL
+        else
+            false
 
     let computeCore
         (key: ReadOnlyView<int>)
@@ -150,10 +203,7 @@ module HmacSha512 : gradeZero =
                     absorbView hHi hLo wHi wLo buf meta key
                     finalizeSha512Array hHi hLo wHi wLo buf meta keyBlock
                 else
-                    let mutable ki = 0
-                    while ki < keyLen do
-                        keyBlock.[ki] <- key.[ki]
-                        ki <- ki + 1
+                    copyKeyPrefix128 key keyBlock
 
                 let mutable i = 0
                 while i < BLOCK_LEN do
@@ -178,10 +228,7 @@ module HmacSha512 : gradeZero =
                 absorbArray hHi hLo wHi wLo buf meta innerDigest DIGEST_LEN
                 finalizeSha512Array hHi hLo wHi wLo buf meta outTmp
 
-                i <- 0
-                while i < DIGEST_LEN do
-                    outMac64.[i] <- outTmp.[i]
-                    i <- i + 1
+                copyOut64 outTmp outMac64
 
                 Octets.zeroize (View.ofArray keyBlock)
                 Octets.zeroize (View.ofArray padBlock)
@@ -228,10 +275,7 @@ module HmacSha512 : gradeZero =
                     absorbView hHi hLo wHi wLo buf meta key
                     finalizeSha512Array hHi hLo wHi wLo buf meta keyBlock
                 else
-                    let mutable ki = 0
-                    while ki < keyLen do
-                        keyBlock.[ki] <- key.[ki]
-                        ki <- ki + 1
+                    copyKeyPrefix128 key keyBlock
 
                 let mutable i = 0
                 while i < BLOCK_LEN do
@@ -247,14 +291,7 @@ module HmacSha512 : gradeZero =
                 Sha512.initState opadHHi opadHLo
                 Sha512.compressBlock opadHHi opadHLo wHi wLo padBlock 0
 
-                i <- 0
-                while i < 8 do
-                    outPads33.[i] <- ipadHHi.[i]
-                    outPads33.[8 + i] <- ipadHLo.[i]
-                    outPads33.[16 + i] <- opadHHi.[i]
-                    outPads33.[24 + i] <- opadHLo.[i]
-                    i <- i + 1
-                outPads33.[32] <- PAD_ACTIVE_SENTINEL
+                writePads33 ipadHHi ipadHLo opadHHi opadHLo outPads33
 
                 Octets.zeroize (View.ofArray keyBlock)
                 Octets.zeroize (View.ofArray padBlock)
@@ -276,7 +313,7 @@ module HmacSha512 : gradeZero =
         (part2: ReadOnlyView<int>)
         (hasPart2: bool)
         (outMac64: View<int>) : Result<unit, CryptoError> =
-        if View.length pads33 <> KEY_PAD_WORD_COUNT || pads33.[32] <> PAD_ACTIVE_SENTINEL then
+        if not (isPadActive33 pads33) then
             Octets.zeroize outMac64
             Error InvalidPublicInput
         elif View.length outMac64 <> DIGEST_LEN then
@@ -301,31 +338,20 @@ module HmacSha512 : gradeZero =
                 let innerDigest : int array = Array.zeroCreate 64
                 let outTmp : int array = Array.zeroCreate 64
 
-                let mutable i = 0
-                while i < 8 do
-                    hHi.[i] <- pads33.[i]
-                    hLo.[i] <- pads33.[8 + i]
-                    i <- i + 1
+                loadPadPair33 pads33 0 8 hHi hLo
                 Octets.zeroize (View.ofArray meta)
                 addByteCount meta BLOCK_LEN
                 absorbView hHi hLo wHi wLo buf meta part1
                 if hasPart2 then absorbView hHi hLo wHi wLo buf meta part2
                 finalizeSha512Array hHi hLo wHi wLo buf meta innerDigest
 
-                i <- 0
-                while i < 8 do
-                    hHi.[i] <- pads33.[16 + i]
-                    hLo.[i] <- pads33.[24 + i]
-                    i <- i + 1
+                loadPadPair33 pads33 16 24 hHi hLo
                 Octets.zeroize (View.ofArray meta)
                 addByteCount meta BLOCK_LEN
                 absorbArray hHi hLo wHi wLo buf meta innerDigest DIGEST_LEN
                 finalizeSha512Array hHi hLo wHi wLo buf meta outTmp
 
-                i <- 0
-                while i < DIGEST_LEN do
-                    outMac64.[i] <- outTmp.[i]
-                    i <- i + 1
+                copyOut64 outTmp outMac64
 
                 Octets.zeroize (View.ofArray hHi)
                 Octets.zeroize (View.ofArray hLo)

@@ -42,13 +42,14 @@ module AesCmac : gradeZero =
 
     // Constant-time GF(2^128) doubling by x mod (x^128 + x^7 + x^2 + x + 1) (SP 800-38B §6.1 Rb = 0x87).
     let doubleRb16 (src: int array) (dst: int array) : unit =
-        let msb = (src.[0] >>> 7) &&& 1
-        let rbMask = 0 - msb
-        let mutable i = 0
-        while i < 15 do
-            dst.[i] <- ((src.[i] <<< 1) ||| (src.[i + 1] >>> 7)) &&& 255
-            i <- i + 1
-        dst.[15] <- (((src.[15] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
+        if src.Length >= 16 && dst.Length >= 16 then
+            let msb = (src.[0] >>> 7) &&& 1
+            let rbMask = 0 - msb
+            let mutable i = 0
+            while i < 15 do
+                dst.[i] <- ((src.[i] <<< 1) ||| (src.[i + 1] >>> 7)) &&& 255
+                i <- i + 1
+            dst.[15] <- (((src.[15] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
 
     let isRetired (st: Aes256CmacState) : bool =
         st.Retired
@@ -92,12 +93,54 @@ module AesCmac : gradeZero =
                     Retired = false
                 }
 
+    let copyRoRangeToBuf (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyTag16ToView (src: int array) (dst: View<int>) : unit =
+        if src.Length >= TAG_LEN && View.length dst >= TAG_LEN then
+            let mutable i = 0
+            while i < TAG_LEN do
+                invariant (0 <= i && i <= TAG_LEN)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let xorFinalCompleteBlock (workBlk: int array) (macX: int array) (buf: int array) (k1: int array) : unit =
+        if workBlk.Length >= BLOCK_LEN && macX.Length >= BLOCK_LEN && buf.Length >= BLOCK_LEN && k1.Length >= BLOCK_LEN then
+            let mutable i = 0
+            while i < BLOCK_LEN do
+                workBlk.[i] <- macX.[i] ^^^ buf.[i] ^^^ k1.[i]
+                i <- i + 1
+
+    let padAndXorIncompleteBlock (workBlk: int array) (macX: int array) (buf: int array) (k2: int array) (bl: int) : unit =
+        if bl >= 0 && bl < BLOCK_LEN && workBlk.Length >= BLOCK_LEN && macX.Length >= BLOCK_LEN && buf.Length >= BLOCK_LEN && k2.Length >= BLOCK_LEN then
+            let mutable i1 = 0
+            while i1 < bl do
+                invariant (0 <= i1 && i1 <= bl)
+                workBlk.[i1] <- buf.[i1]
+                i1 <- i1 + 1
+            workBlk.[bl] <- 0x80
+            let mutable i2 = bl + 1
+            while i2 < BLOCK_LEN do
+                invariant (0 <= i2 && i2 <= BLOCK_LEN)
+                workBlk.[i2] <- 0
+                i2 <- i2 + 1
+            let mutable i3 = 0
+            while i3 < BLOCK_LEN do
+                workBlk.[i3] <- macX.[i3] ^^^ workBlk.[i3] ^^^ k2.[i3]
+                i3 <- i3 + 1
+
     // Zero-allocation CBC-MAC block compression with immediate wipe of consumed Buf and WorkBlk.
     let compressPendingBlock (st: Aes256CmacState) : unit =
-        let mutable i = 0
-        while i < BLOCK_LEN do
-            st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.Buf.[i]
-            i <- i + 1
+        if st.WorkBlk.Length >= BLOCK_LEN && st.MacX.Length >= BLOCK_LEN && st.Buf.Length >= BLOCK_LEN then
+            let mutable i = 0
+            while i < BLOCK_LEN do
+                st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.Buf.[i]
+                i <- i + 1
         AesCore.encryptBlockWithScratch st.Scratch st.WorkBlk st.MacX
         Octets.zeroize (View.ofArray st.Buf)
         Octets.zeroize (View.ofArray st.WorkBlk)
@@ -121,10 +164,7 @@ module AesCmac : gradeZero =
                     let remIn = len - pos
                     let remBuf = BLOCK_LEN - st.BufLen
                     let take = if remIn < remBuf then remIn else remBuf
-                    let mutable k = 0
-                    while k < take do
-                        st.Buf.[st.BufLen + k] <- input.[pos + k]
-                        k <- k + 1
+                    copyRoRangeToBuf input pos st.Buf st.BufLen take
                     st.BufLen <- st.BufLen + take
                     pos <- pos + take
                 Ok ()
@@ -139,30 +179,13 @@ module AesCmac : gradeZero =
             Octets.zeroize outTag16
             Error InvalidLength
         else
-            if st.BufLen = BLOCK_LEN then
-                let mutable i = 0
-                while i < BLOCK_LEN do
-                    st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.Buf.[i] ^^^ st.K1.[i]
-                    i <- i + 1
+            let bl = st.BufLen
+            if bl = BLOCK_LEN then
+                xorFinalCompleteBlock st.WorkBlk st.MacX st.Buf st.K1
             else
-                let mutable i = 0
-                while i < st.BufLen do
-                    st.WorkBlk.[i] <- st.Buf.[i]
-                    i <- i + 1
-                st.WorkBlk.[st.BufLen] <- 0x80
-                i <- st.BufLen + 1
-                while i < BLOCK_LEN do
-                    st.WorkBlk.[i] <- 0
-                    i <- i + 1
-                i <- 0
-                while i < BLOCK_LEN do
-                    st.WorkBlk.[i] <- st.MacX.[i] ^^^ st.WorkBlk.[i] ^^^ st.K2.[i]
-                    i <- i + 1
+                padAndXorIncompleteBlock st.WorkBlk st.MacX st.Buf st.K2 bl
             AesCore.encryptBlockWithScratch st.Scratch st.WorkBlk st.MacX
-            let mutable i = 0
-            while i < TAG_LEN do
-                outTag16.[i] <- st.MacX.[i]
-                i <- i + 1
+            copyTag16ToView st.MacX outTag16
             zeroize st
             Ok ()
 

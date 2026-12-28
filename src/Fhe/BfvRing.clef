@@ -138,7 +138,7 @@ module BfvRing : gradeZero =
             Ok 0
         else
             let log2N = bitLengthPositive (degreeN - 1)
-            let maxProdAB = MAX_SAFE_ACCUM >>> log2N
+            let maxProdAB = MAX_SAFE_ACCUM >>> (log2N &&& 63)
             let maxBoundA = divNonNegRaw maxProdAB boundB
             if boundA > maxBoundA then
                 Error AccumulatorBoundExceeded
@@ -249,9 +249,9 @@ module BfvRing : gradeZero =
                         while j < degreeN do
                             let prod = ai * b.[j]
                             let sumIdx = i + j
-                            if sumIdx < degreeN then
+                            if sumIdx >= 0 && sumIdx < degreeN then
                                 acc.[sumIdx] <- acc.[sumIdx] + prod
-                            else
+                            elif sumIdx - degreeN >= 0 && sumIdx - degreeN < degreeN then
                                 // Negacyclic fold: X^N == -1
                                 let folded = sumIdx - degreeN
                                 acc.[folded] <- acc.[folded] - prod
@@ -327,9 +327,9 @@ module BfvRing : gradeZero =
                         while j < degreeN do
                             let prod = ai * bLift.[j]
                             let sumIdx = i + j
-                            if sumIdx < degreeN then
+                            if sumIdx >= 0 && sumIdx < degreeN then
                                 acc.[sumIdx] <- acc.[sumIdx] + prod
-                            else
+                            elif sumIdx - degreeN >= 0 && sumIdx - degreeN < degreeN then
                                 let folded = sumIdx - degreeN
                                 acc.[folded] <- acc.[folded] - prod
                             j <- j + 1
@@ -352,9 +352,9 @@ module BfvRing : gradeZero =
                         while j < degreeN do
                             let prod = mulModQConstantTime qBits ai b.[j] q
                             let sumIdx = i + j
-                            if sumIdx < degreeN then
+                            if sumIdx >= 0 && sumIdx < degreeN then
                                 acc.[sumIdx] <- ctSubIfGe (acc.[sumIdx] + prod) q
-                            else
+                            elif sumIdx - degreeN >= 0 && sumIdx - degreeN < degreeN then
                                 let folded = sumIdx - degreeN
                                 acc.[folded] <- ctAddIfNeg (acc.[folded] - prod) q
                             j <- j + 1
@@ -402,9 +402,9 @@ module BfvRing : gradeZero =
                     while j < degreeN do
                         let prod = mulModQConstantTime qBits ai secPoly.[j] q
                         let sumIdx = i + j
-                        if sumIdx < degreeN then
+                        if sumIdx >= 0 && sumIdx < degreeN then
                             acc.[sumIdx] <- ctSubIfGe (acc.[sumIdx] + prod) q
-                        else
+                        elif sumIdx - degreeN >= 0 && sumIdx - degreeN < degreeN then
                             let folded = sumIdx - degreeN
                             acc.[folded] <- ctAddIfNeg (acc.[folded] - prod) q
                         j <- j + 1

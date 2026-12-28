@@ -220,9 +220,27 @@ module BfvNttRns : gradeZero =
             Keccak.zeroize st
             Error InvalidBfvParameters
 
+    let emptySliceArr : int array = Array.zeroCreate 0
+
+    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < View.length v then
+            View.slice lo hi v
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
+    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
+        if lo >= 0 && hi >= lo && hi < a.Length then
+            View.slice lo hi (View.asReadOnly (View.ofArray a))
+        else
+            View.asReadOnly (View.ofArray emptySliceArr)
+
     // Sample centered binomial CBD_1 (eta=1, P(0)=1/2, P(+1)=1/4, P(-1)=1/4) into signed {-1, 0, +1} (0 branches inside loop).
     let sampleCbd1SignedPoly (st: KeccakState) (n: int) (outSigned: int array) : Result<unit, BfvError> =
+        if n < 1 || outSigned.Length < n then Error InvalidBfvParameters
+        else
         let bufLen = (n + 3) >>> 2
+        if bufLen < 1 then Error InvalidBfvParameters
+        else
         let buf : int array = Array.zeroCreate bufLen
         match Keccak.squeezeInto st (View.ofArray buf) with
         | Error _ ->
@@ -231,7 +249,9 @@ module BfvNttRns : gradeZero =
         | Ok () ->
             let mutable i = 0
             while i < n do
-                let b = buf.[i >>> 2]
+                invariant (0 <= i && i <= n)
+                let bIdx = i >>> 2
+                let b = if bIdx >= 0 && bIdx < bufLen then buf.[bIdx] else 0
                 let pair = (b >>> ((i &&& 3) <<< 1)) &&& 3
                 let bit0 = pair &&& 1
                 let bit1 = pair >>> 1
@@ -245,6 +265,8 @@ module BfvNttRns : gradeZero =
 
     // Sample centered binomial CBD_4 (|e| <= 4) into signed [-4, +4] (0 branches inside loop).
     let sampleCbd4SignedPoly (st: KeccakState) (n: int) (outSigned: int array) : Result<unit, BfvError> =
+        if n < 1 || outSigned.Length < n then Error InvalidBfvParameters
+        else
         let buf : int array = Array.zeroCreate n
         match Keccak.squeezeInto st (View.ofArray buf) with
         | Error _ ->
@@ -253,6 +275,7 @@ module BfvNttRns : gradeZero =
         | Ok () ->
             let mutable i = 0
             while i < n do
+                invariant (0 <= i && i <= n)
                 let octet = buf.[i]
                 outSigned.[i] <- popcount4 (octet &&& 15) - popcount4 ((octet >>> 4) &&& 15)
                 i <- i + 1
@@ -261,6 +284,8 @@ module BfvNttRns : gradeZero =
 
     // Sample uniform polynomial in [0, qi - 1] for a 30-bit prime qi using 4-byte SHAKE256 rejection sampling.
     let sampleUniformMod30Poly (st: KeccakState) (n: int) (qi: int) (dstFlat: int array) (dstOff: int) : Result<unit, BfvError> =
+        if n < 0 || dstOff < 0 || dstOff + n > dstFlat.Length then Error InvalidBfvParameters
+        else
         let mask30 = 1073741823
         let chunk : int array = Array.zeroCreate 4
         let mutable i = 0
@@ -272,7 +297,9 @@ module BfvNttRns : gradeZero =
                 let raw = chunk.[0] ||| (chunk.[1] <<< 8) ||| (chunk.[2] <<< 16) ||| (chunk.[3] <<< 24)
                 let cand = raw &&& mask30
                 if cand < qi then
-                    dstFlat.[dstOff + i] <- cand
+                    let idx = dstOff + i
+                    if idx >= 0 && idx < dstFlat.Length then
+                        dstFlat.[idx] <- cand
                     i <- i + 1
         Octets.zeroize (View.ofArray chunk)
         if failed then Error InvalidBfvParameters else Ok ()
@@ -287,11 +314,13 @@ module BfvNttRns : gradeZero =
         | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
 
     let reduceSignedToModQ (n: int) (qi: int) (srcSigned: int array) (dst: int array) : unit =
-        let mutable k = 0
-        while k < n do
-            let v = srcSigned.[k]
-            dst.[k] <- v + (qi &&& (v >>> 63))
-            k <- k + 1
+        if n > 0 && n <= srcSigned.Length && n <= dst.Length then
+            let mutable k = 0
+            while k < n do
+                invariant (0 <= k && k <= n)
+                let v = srcSigned.[k]
+                dst.[k] <- v + (qi &&& (v >>> 63))
+                k <- k + 1
 
     let rnsImportExternalPublicKey (ctx: BfvRnsPublicContext) : BfvRnsEncryptionKey =
         let n = (BfvNttRnsEval.rnsContextProfile ctx).DegreeN
@@ -327,8 +356,9 @@ module BfvNttRns : gradeZero =
             | Error e, _ -> Error e
             | _, Error e -> Error e
             | Ok (), Ok plansQ ->
-                let n = profile.DegreeN
-                let stride = Q_LIMBS * n
+                let n = if profile.DegreeN < 0 then 0 else profile.DegreeN
+                let stride = if Q_LIMBS * n < 0 then 0 else Q_LIMBS * n
+                let rlkTotal = if Q_LIMBS * stride < 0 then 0 else Q_LIMBS * stride
                 match initRnsSamplerShake tagRnsKg 1 profile.ProfileId keySetId seed32 with
                 | Error e -> Error e
                 | Ok st ->
@@ -338,97 +368,106 @@ module BfvNttRns : gradeZero =
                     let s2NttFlat : int array = Array.zeroCreate stride
                     let pk0Flat : int array = Array.zeroCreate stride
                     let pk1Flat : int array = Array.zeroCreate stride
-                    let rlk0NttFlat : int array = Array.zeroCreate (Q_LIMBS * stride)
-                    let rlk1NttFlat : int array = Array.zeroCreate (Q_LIMBS * stride)
+                    let rlk0NttFlat : int array = Array.zeroCreate rlkTotal
+                    let rlk1NttFlat : int array = Array.zeroCreate rlkTotal
                     let tmpA : int array = Array.zeroCreate n
                     let tmpB : int array = Array.zeroCreate n
                     let tmpC : int array = Array.zeroCreate n
 
-                    let mutable failFlag = false
-                    match sampleCbd1SignedPoly st n sSigned with
-                    | Error _ -> failFlag <- true
-                    | Ok () ->
-                        // Compute NTT(s) and NTT(s^2) per limb i
-                        let mutable i = 0
-                        while i < Q_LIMBS && not failFlag do
-                            let qi = qPrimes.[i]
-                            let mui = qMus.[i]
-                            let off = i * n
-                            reduceSignedToModQ n qi sSigned tmpA
-                            match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
-                            | Error _ -> failFlag <- true
-                            | Ok () ->
-                                let mutable k = 0
-                                while k < n do
-                                    let sv = tmpB.[k]
-                                    sNttFlat.[off + k] <- sv
-                                    s2NttFlat.[off + k] <- BfvNttRnsEval.barrettMulMod30 qi mui sv sv
-                                    k <- k + 1
-                            i <- i + 1
+                    let mutable failFlag = plansQ.Length < Q_LIMBS
+                    if not failFlag then
+                        match sampleCbd1SignedPoly st n sSigned with
+                        | Error _ -> failFlag <- true
+                        | Ok () ->
+                            // Compute NTT(s) and NTT(s^2) per limb i
+                            let mutable i = 0
+                            while i < Q_LIMBS && not failFlag do
+                                let qi = qPrimes.[i]
+                                let mui = qMus.[i]
+                                let off = i * n
+                                reduceSignedToModQ n qi sSigned tmpA
+                                match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                | Error _ -> failFlag <- true
+                                | Ok () ->
+                                    if off >= 0 && off + n <= sNttFlat.Length && off + n <= s2NttFlat.Length then
+                                        let mutable k = 0
+                                        while k < n do
+                                            invariant (0 <= k && k <= n)
+                                            let sv = tmpB.[k]
+                                            sNttFlat.[off + k] <- sv
+                                            s2NttFlat.[off + k] <- BfvNttRnsEval.barrettMulMod30 qi mui sv sv
+                                            k <- k + 1
+                                i <- i + 1
 
-                        // Sample pk1 = a uniform in Q and e <- CBD_4, compute pk0 = -(a*s + e) mod Q
-                        if not failFlag then
-                            match sampleCbd4SignedPoly st n eSigned with
-                            | Error _ -> failFlag <- true
-                            | Ok () ->
-                                i <- 0
-                                while i < Q_LIMBS && not failFlag do
-                                    let qi = qPrimes.[i]
-                                    let mui = qMus.[i]
-                                    let off = i * n
-                                    match sampleUniformMod30Poly st n qi pk1Flat off with
-                                    | Error _ -> failFlag <- true
-                                    | Ok () ->
-                                        let aSlice = View.asReadOnly (View.slice off (off + n - 1) (View.ofArray pk1Flat))
-                                        match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] aSlice (View.ofArray tmpA) with
+                            // Sample pk1 = a uniform in Q and e <- CBD_4, compute pk0 = -(a*s + e) mod Q
+                            if not failFlag then
+                                match sampleCbd4SignedPoly st n eSigned with
+                                | Error _ -> failFlag <- true
+                                | Ok () ->
+                                    i <- 0
+                                    while i < Q_LIMBS && not failFlag do
+                                        let qi = qPrimes.[i]
+                                        let mui = qMus.[i]
+                                        let off = i * n
+                                        match sampleUniformMod30Poly st n qi pk1Flat off with
                                         | Error _ -> failFlag <- true
                                         | Ok () ->
-                                            let mutable k = 0
-                                            while k < n do
-                                                tmpA.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpA.[k] sNttFlat.[off + k]
-                                                k <- k + 1
-                                            match BfvNttRnsEval.nttInverseTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                            let aSlice = safeSliceRoArr pk1Flat off (off + n - 1)
+                                            match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] aSlice (View.ofArray tmpA) with
                                             | Error _ -> failFlag <- true
                                             | Ok () ->
-                                                reduceSignedToModQ n qi eSigned tmpC
-                                                k <- 0
-                                                while k < n do
-                                                    pk0Flat.[off + k] <- ctNegMod qi (ctAddMod qi tmpB.[k] tmpC.[k])
-                                                    k <- k + 1
-                                    i <- i + 1
+                                                if off >= 0 && off + n <= sNttFlat.Length then
+                                                    let mutable k = 0
+                                                    while k < n do
+                                                        invariant (0 <= k && k <= n)
+                                                        tmpA.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpA.[k] sNttFlat.[off + k]
+                                                        k <- k + 1
+                                                match BfvNttRnsEval.nttInverseTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                                | Error _ -> failFlag <- true
+                                                | Ok () ->
+                                                    reduceSignedToModQ n qi eSigned tmpC
+                                                    if off >= 0 && off + n <= pk0Flat.Length then
+                                                        let mutable k = 0
+                                                        while k < n do
+                                                            invariant (0 <= k && k <= n)
+                                                            pk0Flat.[off + k] <- ctNegMod qi (ctAddMod qi tmpB.[k] tmpC.[k])
+                                                            k <- k + 1
+                                        i <- i + 1
 
-                        // Generate 4-limb RNS gadget relinearization keys rlk[g] (g = 0..3) in NTT domain
-                        let mutable g = 0
-                        while g < Q_LIMBS && not failFlag do
-                            match sampleCbd4SignedPoly st n eSigned with
-                            | Error _ -> failFlag <- true
-                            | Ok () ->
-                                let gBase = g * stride
-                                i <- 0
-                                while i < Q_LIMBS && not failFlag do
-                                    let qi = qPrimes.[i]
-                                    let mui = qMus.[i]
-                                    let off = i * n
-                                    let rlkOff = gBase + off
-                                    match sampleUniformMod30Poly st n qi tmpA 0 with
-                                    | Error _ -> failFlag <- true
-                                    | Ok () ->
-                                        reduceSignedToModQ n qi eSigned tmpC
-                                        match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB),
-                                              BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpC)) (View.ofArray tmpA) with
-                                        | Ok (), Ok () ->
-                                            let mutable k = 0
-                                            while k < n do
-                                                let akNtt = tmpB.[k]
-                                                let prod = BfvNttRnsEval.barrettMulMod30 qi mui akNtt sNttFlat.[off + k]
-                                                let baseR0 = ctNegMod qi (ctAddMod qi prod tmpA.[k])
-                                                let r0 = if i = g then ctAddMod qi baseR0 s2NttFlat.[off + k] else baseR0
-                                                rlk0NttFlat.[rlkOff + k] <- r0
-                                                rlk1NttFlat.[rlkOff + k] <- akNtt
-                                                k <- k + 1
-                                        | _ -> failFlag <- true
-                                    i <- i + 1
-                            g <- g + 1
+                            // Generate 4-limb RNS gadget relinearization keys rlk[g] (g = 0..3) in NTT domain
+                            let mutable g = 0
+                            while g < Q_LIMBS && not failFlag do
+                                match sampleCbd4SignedPoly st n eSigned with
+                                | Error _ -> failFlag <- true
+                                | Ok () ->
+                                    let gBase = g * stride
+                                    i <- 0
+                                    while i < Q_LIMBS && not failFlag do
+                                        let qi = qPrimes.[i]
+                                        let mui = qMus.[i]
+                                        let off = i * n
+                                        let rlkOff = gBase + off
+                                        match sampleUniformMod30Poly st n qi tmpA 0 with
+                                        | Error _ -> failFlag <- true
+                                        | Ok () ->
+                                            reduceSignedToModQ n qi eSigned tmpC
+                                            match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB),
+                                                  BfvNttRnsEval.nttForwardTiledInto plansQ.[i] (View.asReadOnly (View.ofArray tmpC)) (View.ofArray tmpA) with
+                                            | Ok (), Ok () ->
+                                                if off >= 0 && off + n <= sNttFlat.Length && off + n <= s2NttFlat.Length && rlkOff >= 0 && rlkOff + n <= rlk0NttFlat.Length && rlkOff + n <= rlk1NttFlat.Length then
+                                                    let mutable k = 0
+                                                    while k < n do
+                                                        invariant (0 <= k && k <= n)
+                                                        let akNtt = tmpB.[k]
+                                                        let prod = BfvNttRnsEval.barrettMulMod30 qi mui akNtt sNttFlat.[off + k]
+                                                        let baseR0 = ctNegMod qi (ctAddMod qi prod tmpA.[k])
+                                                        let r0 = if i = g then ctAddMod qi baseR0 s2NttFlat.[off + k] else baseR0
+                                                        rlk0NttFlat.[rlkOff + k] <- r0
+                                                        rlk1NttFlat.[rlkOff + k] <- akNtt
+                                                        k <- k + 1
+                                            | _ -> failFlag <- true
+                                        i <- i + 1
+                                g <- g + 1
 
                     Keccak.zeroize st
                     Octets.zeroize (View.ofArray sSigned)
@@ -474,7 +513,7 @@ module BfvNttRns : gradeZero =
 
     // Deterministic RNS Secret-Key Encryption (*Internal): c0 = -(a*s) + e + Delta*m mod Q, c1 = a.
     let rnsEncryptSecretInternal (sk: BfvRnsSecretKey) (plaintextPoly: ReadOnlyView<int>) (seed32: ReadOnlyView<int>) : Result<BfvRnsCiphertext2, BfvError> =
-        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile sk.Profile) then
+        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile sk.Profile) || sk.PlansQ.Length < Q_LIMBS then
             Error InvalidBfvParameters
         else
             match validateRnsPlaintextPoly sk.Profile plaintextPoly, validateSeed32 seed32 with
@@ -482,8 +521,8 @@ module BfvNttRns : gradeZero =
             | _, Error e -> Error e
             | Ok (), Ok () ->
                 let p = sk.Profile
-                let n = p.DegreeN
-                let stride = Q_LIMBS * n
+                let n = if p.DegreeN < 0 then 0 else p.DegreeN
+                let stride = if Q_LIMBS * n < 0 then 0 else Q_LIMBS * n
                 match initRnsSamplerShake tagRnsSk 2 p.ProfileId sk.KeySetId seed32 with
                 | Error e -> Error e
                 | Ok st ->
@@ -493,38 +532,43 @@ module BfvNttRns : gradeZero =
                     let tmpA : int array = Array.zeroCreate n
                     let tmpB : int array = Array.zeroCreate n
                     let tmpE : int array = Array.zeroCreate n
-                    let mutable failFlag = false
-                    match sampleCbd4SignedPoly st n eSigned with
-                    | Error _ -> failFlag <- true
-                    | Ok () ->
-                        let mutable i = 0
-                        while i < Q_LIMBS && not failFlag do
-                            let qi = qPrimes.[i]
-                            let mui = qMus.[i]
-                            let di = deltaModQ.[i]
-                            let off = i * n
-                            match sampleUniformMod30Poly st n qi c1Flat off with
-                            | Error _ -> failFlag <- true
-                            | Ok () ->
-                                let aSlice = View.asReadOnly (View.slice off (off + n - 1) (View.ofArray c1Flat))
-                                match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] aSlice (View.ofArray tmpA) with
+                    let mutable failFlag = sk.PlansQ.Length < Q_LIMBS || sk.SNttFlat.Length < stride || View.length plaintextPoly < n
+                    if not failFlag then
+                        match sampleCbd4SignedPoly st n eSigned with
+                        | Error _ -> failFlag <- true
+                        | Ok () ->
+                            let mutable i = 0
+                            while i < Q_LIMBS && not failFlag do
+                                let qi = qPrimes.[i]
+                                let mui = qMus.[i]
+                                let di = deltaModQ.[i]
+                                let off = i * n
+                                match sampleUniformMod30Poly st n qi c1Flat off with
                                 | Error _ -> failFlag <- true
                                 | Ok () ->
-                                    let mutable k = 0
-                                    while k < n do
-                                        tmpA.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpA.[k] sk.SNttFlat.[off + k]
-                                        k <- k + 1
-                                    match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                    let aSlice = safeSliceRoArr c1Flat off (off + n - 1)
+                                    match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] aSlice (View.ofArray tmpA) with
                                     | Error _ -> failFlag <- true
                                     | Ok () ->
-                                        reduceSignedToModQ n qi eSigned tmpE
-                                        k <- 0
-                                        while k < n do
-                                            let negAs = ctNegMod qi tmpB.[k]
-                                            let dm = BfvNttRnsEval.barrettMulMod30 qi mui di plaintextPoly.[k]
-                                            c0Flat.[off + k] <- ctAddMod qi (ctAddMod qi negAs tmpE.[k]) dm
-                                            k <- k + 1
-                            i <- i + 1
+                                        if off >= 0 && off + n <= sk.SNttFlat.Length then
+                                            let mutable k = 0
+                                            while k < n do
+                                                invariant (0 <= k && k <= n)
+                                                tmpA.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpA.[k] sk.SNttFlat.[off + k]
+                                                k <- k + 1
+                                        match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmpA)) (View.ofArray tmpB) with
+                                        | Error _ -> failFlag <- true
+                                        | Ok () ->
+                                            reduceSignedToModQ n qi eSigned tmpE
+                                            if off >= 0 && off + n <= c0Flat.Length && n <= View.length plaintextPoly then
+                                                let mutable k = 0
+                                                while k < n do
+                                                    invariant (0 <= k && k <= n)
+                                                    let negAs = ctNegMod qi tmpB.[k]
+                                                    let dm = BfvNttRnsEval.barrettMulMod30 qi mui di plaintextPoly.[k]
+                                                    c0Flat.[off + k] <- ctAddMod qi (ctAddMod qi negAs tmpE.[k]) dm
+                                                    k <- k + 1
+                                i <- i + 1
                     Keccak.zeroize st
                     Octets.zeroize (View.ofArray eSigned)
                     Octets.zeroize (View.ofArray tmpA)
@@ -548,8 +592,8 @@ module BfvNttRns : gradeZero =
             | Error e, _ -> Error e
             | _, Error e -> Error e
             | Ok (), Ok () ->
-                let n = p.DegreeN
-                let stride = Q_LIMBS * n
+                let n = if p.DegreeN < 0 then 0 else p.DegreeN
+                let stride = if Q_LIMBS * n < 0 then 0 else Q_LIMBS * n
                 match initRnsSamplerShake tagRnsPk 3 p.ProfileId keySetId seed32 with
                 | Error e -> Error e
                 | Ok st ->
@@ -563,42 +607,25 @@ module BfvNttRns : gradeZero =
                     let tmpP : int array = Array.zeroCreate n
                     let tmpRes : int array = Array.zeroCreate n
                     let tmpE : int array = Array.zeroCreate n
-                    let mutable failFlag = false
-                    match sampleCbd1SignedPoly st n uSigned,
-                          sampleCbd4SignedPoly st n e0Signed,
-                          sampleCbd4SignedPoly st n e1Signed with
-                    | Ok (), Ok (), Ok () ->
-                        let mutable i = 0
-                        while i < Q_LIMBS && not failFlag do
-                            let qi = qPrimes.[i]
-                            let mui = qMus.[i]
-                            let di = deltaModQ.[i]
-                            let off = i * n
-                            reduceSignedToModQ n qi uSigned tmpU
-                            match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpU)) (View.ofArray tmpUNtt),
-                                  BfvNttRnsEval.rnsContextPk0Limb ctx i,
-                                  BfvNttRnsEval.rnsContextPk1Limb ctx i with
-                            | Ok (), Ok pk0Limb, Ok pk1Limb ->
-                                // c0[i] = pk0[i]*u + e0 + Delta_i*m
-                                match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] pk0Limb (View.ofArray tmpP) with
-                                | Error _ -> failFlag <- true
-                                | Ok () ->
-                                    let mutable k = 0
-                                    while k < n do
-                                        tmpP.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpP.[k] tmpUNtt.[k]
-                                        k <- k + 1
-                                    match BfvNttRnsEval.nttInverseTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpP)) (View.ofArray tmpRes) with
-                                    | Error _ -> failFlag <- true
-                                    | Ok () ->
-                                        reduceSignedToModQ n qi e0Signed tmpE
-                                        k <- 0
-                                        while k < n do
-                                            let dm = BfvNttRnsEval.barrettMulMod30 qi mui di plaintextPoly.[k]
-                                            c0Flat.[off + k] <- ctAddMod qi (ctAddMod qi tmpRes.[k] tmpE.[k]) dm
-                                            k <- k + 1
-                                // c1[i] = pk1[i]*u + e1
-                                if not failFlag then
-                                    match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] pk1Limb (View.ofArray tmpP) with
+                    let mutable failFlag = View.length plaintextPoly < n
+                    if not failFlag then
+                        match sampleCbd1SignedPoly st n uSigned,
+                              sampleCbd4SignedPoly st n e0Signed,
+                              sampleCbd4SignedPoly st n e1Signed with
+                        | Ok (), Ok (), Ok () ->
+                            let mutable i = 0
+                            while i < Q_LIMBS && not failFlag do
+                                let qi = qPrimes.[i]
+                                let mui = qMus.[i]
+                                let di = deltaModQ.[i]
+                                let off = i * n
+                                reduceSignedToModQ n qi uSigned tmpU
+                                match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpU)) (View.ofArray tmpUNtt),
+                                      BfvNttRnsEval.rnsContextPk0Limb ctx i,
+                                      BfvNttRnsEval.rnsContextPk1Limb ctx i with
+                                | Ok (), Ok pk0Limb, Ok pk1Limb ->
+                                    // c0[i] = pk0[i]*u + e0 + Delta_i*m
+                                    match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] pk0Limb (View.ofArray tmpP) with
                                     | Error _ -> failFlag <- true
                                     | Ok () ->
                                         let mutable k = 0
@@ -608,14 +635,36 @@ module BfvNttRns : gradeZero =
                                         match BfvNttRnsEval.nttInverseTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpP)) (View.ofArray tmpRes) with
                                         | Error _ -> failFlag <- true
                                         | Ok () ->
-                                            reduceSignedToModQ n qi e1Signed tmpE
-                                            k <- 0
+                                            reduceSignedToModQ n qi e0Signed tmpE
+                                            if off >= 0 && off + n <= c0Flat.Length && n <= View.length plaintextPoly then
+                                                k <- 0
+                                                while k < n do
+                                                    invariant (0 <= k && k <= n)
+                                                    let dm = BfvNttRnsEval.barrettMulMod30 qi mui di plaintextPoly.[k]
+                                                    c0Flat.[off + k] <- ctAddMod qi (ctAddMod qi tmpRes.[k] tmpE.[k]) dm
+                                                    k <- k + 1
+                                    // c1[i] = pk1[i]*u + e1
+                                    if not failFlag then
+                                        match BfvNttRnsEval.nttForwardTiledInto ek.PlansQ.[i] pk1Limb (View.ofArray tmpP) with
+                                        | Error _ -> failFlag <- true
+                                        | Ok () ->
+                                            let mutable k = 0
                                             while k < n do
-                                                c1Flat.[off + k] <- ctAddMod qi tmpRes.[k] tmpE.[k]
+                                                tmpP.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpP.[k] tmpUNtt.[k]
                                                 k <- k + 1
-                            | _ -> failFlag <- true
-                            i <- i + 1
-                    | _ -> failFlag <- true
+                                            match BfvNttRnsEval.nttInverseTiledInto ek.PlansQ.[i] (View.asReadOnly (View.ofArray tmpP)) (View.ofArray tmpRes) with
+                                            | Error _ -> failFlag <- true
+                                            | Ok () ->
+                                                reduceSignedToModQ n qi e1Signed tmpE
+                                                if off >= 0 && off + n <= c1Flat.Length then
+                                                    k <- 0
+                                                    while k < n do
+                                                        invariant (0 <= k && k <= n)
+                                                        c1Flat.[off + k] <- ctAddMod qi tmpRes.[k] tmpE.[k]
+                                                        k <- k + 1
+                                | _ -> failFlag <- true
+                                i <- i + 1
+                        | _ -> failFlag <- true
                     Keccak.zeroize st
                     Octets.zeroize (View.ofArray uSigned)
                     Octets.zeroize (View.ofArray e0Signed)
@@ -724,7 +773,7 @@ module BfvNttRns : gradeZero =
     // Constant-time 2-component RNS decrypt: phase = c0 + c1*s mod Q, then 0-branch 64-bit integer CRT scale/round!
     let rnsDecryptCt2Into (sk: BfvRnsSecretKey) (ct: BfvRnsCiphertext2) (outPlaintext: View<int>) : Result<unit, BfvError> =
         let p = sk.Profile
-        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile p) then
+        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile p) || sk.PlansQ.Length < Q_LIMBS then
             Error InvalidBfvParameters
         elif BfvNttRnsEval.rnsCt2ProfileId ct <> p.ProfileId
              || BfvNttRnsEval.rnsCt2KeySetId ct <> sk.KeySetId
@@ -734,42 +783,48 @@ module BfvNttRns : gradeZero =
         elif View.length outPlaintext <> p.DegreeN then
             Error InvalidBfvLength
         else
-            let n = p.DegreeN
+            let n = if p.DegreeN < 0 then 0 else p.DegreeN
             let c0Flat = BfvNttRnsEval.rnsCt2C0Flat ct
             let c1Flat = BfvNttRnsEval.rnsCt2C1Flat ct
             let phaseFlat : int array = Array.zeroCreate (Q_LIMBS * n)
             let tmpNtt : int array = Array.zeroCreate n
             let tmpProd : int array = Array.zeroCreate n
-            let mutable failFlag = false
+            let mutable failFlag = sk.PlansQ.Length < Q_LIMBS || sk.SNttFlat.Length < Q_LIMBS * n || View.length c0Flat < Q_LIMBS * n
             let mutable i = 0
             while i < Q_LIMBS && not failFlag do
                 let qi = qPrimes.[i]
                 let mui = qMus.[i]
                 let off = i * n
-                let c1Slice = View.slice off (off + n - 1) c1Flat
+                let c1Slice = safeSliceRoView c1Flat off (off + n - 1)
                 match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c1Slice (View.ofArray tmpNtt) with
                 | Error _ -> failFlag <- true
                 | Ok () ->
-                    let mutable k = 0
-                    while k < n do
-                        tmpNtt.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpNtt.[k] sk.SNttFlat.[off + k]
-                        k <- k + 1
+                    if off >= 0 && off + n <= sk.SNttFlat.Length then
+                        let mutable k = 0
+                        while k < n do
+                            invariant (0 <= k && k <= n)
+                            tmpNtt.[k] <- BfvNttRnsEval.barrettMulMod30 qi mui tmpNtt.[k] sk.SNttFlat.[off + k]
+                            k <- k + 1
                     match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmpNtt)) (View.ofArray tmpProd) with
                     | Error _ -> failFlag <- true
                     | Ok () ->
-                        k <- 0
-                        while k < n do
-                            phaseFlat.[off + k] <- ctAddMod qi c0Flat.[off + k] tmpProd.[k]
-                            k <- k + 1
+                        if off >= 0 && off + n <= phaseFlat.Length && off + n <= View.length c0Flat then
+                            let mutable k = 0
+                            while k < n do
+                                invariant (0 <= k && k <= n)
+                                phaseFlat.[off + k] <- ctAddMod qi c0Flat.[off + k] tmpProd.[k]
+                                k <- k + 1
                 i <- i + 1
             if not failFlag then
                 let o1 = n
-                let o2 = n + n
-                let o3 = o2 + n
-                let mutable k = 0
-                while k < n do
-                    outPlaintext.[k] <- rnsDecryptScaleRoundConstantTimeRaw phaseFlat.[k] phaseFlat.[o1 + k] phaseFlat.[o2 + k] phaseFlat.[o3 + k]
-                    k <- k + 1
+                let o2 = 2 * n
+                let o3 = 3 * n
+                if o1 >= 0 && o2 >= 0 && o3 >= 0 && o1 + n <= phaseFlat.Length && o2 + n <= phaseFlat.Length && o3 + n <= phaseFlat.Length && n <= View.length outPlaintext then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        outPlaintext.[k] <- rnsDecryptScaleRoundConstantTimeRaw phaseFlat.[k] phaseFlat.[o1 + k] phaseFlat.[o2 + k] phaseFlat.[o3 + k]
+                        k <- k + 1
             Octets.zeroize (View.ofArray tmpNtt)
             Octets.zeroize (View.ofArray tmpProd)
             Octets.zeroize (View.ofArray phaseFlat)
@@ -778,7 +833,7 @@ module BfvNttRns : gradeZero =
     // Constant-time 3-component RNS decrypt: phase = c0 + c1*s + c2*s^2 mod Q, then 0-branch 64-bit integer CRT scale/round!
     let rnsDecryptCt3Into (sk: BfvRnsSecretKey) (ct: BfvRnsCiphertext3) (outPlaintext: View<int>) : Result<unit, BfvError> =
         let p = sk.Profile
-        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile p) then
+        if sk.Destroyed || not (BfvNttRnsEval.isValidRnsProfile p) || sk.PlansQ.Length < Q_LIMBS then
             Error InvalidBfvParameters
         elif BfvNttRnsEval.rnsCt3ProfileId ct <> p.ProfileId
              || BfvNttRnsEval.rnsCt3KeySetId ct <> sk.KeySetId
@@ -788,7 +843,7 @@ module BfvNttRns : gradeZero =
         elif View.length outPlaintext <> p.DegreeN then
             Error InvalidBfvLength
         else
-            let n = p.DegreeN
+            let n = if p.DegreeN < 0 then 0 else p.DegreeN
             let c0Flat = BfvNttRnsEval.rnsCt3C0Flat ct
             let c1Flat = BfvNttRnsEval.rnsCt3C1Flat ct
             let c2Flat = BfvNttRnsEval.rnsCt3C2Flat ct
@@ -796,40 +851,46 @@ module BfvNttRns : gradeZero =
             let tmp1 : int array = Array.zeroCreate n
             let tmp2 : int array = Array.zeroCreate n
             let tmpSum : int array = Array.zeroCreate n
-            let mutable failFlag = false
+            let mutable failFlag = sk.PlansQ.Length < Q_LIMBS || sk.SNttFlat.Length < Q_LIMBS * n || sk.S2NttFlat.Length < Q_LIMBS * n || View.length c0Flat < Q_LIMBS * n
             let mutable i = 0
             while i < Q_LIMBS && not failFlag do
                 let qi = qPrimes.[i]
                 let mui = qMus.[i]
                 let off = i * n
-                let c1Slice = View.slice off (off + n - 1) c1Flat
-                let c2Slice = View.slice off (off + n - 1) c2Flat
+                let c1Slice = safeSliceRoView c1Flat off (off + n - 1)
+                let c2Slice = safeSliceRoView c2Flat off (off + n - 1)
                 match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c1Slice (View.ofArray tmp1),
                       BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c2Slice (View.ofArray tmp2) with
                 | Ok (), Ok () ->
-                    let mutable k = 0
-                    while k < n do
-                        let t1 = BfvNttRnsEval.barrettMulMod30 qi mui tmp1.[k] sk.SNttFlat.[off + k]
-                        let t2 = BfvNttRnsEval.barrettMulMod30 qi mui tmp2.[k] sk.S2NttFlat.[off + k]
-                        tmp1.[k] <- ctAddMod qi t1 t2
-                        k <- k + 1
+                    if off >= 0 && off + n <= sk.SNttFlat.Length && off + n <= sk.S2NttFlat.Length then
+                        let mutable k = 0
+                        while k < n do
+                            invariant (0 <= k && k <= n)
+                            let t1 = BfvNttRnsEval.barrettMulMod30 qi mui tmp1.[k] sk.SNttFlat.[off + k]
+                            let t2 = BfvNttRnsEval.barrettMulMod30 qi mui tmp2.[k] sk.S2NttFlat.[off + k]
+                            tmp1.[k] <- ctAddMod qi t1 t2
+                            k <- k + 1
                     match BfvNttRnsEval.nttInverseTiledInto sk.PlansQ.[i] (View.asReadOnly (View.ofArray tmp1)) (View.ofArray tmpSum) with
                     | Error _ -> failFlag <- true
                     | Ok () ->
-                        k <- 0
-                        while k < n do
-                            phaseFlat.[off + k] <- ctAddMod qi c0Flat.[off + k] tmpSum.[k]
-                            k <- k + 1
+                        if off >= 0 && off + n <= phaseFlat.Length && off + n <= View.length c0Flat then
+                            let mutable k = 0
+                            while k < n do
+                                invariant (0 <= k && k <= n)
+                                phaseFlat.[off + k] <- ctAddMod qi c0Flat.[off + k] tmpSum.[k]
+                                k <- k + 1
                 | _ -> failFlag <- true
                 i <- i + 1
             if not failFlag then
                 let o1 = n
-                let o2 = n + n
-                let o3 = o2 + n
-                let mutable k = 0
-                while k < n do
-                    outPlaintext.[k] <- rnsDecryptScaleRoundConstantTimeRaw phaseFlat.[k] phaseFlat.[o1 + k] phaseFlat.[o2 + k] phaseFlat.[o3 + k]
-                    k <- k + 1
+                let o2 = 2 * n
+                let o3 = 3 * n
+                if o1 >= 0 && o2 >= 0 && o3 >= 0 && o1 + n <= phaseFlat.Length && o2 + n <= phaseFlat.Length && o3 + n <= phaseFlat.Length && n <= View.length outPlaintext then
+                    let mutable k = 0
+                    while k < n do
+                        invariant (0 <= k && k <= n)
+                        outPlaintext.[k] <- rnsDecryptScaleRoundConstantTimeRaw phaseFlat.[k] phaseFlat.[o1 + k] phaseFlat.[o2 + k] phaseFlat.[o3 + k]
+                        k <- k + 1
             Octets.zeroize (View.ofArray tmp1)
             Octets.zeroize (View.ofArray tmp2)
             Octets.zeroize (View.ofArray tmpSum)

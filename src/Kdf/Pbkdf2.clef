@@ -86,10 +86,29 @@ module Pbkdf2 : gradeZero =
 
     let copyViewInto (src: ReadOnlyView<int>) (dst: int array) : unit =
         let n = View.length src
-        let mutable i = 0
-        while i < n do
-            dst.[i] <- src.[i]
-            i <- i + 1
+        if n <= dst.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let copyArrToView (src: int array) (dst: View<int>) : unit =
+        let n = View.length dst
+        if n <= src.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let copyBlockInto (src: int array) (dst: int array) (dstOff: int) (take: int) : unit =
+        if take > 0 && take <= src.Length && dstOff >= 0 && dstOff + take <= dst.Length then
+            let mutable k = 0
+            while k < take do
+                invariant (0 <= k && k <= take)
+                dst.[dstOff + k] <- src.[k]
+                k <- k + 1
 
     let deriveSha256Into
         (password: ReadOnlyView<int>)
@@ -156,18 +175,12 @@ module Pbkdf2 : gradeZero =
                         if not hasErr then
                             let rem = dkLen - written
                             let take = if rem < hLen then rem else hLen
-                            k <- 0
-                            while k < take do
-                                tmpDk.[written + k] <- tBuf.[k]
-                                k <- k + 1
+                            copyBlockInto tBuf tmpDk written take
                             written <- written + take
                     blockIdx <- blockIdx + 1
 
                 if not hasErr then
-                    let mutable i = 0
-                    while i < dkLen do
-                        outDk.[i] <- tmpDk.[i]
-                        i <- i + 1
+                    copyArrToView tmpDk outDk
                 else
                     Octets.zeroize outDk
 
@@ -245,18 +258,12 @@ module Pbkdf2 : gradeZero =
                         if not hasErr then
                             let rem = dkLen - written
                             let take = if rem < hLen then rem else hLen
-                            k <- 0
-                            while k < take do
-                                tmpDk.[written + k] <- tBuf.[k]
-                                k <- k + 1
+                            copyBlockInto tBuf tmpDk written take
                             written <- written + take
                     blockIdx <- blockIdx + 1
 
                 if not hasErr then
-                    let mutable i = 0
-                    while i < dkLen do
-                        outDk.[i] <- tmpDk.[i]
-                        i <- i + 1
+                    copyArrToView tmpDk outDk
                 else
                     Octets.zeroize outDk
 
@@ -334,18 +341,12 @@ module Pbkdf2 : gradeZero =
                         if not hasErr then
                             let rem = dkLen - written
                             let take = if rem < hLen then rem else hLen
-                            k <- 0
-                            while k < take do
-                                tmpDk.[written + k] <- tBuf.[k]
-                                k <- k + 1
+                            copyBlockInto tBuf tmpDk written take
                             written <- written + take
                     blockIdx <- blockIdx + 1
 
                 if not hasErr then
-                    let mutable i = 0
-                    while i < dkLen do
-                        outDk.[i] <- tmpDk.[i]
-                        i <- i + 1
+                    copyArrToView tmpDk outDk
                 else
                     Octets.zeroize outDk
 

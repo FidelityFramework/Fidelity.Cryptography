@@ -46,9 +46,10 @@ let asciiBytes (s: string) : int array =
     out
 
 let fillByte (len: int) (b: int) : int array =
-    let out : int array = Array.zeroCreate len
+    let n = if len < 0 then 0 else len
+    let out : int array = Array.zeroCreate n
     let mutable i = 0
-    while i < len do
+    while i < n do
         out.[i] <- b
         i <- i + 1
     out

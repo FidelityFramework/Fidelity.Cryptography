@@ -198,7 +198,7 @@ module Bfv : gradeZero =
         BfvEval.isValidScalarProfile p
 
     let encodeScalarConstantInto (profile: BfvScalarProfile) (m: int) (outPoly: View<int>) : Result<unit, BfvError> =
-        if not (validateProfile profile) then
+        if not (validateProfile profile) || profile.DegreeN < 1 then
             Error InvalidBfvParameters
         elif View.length outPoly <> profile.DegreeN then
             Error InvalidBfvLength
@@ -211,6 +211,7 @@ module Bfv : gradeZero =
                 outPoly.[0] <- m
                 let mutable i = 1
                 while i < profile.DegreeN do
+                    invariant (1 <= i && i <= profile.DegreeN)
                     outPoly.[i] <- 0
                     i <- i + 1
                 Ok ()
@@ -267,7 +268,11 @@ module Bfv : gradeZero =
 
     // Sample centered binomial CBD_1 (eta=1, P(0)=1/2, P(+1)=1/4, P(-1)=1/4) in {-1, 0, +1} canonicalized mod q ({q-1, 0, 1}) using 2 bits per coeff (00->0, 01->+1, 10->-1, 11->0).
     let sampleTernaryPoly (st: KeccakState) (n: int) (q: int) (outPoly: int array) : Result<unit, BfvError> =
+        if n < 1 || outPoly.Length < n then Error InvalidBfvParameters
+        else
         let bufLen = (n + 3) >>> 2
+        if bufLen < 1 then Error InvalidBfvParameters
+        else
         let buf : int array = Array.zeroCreate bufLen
         match Keccak.squeezeInto st (View.ofArray buf) with
         | Error _ ->
@@ -277,7 +282,9 @@ module Bfv : gradeZero =
             let qm1 = q - 1
             let mutable i = 0
             while i < n do
-                let b = buf.[i >>> 2]
+                invariant (0 <= i && i <= n)
+                let bIdx = i >>> 2
+                let b = if bIdx >= 0 && bIdx < bufLen then buf.[bIdx] else 0
                 let shift = (i &&& 3) <<< 1
                 let pair = (b >>> shift) &&& 3
                 // Pure bitwise branchless mapping: pair=1 -> 1; pair=2 -> q-1; pair=0 or 3 -> 0 (ZERO if/cmov).
@@ -295,6 +302,8 @@ module Bfv : gradeZero =
         (x &&& 1) + ((x >>> 1) &&& 1) + ((x >>> 2) &&& 1) + ((x >>> 3) &&& 1)
 
     let sampleCbd4ErrorPoly (st: KeccakState) (n: int) (q: int) (outPoly: int array) : Result<unit, BfvError> =
+        if n < 1 || outPoly.Length < n then Error InvalidBfvParameters
+        else
         let buf : int array = Array.zeroCreate n
         match Keccak.squeezeInto st (View.ofArray buf) with
         | Error _ ->
@@ -303,6 +312,7 @@ module Bfv : gradeZero =
         | Ok () ->
             let mutable i = 0
             while i < n do
+                invariant (0 <= i && i <= n)
                 let octet = buf.[i]
                 let diff = popcount4 (octet &&& 15) - popcount4 ((octet >>> 4) &&& 15)
                 let negMask = diff >>> 63
@@ -313,8 +323,10 @@ module Bfv : gradeZero =
 
     // Rejection-sample uniform polynomial over [0, q-1] using 7-byte (56-bit) chunks from SHAKE256.
     let sampleUniformModQPoly (st: KeccakState) (n: int) (q: int) (outPoly: int array) : Result<unit, BfvError> =
+        if n < 0 || outPoly.Length < n then Error InvalidBfvParameters
+        else
         let qBits = BfvRing.bitLengthPositive (q - 1)
-        let mask = (1 <<< qBits) - 1
+        let mask = (1 <<< (qBits &&& 63)) - 1
         let chunk : int array = Array.zeroCreate 7
         let mutable i = 0
         let mutable failed = false
@@ -332,28 +344,33 @@ module Bfv : gradeZero =
                     ||| (chunk.[6] <<< 48)
                 let cand = raw &&& mask
                 if cand < q then
-                    outPoly.[i] <- cand
+                    if i >= 0 && i < outPoly.Length then
+                        outPoly.[i] <- cand
                     i <- i + 1
         Octets.zeroize (View.ofArray chunk)
         if failed then Error InvalidBfvParameters else Ok ()
 
     let polyNegateModQInto (n: int) (q: int) (src: int array) (dst: int array) : unit =
-        let mutable i = 0
-        while i < n do
-            let v = src.[i]
-            // Branchless: if v = 0 then 0 else q - v
-            let nzMask = (0 - v) >>> 63
-            dst.[i] <- (q - v) &&& nzMask
-            i <- i + 1
+        if n > 0 && n <= src.Length && n <= dst.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                let v = src.[i]
+                // Branchless: if v = 0 then 0 else q - v
+                let nzMask = (0 - v) >>> 63
+                dst.[i] <- (q - v) &&& nzMask
+                i <- i + 1
 
     // Add Delta * m[i] mod q into dst[i] (m[i] already validated in [0, t-1]).
     // Since t * Delta <= q, Delta * m[i] < q fits directly in signed 64-bit int without overflow!
     let addScaledPlaintextInPlace (n: int) (q: int) (delta: int) (m: ReadOnlyView<int>) (dst: int array) : unit =
-        let mutable i = 0
-        while i < n do
-            let dm = delta * m.[i]
-            dst.[i] <- ctSubIfGe (dst.[i] + dm) q
-            i <- i + 1
+        if n > 0 && n <= View.length m && n <= dst.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                let dm = delta * m.[i]
+                dst.[i] <- ctSubIfGe (dst.[i] + dm) q
+                i <- i + 1
 
     // Constant-time full-pass plaintext validation (#74): accumulates first out-of-range index over all N
     // coefficients using pure bitwise masks with ZERO secret-dependent branches and ZERO early exit.
@@ -402,6 +419,8 @@ module Bfv : gradeZero =
             | Ok () ->
                 let n = profile.DegreeN
                 let q = profile.CiphertextModulusQ
+                if n < 1 then Error InvalidBfvParameters
+                else
                 let sArr : int array = Array.zeroCreate n
                 let s2Arr : int array = Array.zeroCreate n
                 let aArr : int array = Array.zeroCreate n
@@ -481,6 +500,8 @@ module Bfv : gradeZero =
                 let p = sk.Profile
                 let n = p.DegreeN
                 let q = p.CiphertextModulusQ
+                if n < 1 then Error InvalidBfvParameters
+                else
                 let aArr : int array = Array.zeroCreate n
                 let eArr : int array = Array.zeroCreate n
                 let asArr : int array = Array.zeroCreate n
@@ -531,6 +552,8 @@ module Bfv : gradeZero =
             | Ok (), Ok () ->
                 let n = p.DegreeN
                 let q = p.CiphertextModulusQ
+                if n < 1 then Error InvalidBfvParameters
+                else
                 let uArr : int array = Array.zeroCreate n
                 let e0Arr : int array = Array.zeroCreate n
                 let e1Arr : int array = Array.zeroCreate n
@@ -756,10 +779,11 @@ module Bfv : gradeZero =
                 Error err
 
     let decryptCt2Scalar (sk: BfvSecretKey) (ct: BfvCiphertext2) : Result<int, BfvError> =
-        if sk.Destroyed || not (validateProfile sk.Profile) then
+        let n = sk.Profile.DegreeN
+        if sk.Destroyed || not (validateProfile sk.Profile) || n < 1 then
             Error InvalidBfvParameters
         else
-            let pt : int array = Array.zeroCreate sk.Profile.DegreeN
+            let pt : int array = Array.zeroCreate n
             match decryptCt2Into sk ct (View.ofArray pt) with
             | Error e ->
                 Octets.zeroize (View.ofArray pt)
@@ -770,10 +794,11 @@ module Bfv : gradeZero =
                 Ok m0
 
     let decryptCt3Scalar (sk: BfvSecretKey) (ct: BfvCiphertext3) : Result<int, BfvError> =
-        if sk.Destroyed || not (validateProfile sk.Profile) then
+        let n = sk.Profile.DegreeN
+        if sk.Destroyed || not (validateProfile sk.Profile) || n < 1 then
             Error InvalidBfvParameters
         else
-            let pt : int array = Array.zeroCreate sk.Profile.DegreeN
+            let pt : int array = Array.zeroCreate n
             match decryptCt3Into sk ct (View.ofArray pt) with
             | Error e ->
                 Octets.zeroize (View.ofArray pt)

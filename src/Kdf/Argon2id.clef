@@ -66,13 +66,17 @@ module Argon2id : gradeZero =
     let maxTagLen : int = MAX_TAG_LEN
 
     let storeLe32 (dst: int array) (off: int) (v: int) : unit =
-        dst.[off] <- v &&& 255
-        dst.[off + 1] <- (v >>> 8) &&& 255
-        dst.[off + 2] <- (v >>> 16) &&& 255
-        dst.[off + 3] <- (v >>> 24) &&& 255
+        if off >= 0 && off + 4 <= dst.Length then
+            dst.[off] <- v &&& 255
+            dst.[off + 1] <- (v >>> 8) &&& 255
+            dst.[off + 2] <- (v >>> 16) &&& 255
+            dst.[off + 3] <- (v >>> 24) &&& 255
 
     let loadLe32 (src: int array) (off: int) : int =
-        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        if off >= 0 && off + 4 <= src.Length then
+            src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        else
+            0
 
     // Exact upper 32 bits of unsigned 32x32 product (a * b) >>> 32 via 16-bit limbs (zero signed 64-bit overflow).
     let mulU32Hi (a: int) (b: int) : int =
@@ -120,14 +124,19 @@ module Argon2id : gradeZero =
 
     // RFC 9106 §3.6: Argon2 GB quarter-round over split (hi, lo) word arrays.
     let gbMix (zHi: int array) (zLo: int array) (a: int) (b: int) (c: int) (d: int) : unit =
-        let mutable aHi = zHi.[a]
-        let mutable aLo = zLo.[a]
-        let mutable bHi = zHi.[b]
-        let mutable bLo = zLo.[b]
-        let mutable cHi = zHi.[c]
-        let mutable cLo = zLo.[c]
-        let mutable dHi = zHi.[d]
-        let mutable dLo = zLo.[d]
+        require (zHi.Length >= BLOCK_WORDS && zLo.Length >= BLOCK_WORDS)
+        let ai = a &&& 127
+        let bi = b &&& 127
+        let ci = c &&& 127
+        let di = d &&& 127
+        let mutable aHi = zHi.[ai]
+        let mutable aLo = zLo.[ai]
+        let mutable bHi = zHi.[bi]
+        let mutable bLo = zLo.[bi]
+        let mutable cHi = zHi.[ci]
+        let mutable cLo = zLo.[ci]
+        let mutable dHi = zHi.[di]
+        let mutable dLo = zLo.[di]
 
         // a = fBlaMka(a, b); d = ROTR64(d ^ a, 32)
         let naHi1 = fBlaMkaHi aHi aLo bHi bLo
@@ -169,14 +178,14 @@ module Argon2id : gradeZero =
         bHi <- ((bXHi2 <<< 1) ||| (bXLo2 >>> 31)) &&& W32
         bLo <- ((bXLo2 <<< 1) ||| (bXHi2 >>> 31)) &&& W32
 
-        zHi.[a] <- aHi
-        zLo.[a] <- aLo
-        zHi.[b] <- bHi
-        zLo.[b] <- bLo
-        zHi.[c] <- cHi
-        zLo.[c] <- cLo
-        zHi.[d] <- dHi
-        zLo.[d] <- dLo
+        zHi.[ai] <- aHi
+        zLo.[ai] <- aLo
+        zHi.[bi] <- bHi
+        zLo.[bi] <- bLo
+        zHi.[ci] <- cHi
+        zLo.[ci] <- cLo
+        zHi.[di] <- dHi
+        zLo.[di] <- dLo
 
     let permute16
         (zHi: int array) (zLo: int array)
@@ -184,6 +193,7 @@ module Argon2id : gradeZero =
         (i4: int) (i5: int) (i6: int) (i7: int)
         (i8: int) (i9: int) (i10: int) (i11: int)
         (i12: int) (i13: int) (i14: int) (i15: int) : unit =
+        require (zHi.Length >= BLOCK_WORDS && zLo.Length >= BLOCK_WORDS)
         gbMix zHi zLo i0 i4 i8 i12
         gbMix zHi zLo i1 i5 i9 i13
         gbMix zHi zLo i2 i6 i10 i14
@@ -201,50 +211,54 @@ module Argon2id : gradeZero =
         (xorIntoDst: bool)
         (rHi: int array) (rLo: int array)
         (zHi: int array) (zLo: int array) : unit =
-        let mutable i = 0
-        while i < BLOCK_WORDS do
-            let rh = xHi.[xOff + i] ^^^ yHi.[yOff + i]
-            let rl = xLo.[xOff + i] ^^^ yLo.[yOff + i]
-            rHi.[i] <- rh
-            rLo.[i] <- rl
-            zHi.[i] <- rh
-            zLo.[i] <- rl
-            i <- i + 1
-
-        // Row-wise P over 8 rows of 16 words.
-        let mutable row = 0
-        while row < 8 do
-            let b = row <<< 4
-            permute16 zHi zLo
-                (b + 0) (b + 1) (b + 2) (b + 3)
-                (b + 4) (b + 5) (b + 6) (b + 7)
-                (b + 8) (b + 9) (b + 10) (b + 11)
-                (b + 12) (b + 13) (b + 14) (b + 15)
-            row <- row + 1
-
-        // Column-wise P over 8 columns of 8 pairs of consecutive words.
-        let mutable col = 0
-        while col < 8 do
-            let c = col <<< 1
-            permute16 zHi zLo
-                (c + 0) (c + 1) (c + 16) (c + 17)
-                (c + 32) (c + 33) (c + 48) (c + 49)
-                (c + 64) (c + 65) (c + 80) (c + 81)
-                (c + 96) (c + 97) (c + 112) (c + 113)
-            col <- col + 1
-
-        if xorIntoDst then
-            i <- 0
+        require (rHi.Length >= BLOCK_WORDS && rLo.Length >= BLOCK_WORDS && zHi.Length >= BLOCK_WORDS && zLo.Length >= BLOCK_WORDS)
+        if xOff >= 0 && xOff + BLOCK_WORDS <= xHi.Length && xOff + BLOCK_WORDS <= xLo.Length
+           && yOff >= 0 && yOff + BLOCK_WORDS <= yHi.Length && yOff + BLOCK_WORDS <= yLo.Length
+           && dstOff >= 0 && dstOff + BLOCK_WORDS <= dstHi.Length && dstOff + BLOCK_WORDS <= dstLo.Length then
+            let mutable i = 0
             while i < BLOCK_WORDS do
-                dstHi.[dstOff + i] <- dstHi.[dstOff + i] ^^^ zHi.[i] ^^^ rHi.[i]
-                dstLo.[dstOff + i] <- dstLo.[dstOff + i] ^^^ zLo.[i] ^^^ rLo.[i]
+                let rh = xHi.[xOff + i] ^^^ yHi.[yOff + i]
+                let rl = xLo.[xOff + i] ^^^ yLo.[yOff + i]
+                rHi.[i] <- rh
+                rLo.[i] <- rl
+                zHi.[i] <- rh
+                zLo.[i] <- rl
                 i <- i + 1
-        else
-            i <- 0
-            while i < BLOCK_WORDS do
-                dstHi.[dstOff + i] <- zHi.[i] ^^^ rHi.[i]
-                dstLo.[dstOff + i] <- zLo.[i] ^^^ rLo.[i]
-                i <- i + 1
+
+            // Row-wise P over 8 rows of 16 words.
+            let mutable row = 0
+            while row < 8 do
+                let b = row <<< 4
+                permute16 zHi zLo
+                    (b + 0) (b + 1) (b + 2) (b + 3)
+                    (b + 4) (b + 5) (b + 6) (b + 7)
+                    (b + 8) (b + 9) (b + 10) (b + 11)
+                    (b + 12) (b + 13) (b + 14) (b + 15)
+                row <- row + 1
+
+            // Column-wise P over 8 columns of 8 pairs of consecutive words.
+            let mutable col = 0
+            while col < 8 do
+                let c = col <<< 1
+                permute16 zHi zLo
+                    (c + 0) (c + 1) (c + 16) (c + 17)
+                    (c + 32) (c + 33) (c + 48) (c + 49)
+                    (c + 64) (c + 65) (c + 80) (c + 81)
+                    (c + 96) (c + 97) (c + 112) (c + 113)
+                col <- col + 1
+
+            if xorIntoDst then
+                let mutable j = 0
+                while j < BLOCK_WORDS do
+                    dstHi.[dstOff + j] <- dstHi.[dstOff + j] ^^^ zHi.[j] ^^^ rHi.[j]
+                    dstLo.[dstOff + j] <- dstLo.[dstOff + j] ^^^ zLo.[j] ^^^ rLo.[j]
+                    j <- j + 1
+            else
+                let mutable j = 0
+                while j < BLOCK_WORDS do
+                    dstHi.[dstOff + j] <- zHi.[j] ^^^ rHi.[j]
+                    dstLo.[dstOff + j] <- zLo.[j] ^^^ rLo.[j]
+                    j <- j + 1
 
     // RFC 9106 §3.3: Variable-length hash H'(tau, input) using stack-only Blake2b (zero malloc).
     let hPrimeInto
@@ -257,8 +271,11 @@ module Argon2id : gradeZero =
         storeLe32 tau4 0 tau
         let tau4Ro = View.asReadOnly (View.ofArray tau4)
         if tau <= 64 then
-            let outSlice = View.slice 0 (tau - 1) (View.ofArray outBuf)
-            Blake2b.hash2StackInto tau4Ro inputRo outSlice
+            if tau >= 1 && tau <= outBuf.Length then
+                let outSlice = View.slice 0 (tau - 1) (View.ofArray outBuf)
+                Blake2b.hash2StackInto tau4Ro inputRo outSlice
+            else
+                Error InvalidLength
         else
             let rSteps = ((tau + 31) >>> 5) - 2
             let vCurView = View.ofArray vCur64
@@ -267,10 +284,11 @@ module Argon2id : gradeZero =
             match Blake2b.hash2StackInto tau4Ro inputRo vCurView with
             | Error err -> Error err
             | Ok () ->
-                let mutable k = 0
-                while k < 32 do
-                    outBuf.[k] <- vCur64.[k]
-                    k <- k + 1
+                if outBuf.Length >= 32 && vCur64.Length >= 64 && vNext64.Length >= 64 then
+                    let mutable k0 = 0
+                    while k0 < 32 do
+                        outBuf.[k0] <- vCur64.[k0]
+                        k0 <- k0 + 1
                 let mutable written = 32
                 let mutable step = 2
                 let mutable hasErr = false
@@ -281,38 +299,45 @@ module Argon2id : gradeZero =
                         errVal <- err
                         hasErr <- true
                     | Ok () ->
-                        k <- 0
-                        while k < 64 do
-                            vCur64.[k] <- vNext64.[k]
-                            k <- k + 1
-                        k <- 0
-                        while k < 32 do
-                            outBuf.[written + k] <- vCur64.[k]
-                            k <- k + 1
+                        if vCur64.Length >= 64 && vNext64.Length >= 64 then
+                            let mutable k1 = 0
+                            while k1 < 64 do
+                                vCur64.[k1] <- vNext64.[k1]
+                                k1 <- k1 + 1
+                        if written >= 0 && written + 32 <= outBuf.Length && vCur64.Length >= 32 then
+                            let mutable k2 = 0
+                            while k2 < 32 do
+                                outBuf.[written + k2] <- vCur64.[k2]
+                                k2 <- k2 + 1
                         written <- written + 32
                     step <- step + 1
                 if hasErr then
                     Error errVal
                 else
                     let rem = tau - written
-                    let remSlice = View.slice written (written + rem - 1) (View.ofArray outBuf)
-                    Blake2b.hashStackInto vCurRo remSlice
+                    if written >= 0 && rem >= 1 && written + rem <= outBuf.Length then
+                        let remSlice = View.slice written (written + rem - 1) (View.ofArray outBuf)
+                        Blake2b.hashStackInto vCurRo remSlice
+                    else
+                        Error InvalidLength
 
     let loadBlockFromBytes (srcBytes: int array) (dstHi: int array) (dstLo: int array) (dstOff: int) : unit =
-        let mutable w = 0
-        while w < BLOCK_WORDS do
-            let bOff = w <<< 3
-            dstLo.[dstOff + w] <- loadLe32 srcBytes bOff
-            dstHi.[dstOff + w] <- loadLe32 srcBytes (bOff + 4)
-            w <- w + 1
+        if dstOff >= 0 && dstOff + BLOCK_WORDS <= dstHi.Length && dstOff + BLOCK_WORDS <= dstLo.Length then
+            let mutable w = 0
+            while w < BLOCK_WORDS do
+                let bOff = w <<< 3
+                dstLo.[dstOff + w] <- loadLe32 srcBytes bOff
+                dstHi.[dstOff + w] <- loadLe32 srcBytes (bOff + 4)
+                w <- w + 1
 
     let storeBlockToBytes (srcHi: int array) (srcLo: int array) (dstBytes: int array) : unit =
-        let mutable w = 0
-        while w < BLOCK_WORDS do
-            let bOff = w <<< 3
-            storeLe32 dstBytes bOff srcLo.[w]
-            storeLe32 dstBytes (bOff + 4) srcHi.[w]
-            w <- w + 1
+        if srcHi.Length >= BLOCK_WORDS && srcLo.Length >= BLOCK_WORDS then
+            let mutable w = 0
+            while w < BLOCK_WORDS do
+                let bOff = w <<< 3
+                storeLe32 dstBytes bOff srcLo.[w]
+                storeLe32 dstBytes (bOff + 4) srcHi.[w]
+                w <- w + 1
 
     let computeH0
         (hdr24: int array)
@@ -331,10 +356,29 @@ module Argon2id : gradeZero =
         (rHi: int array) (rLo: int array)
         (zHi: int array) (zLo: int array)
         (addrCtr: int) : unit =
-        inBlkLo.[6] <- addrCtr
-        inBlkHi.[6] <- 0
+        require (rHi.Length >= BLOCK_WORDS && rLo.Length >= BLOCK_WORDS && zHi.Length >= BLOCK_WORDS && zLo.Length >= BLOCK_WORDS)
+        if inBlkLo.Length >= 7 && inBlkHi.Length >= 7 then
+            inBlkLo.[6] <- addrCtr
+            inBlkHi.[6] <- 0
         compressG zero128 zero128 0 inBlkHi inBlkLo 0 tmpHi tmpLo 0 false rHi rLo zHi zLo
         compressG zero128 zero128 0 tmpHi tmpLo 0 addrHi addrLo 0 false rHi rLo zHi zLo
+
+    let copyTagToView (src: int array) (dst: View<int>) : unit =
+        let n = View.length dst
+        if n <= src.Length then
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let xorLastBlock (memHi: int array) (memLo: int array) (lastBase: int) (cHi: int array) (cLo: int array) : unit =
+        if lastBase >= 0 && lastBase + BLOCK_WORDS <= memHi.Length && lastBase + BLOCK_WORDS <= memLo.Length && cHi.Length >= BLOCK_WORDS && cLo.Length >= BLOCK_WORDS then
+            let mutable w = 0
+            while w < BLOCK_WORDS do
+                cHi.[w] <- cHi.[w] ^^^ memHi.[lastBase + w]
+                cLo.[w] <- cLo.[w] ^^^ memLo.[lastBase + w]
+                w <- w + 1
 
     let deriveFullInto
         (password: ReadOnlyView<int>)
@@ -413,11 +457,16 @@ module Argon2id : gradeZero =
                     Error err
                 | Ok () ->
                     // Grid dimensions per RFC 9106 §3.2.
-                    let fourP = lanes <<< 2
+                    let fourP = lanes * 4
                     let segmentLen = memoryKiB / fourP
-                    let q = segmentLen <<< 2
+                    let q = segmentLen * 4
                     let mPrime = q * lanes
                     let totalWords = mPrime * BLOCK_WORDS
+                    if segmentLen < 2 || totalWords < BLOCK_WORDS then
+                        Octets.zeroize (View.ofArray h0)
+                        Octets.zeroize outTag
+                        Error InvalidPublicInput
+                    else
 
                     let memHi : int array = Array.zeroCreate totalWords
                     let memLo : int array = Array.zeroCreate totalWords
@@ -510,8 +559,9 @@ module Argon2id : gradeZero =
                                             j2 <- addrHi.[aSlot]
                                         else
                                             let prevWordBase = (laneBase + prevOffset) * BLOCK_WORDS
-                                            j1 <- memLo.[prevWordBase]
-                                            j2 <- memHi.[prevWordBase]
+                                            if prevWordBase >= 0 && prevWordBase < memLo.Length && prevWordBase < memHi.Length then
+                                                j1 <- memLo.[prevWordBase]
+                                                j2 <- memHi.[prevWordBase]
 
                                         let refLane =
                                             if pass = 0 && slice = 0 then curLane
@@ -549,11 +599,7 @@ module Argon2id : gradeZero =
                         let mutable l = 0
                         while l < lanes do
                             let lastBase = (l * q + (q - 1)) * BLOCK_WORDS
-                            let mutable w = 0
-                            while w < BLOCK_WORDS do
-                                cHi.[w] <- cHi.[w] ^^^ memHi.[lastBase + w]
-                                cLo.[w] <- cLo.[w] ^^^ memLo.[lastBase + w]
-                                w <- w + 1
+                            xorLastBlock memHi memLo lastBase cHi cLo
                             l <- l + 1
                         storeBlockToBytes cHi cLo blkBytes
                         match hPrimeInto (View.asReadOnly (View.ofArray blkBytes)) tmpTag tagLen tau4 vCur64 vNext64 with
@@ -561,10 +607,7 @@ module Argon2id : gradeZero =
                             errVal <- err
                             initOk <- false
                         | Ok () ->
-                            let mutable i = 0
-                            while i < tagLen do
-                                outTag.[i] <- tmpTag.[i]
-                                i <- i + 1
+                            copyTagToView tmpTag outTag
 
                     if not initOk then
                         Octets.zeroize outTag

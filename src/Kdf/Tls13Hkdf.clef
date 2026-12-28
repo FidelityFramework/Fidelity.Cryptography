@@ -43,24 +43,30 @@ module Tls13Hkdf : gradeZero =
             else
                 let fullLabelLen = PREFIX_LEN + labelLen
                 let totalLen = 2 + 1 + fullLabelLen + 1 + ctxLen
-                buf.[0] <- (okmLen >>> 8) &&& 255
-                buf.[1] <- okmLen &&& 255
-                buf.[2] <- fullLabelLen &&& 255
-                let mutable i = 0
-                while i < PREFIX_LEN do
-                    buf.[3 + i] <- tls13Prefix.[i]
-                    i <- i + 1
-                i <- 0
-                while i < labelLen do
-                    buf.[3 + PREFIX_LEN + i] <- label.[i]
-                    i <- i + 1
-                let ctxLenOff = 3 + fullLabelLen
-                buf.[ctxLenOff] <- ctxLen &&& 255
-                i <- 0
-                while i < ctxLen do
-                    buf.[ctxLenOff + 1 + i] <- context.[i]
-                    i <- i + 1
-                Ok totalLen
+                if totalLen <= buf.Length then
+                    buf.[0] <- (okmLen >>> 8) &&& 255
+                    buf.[1] <- okmLen &&& 255
+                    buf.[2] <- fullLabelLen &&& 255
+                    let mutable i1 = 0
+                    while i1 < PREFIX_LEN do
+                        invariant (0 <= i1 && i1 <= PREFIX_LEN)
+                        buf.[3 + i1] <- tls13Prefix.[i1]
+                        i1 <- i1 + 1
+                    let mutable i2 = 0
+                    while i2 < labelLen do
+                        invariant (0 <= i2 && i2 <= labelLen)
+                        buf.[3 + PREFIX_LEN + i2] <- label.[i2]
+                        i2 <- i2 + 1
+                    let ctxLenOff = 3 + fullLabelLen
+                    buf.[ctxLenOff] <- ctxLen &&& 255
+                    let mutable i3 = 0
+                    while i3 < ctxLen do
+                        invariant (0 <= i3 && i3 <= ctxLen)
+                        buf.[ctxLenOff + 1 + i3] <- context.[i3]
+                        i3 <- i3 + 1
+                    Ok totalLen
+                else
+                    Error InvalidLength
 
     let expandLabelSha384Into (secret48: ReadOnlyView<int>) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outOkm: View<int>) : Result<unit, CryptoError> =
         let okmLen = View.length outOkm
@@ -75,7 +81,12 @@ module Tls13Hkdf : gradeZero =
                 Octets.zeroize outOkm
                 Error err
             | Ok totalLen ->
-                let res = HkdfSha384.expandInto secret48 (View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray labelBuf))) outOkm
+                let res =
+                    if totalLen >= 1 && totalLen <= labelBuf.Length then
+                        HkdfSha384.expandInto secret48 (View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray labelBuf))) outOkm
+                    else
+                        Octets.zeroize outOkm
+                        Error InvalidLength
                 Octets.zeroize (View.ofArray labelBuf)
                 res
 
@@ -92,7 +103,12 @@ module Tls13Hkdf : gradeZero =
                 Octets.zeroize outOkm
                 Error err
             | Ok totalLen ->
-                let res = HkdfSha256.expandInto secret32 (View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray labelBuf))) outOkm
+                let res =
+                    if totalLen >= 1 && totalLen <= labelBuf.Length then
+                        HkdfSha256.expandInto secret32 (View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray labelBuf))) outOkm
+                    else
+                        Octets.zeroize outOkm
+                        Error InvalidLength
                 Octets.zeroize (View.ofArray labelBuf)
                 res
 

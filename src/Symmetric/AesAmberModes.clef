@@ -31,6 +31,47 @@ module AesAmberModes : gradeZero =
     // IEEE 1619 / NIST SP 800-38E §5.1: max 2^20 AES blocks (16 MiB) per data unit.
     let literal MAX_XTS_DATA_UNIT_BYTES = 16777216
 
+    let copyRoAtToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (len: int) : unit =
+        if srcOff >= 0 && len > 0 && len <= dst.Length && srcOff + len <= View.length src then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyArrToViewAt (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let xorRoWithKsIntoArr (input: ReadOnlyView<int>) (ks16: int array) (tmpOut: int array) (off: int) (take: int) : unit =
+        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= View.length input && off + take <= tmpOut.Length then
+            let mutable k = 0
+            while k < take do
+                invariant (0 <= k && k <= take)
+                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+
+    let copyArrToArrAt (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let zeroViewFrom (dst: View<int>) (startIdx: int) : unit =
+        let n = View.length dst
+        if startIdx >= 0 && startIdx <= n then
+            let mutable z = startIdx
+            while z < n do
+                invariant (0 <= z && z <= n)
+                dst.[z] <- 0
+                z <- z + 1
+
     // =========================================================================
     // 1. Tier Amber: AES-128-GCM (SP 800-38D) — strictly owned by AesAmberModes (SAFESSL-ADL-10)
     // =========================================================================
@@ -41,16 +82,13 @@ module AesAmberModes : gradeZero =
 
     let gcm128ComputeJ0 (hW4: int array) (yW4: int array) (blk16: int array) (zW4: int array) (vW4: int array) (j0_16: int array) (iv: ReadOnlyView<int>) : unit =
         let ivLen = View.length iv
-        if ivLen = 12 then
-            let mutable i = 0
-            while i < 12 do
-                j0_16.[i] <- iv.[i]
-                i <- i + 1
+        if ivLen = 12 && j0_16.Length >= 16 then
+            copyRoAtToArr iv 0 j0_16 12
             j0_16.[12] <- 0
             j0_16.[13] <- 0
             j0_16.[14] <- 0
             j0_16.[15] <- 1
-        else
+        elif blk16.Length >= 16 && yW4.Length >= 4 then
             Octets.zeroize (View.ofArray yW4)
             AesCore.ghashUpdateView yW4 hW4 blk16 zW4 vW4 iv
             let mutable i = 0
@@ -70,26 +108,17 @@ module AesAmberModes : gradeZero =
     let gcm128GctrXorInto (sc: AesScratch) (j0_16: int array) (ctr16: int array) (ks16: int array) (input: ReadOnlyView<int>) (output: View<int>) : unit =
         let len = View.length input
         let tmpOut : int array = Array.zeroCreate len
-        let mutable i = 0
-        while i < 16 do
-            ctr16.[i] <- j0_16.[i]
-            i <- i + 1
+        copyArrToArrAt j0_16 0 ctr16 0 16
         let mutable off = 0
         while off < len do
             gcm128Inc32InPlace ctr16
             AesCore.encryptBlockWithScratch sc ctr16 ks16
             let rem = len - off
             let take = if rem < 16 then rem else 16
-            let mutable k = 0
-            while k < take do
-                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
-                k <- k + 1
+            xorRoWithKsIntoArr input ks16 tmpOut off take
             Octets.zeroize (View.ofArray ks16)
             off <- off + take
-        i <- 0
-        while i < len do
-            output.[i] <- tmpOut.[i]
-            i <- i + 1
+        copyArrToViewAt tmpOut 0 output 0 len
         Octets.zeroize (View.ofArray tmpOut)
         Octets.zeroize (View.ofArray ctr16)
 
@@ -112,14 +141,16 @@ module AesAmberModes : gradeZero =
         AesCore.storeU64BeArray blk16 8 ((View.length ct) <<< 3)
         AesCore.ghashBlockBytes yW4 hW4 blk16 zW4 vW4
         AesCore.encryptBlockWithScratch sc j0_16 ej0_16
-        AesCore.storeU32BeArray blk16 0 yW4.[0]
-        AesCore.storeU32BeArray blk16 4 yW4.[1]
-        AesCore.storeU32BeArray blk16 8 yW4.[2]
-        AesCore.storeU32BeArray blk16 12 yW4.[3]
-        let mutable i = 0
-        while i < 16 do
-            outTag16.[i] <- blk16.[i] ^^^ ej0_16.[i]
-            i <- i + 1
+        if yW4.Length >= 4 then
+            AesCore.storeU32BeArray blk16 0 yW4.[0]
+            AesCore.storeU32BeArray blk16 4 yW4.[1]
+            AesCore.storeU32BeArray blk16 8 yW4.[2]
+            AesCore.storeU32BeArray blk16 12 yW4.[3]
+        if outTag16.Length >= 16 && blk16.Length >= 16 && ej0_16.Length >= 16 then
+            let mutable i = 0
+            while i < 16 do
+                outTag16.[i] <- blk16.[i] ^^^ ej0_16.[i]
+                i <- i + 1
         Octets.zeroize (View.ofArray yW4)
         Octets.zeroize (View.ofArray blk16)
         Octets.zeroize (View.ofArray ej0_16)
@@ -187,14 +218,8 @@ module AesAmberModes : gradeZero =
                     gcm128ComputeJ0 hW4 yW4 blk16 zW4 vW4 j0_16 iv
                     gcm128GctrXorInto sc j0_16 ctr16 ks16 plaintext (View.ofArray tmpCt)
                     gcm128ComputeTag sc hW4 yW4 blk16 zW4 vW4 j0_16 ej0_16 aad (View.asReadOnly (View.ofArray tmpCt)) tag16
-                    let mutable i = 0
-                    while i < ptLen do
-                        outCiphertext.[i] <- tmpCt.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < 16 do
-                        outTag16.[i] <- tag16.[i]
-                        i <- i + 1
+                    copyArrToViewAt tmpCt 0 outCiphertext 0 ptLen
+                    copyArrToViewAt tag16 0 outTag16 0 16
                     Octets.zeroize (View.ofArray tmpCt)
                     Octets.zeroize (View.ofArray hW4)
                     Octets.zeroize (View.ofArray yW4)
@@ -304,13 +329,14 @@ module AesAmberModes : gradeZero =
 
     // Constant-time GF(2^128) multiplication by alpha (x) in little-endian polynomial basis mod (x^128 + x^7 + x^2 + x + 1).
     let xtsMulAlphaInPlace (t16: int array) : unit =
-        let msb = (t16.[15] >>> 7) &&& 1
-        let rbMask = 0 - msb
-        let mutable i = 15
-        while i > 0 do
-            t16.[i] <- ((t16.[i] <<< 1) ||| (t16.[i - 1] >>> 7)) &&& 255
-            i <- i - 1
-        t16.[0] <- (((t16.[0] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
+        if t16.Length >= 16 then
+            let msb = (t16.[15] >>> 7) &&& 1
+            let rbMask = 0 - msb
+            let mutable i = 15
+            while i > 0 do
+                t16.[i] <- ((t16.[i] <<< 1) ||| (t16.[i - 1] >>> 7)) &&& 255
+                i <- i - 1
+            t16.[0] <- (((t16.[0] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
 
     let xtsCryptBlock
         (sc1: AesScratch)
@@ -318,19 +344,20 @@ module AesAmberModes : gradeZero =
         (t16: int array)
         (inBlk16: int array)
         (outBlk16: int array) : unit =
-        let mutable i = 0
-        while i < 16 do
-            inBlk16.[i] <- inBlk16.[i] ^^^ t16.[i]
-            i <- i + 1
-        if isEncrypt then
-            AesCore.encryptBlockWithScratch sc1 inBlk16 outBlk16
-        else
-            AesCore.decryptBlockWithScratch sc1 inBlk16 outBlk16
-        Octets.zeroize (View.ofArray inBlk16)
-        i <- 0
-        while i < 16 do
-            outBlk16.[i] <- outBlk16.[i] ^^^ t16.[i]
-            i <- i + 1
+        if t16.Length >= 16 && inBlk16.Length >= 16 && outBlk16.Length >= 16 then
+            let mutable i1 = 0
+            while i1 < 16 do
+                inBlk16.[i1] <- inBlk16.[i1] ^^^ t16.[i1]
+                i1 <- i1 + 1
+            if isEncrypt then
+                AesCore.encryptBlockWithScratch sc1 inBlk16 outBlk16
+            else
+                AesCore.decryptBlockWithScratch sc1 inBlk16 outBlk16
+            Octets.zeroize (View.ofArray inBlk16)
+            let mutable i2 = 0
+            while i2 < 16 do
+                outBlk16.[i2] <- outBlk16.[i2] ^^^ t16.[i2]
+                i2 <- i2 + 1
 
     let xtsCore
         (isEncrypt: bool)
@@ -372,14 +399,8 @@ module AesAmberModes : gradeZero =
                         let tNext : int array = Array.zeroCreate 16
                         let inBlk : int array = Array.zeroCreate 16
                         let outBlk : int array = Array.zeroCreate 16
-                        let mutable i = 0
-                        while i < len do
-                            tmpIn.[i] <- input.[i]
-                            i <- i + 1
-                        i <- 0
-                        while i < 16 do
-                            inBlk.[i] <- tweak16.[i]
-                            i <- i + 1
+                        copyRoAtToArr input 0 tmpIn len
+                        copyRoAtToArr tweak16 0 inBlk 16
                         AesCore.encryptBlockWithScratch sc2 inBlk tCur
                         AesCore.zeroizeScratch sc2
 
@@ -389,15 +410,9 @@ module AesAmberModes : gradeZero =
                         let mutable b = 0
                         while b < normalBlocks do
                             let off = b <<< 4
-                            i <- 0
-                            while i < 16 do
-                                inBlk.[i] <- tmpIn.[off + i]
-                                i <- i + 1
+                            copyArrToArrAt tmpIn off inBlk 0 16
                             xtsCryptBlock sc1 isEncrypt tCur inBlk outBlk
-                            i <- 0
-                            while i < 16 do
-                                output.[off + i] <- outBlk.[i]
-                                i <- i + 1
+                            copyArrToViewAt outBlk 0 output off 16
                             xtsMulAlphaInPlace tCur
                             b <- b + 1
 
@@ -406,31 +421,17 @@ module AesAmberModes : gradeZero =
                         if rem > 0 then
                             let penOff = normalBlocks <<< 4
                             let lastOff = penOff + 16
-                            i <- 0
-                            while i < 16 do
-                                tNext.[i] <- tCur.[i]
-                                i <- i + 1
+                            copyArrToArrAt tCur 0 tNext 0 16
                             xtsMulAlphaInPlace tNext
                             let tFirst = if isEncrypt then tCur else tNext
                             let tSecond = if isEncrypt then tNext else tCur
-                            i <- 0
-                            while i < 16 do
-                                inBlk.[i] <- tmpIn.[penOff + i]
-                                i <- i + 1
+                            copyArrToArrAt tmpIn penOff inBlk 0 16
                             xtsCryptBlock sc1 isEncrypt tFirst inBlk outBlk
-                            i <- 0
-                            while i < rem do
-                                output.[lastOff + i] <- outBlk.[i]
-                                inBlk.[i] <- tmpIn.[lastOff + i]
-                                i <- i + 1
-                            while i < 16 do
-                                inBlk.[i] <- outBlk.[i]
-                                i <- i + 1
+                            copyArrToViewAt outBlk 0 output lastOff rem
+                            copyArrToArrAt tmpIn lastOff inBlk 0 rem
+                            copyArrToArrAt outBlk rem inBlk rem (16 - rem)
                             xtsCryptBlock sc1 isEncrypt tSecond inBlk outBlk
-                            i <- 0
-                            while i < 16 do
-                                output.[penOff + i] <- outBlk.[i]
-                                i <- i + 1
+                            copyArrToViewAt outBlk 0 output penOff 16
 
                         Octets.zeroize (View.ofArray tmpIn)
                         Octets.zeroize (View.ofArray tCur)
@@ -469,13 +470,14 @@ module AesAmberModes : gradeZero =
     // =========================================================================
 
     let inc128BeInPlace (ctr16: int array) : unit =
-        let mutable i = 15
-        let mutable carry = 1
-        while i >= 0 do
-            let sum = ctr16.[i] + carry
-            ctr16.[i] <- sum &&& 255
-            carry <- sum >>> 8
-            i <- i - 1
+        if ctr16.Length >= 16 then
+            let mutable i = 15
+            let mutable carry = 1
+            while i >= 0 do
+                let sum = ctr16.[i] + carry
+                ctr16.[i] <- sum &&& 255
+                carry <- sum >>> 8
+                i <- i - 1
 
     let xorAes256CtrInto
         (key32: ReadOnlyView<int>)
@@ -506,26 +508,17 @@ module AesAmberModes : gradeZero =
                     let tmpOut : int array = Array.zeroCreate len
                     let ctr16 : int array = Array.zeroCreate 16
                     let ks16 : int array = Array.zeroCreate 16
-                    let mutable i = 0
-                    while i < 16 do
-                        ctr16.[i] <- iv16.[i]
-                        i <- i + 1
+                    copyRoAtToArr iv16 0 ctr16 16
                     let mutable off = 0
                     while off < len do
                         AesCore.encryptBlockWithScratch sc ctr16 ks16
                         let rem = len - off
                         let take = if rem < 16 then rem else 16
-                        let mutable k = 0
-                        while k < take do
-                            tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
-                            k <- k + 1
+                        xorRoWithKsIntoArr input ks16 tmpOut off take
                         Octets.zeroize (View.ofArray ks16)
                         inc128BeInPlace ctr16
                         off <- off + take
-                    i <- 0
-                    while i < len do
-                        output.[i] <- tmpOut.[i]
-                        i <- i + 1
+                    copyArrToViewAt tmpOut 0 output 0 len
                     Octets.zeroize (View.ofArray tmpOut)
                     Octets.zeroize (View.ofArray ctr16)
                     AesCore.zeroizeScratch sc
@@ -536,6 +529,25 @@ module AesAmberModes : gradeZero =
     //    ZERO encrypt API by design (SAFESSL-ADL-00, SAFESSL-ADL-10).
     // =========================================================================
 
+    let xorCbcBlockToView (dec: int array) (prev: int array) (cur: int array) (outPlaintext: View<int>) (off: int) : unit =
+        if dec.Length >= 16 && prev.Length >= 16 && cur.Length >= 16 && off >= 0 && off + 16 <= View.length outPlaintext then
+            let mutable i = 0
+            while i < 16 do
+                invariant (0 <= i && i <= 16)
+                outPlaintext.[off + i] <- dec.[i] ^^^ prev.[i]
+                prev.[i] <- cur.[i]
+                i <- i + 1
+
+    let writeMaskedFinalBlock (tmpPt: int array) (baseOff: int) (keepInLast: int) (outPlaintext: View<int>) : unit =
+        if baseOff >= 0 && baseOff + 16 <= tmpPt.Length && baseOff + 16 <= View.length outPlaintext then
+            let mutable fk = 0
+            while fk < 16 do
+                invariant (0 <= fk && fk <= 16)
+                let keepBit = ((fk - keepInLast) >>> 63) &&& 1
+                let keepMask = 0 - keepBit
+                outPlaintext.[baseOff + fk] <- tmpPt.[baseOff + fk] &&& keepMask
+                fk <- fk + 1
+
     let decryptAes256CbcRaw
         (sc: AesScratch)
         (iv16: ReadOnlyView<int>)
@@ -545,22 +557,12 @@ module AesAmberModes : gradeZero =
         let prev : int array = Array.zeroCreate 16
         let cur : int array = Array.zeroCreate 16
         let dec : int array = Array.zeroCreate 16
-        let mutable i = 0
-        while i < 16 do
-            prev.[i] <- iv16.[i]
-            i <- i + 1
+        copyRoAtToArr iv16 0 prev 16
         let mutable off = 0
         while off < ctLen do
-            i <- 0
-            while i < 16 do
-                cur.[i] <- ciphertext.[off + i]
-                i <- i + 1
+            copyRoAtToArr ciphertext off cur 16
             AesCore.decryptBlockWithScratch sc cur dec
-            i <- 0
-            while i < 16 do
-                outPlaintext.[off + i] <- dec.[i] ^^^ prev.[i]
-                prev.[i] <- cur.[i]
-                i <- i + 1
+            xorCbcBlockToView dec prev cur outPlaintext off
             Octets.zeroize (View.ofArray dec)
             off <- off + 16
         Octets.zeroize (View.ofArray prev)
@@ -594,10 +596,7 @@ module AesAmberModes : gradeZero =
                 | Ok () ->
                     let tmpPt : int array = Array.zeroCreate ctLen
                     decryptAes256CbcRaw sc iv16 ciphertext (View.ofArray tmpPt)
-                    let mutable i = 0
-                    while i < ctLen do
-                        outPlaintext.[i] <- tmpPt.[i]
-                        i <- i + 1
+                    copyArrToViewAt tmpPt 0 outPlaintext 0 ctLen
                     Octets.zeroize (View.ofArray tmpPt)
                     AesCore.zeroizeScratch sc
                     Ok ()
@@ -635,40 +634,30 @@ module AesAmberModes : gradeZero =
                     AesCore.zeroizeScratch sc
                     // Branchless constant-time PKCS#7 validation over all 16 bytes of the final block.
                     let baseOff = ctLen - 16
-                    let padLen = tmpPt.[ctLen - 1]
+                    let padLen = if ctLen >= 1 && ctLen <= tmpPt.Length then tmpPt.[ctLen - 1] else 0
                     let lt1 = ((padLen - 1) >>> 63) &&& 1
                     let gt16 = ((16 - padLen) >>> 63) &&& 1
                     let rangeFail = lt1 ||| gt16
                     let mutable badAcc = 0
-                    let mutable k = 0
-                    while k < 16 do
-                        let distFromEnd = 15 - k
-                        let isPad = ((distFromEnd - padLen) >>> 63) &&& 1
-                        let mask = 0 - isPad
-                        badAcc <- badAcc ||| ((tmpPt.[baseOff + k] ^^^ padLen) &&& mask)
-                        k <- k + 1
+                    if baseOff >= 0 && baseOff + 16 <= tmpPt.Length then
+                        let mutable k = 0
+                        while k < 16 do
+                            let distFromEnd = 15 - k
+                            let isPad = ((distFromEnd - padLen) >>> 63) &&& 1
+                            let mask = 0 - isPad
+                            badAcc <- badAcc ||| ((tmpPt.[baseOff + k] ^^^ padLen) &&& mask)
+                            k <- k + 1
                     let padFail = rangeFail ||| badAcc
                     if padFail <> 0 then
                         Octets.zeroize (View.ofArray tmpPt)
                         Octets.zeroize outPlaintext
                         Error AuthenticationFailed
                     else
-                        let mutable i = 0
-                        while i < baseOff do
-                            outPlaintext.[i] <- tmpPt.[i]
-                            i <- i + 1
+                        copyArrToViewAt tmpPt 0 outPlaintext 0 baseOff
                         // Fixed-bound 16-byte masked write for final block (zero padding-dependent store count!).
                         let keepInLast = 16 - padLen
-                        let mutable fk = 0
-                        while fk < 16 do
-                            let keepBit = ((fk - keepInLast) >>> 63) &&& 1
-                            let keepMask = 0 - keepBit
-                            outPlaintext.[baseOff + fk] <- tmpPt.[baseOff + fk] &&& keepMask
-                            fk <- fk + 1
+                        writeMaskedFinalBlock tmpPt baseOff keepInLast outPlaintext
                         // Zeroize any extra caller capacity strictly beyond public ctLen.
-                        let mutable z = ctLen
-                        while z < View.length outPlaintext do
-                            outPlaintext.[z] <- 0
-                            z <- z + 1
+                        zeroViewFrom outPlaintext ctLen
                         Octets.zeroize (View.ofArray tmpPt)
                         Ok (ctLen - padLen)

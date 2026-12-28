@@ -20,6 +20,22 @@ module HkdfSha256 : gradeZero =
     let literal HASH_LEN = 32
     let literal MAX_OKM_LEN = 8160
 
+    let copyRoRangeToArr (src: ReadOnlyView<int>) (dst: int array) (dstOff: int) (len: int) : unit =
+        if len > 0 && len <= View.length src && dstOff >= 0 && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[i]
+                i <- i + 1
+
+    let copyArrRangeToView (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[i]
+                i <- i + 1
+
     // RFC 5869 §2.2: PRK = HMAC-Hash(salt, IKM). Empty salt uses HashLen (32) zero octets.
     let extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk32: View<int>) : Result<unit, CryptoError> =
         if View.length outPrk32 <> HASH_LEN then
@@ -58,16 +74,10 @@ module HkdfSha256 : gradeZero =
             else
                 // Copy PRK and info into local buffers before writing outOkm so aliasing outOkm with prk32/info is safe (#46 item 6).
                 let prkCopy : int array = Array.zeroCreate HASH_LEN
-                let mutable cp = 0
-                while cp < HASH_LEN do
-                    prkCopy.[cp] <- prk32.[cp]
-                    cp <- cp + 1
+                copyRoRangeToArr prk32 prkCopy 0 HASH_LEN
                 let infoLen = View.length info
                 let infoCopy : int array = Array.zeroCreate infoLen
-                cp <- 0
-                while cp < infoLen do
-                    infoCopy.[cp] <- info.[cp]
-                    cp <- cp + 1
+                copyRoRangeToArr info infoCopy 0 infoLen
                 let prkView = View.asReadOnly (View.ofArray prkCopy)
                 let infoView = View.asReadOnly (View.ofArray infoCopy)
                 // ceil(okmLen / 32) without hardware division: (okmLen + 31) >>> 5.
@@ -92,10 +102,7 @@ module HkdfSha256 : gradeZero =
                     | Ok () ->
                         let rem = okmLen - written
                         let take = if rem < HASH_LEN then rem else HASH_LEN
-                        let mutable j = 0
-                        while j < take do
-                            outOkm.[written + j] <- tBlock.[j]
-                            j <- j + 1
+                        copyArrRangeToView tBlock outOkm written take
                         written <- written + take
                     blockIdx <- blockIdx + 1
                 Octets.zeroize (View.ofArray tBlock)
@@ -140,14 +147,8 @@ module HkdfSha256 : gradeZero =
                 let infoBuf : int array = Array.zeroCreate (2 + domLen + ctxLen)
                 infoBuf.[0] <- (domLen >>> 8) &&& 255
                 infoBuf.[1] <- domLen &&& 255
-                let mutable i = 0
-                while i < domLen do
-                    infoBuf.[2 + i] <- domainTag.[i]
-                    i <- i + 1
-                i <- 0
-                while i < ctxLen do
-                    infoBuf.[2 + domLen + i] <- context.[i]
-                    i <- i + 1
+                copyRoRangeToArr domainTag infoBuf 2 domLen
+                copyRoRangeToArr context infoBuf (2 + domLen) ctxLen
                 let r = expandInto prk32 (View.asReadOnly (View.ofArray infoBuf)) outOkm
                 Octets.zeroize (View.ofArray infoBuf)
                 r

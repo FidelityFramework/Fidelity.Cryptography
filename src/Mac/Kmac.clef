@@ -74,6 +74,7 @@ module Kmac : gradeZero =
 
     // Encode SP 800-185 §2.3.1 left_encode(x) into dst[0..n], returning total encoded length (n + 1) with zero allocation.
     let encodeLeftInto (x: int) (dst: int array) : int =
+        require (dst.Length >= 9)
         if x = 0 then
             dst.[0] <- 1
             dst.[1] <- 0
@@ -82,17 +83,22 @@ module Kmac : gradeZero =
             let mutable v = x
             let mutable n = 0
             while v > 0 && n < 8 do
+                invariant (0 <= n && n <= 8)
                 v <- v >>> 8
                 n <- n + 1
             dst.[0] <- n
             let mutable i = 0
             while i < n do
-                dst.[n - i] <- (x >>> (i * 8)) &&& 255
+                invariant (0 <= i && i <= n)
+                let pos = n - i
+                if pos >= 1 && pos <= 8 then
+                    dst.[pos] <- (x >>> (i * 8)) &&& 255
                 i <- i + 1
             n + 1
 
     // Encode SP 800-185 §2.3.1 right_encode(x) into dst[0..n], returning total encoded length (n + 1) with zero allocation.
     let encodeRightInto (x: int) (dst: int array) : int =
+        require (dst.Length >= 9)
         if x = 0 then
             dst.[0] <- 0
             dst.[1] <- 1
@@ -101,17 +107,21 @@ module Kmac : gradeZero =
             let mutable v = x
             let mutable n = 0
             while v > 0 && n < 8 do
+                invariant (0 <= n && n <= 8)
                 v <- v >>> 8
                 n <- n + 1
             let mutable i = 0
             while i < n do
-                dst.[n - 1 - i] <- (x >>> (i * 8)) &&& 255
+                invariant (0 <= i && i <= n)
+                let pos = n - 1 - i
+                if pos >= 0 && pos < 8 then
+                    dst.[pos] <- (x >>> (i * 8)) &&& 255
                 i <- i + 1
             dst.[n] <- n
             n + 1
 
     let absorbSlice (sponge: KeccakState) (buf: int array) (len: int) : Result<unit, CryptoError> =
-        if len <= 0 then Ok ()
+        if len <= 0 || len > buf.Length then Ok ()
         else
             let slice = View.slice 0 (len - 1) (View.asReadOnly (View.ofArray buf))
             match Keccak.absorb sponge slice with
@@ -137,6 +147,7 @@ module Kmac : gradeZero =
 
     // Absorb SP 800-185 §2.3.3 bytepad(encode_string(a) || encode_string(b), w) streaming directly into sponge.
     let absorbBytepadTwo (sponge: KeccakState) (w: int) (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        require (w > 0)
         let wEnc : int array = Array.zeroCreate 9
         let wLen = encodeLeftInto w wEnc
         match absorbSlice sponge wEnc wLen with
@@ -152,11 +163,14 @@ module Kmac : gradeZero =
                     if rem = 0 then Ok ()
                     else
                         let padLen = w - rem
-                        let zeros : int array = Array.zeroCreate padLen
-                        absorbSlice sponge zeros padLen
+                        if padLen <= 0 then Ok ()
+                        else
+                            let zeros : int array = Array.zeroCreate padLen
+                            absorbSlice sponge zeros padLen
 
     // Absorb SP 800-185 §2.3.3 bytepad(encode_string(k), w) streaming directly into sponge.
     let absorbBytepadOne (sponge: KeccakState) (w: int) (k: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        require (w > 0)
         let wEnc : int array = Array.zeroCreate 9
         let wLen = encodeLeftInto w wEnc
         match absorbSlice sponge wEnc wLen with
@@ -169,8 +183,10 @@ module Kmac : gradeZero =
                 if rem = 0 then Ok ()
                 else
                     let padLen = w - rem
-                    let zeros : int array = Array.zeroCreate padLen
-                    absorbSlice sponge zeros padLen
+                    if padLen <= 0 then Ok ()
+                    else
+                        let zeros : int array = Array.zeroCreate padLen
+                        absorbSlice sponge zeros padLen
 
     // === cSHAKE128 / cSHAKE256 ===
 
@@ -329,7 +345,7 @@ module Kmac : gradeZero =
     // Finalize fixed-length KMAC128/256: absorbs right_encode(|outMac| * 8), squeezes outMac, and permanently retires state.
     let finalizeKmacInto (st: KmacState) (outMac: View<int>) : Result<unit, CryptoError> =
         let outLen = View.length outMac
-        if st.Retired || st.IsXof || Keccak.isSqueezing st.Sponge then
+        if st.Retired || st.IsXof || Keccak.isSqueezing st.Sponge || st.REnc9.Length < 9 then
             zeroizeKmac st
             Octets.zeroize outMac
             Error InvalidPublicInput
@@ -359,7 +375,7 @@ module Kmac : gradeZero =
 
     // Streaming squeeze for KMACXOF128/256: on first squeeze absorbs right_encode(0) and transitions into XOF output.
     let squeezeKmacXofInto (st: KmacState) (output: View<int>) : Result<unit, CryptoError> =
-        if st.Retired || not st.IsXof then
+        if st.Retired || not st.IsXof || st.REnc9.Length < 9 then
             zeroizeKmac st
             Octets.zeroize output
             Error InvalidPublicInput

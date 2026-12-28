@@ -23,7 +23,8 @@ let hexNibble (c: int) : int =
     else -1
 
 let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
-    let len = (endExclusive - startIdx) >>> 1
+    let rawLen = (endExclusive - startIdx) >>> 1
+    let len = if rawLen < 0 then 0 else rawLen
     let out : int array = Array.zeroCreate len
     let mutable i = 0
     while i < len do
@@ -39,7 +40,7 @@ let hexToBytes (s: string) : int array =
 
 let bytesToHex (bytes: int array) : string =
     let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
-    let out : int array = Array.zeroCreate (bytes.Length <<< 1)
+    let out : int array = Array.zeroCreate (bytes.Length * 2)
     let mutable i = 0
     while i < bytes.Length do
         let b = bytes.[i]

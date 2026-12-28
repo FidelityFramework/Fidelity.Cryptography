@@ -19,9 +19,10 @@ let allEqual (arr: int array) (v: int) : bool =
     ok
 
 let makePattern (len: int) : int array =
-    let a : int array = Array.zeroCreate len
+    let n = if len < 0 then 0 else len
+    let a : int array = Array.zeroCreate n
     let mutable i = 0
-    while i < len do
+    while i < n do
         a.[i] <- i % 251
         i <- i + 1
     a
@@ -52,7 +53,8 @@ let testBlake3Kat (st: int array) (len: int) (expectedHex: string) : unit =
     let mutable si = 0
     let mutable ok = true
     while pos < len && ok do
-        let step = steps.[si % steps.Length]
+        let sIdx = si % steps.Length
+        let step = if sIdx >= 0 && sIdx < steps.Length then steps.[sIdx] else 1
         let rem = len - pos
         let take = if step < rem then step else rem
         if Blake3.updateSlice h data pos take <> Blake3Status.Ok then ok <- false
@@ -78,7 +80,8 @@ let testMd5Kat (st: int array) (label: string) (data: int array) (expectedHex: s
     let mutable si = 0
     let mutable ok = true
     while pos < data.Length && ok do
-        let step = steps.[si % steps.Length]
+        let sIdx = si % steps.Length
+        let step = if sIdx >= 0 && sIdx < steps.Length then steps.[sIdx] else 1
         let rem = data.Length - pos
         let take = if step < rem then step else rem
         if Md5.updateSlice h data pos take <> Md5Status.Ok then ok <- false

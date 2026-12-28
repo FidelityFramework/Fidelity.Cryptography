@@ -38,6 +38,30 @@ module AesAeadModes : gradeZero =
     let literal CHACHA_C2 = 2036477234
     let literal CHACHA_C3 = 1797285236
 
+    let copyRoAtToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+
+    let copyArrToView (src: int array) (dst: View<int>) (len: int) : unit =
+        if len > 0 && len <= src.Length && len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                dst.[i] <- src.[i]
+                i <- i + 1
+
+    let xorRoWithKsIntoArr (input: ReadOnlyView<int>) (ks16: int array) (tmpOut: int array) (off: int) (take: int) : unit =
+        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= View.length input && off + take <= tmpOut.Length then
+            let mutable k = 0
+            while k < take do
+                invariant (0 <= k && k <= take)
+                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                k <- k + 1
+
     // =========================================================================
     // 1. AES-192-GCM (NIST SP 800-38D)
     // =========================================================================
@@ -71,24 +95,22 @@ module AesAeadModes : gradeZero =
         (encKey32: int array)
         (ctrBlk16: int array)
         (outBlk16: int array) : unit =
-        let mutable i = 0
-        while i < 12 do
-            ctrBlk16.[4 + i] <- nonce12.[i]
-            i <- i + 1
-        let mutable idx = 0
-        while idx < 6 do
-            AesCore.storeU32LeArray ctrBlk16 0 idx
-            AesCore.encryptBlockWithScratch sc ctrBlk16 outBlk16
-            let mutable k = 0
-            while k < 8 do
-                if idx = 0 then authKey16.[k] <- outBlk16.[k]
-                elif idx = 1 then authKey16.[8 + k] <- outBlk16.[k]
-                elif idx = 2 then encKey32.[k] <- outBlk16.[k]
-                elif idx = 3 then encKey32.[8 + k] <- outBlk16.[k]
-                elif idx = 4 then encKey32.[16 + k] <- outBlk16.[k]
-                else encKey32.[24 + k] <- outBlk16.[k]
-                k <- k + 1
-            idx <- idx + 1
+        copyRoAtToArr nonce12 0 ctrBlk16 4 12
+        if authKey16.Length >= 16 && encKey32.Length >= 32 && outBlk16.Length >= 8 then
+            let mutable idx = 0
+            while idx < 6 do
+                AesCore.storeU32LeArray ctrBlk16 0 idx
+                AesCore.encryptBlockWithScratch sc ctrBlk16 outBlk16
+                let mutable k = 0
+                while k < 8 do
+                    if idx = 0 then authKey16.[k] <- outBlk16.[k]
+                    elif idx = 1 then authKey16.[8 + k] <- outBlk16.[k]
+                    elif idx = 2 then encKey32.[k] <- outBlk16.[k]
+                    elif idx = 3 then encKey32.[8 + k] <- outBlk16.[k]
+                    elif idx = 4 then encKey32.[16 + k] <- outBlk16.[k]
+                    else encKey32.[24 + k] <- outBlk16.[k]
+                    k <- k + 1
+                idx <- idx + 1
         Octets.zeroize (View.ofArray ctrBlk16)
         Octets.zeroize (View.ofArray outBlk16)
 
@@ -96,22 +118,16 @@ module AesAeadModes : gradeZero =
         let len = View.length src
         let mutable off = 0
         while len - off >= 16 do
-            let mutable i = 0
-            while i < 16 do
-                blk16.[i] <- src.[off + i]
-                i <- i + 1
+            copyRoAtToArr src off blk16 0 16
             AesCore.polyvalUpdateBlock yW hGhashW4 blk16 rev16 zW vW
             off <- off + 16
         let rem = len - off
-        if rem > 0 then
-            let mutable i = 0
-            while i < 16 do
-                blk16.[i] <- 0
-                i <- i + 1
-            i <- 0
-            while i < rem do
-                blk16.[i] <- src.[off + i]
-                i <- i + 1
+        if rem > 0 && rem < 16 && blk16.Length >= 16 then
+            let mutable z = 0
+            while z < 16 do
+                blk16.[z] <- 0
+                z <- z + 1
+            copyRoAtToArr src off blk16 0 rem
             AesCore.polyvalUpdateBlock yW hGhashW4 blk16 rev16 zW vW
         Octets.zeroize (View.ofArray blk16)
 
@@ -136,10 +152,12 @@ module AesAeadModes : gradeZero =
         AesCore.storeU64LeArray blk16 8 ((View.length pt) <<< 3)
         AesCore.polyvalUpdateBlock yW hGhashW4 blk16 rev16 zW vW
         AesCore.polyvalFinishBytes yW s16 rev16
-        let mutable i = 0
-        while i < 12 do
-            s16.[i] <- s16.[i] ^^^ nonce12.[i]
-            i <- i + 1
+        if View.length nonce12 >= 12 then
+            let mutable i = 0
+            while i < 12 do
+                invariant (0 <= i && i <= 12)
+                s16.[i] <- s16.[i] ^^^ nonce12.[i]
+                i <- i + 1
         s16.[15] <- s16.[15] &&& 0x7F
         AesCore.encryptBlockWithScratch encSc s16 outTag16
         Octets.zeroize (View.ofArray hGhashW4)
@@ -160,29 +178,24 @@ module AesAeadModes : gradeZero =
         let tmpOut : int array = Array.zeroCreate len
         let ctr16 : int array = Array.zeroCreate 16
         let ks16 : int array = Array.zeroCreate 16
-        let mutable i = 0
-        while i < 16 do
-            ctr16.[i] <- tag16.[i]
-            i <- i + 1
+        if tag16.Length >= 16 then
+            let mutable i = 0
+            while i < 16 do
+                ctr16.[i] <- tag16.[i]
+                i <- i + 1
         ctr16.[15] <- ctr16.[15] ||| 0x80
         let mutable off = 0
         while off < len do
             AesCore.encryptBlockWithScratch encSc ctr16 ks16
             let rem = len - off
             let take = if rem < 16 then rem else 16
-            let mutable k = 0
-            while k < take do
-                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
-                k <- k + 1
+            xorRoWithKsIntoArr input ks16 tmpOut off take
             Octets.zeroize (View.ofArray ks16)
             // RFC 8452 §4: increment little-endian 32-bit counter word ctr[0..3] mod 2^32.
             let nextCtr = (AesCore.loadU32LeArray ctr16 0 + 1) &&& W32
             AesCore.storeU32LeArray ctr16 0 nextCtr
             off <- off + take
-        i <- 0
-        while i < len do
-            output.[i] <- tmpOut.[i]
-            i <- i + 1
+        copyArrToView tmpOut output len
         Octets.zeroize (View.ofArray tmpOut)
         Octets.zeroize (View.ofArray ctr16)
 
@@ -243,10 +256,7 @@ module AesAeadModes : gradeZero =
                         let tagArr : int array = Array.zeroCreate 16
                         gcmSivComputeTag encSc authKey16 nonce12 aad plaintext tagArr
                         gcmSivCtrXorInto encSc tagArr plaintext outCiphertext
-                        let mutable i = 0
-                        while i < 16 do
-                            outTag16.[i] <- tagArr.[i]
-                            i <- i + 1
+                        copyArrToView tagArr outTag16 16
                         Octets.zeroize (View.ofArray tagArr)
                         Octets.zeroize (View.ofArray authKey16)
                         Octets.zeroize (View.ofArray encKey32)
@@ -309,10 +319,7 @@ module AesAeadModes : gradeZero =
                         Error e
                     | Ok () ->
                         let inTagArr : int array = Array.zeroCreate 16
-                        let mutable i = 0
-                        while i < 16 do
-                            inTagArr.[i] <- tag16.[i]
-                            i <- i + 1
+                        copyRoAtToArr tag16 0 inTagArr 0 16
                         let tmpPt : int array = Array.zeroCreate ctLen
                         gcmSivCtrXorInto encSc inTagArr ciphertext (View.ofArray tmpPt)
                         let expectedTag : int array = Array.zeroCreate 16
@@ -324,10 +331,7 @@ module AesAeadModes : gradeZero =
                         Octets.zeroize (View.ofArray encKey32)
                         AesCore.zeroizeScratch encSc
                         if tagOk then
-                            i <- 0
-                            while i < ctLen do
-                                outPlaintext.[i] <- tmpPt.[i]
-                                i <- i + 1
+                            copyArrToView tmpPt outPlaintext ctLen
                             Octets.zeroize (View.ofArray tmpPt)
                             Ok ()
                         else
@@ -343,17 +347,18 @@ module AesAeadModes : gradeZero =
         tLen = 8 || tLen = 10 || tLen = 12 || tLen = 14 || tLen = 16
 
     let ccmPayloadFitsL (ptLen: int) (lBytes: int) : bool =
-        if ptLen < 0 then false
+        if ptLen < 0 || lBytes < 0 then false
         elif lBytes >= 8 then true
         else
             let maxLen = 1 <<< (lBytes * 8)
             ptLen < maxLen
 
     let ccmCbcStep (sc: AesScratch) (macX: int array) (blk16: int array) : unit =
-        let mutable i = 0
-        while i < 16 do
-            blk16.[i] <- macX.[i] ^^^ blk16.[i]
-            i <- i + 1
+        if macX.Length >= 16 && blk16.Length >= 16 then
+            let mutable i = 0
+            while i < 16 do
+                blk16.[i] <- macX.[i] ^^^ blk16.[i]
+                i <- i + 1
         AesCore.encryptBlockWithScratch sc blk16 macX
 
     let ccmComputeMac
@@ -375,15 +380,13 @@ module AesAeadModes : gradeZero =
         let mField = ((tagLen - 2) >>> 1) <<< 3
         let lField = lBytes - 1
         blk16.[0] <- aadBit ||| mField ||| lField
-        let mutable i = 0
-        while i < nLen do
-            blk16.[1 + i] <- nonce.[i]
-            i <- i + 1
-        i <- 0
-        while i < lBytes do
-            let shift = (lBytes - 1 - i) * 8
-            blk16.[1 + nLen + i] <- if shift >= 63 then 0 else (ptLen >>> shift) &&& 255
-            i <- i + 1
+        if nLen >= 7 && nLen <= 13 then
+            copyRoAtToArr nonce 0 blk16 1 nLen
+            let mutable i2 = 0
+            while i2 < lBytes do
+                let shift = (lBytes - 1 - i2) * 8
+                blk16.[(1 + nLen + i2) &&& 15] <- if shift < 0 || shift >= 63 then 0 else (ptLen >>> shift) &&& 255
+                i2 <- i2 + 1
         AesCore.encryptBlockWithScratch sc blk16 macX
 
         // Optional AAD formatting (SP 800-38C §A.2.2)
@@ -405,20 +408,19 @@ module AesAeadModes : gradeZero =
                 bPos <- 10
             let mutable aPos = 0
             while aPos < aadLen do
+                let bp = bPos &&& 15
                 let remA = aadLen - aPos
-                let remB = 16 - bPos
+                let remB = 16 - bp
                 let take = if remA < remB then remA else remB
-                let mutable k = 0
-                while k < take do
-                    blk16.[bPos + k] <- aad.[aPos + k]
-                    k <- k + 1
-                bPos <- bPos + take
+                copyRoAtToArr aad aPos blk16 bp take
+                bPos <- bp + take
                 aPos <- aPos + take
                 if bPos = 16 then
                     ccmCbcStep sc macX blk16
                     bPos <- 0
-            if bPos > 0 then
+            if bPos > 0 && bPos < 16 then
                 while bPos < 16 do
+                    invariant (0 <= bPos && bPos <= 16)
                     blk16.[bPos] <- 0
                     bPos <- bPos + 1
                 ccmCbcStep sc macX blk16
@@ -428,36 +430,33 @@ module AesAeadModes : gradeZero =
         while pPos < ptLen do
             let remP = ptLen - pPos
             let take = if remP < 16 then remP else 16
-            let mutable k = 0
-            while k < take do
-                blk16.[k] <- pt.[pPos + k]
-                k <- k + 1
-            while k < 16 do
-                blk16.[k] <- 0
-                k <- k + 1
+            copyRoAtToArr pt pPos blk16 0 take
+            let mutable kz = take
+            while kz < 16 do
+                if kz >= 0 && kz < 16 then blk16.[kz] <- 0
+                kz <- kz + 1
             ccmCbcStep sc macX blk16
             pPos <- pPos + take
 
-        i <- 0
-        while i < 16 do
-            outT16.[i] <- macX.[i]
-            i <- i + 1
+        if outT16.Length >= 16 then
+            let mutable oi = 0
+            while oi < 16 do
+                outT16.[oi] <- macX.[oi]
+                oi <- oi + 1
         Octets.zeroize (View.ofArray blk16)
         Octets.zeroize (View.ofArray macX)
 
     let ccmBuildCtrBlock (ctr16: int array) (nonce: ReadOnlyView<int>) (counterVal: int) : unit =
         let nLen = View.length nonce
         let lBytes = 15 - nLen
-        ctr16.[0] <- lBytes - 1
-        let mutable i = 0
-        while i < nLen do
-            ctr16.[1 + i] <- nonce.[i]
-            i <- i + 1
-        i <- 0
-        while i < lBytes do
-            let shift = (lBytes - 1 - i) * 8
-            ctr16.[1 + nLen + i] <- if shift >= 63 then 0 else (counterVal >>> shift) &&& 255
-            i <- i + 1
+        if nLen >= 7 && nLen <= 13 && ctr16.Length >= 16 then
+            ctr16.[0] <- lBytes - 1
+            copyRoAtToArr nonce 0 ctr16 1 nLen
+            let mutable i2 = 0
+            while i2 < lBytes do
+                let shift = (lBytes - 1 - i2) * 8
+                ctr16.[(1 + nLen + i2) &&& 15] <- if shift < 0 || shift >= 63 then 0 else (counterVal >>> shift) &&& 255
+                i2 <- i2 + 1
 
     // Overlap-safe SP 800-38C CTR XOR: stages into private tmpOut before writing output.
     let ccmCtrXorPayload (sc: AesScratch) (nonce: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : unit =
@@ -472,17 +471,11 @@ module AesAeadModes : gradeZero =
             AesCore.encryptBlockWithScratch sc ctr16 ks16
             let rem = len - off
             let take = if rem < 16 then rem else 16
-            let mutable k = 0
-            while k < take do
-                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
-                k <- k + 1
+            xorRoWithKsIntoArr input ks16 tmpOut off take
             Octets.zeroize (View.ofArray ks16)
             off <- off + take
             blkCtr <- blkCtr + 1
-        let mutable i = 0
-        while i < len do
-            output.[i] <- tmpOut.[i]
-            i <- i + 1
+        copyArrToView tmpOut output len
         Octets.zeroize (View.ofArray tmpOut)
         Octets.zeroize (View.ofArray ctr16)
 
@@ -539,14 +532,8 @@ module AesAeadModes : gradeZero =
                         tmpTag.[i] <- tArr.[i] ^^^ s0.[i]
                         i <- i + 1
                     ccmCtrXorPayload sc nonce plaintext (View.ofArray tmpCt)
-                    i <- 0
-                    while i < ptLen do
-                        outCiphertext.[i] <- tmpCt.[i]
-                        i <- i + 1
-                    i <- 0
-                    while i < tLen do
-                        outTag.[i] <- tmpTag.[i]
-                        i <- i + 1
+                    copyArrToView tmpCt outCiphertext ptLen
+                    copyArrToView tmpTag outTag tLen
                     Octets.zeroize (View.ofArray tmpCt)
                     Octets.zeroize (View.ofArray tmpTag)
                     Octets.zeroize (View.ofArray tArr)
@@ -616,10 +603,7 @@ module AesAeadModes : gradeZero =
                     Octets.zeroize (View.ofArray expectedTag)
                     AesCore.zeroizeScratch sc
                     if tagOk then
-                        i <- 0
-                        while i < ctLen do
-                            outPlaintext.[i] <- tmpPt.[i]
-                            i <- i + 1
+                        copyArrToView tmpPt outPlaintext ctLen
                         Octets.zeroize (View.ofArray tmpPt)
                         Ok ()
                     else
@@ -632,28 +616,37 @@ module AesAeadModes : gradeZero =
     // =========================================================================
 
     let rotl32 (x: int) (n: int) : int =
+        require (1 <= n && n <= 31)
         ((x <<< n) ||| (x >>> (32 - n))) &&& W32
 
     let loadU32LeView (src: ReadOnlyView<int>) (off: int) : int =
-        src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        if off >= 0 && off + 4 <= View.length src then
+            src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
+        else
+            0
 
     let chachaQR (st: int array) (a: int) (b: int) (c: int) (d: int) : unit =
-        let mutable va = st.[a]
-        let mutable vb = st.[b]
-        let mutable vc = st.[c]
-        let mutable vd = st.[d]
-        va <- (va + vb) &&& W32
-        vd <- rotl32 (vd ^^^ va) 16
-        vc <- (vc + vd) &&& W32
-        vb <- rotl32 (vb ^^^ vc) 12
-        va <- (va + vb) &&& W32
-        vd <- rotl32 (vd ^^^ va) 8
-        vc <- (vc + vd) &&& W32
-        vb <- rotl32 (vb ^^^ vc) 7
-        st.[a] <- va
-        st.[b] <- vb
-        st.[c] <- vc
-        st.[d] <- vd
+        if st.Length >= 16 then
+            let ia = a &&& 15
+            let ib = b &&& 15
+            let ic = c &&& 15
+            let id = d &&& 15
+            let mutable va = st.[ia]
+            let mutable vb = st.[ib]
+            let mutable vc = st.[ic]
+            let mutable vd = st.[id]
+            va <- (va + vb) &&& W32
+            vd <- rotl32 (vd ^^^ va) 16
+            vc <- (vc + vd) &&& W32
+            vb <- rotl32 (vb ^^^ vc) 12
+            va <- (va + vb) &&& W32
+            vd <- rotl32 (vd ^^^ va) 8
+            vc <- (vc + vd) &&& W32
+            vb <- rotl32 (vb ^^^ vc) 7
+            st.[ia] <- va
+            st.[ib] <- vb
+            st.[ic] <- vc
+            st.[id] <- vd
 
     // HChaCha20 (draft-irtf-cfrg-xchacha §2.2): 20 ChaCha rounds without final addition,
     // returning words 0..3 and 12..15 as the 32-byte subkey.
@@ -701,10 +694,7 @@ module AesAeadModes : gradeZero =
                     AesCore.storeU32LeArray outArr (i * 4) st.[i]
                     AesCore.storeU32LeArray outArr (16 + i * 4) st.[12 + i]
                     i <- i + 1
-                i <- 0
-                while i < 32 do
-                    outSubkey32.[i] <- outArr.[i]
-                    i <- i + 1
+                copyArrToView outArr outSubkey32 32
                 Octets.zeroize (View.ofArray st)
                 Octets.zeroize (View.ofArray outArr)
                 Ok ()
@@ -740,23 +730,14 @@ module AesAeadModes : gradeZero =
                     let ptLen = View.length plaintext
                     let tmpCt : int array = Array.zeroCreate ptLen
                     let tmpTag : int array = Array.zeroCreate TAG16_LEN
-                    let mutable i = 0
-                    while i < 8 do
-                        subNonce.[4 + i] <- nonce24.[16 + i]
-                        i <- i + 1
+                    copyRoAtToArr nonce24 16 subNonce 4 8
                     let res = ChaCha20Poly1305.sealInto (View.asReadOnly (View.ofArray subkey)) (View.asReadOnly (View.ofArray subNonce)) aad plaintext (View.ofArray tmpCt) (View.ofArray tmpTag)
                     Octets.zeroize (View.ofArray subkey)
                     Octets.zeroize (View.ofArray subNonce)
                     match res with
                     | Ok () ->
-                        i <- 0
-                        while i < ptLen do
-                            outCiphertext.[i] <- tmpCt.[i]
-                            i <- i + 1
-                        i <- 0
-                        while i < TAG16_LEN do
-                            outTag16.[i] <- tmpTag.[i]
-                            i <- i + 1
+                        copyArrToView tmpCt outCiphertext ptLen
+                        copyArrToView tmpTag outTag16 TAG16_LEN
                         Octets.zeroize (View.ofArray tmpCt)
                         Octets.zeroize (View.ofArray tmpTag)
                         Ok ()
@@ -794,19 +775,13 @@ module AesAeadModes : gradeZero =
                 | Ok () ->
                     let ctLen = View.length ciphertext
                     let tmpPt : int array = Array.zeroCreate ctLen
-                    let mutable i = 0
-                    while i < 8 do
-                        subNonce.[4 + i] <- nonce24.[16 + i]
-                        i <- i + 1
+                    copyRoAtToArr nonce24 16 subNonce 4 8
                     let res = ChaCha20Poly1305.openInto (View.asReadOnly (View.ofArray subkey)) (View.asReadOnly (View.ofArray subNonce)) aad ciphertext tag16 (View.ofArray tmpPt)
                     Octets.zeroize (View.ofArray subkey)
                     Octets.zeroize (View.ofArray subNonce)
                     match res with
                     | Ok () ->
-                        i <- 0
-                        while i < ctLen do
-                            outPlaintext.[i] <- tmpPt.[i]
-                            i <- i + 1
+                        copyArrToView tmpPt outPlaintext ctLen
                         Octets.zeroize (View.ofArray tmpPt)
                         Ok ()
                     | Error e ->

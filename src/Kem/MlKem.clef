@@ -100,6 +100,7 @@ module MlKem : gradeZero =
                 Error (InvalidOctetInput badOct)
             else
                 let poly : int array = Array.zeroCreate N
+                let ekLen = View.length ek
                 let mutable i = 0
                 let mutable res : Result<unit, KemError> = Ok ()
                 while i < kp.K do
@@ -107,8 +108,11 @@ module MlKem : gradeZero =
                     | Error _ -> i <- kp.K
                     | Ok _ ->
                         let startIdx = i * 384
-                        let slice = View.slice startIdx (startIdx + 383) ek
-                        res <- MlKemRing.byteDecode 12 slice poly 0 true
+                        if startIdx >= 0 && startIdx + 383 < ekLen then
+                            let slice = View.slice startIdx (startIdx + 383) ek
+                            res <- MlKemRing.byteDecode 12 slice poly 0 true
+                        else
+                            res <- Error InvalidEncapsulationKeyLength
                         i <- i + 1
                 Octets.zeroize (View.ofArray poly)
                 res
@@ -116,7 +120,8 @@ module MlKem : gradeZero =
     // FIPS 203 Section 7.3: Decapsulation key length, octet, and H(ek) hash check.
     let checkDecapsulationKey (param: MlKemParameterSet) (dk: ReadOnlyView<int>) : Result<unit, KemError> =
         let kp = paramsOf param
-        if View.length dk <> kp.DkBytes then
+        let dkLen = View.length dk
+        if dkLen <> kp.DkBytes then
             Error InvalidDecapsulationKeyLength
         else
             let badOct = Octets.findInvalidOctet dk
@@ -124,6 +129,9 @@ module MlKem : gradeZero =
                 Error (InvalidOctetInput badOct)
             else
                 let dkPkeLen = 384 * kp.K
+                if dkPkeLen < 0 || kp.EkBytes < 1 || dkPkeLen + kp.EkBytes + 31 >= dkLen then
+                    Error InvalidDecapsulationKeyLength
+                else
                 let ekSlice = View.slice dkPkeLen (dkPkeLen + kp.EkBytes - 1) dk
                 let storedHash = View.slice (dkPkeLen + kp.EkBytes) (dkPkeLen + kp.EkBytes + 31) dk
                 let computedHash : int array = Array.zeroCreate 32
@@ -147,6 +155,11 @@ module MlKem : gradeZero =
         let k = kp.K
         let duBytes = 32 * kp.Du
         let dvBytes = 32 * kp.Dv
+        let ekLen = View.length ek
+        let ctLen = View.length ctOut
+        if k < 2 || k > 4 || duBytes < 1 || dvBytes < 1 || 384 * k + 31 >= ekLen || k * duBytes + dvBytes > ctLen then
+            Error KemUnavailable
+        else
         let tHat : int array = Array.zeroCreate (k * N)
         let rHat : int array = Array.zeroCreate (k * N)
         let polyA : int array = Array.zeroCreate N
@@ -159,10 +172,15 @@ module MlKem : gradeZero =
         let mutable i = 0
         // Decode tHat from ek[0 .. 384*k - 1]
         while i < k && isNoErr err do
-            let s = View.slice (i * 384) (i * 384 + 383) ek
-            match MlKemRing.byteDecode 12 s tHat (i * N) true with
-            | Ok _ -> ()
-            | Error e -> err <- Some e
+            let lo = i * 384
+            let hi = lo + 383
+            if lo >= 0 && hi < ekLen then
+                let s = View.slice lo hi ek
+                match MlKemRing.byteDecode 12 s tHat (i * N) true with
+                | Ok _ -> ()
+                | Error e -> err <- Some e
+            else
+                err <- Some InvalidEncapsulationKeyLength
             i <- i + 1
 
         let rho = View.slice (384 * k) (384 * k + 31) ek
@@ -192,10 +210,15 @@ module MlKem : gradeZero =
                 match MlKemRing.samplePolyCbd kp.Eta2 r32 (k + i) polyE 0 with
                 | Ok _ ->
                     MlKemRing.polyAddAcc polyAcc 0 polyE 0
-                    let uOut = View.slice (i * duBytes) (i * duBytes + duBytes - 1) ctOut
-                    match MlKemRing.compressAndEncode kp.Du polyAcc 0 uOut with
-                    | Ok _ -> ()
-                    | Error e -> err <- Some e
+                    let uLo = i * duBytes
+                    let uHi = uLo + duBytes - 1
+                    if uLo >= 0 && uHi < ctLen then
+                        let uOut = View.slice uLo uHi ctOut
+                        match MlKemRing.compressAndEncode kp.Du polyAcc 0 uOut with
+                        | Ok _ -> ()
+                        | Error e -> err <- Some e
+                    else
+                        err <- Some InvalidCiphertextLength
                 | Error e -> err <- Some e
             i <- i + 1
 
@@ -216,10 +239,15 @@ module MlKem : gradeZero =
                 | Error e -> err <- Some e
                 | Ok _ ->
                     MlKemRing.polyAddAcc polyAcc 0 msgPoly 0
-                    let vOut = View.slice (k * duBytes) (k * duBytes + dvBytes - 1) ctOut
-                    match MlKemRing.compressAndEncode kp.Dv polyAcc 0 vOut with
-                    | Ok _ -> ()
-                    | Error e -> err <- Some e
+                    let vLo = k * duBytes
+                    let vHi = vLo + dvBytes - 1
+                    if vLo >= 0 && vHi < ctLen then
+                        let vOut = View.slice vLo vHi ctOut
+                        match MlKemRing.compressAndEncode kp.Dv polyAcc 0 vOut with
+                        | Ok _ -> ()
+                        | Error e -> err <- Some e
+                    else
+                        err <- Some InvalidCiphertextLength
 
         Octets.zeroize (View.ofArray tHat)
         Octets.zeroize (View.ofArray rHat)
@@ -242,6 +270,11 @@ module MlKem : gradeZero =
         let k = kp.K
         let duBytes = 32 * kp.Du
         let dvBytes = 32 * kp.Dv
+        let ctLen = View.length ct
+        let dkPkeLen = View.length dkPke
+        if k < 2 || k > 4 || duBytes < 1 || dvBytes < 1 || k * duBytes + dvBytes > ctLen || k * 384 > dkPkeLen then
+            Error KemUnavailable
+        else
         let polyU : int array = Array.zeroCreate N
         let polyS : int array = Array.zeroCreate N
         let polyProd : int array = Array.zeroCreate N
@@ -252,29 +285,41 @@ module MlKem : gradeZero =
         let mutable err : Option<KemError> = None
         let mutable i = 0
         while i < k && isNoErr err do
-            let uSlice = View.slice (i * duBytes) (i * duBytes + duBytes - 1) ct
-            let sSlice = View.slice (i * 384) (i * 384 + 383) dkPke
-            match MlKemRing.decodeAndDecompress kp.Du uSlice polyU 0 with
-            | Error e -> err <- Some e
-            | Ok _ ->
-                MlKemRing.nttForward polyU 0
-                match MlKemRing.byteDecode 12 sSlice polyS 0 false with
+            let uLo = i * duBytes
+            let uHi = uLo + duBytes - 1
+            let sLo = i * 384
+            let sHi = sLo + 383
+            if uLo >= 0 && uHi < ctLen && sLo >= 0 && sHi < dkPkeLen then
+                let uSlice = View.slice uLo uHi ct
+                let sSlice = View.slice sLo sHi dkPke
+                match MlKemRing.decodeAndDecompress kp.Du uSlice polyU 0 with
                 | Error e -> err <- Some e
                 | Ok _ ->
-                    MlKemRing.multiplyNtts polyS 0 polyU 0 polyProd 0
-                    MlKemRing.polyAddAcc polyAcc 0 polyProd 0
+                    MlKemRing.nttForward polyU 0
+                    match MlKemRing.byteDecode 12 sSlice polyS 0 false with
+                    | Error e -> err <- Some e
+                    | Ok _ ->
+                        MlKemRing.multiplyNtts polyS 0 polyU 0 polyProd 0
+                        MlKemRing.polyAddAcc polyAcc 0 polyProd 0
+            else
+                err <- Some InvalidCiphertextLength
             i <- i + 1
 
         if isNoErr err then
             MlKemRing.nttInverse polyAcc 0
-            let vSlice = View.slice (k * duBytes) (k * duBytes + dvBytes - 1) ct
-            match MlKemRing.decodeAndDecompress kp.Dv vSlice polyV 0 with
-            | Error e -> err <- Some e
-            | Ok _ ->
-                MlKemRing.polySubInto polyV 0 polyAcc 0 polyW 0
-                match MlKemRing.compressAndEncode 1 polyW 0 mOut32 with
-                | Ok _ -> ()
+            let vLo = k * duBytes
+            let vHi = vLo + dvBytes - 1
+            if vLo >= 0 && vHi < ctLen then
+                let vSlice = View.slice vLo vHi ct
+                match MlKemRing.decodeAndDecompress kp.Dv vSlice polyV 0 with
                 | Error e -> err <- Some e
+                | Ok _ ->
+                    MlKemRing.polySubInto polyV 0 polyAcc 0 polyW 0
+                    match MlKemRing.compressAndEncode 1 polyW 0 mOut32 with
+                    | Ok _ -> ()
+                    | Error e -> err <- Some e
+            else
+                err <- Some InvalidCiphertextLength
 
         Octets.zeroize (View.ofArray polyU)
         Octets.zeroize (View.ofArray polyS)
@@ -310,6 +355,9 @@ module MlKem : gradeZero =
                 Error (InvalidOctetInput (32 + badZ))
             else
                 let k = kp.K
+                if k < 2 || k > 4 then
+                    Error KemUnavailable
+                else
                 let dkPkeLen = 384 * k
                 let kByte : int array = [ k ]
                 let rhoSigma : int array = Array.zeroCreate 64
@@ -337,10 +385,15 @@ module MlKem : gradeZero =
                     | Error e -> err <- Some e
                     | Ok _ ->
                         MlKemRing.nttForward sHat (i * N)
-                        let sOut = View.slice (i * 384) (i * 384 + 383) (View.ofArray dkPkeTmp)
-                        match MlKemRing.byteEncode 12 sHat (i * N) sOut with
-                        | Ok _ -> ()
-                        | Error e -> err <- Some e
+                        let sLo = i * 384
+                        let sHi = sLo + 383
+                        if sLo >= 0 && sHi < dkPkeTmp.Length then
+                            let sOut = View.slice sLo sHi (View.ofArray dkPkeTmp)
+                            match MlKemRing.byteEncode 12 sHat (i * N) sOut with
+                            | Ok _ -> ()
+                            | Error e -> err <- Some e
+                        else
+                            err <- Some KemUnavailable
                     i <- i + 1
 
                 // Compute tHat[i] = sum_j A_hat[i,j] * sHat[j] + eHat[i] (A_hat[i,j] = SampleNTT(rho, j, i))
@@ -361,10 +414,15 @@ module MlKem : gradeZero =
                             j <- j + 1
                         if isNoErr err then
                             MlKemRing.polyAddAcc polyAcc 0 polyE 0
-                            let tOut = View.slice (i * 384) (i * 384 + 383) (View.ofArray ekTmp)
-                            match MlKemRing.byteEncode 12 polyAcc 0 tOut with
-                            | Ok _ -> ()
-                            | Error e -> err <- Some e
+                            let tLo = i * 384
+                            let tHi = tLo + 383
+                            if tLo >= 0 && tHi < ekTmp.Length then
+                                let tOut = View.slice tLo tHi (View.ofArray ekTmp)
+                                match MlKemRing.byteEncode 12 polyAcc 0 tOut with
+                                | Ok _ -> ()
+                                | Error e -> err <- Some e
+                            else
+                                err <- Some KemUnavailable
                     i <- i + 1
 
                 if isNoErr err then
@@ -531,6 +589,10 @@ module MlKem : gradeZero =
                 | Error e -> Error e
                 | Ok _ ->
                     let dkPkeLen = 384 * kp.K
+                    let dkLen = View.length dk
+                    if dkPkeLen < 1 || kp.EkBytes < 1 || kp.DkBytes < 32 || dkPkeLen + kp.EkBytes + 31 >= dkLen || kp.DkBytes > dkLen then
+                        Error InvalidDecapsulationKeyLength
+                    else
                     let dkPke = View.slice 0 (dkPkeLen - 1) dk
                     let ek = View.slice dkPkeLen (dkPkeLen + kp.EkBytes - 1) dk
                     let storedHash = View.slice (dkPkeLen + kp.EkBytes) (dkPkeLen + kp.EkBytes + 31) dk
