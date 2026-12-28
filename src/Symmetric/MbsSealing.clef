@@ -249,23 +249,6 @@ module MbsSealing : gradeZero =
         elif c = 5 then Phase5Reclaimed
         else PhaseAborted
 
-    let emptySliceArr : int array = Array.zeroCreate 0
-
-    let safeSliceArr (arr: int array) (offset: int) (len: int) : View<int> =
-        if offset >= 0 && len > 0 && offset + len <= arr.Length then
-            View.slice offset (offset + len - 1) (View.ofArray arr)
-        else
-            View.ofArray emptySliceArr
-
-    let safeSliceRoArr (arr: int array) (offset: int) (len: int) : ReadOnlyView<int> =
-        View.asReadOnly (safeSliceArr arr offset len)
-
-    let safeSliceRoView (src: ReadOnlyView<int>) (offset: int) (len: int) : ReadOnlyView<int> =
-        if offset >= 0 && len > 0 && offset + len <= View.length src then
-            View.slice offset (offset + len - 1) src
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
     let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
         if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
             let mutable i = 0
@@ -707,8 +690,13 @@ module MbsSealing : gradeZero =
                     KeyEpoch = stTxTargetEpoch.[s]
                 }
                 let keyOff = s * KEY_LEN
-                let keyView = safeSliceRoArr poolKey32 keyOff KEY_LEN
-                let envSlice = safeSliceArr poolPrivStage stageOff stTxEnvLen.[s]
+                let txEnvLen = stTxEnvLen.[s]
+                if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || stageOff < 0 || txEnvLen <= 0 || stageOff + txEnvLen > poolPrivStage.Length then
+                    abortPendingWrite store tx
+                    Error InvalidLength
+                else
+                let keyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
+                let envSlice = View.slice stageOff (stageOff + txEnvLen - 1) (View.ofArray poolPrivStage)
                 let sealRes = Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) keyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl s) id plaintext envSlice
                 match sealRes with
                 | Error e ->
@@ -817,13 +805,18 @@ module MbsSealing : gradeZero =
                     let openOff = s * PER_STORE_STAGE_WORDS
                     let maxPt = stMaxPlaintext.[s]
                     let keyOff = s * KEY_LEN
-                    let keyView = safeSliceRoArr poolKey32 keyOff KEY_LEN
+                    if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length then
+                        Error InvalidLength
+                    else
+                    let keyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
                     zeroizeSlice poolOpenStage openOff maxPt
                     let openRes : Result<unit, CryptoError> =
                         if ptLen = 0 then
                             Aes256Gcm.openMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) keyView id candidateEnvelope outPlaintext
+                        elif openOff < 0 || openOff + ptLen > poolOpenStage.Length then
+                            Error InvalidLength
                         else
-                            let stageSlice = safeSliceArr poolOpenStage openOff ptLen
+                            let stageSlice = View.slice openOff (openOff + ptLen - 1) (View.ofArray poolOpenStage)
                             match Aes256Gcm.openMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) keyView id candidateEnvelope stageSlice with
                             | Error e -> Error e
                             | Ok () ->
@@ -845,7 +838,10 @@ module MbsSealing : gradeZero =
                 let actBuf = slotBufferOf poolSlotActiveBuf.[mIdx]
                 let actOff = s * PER_STORE_SLOT_WORDS + idx * stMaxEnvelope.[s]
                 let actLen = poolSlotActiveLen.[mIdx]
-                let envView = safeSliceRoArr actBuf actOff actLen
+                if actOff < 0 || actLen <= 0 || actOff + actLen > actBuf.Length then
+                    Error InvalidLength
+                else
+                let envView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) (View.ofArray actBuf))
                 let id : MbsRecordIdentity = {
                     StoreId = stStoreId.[s]
                     RecordId = poolSlotRecordId.[mIdx]
@@ -1023,8 +1019,11 @@ module MbsSealing : gradeZero =
                 let maxPt = stMaxPlaintext.[s]
                 let openOff = s * PER_STORE_STAGE_WORDS
                 let keyOff = s * KEY_LEN
-                let oldKeyView = safeSliceRoArr poolKey32 keyOff KEY_LEN
-                let newKeyView = safeSliceRoArr poolRekeyKey32 keyOff KEY_LEN
+                if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || keyOff + KEY_LEN > poolRekeyKey32.Length then
+                    Error InvalidLength
+                else
+                let oldKeyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
+                let newKeyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolRekeyKey32))
                 let emptyArr : int array = [ ]
                 let mutable hasErr = false
                 let mutable firstErr = DeviceFault
@@ -1036,7 +1035,11 @@ module MbsSealing : gradeZero =
                         let actOff = s * PER_STORE_SLOT_WORDS + i * maxEnv
                         let actLen = poolSlotActiveLen.[mIdx]
                         let actArr = slotBufferOf poolSlotActiveBuf.[mIdx]
-                        let actView = safeSliceRoArr actArr actOff actLen
+                        if actOff < 0 || actLen <= 0 || actOff + actLen > actArr.Length then
+                            hasErr <- true
+                            firstErr <- InvalidLength
+                        else
+                        let actView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) (View.ofArray actArr))
                         let oldId : MbsRecordIdentity = {
                             StoreId = stStoreId.[s]
                             RecordId = poolSlotRecordId.[mIdx]
@@ -1046,8 +1049,10 @@ module MbsSealing : gradeZero =
                         let openRes : Result<unit, CryptoError> =
                             if ptLen = 0 then
                                 Aes256Gcm.openMbsEmptyEnvelopeWithScratch (Aes256Gcm.createMbsScratch ()) oldKeyView oldId actView
+                            elif openOff < 0 || ptLen < 0 || openOff + ptLen > poolOpenStage.Length then
+                                Error InvalidLength
                             else
-                                let ptSlice = safeSliceArr poolOpenStage openOff ptLen
+                                let ptSlice = View.slice openOff (openOff + ptLen - 1) (View.ofArray poolOpenStage)
                                 Aes256Gcm.openMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) oldKeyView oldId actView ptSlice
                         match openRes with
                         | Error e ->
@@ -1064,18 +1069,26 @@ module MbsSealing : gradeZero =
                             let targetSel = 1 - poolSlotActiveBuf.[mIdx]
                             let targetArr = slotBufferOf targetSel
                             zeroizeSlice targetArr actOff maxEnv
-                            let envOut = safeSliceArr targetArr actOff envLen
-                            let ptRo =
-                                if ptLen = 0 then
-                                    View.asReadOnly (View.ofArray emptyArr)
-                                else
-                                    safeSliceRoArr poolOpenStage openOff ptLen
-                            match Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) newKeyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl (POOL_STORES + s)) newId ptRo envOut with
-                            | Error e ->
+                            if actOff < 0 || envLen <= 0 || actOff + envLen > targetArr.Length then
                                 hasErr <- true
-                                firstErr <- e
-                            | Ok () ->
-                                poolSlotInactiveLen.[mIdx] <- envLen
+                                firstErr <- InvalidLength
+                            else
+                                let envOut = View.slice actOff (actOff + envLen - 1) (View.ofArray targetArr)
+                                let sealRes =
+                                    if ptLen = 0 then
+                                        let ptRo = View.asReadOnly (View.ofArray emptyArr)
+                                        Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) newKeyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl (POOL_STORES + s)) newId ptRo envOut
+                                    elif openOff < 0 || ptLen < 0 || openOff + ptLen > poolOpenStage.Length then
+                                        Error InvalidLength
+                                    else
+                                        let ptRo = View.asReadOnly (View.slice openOff (openOff + ptLen - 1) (View.ofArray poolOpenStage))
+                                        Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) newKeyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl (POOL_STORES + s)) newId ptRo envOut
+                                match sealRes with
+                                | Error e ->
+                                    hasErr <- true
+                                    firstErr <- e
+                                | Ok () ->
+                                    poolSlotInactiveLen.[mIdx] <- envLen
                         zeroizeSlice poolOpenStage openOff maxPt
                     i <- i + 1
                 if hasErr then
@@ -1389,7 +1402,10 @@ module MbsSealing : gradeZero =
         persistKdfLabelScratch.[4] <- 77; persistKdfLabelScratch.[5] <- 65; persistKdfLabelScratch.[6] <- 67; persistKdfLabelScratch.[7] <- 45
         persistKdfLabelScratch.[8] <- 83; persistKdfLabelScratch.[9] <- 85; persistKdfLabelScratch.[10] <- 66; persistKdfLabelScratch.[11] <- 75
         persistKdfLabelScratch.[12] <- 69; persistKdfLabelScratch.[13] <- 89; persistKdfLabelScratch.[14] <- 45; persistKdfLabelScratch.[15] <- 49
-        let labelRo = safeSliceRoArr persistKdfLabelScratch 0 16
+        if persistKdfLabelScratch.Length < 16 then
+            Error InvalidLength
+        else
+        let labelRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistKdfLabelScratch))
         match HmacSha256.computeInto masterKey32 labelRo (View.ofArray persistMacKeyScratch) with
         | Error e ->
             zeroizeSlice persistMacKeyScratch 0 PERSIST_MAC_LEN
@@ -1507,9 +1523,13 @@ module MbsSealing : gradeZero =
                 copyViewToArr persistCopyScratch 0 outBuf 0 payloadLen
                 setStoreDomainTag ()
                 let keyOff = s * KEY_LEN
-                let keyRo = safeSliceRoArr poolKey32 keyOff KEY_LEN
-                let domRo = safeSliceRoArr persistDomScratch 0 16
-                let payRo = safeSliceRoArr persistCopyScratch 0 payloadLen
+                if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen > persistCopyScratch.Length then
+                    zeroizeSlice persistCopyScratch 0 payloadLen
+                    Error InvalidLength
+                else
+                let keyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
+                let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
+                let payRo = View.asReadOnly (View.slice 0 (payloadLen - 1) (View.ofArray persistCopyScratch))
                 let macRes = computePersistMacWithDerivedKey keyRo domRo payRo
                 zeroizeSlice persistCopyScratch 0 payloadLen
                 match macRes with
@@ -1550,9 +1570,13 @@ module MbsSealing : gradeZero =
                     copyViewToArr persistCopyScratch 0 outBuf 0 payloadLen
                     setStageDomainTag ()
                     let keyOff = s * KEY_LEN
-                    let keyRo = safeSliceRoArr poolKey32 keyOff KEY_LEN
-                    let domRo = safeSliceRoArr persistDomScratch 0 16
-                    let payRo = safeSliceRoArr persistCopyScratch 0 payloadLen
+                    if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen > persistCopyScratch.Length then
+                        zeroizeSlice persistCopyScratch 0 payloadLen
+                        Error InvalidLength
+                    else
+                    let keyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
+                    let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
+                    let payRo = View.asReadOnly (View.slice 0 (payloadLen - 1) (View.ofArray persistCopyScratch))
                     let macRes = computePersistMacWithDerivedKey keyRo domRo payRo
                     zeroizeSlice persistCopyScratch 0 payloadLen
                     match macRes with
@@ -1586,9 +1610,12 @@ module MbsSealing : gradeZero =
                 let payloadLen = persistedLen - PERSIST_MAC_LEN
                 // Verify HMAC-SHA256 authentication tag BEFORE parsing/trusting any persisted metadata
                 setStoreDomainTag ()
-                let domRo = safeSliceRoArr persistDomScratch 0 16
-                let payRo = safeSliceRoView persistedBytes 0 payloadLen
-                let tagRo = safeSliceRoView persistedBytes payloadLen PERSIST_MAC_LEN
+                if persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen + PERSIST_MAC_LEN > View.length persistedBytes then
+                    Error InvalidLength
+                else
+                let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
+                let payRo = View.slice 0 (payloadLen - 1) persistedBytes
+                let tagRo = View.slice payloadLen (payloadLen + PERSIST_MAC_LEN - 1) persistedBytes
                 match computePersistMacWithDerivedKey resumedKey32 domRo payRo with
                 | Error e ->
                     zeroizeSlice persistMacScratch 0 PERSIST_MAC_LEN
@@ -1737,9 +1764,12 @@ module MbsSealing : gradeZero =
                 // Verify HMAC-SHA256 BEFORE trusting header geometry for provisionStaticBacking
                 let payloadLen = persistedLen - PERSIST_MAC_LEN
                 setStoreDomainTag ()
-                let domRo = safeSliceRoArr persistDomScratch 0 16
-                let payRo = safeSliceRoView persistedBytes 0 payloadLen
-                let tagRo = safeSliceRoView persistedBytes payloadLen PERSIST_MAC_LEN
+                if persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen + PERSIST_MAC_LEN > View.length persistedBytes then
+                    Error InvalidLength
+                else
+                let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
+                let payRo = View.slice 0 (payloadLen - 1) persistedBytes
+                let tagRo = View.slice payloadLen (payloadLen + PERSIST_MAC_LEN - 1) persistedBytes
                 match computePersistMacWithDerivedKey resumedKey32 domRo payRo with
                 | Error e ->
                     zeroizeSlice persistMacScratch 0 PERSIST_MAC_LEN

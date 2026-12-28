@@ -68,32 +68,6 @@ module MlDsaVerify : gradeZero =
                 let expected = expectedDigestLenForLeaf oid11.[10]
                 expected > 0 && digestLen = expected
 
-    let emptySliceArr : int array = Array.zeroCreate 0
-
-    let safeSliceView (v: View<int>) (lo: int) (hi: int) : View<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.ofArray emptySliceArr
-
-    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
-    let safeSliceArr (a: int array) (lo: int) (hi: int) : View<int> =
-        if lo >= 0 && hi >= lo && hi < a.Length then
-            View.slice lo hi (View.ofArray a)
-        else
-            View.ofArray emptySliceArr
-
-    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < a.Length then
-            View.slice lo hi (View.asReadOnly (View.ofArray a))
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
         if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
             let mutable i = 0
@@ -161,31 +135,31 @@ module MlDsaVerify : gradeZero =
         | Sha256 ->
             if View.length digestOut < 32 then None
             else
-                match HashViews.sha256ViewInto msg (safeSliceView digestOut 0 31) with
+                match HashViews.sha256ViewInto msg (View.slice 0 31 digestOut) with
                 | Ok _ -> Some 32
                 | Error _ -> None
         | Sha3_256 ->
             if View.length digestOut < 32 then None
             else
-                match Shake.sha3_256Into msg (safeSliceView digestOut 0 31) with
+                match Shake.sha3_256Into msg (View.slice 0 31 digestOut) with
                 | Ok _ -> Some 32
                 | Error _ -> None
         | Sha3_512 ->
             if View.length digestOut < 64 then None
             else
-                match Shake.sha3_512Into msg (safeSliceView digestOut 0 63) with
+                match Shake.sha3_512Into msg (View.slice 0 63 digestOut) with
                 | Ok _ -> Some 64
                 | Error _ -> None
         | Shake128 ->
             if View.length digestOut < 32 then None
             else
-                match Shake.shake128Into msg (safeSliceView digestOut 0 31) with
+                match Shake.shake128Into msg (View.slice 0 31 digestOut) with
                 | Ok _ -> Some 32
                 | Error _ -> None
         | Shake256 ->
             if View.length digestOut < 64 then None
             else
-                match Shake.shake256Into msg (safeSliceView digestOut 0 63) with
+                match Shake.shake256Into msg (View.slice 0 63 digestOut) with
                 | Ok _ -> Some 64
                 | Error _ -> None
         | _ -> None
@@ -234,7 +208,10 @@ module MlDsaVerify : gradeZero =
             SignatureInvalid
         else
             let hintOff = p.CTildeBytes + p.L * p.ZPolyBytes
-            let hintView = safeSliceRoView sig hintOff (p.SignatureBytes - 1)
+            if hintOff < 0 || hintOff >= p.SignatureBytes || p.SignatureBytes > View.length sig then
+                MalformedSignature
+            else
+            let hintView = View.slice hintOff (p.SignatureBytes - 1) sig
             let hints : int array = Array.zeroCreate (p.K * N)
             if not (isRingOk (MlDsaRing.unpackHints p.K p.Omega hintView hints)) then
                 MalformedSignature
@@ -244,21 +221,24 @@ module MlDsaVerify : gradeZero =
                 let mutable li = 0
                 while li < p.L && zOk do
                     let zStart = p.CTildeBytes + li * p.ZPolyBytes
-                    let zSlice = safeSliceRoView sig zStart (zStart + p.ZPolyBytes - 1)
-                    if not (isRingOk (MlDsaRing.unpackZ p.Gamma1 zSlice zHat (li * N))) then
-                        zOk <- false
-                    elif MlDsaRing.polyChknormCentered zHat (li * N) (p.Gamma1 - p.Beta) then
+                    if zStart < 0 || p.ZPolyBytes <= 0 || zStart + p.ZPolyBytes > View.length sig then
                         zOk <- false
                     else
-                        MlDsaRing.nttForward zHat (li * N)
+                        let zSlice = View.slice zStart (zStart + p.ZPolyBytes - 1) sig
+                        if not (isRingOk (MlDsaRing.unpackZ p.Gamma1 zSlice zHat (li * N))) then
+                            zOk <- false
+                        elif MlDsaRing.polyChknormCentered zHat (li * N) (p.Gamma1 - p.Beta) then
+                            zOk <- false
+                        else
+                            MlDsaRing.nttForward zHat (li * N)
                     li <- li + 1
                 if not zOk then
                     MalformedSignature
                 else
-                    if p.TrBytes < 0 || p.CrhBytes < 0 || p.K < 0 || p.L < 0 || p.W1PolyBytes < 0 || p.CTildeBytes < 1 then
+                    if p.TrBytes < 0 || p.CrhBytes < 0 || p.K < 0 || p.L < 0 || p.W1PolyBytes < 0 || p.CTildeBytes < 1 || View.length pk < 32 || p.CTildeBytes > View.length sig then
                         VerifyUnavailable
                     else
-                    let rho = safeSliceRoView pk 0 31
+                    let rho = View.slice 0 31 pk
                     let tr : int array = Array.zeroCreate p.TrBytes
                     let mu : int array = Array.zeroCreate p.CrhBytes
                     let mutable prepOk = true
@@ -272,7 +252,7 @@ module MlDsaVerify : gradeZero =
                     if not prepOk then
                         VerifyUnavailable
                     else
-                        let cTilde = safeSliceRoView sig 0 (p.CTildeBytes - 1)
+                        let cTilde = View.slice 0 (p.CTildeBytes - 1) sig
                         let cHat : int array = Array.zeroCreate N
                         if not (isRingOk (MlDsaRing.sampleInBall cTilde p.Tau cHat 0)) then
                             VerifyUnavailable
@@ -290,7 +270,10 @@ module MlDsaVerify : gradeZero =
                             let mutable i = 0
                             while i < p.K && loopOk do
                                 let pkOff = 32 + i * 320
-                                let t1Slice = safeSliceRoView pk pkOff (pkOff + 319)
+                                if pkOff < 0 || pkOff + 320 > View.length pk then
+                                    loopOk <- false
+                                else
+                                let t1Slice = View.slice pkOff (pkOff + 319) pk
                                 if not (isRingOk (MlDsaRing.unpackT1 t1Slice t1Poly 0)) then
                                     loopOk <- false
                                 else
@@ -326,9 +309,12 @@ module MlDsaVerify : gradeZero =
                                                     MlDsaRing.useHint88 hBit wApprox.[c]
                                             c <- c + 1
                                         let w1PackOff = p.CrhBytes + i * p.W1PolyBytes
-                                        let w1Dest = safeSliceArr c2In w1PackOff (w1PackOff + p.W1PolyBytes - 1)
-                                        if not (isRingOk (MlDsaRing.packW1 p.Gamma2 w1Row 0 w1Dest)) then
+                                        if w1PackOff < 0 || p.W1PolyBytes <= 0 || w1PackOff + p.W1PolyBytes > c2In.Length then
                                             loopOk <- false
+                                        else
+                                            let w1Dest = View.slice w1PackOff (w1PackOff + p.W1PolyBytes - 1) (View.ofArray c2In)
+                                            if not (isRingOk (MlDsaRing.packW1 p.Gamma2 w1Row 0 w1Dest)) then
+                                                loopOk <- false
                                 i <- i + 1
                             if not loopOk then
                                 VerifyUnavailable
@@ -427,8 +413,8 @@ module MlDsaVerify : gradeZero =
                 match computeNativePreHashInto hashAlg msg (View.ofArray digestBuf) with
                 | None -> VerifyUnavailable
                 | Some actualLen ->
-                    if actualLen <> expectedLen then
+                    if actualLen <> expectedLen || actualLen <= 0 || actualLen > digestBuf.Length then
                         VerifyUnavailable
                     else
-                        let digView = safeSliceRoArr digestBuf 0 (actualLen - 1)
+                        let digView = View.slice 0 (actualLen - 1) (View.asReadOnly (View.ofArray digestBuf))
                         verifyPreHashDigest param (View.asReadOnly (View.ofArray oidBuf)) digView pk ctx sig

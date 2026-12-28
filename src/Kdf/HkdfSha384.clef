@@ -36,11 +36,21 @@ module HkdfSha384 : gradeZero =
                 dst.[dstOff + i] <- src.[i]
                 i <- i + 1
 
-    let sliceInfoBuf (infoBuf: int array) (infoLen: int) (empty: int array) : ReadOnlyView<int> =
-        if infoLen > 0 && infoLen <= infoBuf.Length then
-            View.slice 0 (infoLen - 1) (View.asReadOnly (View.ofArray infoBuf))
+    let hmacInfoBlockInto
+        (prkView: ReadOnlyView<int>)
+        (prevView: ReadOnlyView<int>)
+        (infoBuf: int array)
+        (infoLen: int)
+        (empty: int array)
+        (ctrView: ReadOnlyView<int>)
+        (outBlock: View<int>) : Result<unit, CryptoError> =
+        if infoLen = 0 then
+            HmacSha384.compute3Into prkView prevView (View.asReadOnly (View.ofArray empty)) ctrView outBlock
+        elif infoLen > 0 && infoLen <= infoBuf.Length then
+            let infoSlice = View.slice 0 (infoLen - 1) (View.asReadOnly (View.ofArray infoBuf))
+            HmacSha384.compute3Into prkView prevView infoSlice ctrView outBlock
         else
-            View.asReadOnly (View.ofArray empty)
+            Error InvalidLength
 
     let extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk48: View<int>) : Result<unit, CryptoError> =
         if View.length outPrk48 <> HASH_LEN then
@@ -81,10 +91,13 @@ module HkdfSha384 : gradeZero =
                 copyRoRangeToArr prk48 prkCopy HASH_LEN
                 // Fixed statically bounded 1024-byte info staging buffer (zero variable caller-sized alloc).
                 let infoBuf : int array = Array.zeroCreate MAX_INFO_LEN
+                if infoLen < 0 || infoLen > infoBuf.Length then
+                    Octets.zeroize outOkm
+                    Error InvalidLength
+                else
                 copyRoRangeToArr info infoBuf infoLen
                 let prkView = View.asReadOnly (View.ofArray prkCopy)
                 let empty : int array = Array.zeroCreate 0
-                let infoView = sliceInfoBuf infoBuf infoLen empty
                 let tBlock : int array = Array.zeroCreate HASH_LEN
                 let prevBlock : int array = Array.zeroCreate HASH_LEN
                 let ctrByte : int array = Array.zeroCreate 1
@@ -97,7 +110,7 @@ module HkdfSha384 : gradeZero =
                     let prevView =
                         if blockIdx = 1 then View.asReadOnly (View.ofArray empty)
                         else View.asReadOnly (View.ofArray prevBlock)
-                    let r = HmacSha384.compute3Into prkView prevView infoView (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock)
+                    let r = hmacInfoBlockInto prkView prevView infoBuf infoLen empty (View.asReadOnly (View.ofArray ctrByte)) (View.ofArray tBlock)
                     match r with
                     | Error err ->
                         errOpt <- Some err

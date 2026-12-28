@@ -348,20 +348,6 @@ module MerkleTree : gradeZero =
         budget.MaxProofNodes > 0 && budget.MaxProofNodes <= HARD_MAX_PROOF_NODES
         && budget.MaxLeafPayloadBytes > 0 && budget.MaxLeafPayloadBytes <= HARD_MAX_LEAF_BYTES
 
-    let emptySliceArr : int array = Array.zeroCreate 0
-
-    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
-    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < a.Length then
-            View.slice lo hi (View.asReadOnly (View.ofArray a))
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
     let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
         if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
             let mutable i = 0
@@ -1453,7 +1439,10 @@ module MerkleTree : gradeZero =
                 Error StaleKeyReference
             else
                 let rootOff = foundIdx <<< 5
-                let lmkRootView = safeSliceRoArr state.RetainedLandmarkRootsFlat rootOff (rootOff + HASH_LEN - 1)
+                if rootOff < 0 || rootOff + HASH_LEN > state.RetainedLandmarkRootsFlat.Length then
+                    Error StaleKeyReference
+                else
+                let lmkRootView = View.slice rootOff (rootOff + HASH_LEN - 1) (View.asReadOnly (View.ofArray state.RetainedLandmarkRootsFlat))
                 verifyDomainSubtreeInclusion
                     state.Domain
                     state.HashSuite
@@ -1632,7 +1621,7 @@ module MerkleTree : gradeZero =
             elif badH <> -1 then Error (InvalidOctet badH)
             else
                 // 1. Check exact 12-byte label = "subtree/v1\n\0"
-                let labelView = safeSliceRoView presentedCosignedMsg 0 (PLANTS_LABEL_LEN - 1)
+                let labelView = View.slice 0 (PLANTS_LABEL_LEN - 1) presentedCosignedMsg
                 if not (Octets.constantTimeEqual labelView (View.asReadOnly (View.ofArray plantsCosignedLabel))) then
                     Error InvalidPublicInput
                 else
@@ -1647,11 +1636,11 @@ module MerkleTree : gradeZero =
                         let startOff = oLenOff + 1 + oLen
                         let endOff = startOff + 8
                         let hashOff = endOff + 8
-                        if oLen < 1 || hashOff + HASH_LEN <> msgLen then
+                        if oLen < 1 || oLenOff + 1 < 0 || startOff > msgLen || hashOff + HASH_LEN <> msgLen then
                             Error InvalidPublicInput
                         else
-                            let cView = safeSliceRoView presentedCosignedMsg (PLANTS_LABEL_LEN + 1) (tsOff - 1)
-                            let oView = safeSliceRoView presentedCosignedMsg (oLenOff + 1) (startOff - 1)
+                            let cView = View.slice (PLANTS_LABEL_LEN + 1) (tsOff - 1) presentedCosignedMsg
+                            let oView = View.slice (oLenOff + 1) (startOff - 1) presentedCosignedMsg
                             if cLen <> expCLen || oLen <> expOLen
                                || not (Octets.constantTimeEqual cView expectedCosignerName)
                                || not (Octets.constantTimeEqual oView expectedLogOrigin) then
@@ -1665,8 +1654,10 @@ module MerkleTree : gradeZero =
                                     // (refusing non-zero timestamps prevents checkpoint-signature confusion!).
                                     if ts <> 0 || not (isValidSubtree msgStart msgEnd) || msgStart <> expectedStart || msgEnd <> expectedEnd then
                                         Error InvalidPublicInput
+                                    elif hashOff < 0 || hashOff + HASH_LEN > msgLen then
+                                        Error InvalidPublicInput
                                     else
-                                        let hView = safeSliceRoView presentedCosignedMsg hashOff (hashOff + HASH_LEN - 1)
+                                        let hView = View.slice hashOff (hashOff + HASH_LEN - 1) presentedCosignedMsg
                                         if not (Octets.constantTimeEqual hView expectedSubtreeHash32) then
                                             Error AuthenticationFailed
                                         elif not (verifyPlantsCosignerSig cosignerAlg cosignerPk presentedCosignedMsg cosignerSig) then

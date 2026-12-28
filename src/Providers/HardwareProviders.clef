@@ -319,26 +319,6 @@ module HardwareProviders : gradeZero =
             v.[i] <- 0
             i <- i + 1
 
-    let emptyHwArr : int array = Array.zeroCreate 0
-
-    let safeSliceRoArr (arr: int array) (offset: int) (len: int) : ReadOnlyView<int> =
-        if offset >= 0 && len > 0 && offset + len <= arr.Length then
-            View.asReadOnly (View.slice offset (offset + len - 1) (View.ofArray arr))
-        else
-            View.asReadOnly (View.ofArray emptyHwArr)
-
-    let safeSliceRoView (src: ReadOnlyView<int>) (offset: int) (len: int) : ReadOnlyView<int> =
-        if offset >= 0 && len > 0 && offset + len <= View.length src then
-            View.slice offset (offset + len - 1) src
-        else
-            View.asReadOnly (View.ofArray emptyHwArr)
-
-    let safeSliceView (dst: View<int>) (offset: int) (len: int) : View<int> =
-        if offset >= 0 && len > 0 && offset + len <= View.length dst then
-            View.slice offset (offset + len - 1) dst
-        else
-            View.ofArray emptyHwArr
-
     let zeroizeArrSlice (arr: int array) (offset: int) (len: int) : unit =
         if offset >= 0 && len > 0 && offset + len <= arr.Length then
             Octets.zeroize (View.slice offset (offset + len - 1) (View.ofArray arr))
@@ -697,9 +677,11 @@ module HardwareProviders : gradeZero =
                     | Ok targetSlot ->
                         if targetSlot < 0 || targetSlot >= dev.SlotPurposeCode.Length || targetSlot >= dev.SlotOrigin.Length then
                             Error StaleKeyReference
+                        elif wrapSlot < 0 || wrapSlot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length || targetSlot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                            Error StaleKeyReference
                         else
-                        let wrapKeyRo = safeSliceRoArr dev.SlotKeys (wrapSlot * KEY_LEN) KEY_LEN
-                        let targetKeyRo = safeSliceRoArr dev.SlotKeys (targetSlot * KEY_LEN) KEY_LEN
+                        let wrapKeyRo = View.asReadOnly (View.slice (wrapSlot * KEY_LEN) (wrapSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                        let targetKeyRo = View.asReadOnly (View.slice (targetSlot * KEY_LEN) (targetSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
                         let kSiv : int array = Array.zeroCreate KEY_LEN
                         let kEnc : int array = Array.zeroCreate KEY_LEN
                         let sivMac32 : int array = Array.zeroCreate KEY_LEN
@@ -714,11 +696,14 @@ module HardwareProviders : gradeZero =
                                 | Error e -> Error e
                                 | Ok () ->
                                     copyArrToViewAt sivMac32 outWrapped60 0 NONCE_LEN
-                                    let nonceRo = safeSliceRoArr sivMac32 0 NONCE_LEN
-                                    let wrapAad : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 86; 51; pCode; oCode ]
-                                    let ctOut = safeSliceView outWrapped60 NONCE_LEN KEY_LEN
-                                    let tagOut = safeSliceView outWrapped60 (NONCE_LEN + KEY_LEN) TAG_LEN
-                                    Aes256Gcm.sealInto (View.asReadOnly (View.ofArray kEnc)) nonceRo (View.asReadOnly (View.ofArray wrapAad)) targetKeyRo ctOut tagOut
+                                    if NONCE_LEN > sivMac32.Length || NONCE_LEN + KEY_LEN + TAG_LEN > View.length outWrapped60 then
+                                        Error InvalidLength
+                                    else
+                                        let nonceRo = View.asReadOnly (View.slice 0 (NONCE_LEN - 1) (View.ofArray sivMac32))
+                                        let wrapAad : int array = [ 83; 67; 69; 57; 45; 87; 82; 65; 80; 45; 86; 51; pCode; oCode ]
+                                        let ctOut = View.slice NONCE_LEN (NONCE_LEN + KEY_LEN - 1) outWrapped60
+                                        let tagOut = View.slice (NONCE_LEN + KEY_LEN) (NONCE_LEN + KEY_LEN + TAG_LEN - 1) outWrapped60
+                                        Aes256Gcm.sealInto (View.asReadOnly (View.ofArray kEnc)) nonceRo (View.asReadOnly (View.ofArray wrapAad)) targetKeyRo ctOut tagOut
                         zeroArr kSiv
                         zeroArr kEnc
                         zeroArr sivMac32
@@ -744,8 +729,10 @@ module HardwareProviders : gradeZero =
                     let dstSlot = findFreeSce9Slot dev
                     if dstSlot < 0 || dstSlot >= dev.SlotAllocSeq.Length || dstSlot >= dev.SlotOccupied.Length || dstSlot >= dev.SlotPurposeCode.Length || dstSlot >= dev.SlotOrigin.Length then
                         Error ResourceExhausted
+                    elif wrapSlot < 0 || wrapSlot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                        Error StaleKeyReference
                     else
-                        let wrapKeyRo = safeSliceRoArr dev.SlotKeys (wrapSlot * KEY_LEN) KEY_LEN
+                        let wrapKeyRo = View.asReadOnly (View.slice (wrapSlot * KEY_LEN) (wrapSlot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
                         let kSiv : int array = Array.zeroCreate KEY_LEN
                         let kEnc : int array = Array.zeroCreate KEY_LEN
                         match deriveWrapSubkeys wrapKeyRo kSiv kEnc with
@@ -755,9 +742,9 @@ module HardwareProviders : gradeZero =
                             Error e
                         | Ok () ->
                             let pCode = purposeToCode purpose
-                            let nonceRo = safeSliceRoView wrapped60 0 NONCE_LEN
-                            let ctRo = safeSliceRoView wrapped60 NONCE_LEN KEY_LEN
-                            let tagRo = safeSliceRoView wrapped60 (NONCE_LEN + KEY_LEN) TAG_LEN
+                            let nonceRo = View.slice 0 (NONCE_LEN - 1) wrapped60
+                            let ctRo = View.slice NONCE_LEN (NONCE_LEN + KEY_LEN - 1) wrapped60
+                            let tagRo = View.slice (NONCE_LEN + KEY_LEN) (NONCE_LEN + KEY_LEN + TAG_LEN - 1) wrapped60
                             let unwrapped : int array = Array.zeroCreate KEY_LEN
                             let mutable matchedOrigin = 0
                             let mutable tryOrig = 1
@@ -770,7 +757,7 @@ module HardwareProviders : gradeZero =
                                     let checkMac32 : int array = Array.zeroCreate KEY_LEN
                                     match HmacSha256.compute2Into (View.asReadOnly (View.ofArray kSiv)) (View.asReadOnly (View.ofArray sivPrefix)) (View.asReadOnly (View.ofArray unwrapped)) (View.ofArray checkMac32) with
                                     | Ok () ->
-                                        if Octets.constantTimeEqual (safeSliceRoArr checkMac32 0 NONCE_LEN) nonceRo then
+                                        if NONCE_LEN <= checkMac32.Length && Octets.constantTimeEqual (View.asReadOnly (View.slice 0 (NONCE_LEN - 1) (View.ofArray checkMac32))) nonceRo then
                                             matchedOrigin <- tryOrig
                                     | Error _ -> ()
                                     zeroArr checkMac32
@@ -1113,12 +1100,15 @@ module HardwareProviders : gradeZero =
                                 | Ok () ->
                                     // Header: version(1) + suite(1) + epoch(4 BE) + nonce(12)
                                     writeMbsHeaderView outEnvelope id.KeyEpoch nonce12
-                                    let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
-                                    match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) plaintext ptLen true outEnvelope 18 tag16 with
-                                    | Error e -> Error e
-                                    | Ok () ->
-                                        copyArrToViewAt tag16 outEnvelope (18 + ptLen) TAG_LEN
-                                        Ok ()
+                                    if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                                        Error StaleKeyReference
+                                    else
+                                        let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                        match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) plaintext ptLen true outEnvelope 18 tag16 with
+                                        | Error e -> Error e
+                                        | Ok () ->
+                                            copyArrToViewAt tag16 outEnvelope (18 + ptLen) TAG_LEN
+                                            Ok ()
                         let _ =
                             match res with
                             | Ok () -> sce9CompleteDma dev xfer
@@ -1167,21 +1157,29 @@ module HardwareProviders : gradeZero =
                                 match Aes256Gcm.buildMbsTrustedAadInto id (View.ofArray aad34) with
                                 | Error e -> Error e
                                 | Ok () ->
-                                    let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
-                                    let ctView =
-                                        if ptLen > 0 then safeSliceRoView envelope 18 ptLen
-                                        else View.asReadOnly (View.ofArray stagePt)
-                                    match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) ctView ptLen false (View.ofArray stagePt) 0 compTag16 with
-                                    | Error e -> Error e
-                                    | Ok () ->
-                                        let expectedTag = safeSliceRoView envelope (18 + ptLen) TAG_LEN
-                                        let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTag16)) expectedTag
-                                        if not tagOk then
-                                            // Authentication-before-release: unauthenticated staging erased, caller outPlaintext untouched!
-                                            Error AuthenticationFailed
-                                        else
-                                            copyArrToViewAt stagePt outPlaintext 0 ptLen
-                                            Ok ()
+                                    if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                                        Error StaleKeyReference
+                                    elif ptLen < 0 || 18 + ptLen + TAG_LEN > View.length envelope then
+                                        Error InvalidLength
+                                    else
+                                        let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                        let gcmRes =
+                                            if ptLen = 0 then
+                                                sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) (View.asReadOnly (View.ofArray stagePt)) 0 false (View.ofArray stagePt) 0 compTag16
+                                            else
+                                                let ctView = View.slice 18 (18 + ptLen - 1) envelope
+                                                sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) ctView ptLen false (View.ofArray stagePt) 0 compTag16
+                                        match gcmRes with
+                                        | Error e -> Error e
+                                        | Ok () ->
+                                            let expectedTag = View.slice (18 + ptLen) (18 + ptLen + TAG_LEN - 1) envelope
+                                            let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTag16)) expectedTag
+                                            if not tagOk then
+                                                // Authentication-before-release: unauthenticated staging erased, caller outPlaintext untouched!
+                                                Error AuthenticationFailed
+                                            else
+                                                copyArrToViewAt stagePt outPlaintext 0 ptLen
+                                                Ok ()
                             let _ =
                                 match res with
                                 | Ok () -> sce9CompleteDma dev xfer
@@ -1334,8 +1332,11 @@ module HardwareProviders : gradeZero =
             match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
             | Error e -> Error e
             | Ok slot ->
-                let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
-                Aes256Gcm.sealMbsEnvelopeWithRangeInto slotKeyRo range id plaintext outEnvelope
+                if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                    Error StaleKeyReference
+                else
+                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                    Aes256Gcm.sealMbsEnvelopeWithRangeInto slotKeyRo range id plaintext outEnvelope
 
     let sweetPotatoOpenMbsInto
         (dev: SweetPotatoDevice)
@@ -1350,5 +1351,8 @@ module HardwareProviders : gradeZero =
             match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
             | Error e -> Error e
             | Ok slot ->
-                let slotKeyRo = safeSliceRoArr dev.SlotKeys (slot * KEY_LEN) KEY_LEN
-                Aes256Gcm.openMbsEnvelopeInto slotKeyRo id envelope outPlaintext
+                if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                    Error StaleKeyReference
+                else
+                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                    Aes256Gcm.openMbsEnvelopeInto slotKeyRo id envelope outPlaintext

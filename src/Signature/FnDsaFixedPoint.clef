@@ -408,20 +408,6 @@ module FnDsaFixedPoint : gradeZero =
             v <- v - FN_Q
         v
 
-    let emptySliceArr : int array = Array.zeroCreate 0
-
-    let safeSliceView (v: View<int>) (lo: int) (hi: int) : View<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.ofArray emptySliceArr
-
-    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
         if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
             let mutable i = 0
@@ -1190,15 +1176,18 @@ module FnDsaFixedPoint : gradeZero =
                     copyRoToViewAt iv12 0 outSealed SEAL_HEADER_LEN SEAL_IV_LEN
                     let ctOff = SEAL_HEADER_LEN + SEAL_IV_LEN
                     let tagOff = ctOff + plainLen
-                    let ctView = safeSliceView outSealed ctOff (ctOff + plainLen - 1)
-                    let tagView = safeSliceView outSealed tagOff (tagOff + SEAL_TAG_LEN - 1)
-                    Aes256Gcm.sealInto
-                        (View.asReadOnly (View.ofArray subkey))
-                        iv12
-                        (View.asReadOnly (View.ofArray aad))
-                        (View.asReadOnly (View.ofArray plain))
-                        ctView
-                        tagView
+                    if ctOff < 0 || plainLen <= 0 || tagOff < 0 || tagOff + SEAL_TAG_LEN > View.length outSealed then
+                        Error InvalidLength
+                    else
+                        let ctView = View.slice ctOff (ctOff + plainLen - 1) outSealed
+                        let tagView = View.slice tagOff (tagOff + SEAL_TAG_LEN - 1) outSealed
+                        Aes256Gcm.sealInto
+                            (View.asReadOnly (View.ofArray subkey))
+                            iv12
+                            (View.asReadOnly (View.ofArray aad))
+                            (View.asReadOnly (View.ofArray plain))
+                            ctView
+                            tagView
             Octets.zeroize (View.ofArray plain)
             Octets.zeroize (View.ofArray subkey)
             Octets.zeroize (View.ofArray aad)
@@ -1240,9 +1229,12 @@ module FnDsaFixedPoint : gradeZero =
                 let plainLen = SEAL_PLAIN_HDR_LEN + (n * 4)
                 let ctOff = SEAL_HEADER_LEN + SEAL_IV_LEN
                 let tagOff = ctOff + plainLen
-                let ivView = safeSliceRoView sealedBlob SEAL_HEADER_LEN (SEAL_HEADER_LEN + SEAL_IV_LEN - 1)
-                let ctView = safeSliceRoView sealedBlob ctOff (ctOff + plainLen - 1)
-                let tagView = safeSliceRoView sealedBlob tagOff (tagOff + SEAL_TAG_LEN - 1)
+                if ctOff < 0 || plainLen <= 0 || tagOff < 0 || tagOff + SEAL_TAG_LEN > View.length sealedBlob then
+                    Error InvalidLength
+                else
+                let ivView = View.slice SEAL_HEADER_LEN (SEAL_HEADER_LEN + SEAL_IV_LEN - 1) sealedBlob
+                let ctView = View.slice ctOff (ctOff + plainLen - 1) sealedBlob
+                let tagView = View.slice tagOff (tagOff + SEAL_TAG_LEN - 1) sealedBlob
                 let plain : int array = Array.zeroCreate plainLen
                 let subkey : int array = Array.zeroCreate 32
                 let aad = buildSealAad hdr keyIdAad

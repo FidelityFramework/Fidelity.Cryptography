@@ -52,20 +52,6 @@ module SlhDsaVerify : gradeZero =
             | _ -> 0
         strengthBits >= p.SecurityLevelBits
 
-    let emptySliceArr : int array = Array.zeroCreate 0
-
-    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
-    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < a.Length then
-            View.slice lo hi (View.asReadOnly (View.ofArray a))
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
         if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
             let mutable i = 0
@@ -117,9 +103,11 @@ module SlhDsaVerify : gradeZero =
             SignatureInvalid
         elif n < 16 || n > 32 || p.K < 1 || p.WotsBytes < 0 || p.WotsLen < 0 || p.MdBytes < 0 || p.A < 1 || p.A > 30 || p.TreeHeight < 1 || p.TreeHeight > 30 then
             VerifyUnavailable
+        elif View.length pk < 2 * n || View.length sigBytes < n then
+            VerifyUnavailable
         else
-            let pkSeed = safeSliceRoView pk 0 (n - 1)
-            let pubRoot = safeSliceRoView pk n (2 * n - 1)
+            let pkSeed = View.slice 0 (n - 1) pk
+            let pubRoot = View.slice n (2 * n - 1) pk
             let emptySk : int array = Array.zeroCreate 0
             let ctx = SlhDsaCore.createContext p pkSeed false (View.asReadOnly (View.ofArray emptySk))
             let wotsAdrs : int array = Array.zeroCreate 32
@@ -138,7 +126,7 @@ module SlhDsaVerify : gradeZero =
             let indices : int array = Array.zeroCreate p.K
 
             let outcome : VerifyOutcome =
-                let rN = safeSliceRoView sigBytes 0 (n - 1)
+                let rN = View.slice 0 (n - 1) sigBytes
                 if not (SlhDsaCore.hashMessageInto ctx rN pk mPrime md treeHiLo) then
                     VerifyUnavailable
                 else
@@ -295,10 +283,10 @@ module SlhDsaVerify : gradeZero =
                     match computeSlhNativePreHashInto hashAlg msg (View.ofArray digestBuf) with
                     | None -> VerifyUnavailable
                     | Some actualLen ->
-                        if actualLen <> expectedLen then
+                        if actualLen <> expectedLen || actualLen <= 0 || actualLen > digestBuf.Length then
                             VerifyUnavailable
                         else
-                            let digView = safeSliceRoArr digestBuf 0 (actualLen - 1)
+                            let digView = View.slice 0 (actualLen - 1) (View.asReadOnly (View.ofArray digestBuf))
                             verifyPreHashDigest param (View.asReadOnly (View.ofArray oidBuf)) digView pk ctx sigBytes
             Octets.zeroize (View.ofArray oidBuf)
             Octets.zeroize (View.ofArray digestBuf)

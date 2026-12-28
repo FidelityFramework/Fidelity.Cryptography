@@ -220,20 +220,6 @@ module BfvNttRns : gradeZero =
             Keccak.zeroize st
             Error InvalidBfvParameters
 
-    let emptySliceArr : int array = Array.zeroCreate 0
-
-    let safeSliceRoView (v: ReadOnlyView<int>) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < View.length v then
-            View.slice lo hi v
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
-    let safeSliceRoArr (a: int array) (lo: int) (hi: int) : ReadOnlyView<int> =
-        if lo >= 0 && hi >= lo && hi < a.Length then
-            View.slice lo hi (View.asReadOnly (View.ofArray a))
-        else
-            View.asReadOnly (View.ofArray emptySliceArr)
-
     // Sample centered binomial CBD_1 (eta=1, P(0)=1/2, P(+1)=1/4, P(-1)=1/4) into signed {-1, 0, +1} (0 branches inside loop).
     let sampleCbd1SignedPoly (st: KeccakState) (n: int) (outSigned: int array) : Result<unit, BfvError> =
         if n < 1 || outSigned.Length < n then Error InvalidBfvParameters
@@ -412,7 +398,10 @@ module BfvNttRns : gradeZero =
                                         match sampleUniformMod30Poly st n qi pk1Flat off with
                                         | Error _ -> failFlag <- true
                                         | Ok () ->
-                                            let aSlice = safeSliceRoArr pk1Flat off (off + n - 1)
+                                            if off < 0 || n <= 0 || off + n > pk1Flat.Length then
+                                                failFlag <- true
+                                            else
+                                            let aSlice = View.slice off (off + n - 1) (View.asReadOnly (View.ofArray pk1Flat))
                                             match BfvNttRnsEval.nttForwardTiledInto plansQ.[i] aSlice (View.ofArray tmpA) with
                                             | Error _ -> failFlag <- true
                                             | Ok () ->
@@ -546,7 +535,10 @@ module BfvNttRns : gradeZero =
                                 match sampleUniformMod30Poly st n qi c1Flat off with
                                 | Error _ -> failFlag <- true
                                 | Ok () ->
-                                    let aSlice = safeSliceRoArr c1Flat off (off + n - 1)
+                                    if off < 0 || n <= 0 || off + n > c1Flat.Length then
+                                        failFlag <- true
+                                    else
+                                    let aSlice = View.slice off (off + n - 1) (View.asReadOnly (View.ofArray c1Flat))
                                     match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] aSlice (View.ofArray tmpA) with
                                     | Error _ -> failFlag <- true
                                     | Ok () ->
@@ -795,7 +787,10 @@ module BfvNttRns : gradeZero =
                 let qi = qPrimes.[i]
                 let mui = qMus.[i]
                 let off = i * n
-                let c1Slice = safeSliceRoView c1Flat off (off + n - 1)
+                if off < 0 || n <= 0 || off + n > View.length c1Flat then
+                    failFlag <- true
+                else
+                let c1Slice = View.slice off (off + n - 1) c1Flat
                 match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c1Slice (View.ofArray tmpNtt) with
                 | Error _ -> failFlag <- true
                 | Ok () ->
@@ -857,8 +852,11 @@ module BfvNttRns : gradeZero =
                 let qi = qPrimes.[i]
                 let mui = qMus.[i]
                 let off = i * n
-                let c1Slice = safeSliceRoView c1Flat off (off + n - 1)
-                let c2Slice = safeSliceRoView c2Flat off (off + n - 1)
+                if off < 0 || n <= 0 || off + n > View.length c1Flat || off + n > View.length c2Flat then
+                    failFlag <- true
+                else
+                let c1Slice = View.slice off (off + n - 1) c1Flat
+                let c2Slice = View.slice off (off + n - 1) c2Flat
                 match BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c1Slice (View.ofArray tmp1),
                       BfvNttRnsEval.nttForwardTiledInto sk.PlansQ.[i] c2Slice (View.ofArray tmp2) with
                 | Ok (), Ok () ->
