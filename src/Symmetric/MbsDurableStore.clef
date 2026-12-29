@@ -115,14 +115,18 @@ module MbsDurableStore : gradeZero =
             zeroIoBuf IO_BUF_LEN
             Error e
         | Ok writtenLen ->
-            let ro = View.asReadOnly (View.slice 0 (writtenLen - 1) (View.ofArray persistIoBuf))
-            let wRes =
-                if exclusiveCreate then PosixDurableStore.atomicCreateNewFile dirPath storeFileName ro writtenLen
-                else PosixDurableStore.atomicWriteFile dirPath storeFileName ro writtenLen
-            zeroIoBuf writtenLen
-            match wRes with
-            | Ok () -> Ok ()
-            | Error se -> Error (mapStorageErr se)
+            if writtenLen <= 0 || writtenLen > persistIoBuf.Length then
+                zeroIoBuf IO_BUF_LEN
+                Error InvalidLength
+            else
+                let ro = View.asReadOnly (View.slice 0 (writtenLen - 1) (View.ofArray persistIoBuf))
+                let wRes =
+                    if exclusiveCreate then PosixDurableStore.atomicCreateNewFile dirPath storeFileName ro writtenLen
+                    else PosixDurableStore.atomicWriteFile dirPath storeFileName ro writtenLen
+                zeroIoBuf writtenLen
+                match wRes with
+                | Ok () -> Ok ()
+                | Error se -> Error (mapStorageErr se)
 
     let targetFreshness () : TargetFreshnessStatement =
         PosixDurableStore.targetFreshness ()
@@ -175,7 +179,7 @@ module MbsDurableStore : gradeZero =
             zeroIoBuf IO_BUF_LEN
             Error (mapStorageErr se)
         | Ok readLen ->
-            if readLen <= 0 then
+            if readLen <= 0 || readLen > persistIoBuf.Length then
                 zeroIoBuf IO_BUF_LEN
                 Error AuthenticationFailed
             else
@@ -277,12 +281,16 @@ module MbsDurableStore : gradeZero =
                     zeroIoBuf IO_BUF_LEN
                     Error e
                 | Ok stLen ->
-                    let ro = View.asReadOnly (View.slice 0 (stLen - 1) (View.ofArray persistIoBuf))
-                    let wRes = PosixDurableStore.atomicWriteFile ds.DirPath stageFileName ro stLen
-                    zeroIoBuf stLen
-                    match wRes with
-                    | Ok () -> Ok ()
-                    | Error se -> Error (mapStorageErr se)
+                    if stLen <= 0 || stLen > persistIoBuf.Length then
+                        zeroIoBuf IO_BUF_LEN
+                        Error InvalidLength
+                    else
+                        let ro = View.asReadOnly (View.slice 0 (stLen - 1) (View.ofArray persistIoBuf))
+                        let wRes = PosixDurableStore.atomicWriteFile ds.DirPath stageFileName ro stLen
+                        zeroIoBuf stLen
+                        match wRes with
+                        | Ok () -> Ok ()
+                        | Error se -> Error (mapStorageErr se)
 
     let step4CommitDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError> =
         if ds.Closed then Error UnavailableCapability
