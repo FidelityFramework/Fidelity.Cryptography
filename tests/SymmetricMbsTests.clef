@@ -27,15 +27,23 @@ let hexNibble (c: int) : int =
     else -1
 
 let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
-    let len = (endExclusive - startIdx) / 2
-    let out : int array = Array.zeroCreate len
-    let mutable i = 0
-    while i < len do
-        let hi = hexNibble raw.[startIdx + i * 2]
-        let lo = hexNibble raw.[startIdx + i * 2 + 1]
-        out.[i] <- (hi * 16) + lo
-        i <- i + 1
-    out
+    if startIdx < 0 || endExclusive < startIdx || endExclusive > raw.Length then
+        Console.ewriteln "hexSliceToBytes: invalid slice bounds"
+        Array.zeroCreate 0
+    else
+        let len = (endExclusive - startIdx) / 2
+        if len < 0 then
+            Console.ewriteln "hexSliceToBytes: negative length"
+            Array.zeroCreate 0
+        else
+            let out : int array = Array.zeroCreate len
+            let mutable i = 0
+            while i < len && startIdx + i * 2 + 1 < raw.Length && i < out.Length do
+                let hi = hexNibble raw.[startIdx + i * 2]
+                let lo = hexNibble raw.[startIdx + i * 2 + 1]
+                out.[i] <- (hi * 16) + lo
+                i <- i + 1
+            out
 
 let hexToBytes (s: string) : int array =
     let raw = String.toBytes s
@@ -1084,16 +1092,20 @@ let evalSpec (spec: string) : int =
             let ikm = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
             let info = hexSliceToBytes bytes (colons.[2] + 1) colons.[3]
             let outLen = parseIntDecimal bytes (colons.[3] + 1) len
-            let okm : int array = Array.zeroCreate outLen
-            match HkdfSha256.deriveInto (View.asReadOnly (View.ofArray salt)) (View.asReadOnly (View.ofArray ikm)) (View.asReadOnly (View.ofArray info)) (View.ofArray okm) with
-            | Ok () ->
-                let h = bytesToHex okm
-                Console.writeln $"OK:{h}"
-                0
-            | Error e ->
-                let tag = cryptoErrTag e
-                Console.writeln $"ERR:{tag}"
-                0
+            if outLen < 0 then
+                Console.writeln "ERR:invalid_len"
+                1
+            else
+                let okm : int array = Array.zeroCreate outLen
+                match HkdfSha256.deriveInto (View.asReadOnly (View.ofArray salt)) (View.asReadOnly (View.ofArray ikm)) (View.asReadOnly (View.ofArray info)) (View.ofArray okm) with
+                | Ok () ->
+                    let h = bytesToHex okm
+                    Console.writeln $"OK:{h}"
+                    0
+                | Error e ->
+                    let tag = cryptoErrTag e
+                    Console.writeln $"ERR:{tag}"
+                    0
         elif sliceEqualsAscii bytes 0 opEnd "cc-seal" && cCount = 4 then
             let key = hexSliceToBytes bytes (colons.[0] + 1) colons.[1]
             let nonce = hexSliceToBytes bytes (colons.[1] + 1) colons.[2]
@@ -1187,6 +1199,10 @@ let evalSpec (spec: string) : int =
                     Drbg.ctrDrbgZeroize st
                     Console.writeln "ERR:reseed"
                     0
+                elif outLen < 0 then
+                    Drbg.ctrDrbgZeroize st
+                    Console.writeln "ERR:invalid_len"
+                    1
                 else
                     let out1 : int array = Array.zeroCreate outLen
                     let out2 : int array = Array.zeroCreate outLen
@@ -1222,6 +1238,10 @@ let evalSpec (spec: string) : int =
                     Drbg.hmacDrbgZeroize st
                     Console.writeln "ERR:reseed"
                     0
+                elif outLen < 0 then
+                    Drbg.hmacDrbgZeroize st
+                    Console.writeln "ERR:invalid_len"
+                    1
                 else
                     let out1 : int array = Array.zeroCreate outLen
                     let out2 : int array = Array.zeroCreate outLen
@@ -1346,11 +1366,15 @@ let runMbsAllocProbeMode (iters: int) (injectHeapFault: bool) : int =
                         | Error _ -> ok <- false
                         | Ok () ->
                             if not (arraysEqual outPt pt) then ok <- false
-                    if injectHeapFault && doneIters < 32 then
+                    if injectHeapFault && doneIters < 32 && doneIters >= 0 && doneIters < faultSink.Length then
                         let leak : int array = Array.zeroCreate (8 + (doneIters &&& 1))
                         leak.[0] <- outPt.[0] ^^^ doneIters
                         faultSink.[doneIters] <- leak
-                        faultAcc <- faultAcc + faultSink.[doneIters].[0]
+                        let sinkItem = faultSink.[doneIters]
+                        if sinkItem.Length > 0 then
+                            faultAcc <- faultAcc + sinkItem.[0]
+                        else
+                            ok <- false
                     doneIters <- doneIters + 1
                 MbsSealing.zeroizeStore store
                 if ok && faultAcc >= 0 then
@@ -1652,6 +1676,10 @@ let runMbsDurablePowercutProbe (baseDir: string) : int =
     match PosixDurableStore.readFileInto storeDir "store.bin" (View.ofArray rawBuf) 8192 with
     | Error _ -> checkTest st false "mbs-durable-read-raw-for-tamper"
     | Ok rawLen ->
+      // Require non-overlapping header/HWM (0..45), envelope byte (rawLen - 40 >= 46), and 32-byte MAC tail (rawLen - 32 .. rawLen - 1).
+      if rawLen <= 85 || rawLen > rawBuf.Length then
+          checkTest st false "mbs-durable-rawlen-bounds"
+      else
         // Header bit-flip (KeyEpoch/HWM tampering)
         let tamperHdrDir = $"{baseDir}/tamper_hdr"
         let _ = PosixDurableStore.ensureDirectory tamperHdrDir
@@ -1668,9 +1696,10 @@ let runMbsDurablePowercutProbe (baseDir: string) : int =
         let tamperEnvDir = $"{baseDir}/tamper_env"
         let _ = PosixDurableStore.ensureDirectory tamperEnvDir
         let envByteIdx = rawLen - 40
-        rawBuf.[envByteIdx] <- rawBuf.[envByteIdx] ^^^ 1
-        let _ = PosixDurableStore.atomicWriteFile tamperEnvDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
-        rawBuf.[envByteIdx] <- rawBuf.[envByteIdx] ^^^ 1
+        if envByteIdx >= 0 && envByteIdx < rawBuf.Length then
+            rawBuf.[envByteIdx] <- rawBuf.[envByteIdx] ^^^ 1
+            let _ = PosixDurableStore.atomicWriteFile tamperEnvDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
+            rawBuf.[envByteIdx] <- rawBuf.[envByteIdx] ^^^ 1
         let tamperEnvRejected =
             match MbsDurableStore.openDurableStore tamperEnvDir (View.asReadOnly (View.ofArray key3)) with
             | Error AuthenticationFailed -> true
@@ -1685,18 +1714,19 @@ let runMbsDurablePowercutProbe (baseDir: string) : int =
         // maxInv = 100; set DurableHighWaterMark = 101 (> maxInv) and re-sign with real derived MAC subkey
         rawBuf.[44] <- 101
         rawBuf.[45] <- 0
-        let kdfLbl : int array = [| 77; 66; 83; 45; 77; 65; 67; 45; 83; 85; 66; 75; 69; 89; 45; 49 |]
-        let domTag : int array = [| 77; 66; 83; 45; 83; 84; 79; 82; 69; 45; 86; 49; 0; 0; 0; 0 |]
+        let kdfLbl : int array = [ 77; 66; 83; 45; 77; 65; 67; 45; 83; 85; 66; 75; 69; 89; 45; 49 ]
+        let domTag : int array = [ 77; 66; 83; 45; 83; 84; 79; 82; 69; 45; 86; 49; 0; 0; 0; 0 ]
         let derivedK : int array = Array.zeroCreate 32
         let newMac : int array = Array.zeroCreate 32
         let _ = HmacSha256.computeInto (View.asReadOnly (View.ofArray key3)) (View.asReadOnly (View.ofArray kdfLbl)) (View.ofArray derivedK)
         let payEnd = rawLen - 33
-        let _ = HmacSha256.compute2Into (View.asReadOnly (View.ofArray derivedK)) (View.asReadOnly (View.ofArray domTag)) (View.asReadOnly (View.slice 0 payEnd (View.ofArray rawBuf))) (View.ofArray newMac)
-        let mutable mi = 0
-        while mi < 32 do
-            rawBuf.[rawLen - 32 + mi] <- newMac.[mi]
-            mi <- mi + 1
-        let _ = PosixDurableStore.atomicWriteFile oobHwmDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
+        if payEnd >= 0 && payEnd < rawBuf.Length then
+            let _ = HmacSha256.compute2Into (View.asReadOnly (View.ofArray derivedK)) (View.asReadOnly (View.ofArray domTag)) (View.asReadOnly (View.slice 0 payEnd (View.ofArray rawBuf))) (View.ofArray newMac)
+            let mutable mi = 0
+            while mi < 32 && rawLen - 32 + mi >= 0 && rawLen - 32 + mi < rawBuf.Length && mi < newMac.Length do
+                rawBuf.[rawLen - 32 + mi] <- newMac.[mi]
+                mi <- mi + 1
+            let _ = PosixDurableStore.atomicWriteFile oobHwmDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen
         rawBuf.[44] <- saved44
         rawBuf.[45] <- saved45
         let oobHwmRejected =
