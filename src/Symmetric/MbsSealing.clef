@@ -551,6 +551,7 @@ module MbsSealing : gradeZero =
                 poolSlotAllocated.[mIdx] <- 1
                 poolSlotOccupied.[mIdx] <- 0
                 poolSlotRecordId.[mIdx] <- recId
+                poolSlotGeneration.[mIdx] <- 0
                 poolSlotActiveBuf.[mIdx] <- 0
                 poolSlotActiveLen.[mIdx] <- 0
                 poolSlotInactiveLen.[mIdx] <- 0
@@ -866,6 +867,9 @@ module MbsSealing : gradeZero =
                 poolSlotAllocated.[mIdx] <- 0
                 poolSlotOccupied.[mIdx] <- 0
                 poolSlotRecordId.[mIdx] <- 0
+                poolSlotGeneration.[mIdx] <- 0
+                poolSlotKeyEpoch.[mIdx] <- 0
+                poolSlotActiveBuf.[mIdx] <- 0
                 poolSlotActiveLen.[mIdx] <- 0
                 poolSlotInactiveLen.[mIdx] <- 0
                 poolSlotNeedsReclaim.[mIdx] <- 0
