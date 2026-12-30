@@ -1778,12 +1778,215 @@ let runMbsDurableReopenCheck (storeDir: string) : int =
             Console.writeln "MBS_DURABLE_REOPEN_MISMATCH"
             1
 
+// Verify HMAC-authenticated non-secret per-slot public attribute header (#103 / Fidelity.Storage#30).
+let runMbsPublicAttrHeaderTests (baseDir: string) : int =
+    let st : int array = Array.zeroCreate 2
+    let key1 = hexToBytes "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30"
+    let key2 = hexToBytes "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+    let pt1 = hexToBytes "a1a2a3a4a5a6a7a8"
+    let pt2 = hexToBytes "b1b2b3b4b5b6b7b8"
+    let k1Ro = View.asReadOnly (View.ofArray key1)
+    let k2Ro = View.asReadOnly (View.ofArray key2)
+    let p1Ro = View.asReadOnly (View.ofArray pt1)
+    let p2Ro = View.asReadOnly (View.ofArray pt2)
+    let storeDir = $"{baseDir}/attr_store"
+    let _ = PosixDurableStore.ensureDirectory baseDir
+    let cfg : MbsDurableCreateConfig = {
+        StoreId = 77
+        SlotCount = 4
+        MaxPlaintextBytes = 128
+        InitialKeyEpoch = 1
+        MaxInvocationsPerEpoch = 100
+        RekeyReserveMargin = 10
+    }
+    let attrsMatch (ds: MbsDurableStore) (recId: int) (w0: int) (w1: int) (w2: int) (w3: int) : bool =
+        match MbsDurableStore.recoverDurableHandle ds recId with
+        | Error _ -> false
+        | Ok h ->
+            match MbsDurableStore.snapshotDurableSlot ds h with
+            | Error _ -> false
+            | Ok snap ->
+                snap.Occupied
+                && snap.PublicAttr0 = w0
+                && snap.PublicAttr1 = w1
+                && snap.PublicAttr2 = w2
+                && snap.PublicAttr3 = w3
+
+    match MbsDurableStore.createDurableStore storeDir cfg k1Ro with
+    | Error _ ->
+        checkTest st false "mbs-attr-create-store"
+    | Ok ds ->
+        match MbsDurableStore.allocateDurableHandle ds, MbsDurableStore.allocateDurableHandle ds with
+        | Ok h1, Ok h2 ->
+            // Exact-reason negative: negative attribute word rejected with InvalidPublicInput
+            let negRejected =
+                match MbsDurableStore.beginWriteDurableWithAttrs ds h1 8 (-1) 2 3 4 with
+                | Error InvalidPublicInput -> true
+                | _ -> false
+            checkTest st negRejected "mbs-attr-negative-word-rejected"
+
+            // Positive: putRecordDurableWithAttrs persists (11, 22, 33, 2)
+            let pRes = MbsDurableStore.putRecordDurableWithAttrs ds h1 1 11 22 33 2 p1Ro
+            checkTest st (isOkUnit pRes) "mbs-attr-put-record"
+            checkTest st (attrsMatch ds 1 11 22 33 2) "mbs-attr-snapshot-live"
+
+            // Atomicity: stage replacement (99, 88, 77, 2) through Step 3 ONLY, power-cut before Step 4
+            let stagedOk =
+                match MbsDurableStore.beginWriteDurableWithAttrs ds h1 8 99 88 77 2 with
+                | Error _ -> false
+                | Ok tx ->
+                    match MbsDurableStore.step1ReserveDurable ds tx 1 with
+                    | Error _ -> false
+                    | Ok () ->
+                        match MbsDurableStore.step2SealDurable ds tx p2Ro with
+                        | Error _ -> false
+                        | Ok () ->
+                            match MbsDurableStore.step3WriteStageDurable ds tx with
+                            | Ok () -> true
+                            | Error _ -> false
+            checkTest st stagedOk "mbs-attr-step3-stage"
+            MbsDurableStore.closeAndDiscardInMemory ds
+
+            // Cold reopen after Step 3 cut MUST still show prior (11, 22, 33, 2) with zero unseals
+            match MbsDurableStore.openDurableStore storeDir k1Ro with
+            | Error _ ->
+                checkTest st false "mbs-attr-reopen-after-step3"
+            | Ok ds2 ->
+                checkTest st (attrsMatch ds2 1 11 22 33 2) "mbs-attr-step3-preserves-prior"
+                // Now commit replacement through Step 4 ONLY (power-cut BEFORE Step 5) and cold reopen
+                let step4CutOk =
+                    match MbsDurableStore.recoverDurableHandle ds2 1 with
+                    | Error _ -> false
+                    | Ok h1r ->
+                        match MbsDurableStore.beginWriteDurableWithAttrs ds2 h1r 8 99 88 77 2 with
+                        | Error _ -> false
+                        | Ok tx4 ->
+                            match MbsDurableStore.step1ReserveDurable ds2 tx4 1 with
+                            | Error _ -> false
+                            | Ok () ->
+                                match MbsDurableStore.step2SealDurable ds2 tx4 p2Ro with
+                                | Error _ -> false
+                                | Ok () ->
+                                    match MbsDurableStore.step3WriteStageDurable ds2 tx4 with
+                                    | Error _ -> false
+                                    | Ok () ->
+                                        match MbsDurableStore.step4CommitDurable ds2 tx4 with
+                                        | Ok () -> true
+                                        | Error _ -> false
+                checkTest st step4CutOk "mbs-attr-step4-commit-before-step5"
+                MbsDurableStore.closeAndDiscardInMemory ds2
+
+                match MbsDurableStore.openDurableStore storeDir k1Ro with
+                | Error _ ->
+                    checkTest st false "mbs-attr-reopen-after-step4"
+                | Ok ds2b ->
+                    checkTest st (attrsMatch ds2b 1 99 88 77 2) "mbs-attr-step4-visible-on-cold-reopen"
+                    // Put second slot with distinct attrs
+                    let put2Ok =
+                        match MbsDurableStore.recoverDurableHandle ds2b 2 with
+                        | Error _ -> false
+                        | Ok h2r ->
+                            match MbsDurableStore.putRecordDurableWithAttrs ds2b h2r 1 55 66 44 2 p1Ro with
+                            | Ok () -> true
+                            | Error _ -> false
+                    checkTest st put2Ok "mbs-attr-put-slot2"
+                    // Rekey preserves PublicAttr0..3 across cold reopen under new key2
+                    let rekeyOk =
+                        match MbsDurableStore.rekeyStoreDurable ds2b 2 k2Ro with
+                        | Ok () -> true
+                        | Error _ -> false
+                    checkTest st rekeyOk "mbs-attr-rekey"
+                    MbsDurableStore.closeAndDiscardInMemory ds2b
+
+                    match MbsDurableStore.openDurableStore storeDir k2Ro with
+                    | Error _ ->
+                        checkTest st false "mbs-attr-reopen-after-rekey"
+                    | Ok ds3 ->
+                        checkTest st (attrsMatch ds3 1 99 88 77 2 && attrsMatch ds3 2 55 66 44 2) "mbs-attr-preserved-across-rekey"
+                        // Evict slot 2 and verify clean reopen with slot 2 unoccupied and attrs zeroed
+                        let evOk =
+                            match MbsDurableStore.recoverDurableHandle ds3 2 with
+                            | Error _ -> false
+                            | Ok h2e ->
+                                match MbsDurableStore.evictRecordDurable ds3 h2e with
+                                | Ok () -> true
+                                | Error _ -> false
+                        checkTest st evOk "mbs-attr-evict-slot2"
+                        MbsDurableStore.closeAndDiscardInMemory ds3
+
+                        match MbsDurableStore.openDurableStore storeDir k2Ro with
+                        | Error _ ->
+                            checkTest st false "mbs-attr-reopen-after-evict"
+                        | Ok ds4 ->
+                            checkTest st (attrsMatch ds4 1 99 88 77 2) "mbs-attr-slot1-survives-evict"
+                            let slot2Cleared =
+                                match MbsDurableStore.recoverDurableHandle ds4 2 with
+                                | Error StaleKeyReference -> true
+                                | _ -> false
+                            checkTest st slot2Cleared "mbs-attr-slot2-evicted"
+                            MbsDurableStore.closeAndDiscardInMemory ds4
+        | _, _ ->
+            checkTest st false "mbs-attr-alloc-handles"
+            MbsDurableStore.closeAndDiscardInMemory ds
+
+    // Tamper negative: flip 1 bit in persisted store.bin at slot 0 PublicAttr0 (offset 56 + 24 = 80)
+    let rawBuf : int array = Array.zeroCreate 8192
+    match PosixDurableStore.readFileInto storeDir "store.bin" (View.ofArray rawBuf) 8192 with
+    | Error _ ->
+        checkTest st false "mbs-attr-read-raw"
+    | Ok rawLen ->
+        if rawLen <= 56 + 40 + 32 || rawLen > rawBuf.Length then
+            checkTest st false "mbs-attr-rawlen"
+        else
+            let tamperDir = $"{baseDir}/attr_tamper"
+            let tDirOk = match PosixDurableStore.ensureDirectory tamperDir with Ok () -> true | Error _ -> false
+            rawBuf.[56 + 24] <- rawBuf.[56 + 24] ^^^ 1
+            let tWriteOk = match PosixDurableStore.atomicWriteFile tamperDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen with Ok () -> true | Error _ -> false
+            rawBuf.[56 + 24] <- rawBuf.[56 + 24] ^^^ 1
+            checkTest st (tDirOk && tWriteOk) "mbs-attr-tamper-fixture-written"
+            let tamperRejected =
+                match MbsDurableStore.openDurableStore tamperDir k2Ro with
+                | Error AuthenticationFailed -> true
+                | _ -> false
+            checkTest st tamperRejected "mbs-attr-tamper-bitflip-rejected"
+
+            // Valid-MAC negative: non-zero PublicAttr0 on unoccupied slot 1 (offset 56 + 40 + 24 = 120) must fail closed
+            let forgedDir = $"{baseDir}/attr_forged_unocc"
+            let fDirOk = match PosixDurableStore.ensureDirectory forgedDir with Ok () -> true | Error _ -> false
+            let unoccOff = 56 + 40 + 24
+            let saved = rawBuf.[unoccOff]
+            rawBuf.[unoccOff] <- 7
+            let kdfLbl : int array = [ 77; 66; 83; 45; 77; 65; 67; 45; 83; 85; 66; 75; 69; 89; 45; 49 ]
+            let domTag : int array = [ 77; 66; 83; 45; 83; 84; 79; 82; 69; 45; 86; 49; 0; 0; 0; 0 ]
+            let derivedK : int array = Array.zeroCreate 32
+            let newMac : int array = Array.zeroCreate 32
+            let kdfOk = match HmacSha256.computeInto k2Ro (View.asReadOnly (View.ofArray kdfLbl)) (View.ofArray derivedK) with Ok () -> true | Error _ -> false
+            let payEnd = rawLen - 33
+            let macOk = match HmacSha256.compute2Into (View.asReadOnly (View.ofArray derivedK)) (View.asReadOnly (View.ofArray domTag)) (View.asReadOnly (View.slice 0 payEnd (View.ofArray rawBuf))) (View.ofArray newMac) with Ok () -> true | Error _ -> false
+            let mutable mi = 0
+            while mi < 32 && rawLen - 32 + mi >= 0 && rawLen - 32 + mi < rawBuf.Length && mi < newMac.Length do
+                rawBuf.[rawLen - 32 + mi] <- newMac.[mi]
+                mi <- mi + 1
+            let fWriteOk = match PosixDurableStore.atomicWriteFile forgedDir "store.bin" (View.asReadOnly (View.slice 0 (rawLen - 1) (View.ofArray rawBuf))) rawLen with Ok () -> true | Error _ -> false
+            rawBuf.[unoccOff] <- saved
+            checkTest st (fDirOk && kdfOk && macOk && fWriteOk) "mbs-attr-forged-fixture-written"
+            let forgedRejected =
+                match MbsDurableStore.openDurableStore forgedDir k2Ro with
+                | Error AuthenticationFailed -> true
+                | _ -> false
+            checkTest st forgedRejected "mbs-attr-forged-unoccupied-rejected"
+
+    Console.writeln $"MbsPublicAttrHeaderTests: {st.[0]} passed, {st.[1]} failed"
+    if st.[1] = 0 then 0 else 1
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length = 1 && argv.[0] = "--mbs-table-exhaust-probe" then
         runMbsTableExhaustProbe ()
     elif argv.Length = 2 && argv.[0] = "--mbs-durable-powercut-probe" then
         runMbsDurablePowercutProbe argv.[1]
+    elif argv.Length = 2 && argv.[0] = "--mbs-public-attr-probe" then
+        runMbsPublicAttrHeaderTests argv.[1]
     elif argv.Length = 2 && argv.[0] = "--mbs-durable-reopen-check" then
         runMbsDurableReopenCheck argv.[1]
     elif argv.Length = 2 && argv.[0] = "--mbs-provision-probe" then

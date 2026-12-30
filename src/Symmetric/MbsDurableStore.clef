@@ -51,6 +51,7 @@ signature
     val recoverDurableHandle (ds: MbsDurableStore) (recordId: int) : Result<MbsHandle, CryptoError>
     val allocateDurableHandle (ds: MbsDurableStore) : Result<MbsHandle, CryptoError>
 
+    val beginWriteDurableWithAttrs (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) (a0: int) (a1: int) (a2: int) (a3: int) : Result<MbsPendingWrite, CryptoError>
     val beginWriteDurable (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError>
     val step1ReserveDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError>
     val step2SealDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
@@ -59,6 +60,7 @@ signature
     val step5ReclaimDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
     val abortPendingWriteDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) : unit
 
+    val putRecordDurableWithAttrs (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (a0: int) (a1: int) (a2: int) (a3: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
     val putRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
     val openRecordDurableInto (ds: MbsDurableStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError>
     val evictRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) : Result<unit, CryptoError>
@@ -242,11 +244,14 @@ module MbsDurableStore : gradeZero =
                 | Error e -> Error e
                 | Ok () -> Ok h
 
-    let beginWriteDurable (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
+    let beginWriteDurableWithAttrs (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) (a0: int) (a1: int) (a2: int) (a3: int) : Result<MbsPendingWrite, CryptoError> =
         if ds.Closed then Error UnavailableCapability
         else
             ds.Step1FrontierPersisted <- false
-            MbsSealing.beginWrite ds.Inner handle plaintextLen
+            MbsSealing.beginWriteWithAttrs ds.Inner handle plaintextLen a0 a1 a2 a3
+
+    let beginWriteDurable (ds: MbsDurableStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
+        beginWriteDurableWithAttrs ds handle plaintextLen 0 0 0 0
 
     let step1ReserveDurable (ds: MbsDurableStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError> =
         if ds.Closed then Error UnavailableCapability
@@ -320,8 +325,8 @@ module MbsDurableStore : gradeZero =
             let _ = PosixDurableStore.removeFileIfExists ds.DirPath stageFileName
             ()
 
-    let putRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
-        match beginWriteDurable ds handle (View.length plaintext) with
+    let putRecordDurableWithAttrs (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (a0: int) (a1: int) (a2: int) (a3: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match beginWriteDurableWithAttrs ds handle (View.length plaintext) a0 a1 a2 a3 with
         | Error e -> Error e
         | Ok tx ->
             match step1ReserveDurable ds tx reservationCount with
@@ -345,6 +350,9 @@ module MbsDurableStore : gradeZero =
                             Error e
                         | Ok () ->
                             step5ReclaimDurable ds tx
+
+    let putRecordDurable (ds: MbsDurableStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        putRecordDurableWithAttrs ds handle reservationCount 0 0 0 0 plaintext
 
     let openRecordDurableInto (ds: MbsDurableStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError> =
         if ds.Closed then Error UnavailableCapability

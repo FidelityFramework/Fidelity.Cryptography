@@ -60,6 +60,10 @@ type MbsSlotSnapshot = {
     ActiveBuf: int
     InactiveBufDirty: bool
     Occupied: bool
+    PublicAttr0: int
+    PublicAttr1: int
+    PublicAttr2: int
+    PublicAttr3: int
 }
 
 signature
@@ -89,6 +93,7 @@ signature
     val recoverHandleByRecordId (store: MbsStore) (recordId: int) : Result<MbsHandle, CryptoError>
 
     val allocateRecordHandle (store: MbsStore) : Result<MbsHandle, CryptoError>
+    val beginWriteWithAttrs (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) (a0: int) (a1: int) (a2: int) (a3: int) : Result<MbsPendingWrite, CryptoError>
     val beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError>
     val writePhaseOf (tx: MbsPendingWrite) : MbsWritePhase
     val step1ReserveNonceRange (store: MbsStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError>
@@ -98,6 +103,7 @@ signature
     val step5ReclaimPriorSlot (store: MbsStore) (tx: MbsPendingWrite) : Result<unit, CryptoError>
     val abortPendingWrite (store: MbsStore) (tx: MbsPendingWrite) : unit
 
+    val putRecordWithAttrs (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (a0: int) (a1: int) (a2: int) (a3: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
     val putRecord (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError>
     val openRecordInto (store: MbsStore) (handle: MbsHandle) (outPlaintext: View<int>) : Result<unit, CryptoError>
     val evictRecord (store: MbsStore) (handle: MbsHandle) : Result<unit, CryptoError>
@@ -173,6 +179,10 @@ module MbsSealing : gradeZero =
     let poolSlotActiveLen : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
     let poolSlotInactiveLen : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
     let poolSlotNeedsReclaim : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
+    let poolSlotAttr0 : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
+    let poolSlotAttr1 : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
+    let poolSlotAttr2 : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
+    let poolSlotAttr3 : int array = Array.zeroCreate (POOL_STORES * PER_STORE_META_SLOTS)
 
     // Per-store descriptors (`0 .. POOL_STORES - 1`), reclaimed on zeroizeStore with strictly monotonic stGen
     let stGen : int array = Array.zeroCreate POOL_STORES
@@ -214,6 +224,10 @@ module MbsSealing : gradeZero =
     let stTxEnvLen : int array = Array.zeroCreate POOL_STORES
     let stTxPhaseCode : int array = Array.zeroCreate POOL_STORES
     let stTxHasRange : int array = Array.zeroCreate POOL_STORES
+    let stTxAttr0 : int array = Array.zeroCreate POOL_STORES
+    let stTxAttr1 : int array = Array.zeroCreate POOL_STORES
+    let stTxAttr2 : int array = Array.zeroCreate POOL_STORES
+    let stTxAttr3 : int array = Array.zeroCreate POOL_STORES
 
     // Active rekey transaction slot per store (at most 1 active rekey per store)
     let stRkNewEpoch : int array = Array.zeroCreate POOL_STORES
@@ -456,6 +470,14 @@ module MbsSealing : gradeZero =
                     stActiveTxId.[s] <- 0
                     stNextTxId.[s] <- 1
                     stPersistSeq.[s] <- 0
+                    let mBase = s * PER_STORE_META_SLOTS
+                    let mutable ai = 0
+                    while ai < stSlotCount.[s] && mBase + ai < poolSlotAttr0.Length do
+                        poolSlotAttr0.[mBase + ai] <- 0
+                        poolSlotAttr1.[mBase + ai] <- 0
+                        poolSlotAttr2.[mBase + ai] <- 0
+                        poolSlotAttr3.[mBase + ai] <- 0
+                        ai <- ai + 1
                     Ok backing
 
     let releaseUnboundBacking (backing: MbsStaticBacking) : unit =
@@ -527,6 +549,10 @@ module MbsSealing : gradeZero =
                 ActiveBuf = poolSlotActiveBuf.[mIdx]
                 InactiveBufDirty = poolSlotInactiveLen.[mIdx] <> 0 || poolSlotNeedsReclaim.[mIdx] <> 0
                 Occupied = poolSlotOccupied.[mIdx] <> 0
+                PublicAttr0 = poolSlotAttr0.[mIdx]
+                PublicAttr1 = poolSlotAttr1.[mIdx]
+                PublicAttr2 = poolSlotAttr2.[mIdx]
+                PublicAttr3 = poolSlotAttr3.[mIdx]
             }
 
     let allocateRecordHandle (store: MbsStore) : Result<MbsHandle, CryptoError> =
@@ -558,9 +584,13 @@ module MbsSealing : gradeZero =
                 poolSlotNeedsReclaim.[mIdx] <- 0
                 poolSlotPlaintextLen.[mIdx] <- 0
                 poolSlotKeyEpoch.[mIdx] <- stKeyEpoch.[s]
+                poolSlotAttr0.[mIdx] <- 0
+                poolSlotAttr1.[mIdx] <- 0
+                poolSlotAttr2.[mIdx] <- 0
+                poolSlotAttr3.[mIdx] <- 0
                 Ok (packHandle stGen.[s] s freeIdx recId)
 
-    let beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
+    let beginWriteWithAttrs (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) (a0: int) (a1: int) (a2: int) (a3: int) : Result<MbsPendingWrite, CryptoError> =
         match validateHandle store handle with
         | Error e -> Error e
         | Ok idx ->
@@ -571,6 +601,8 @@ module MbsSealing : gradeZero =
                 Error InvalidLength
             elif plaintextLen > stMaxPlaintext.[s] then
                 Error ResourceExhausted
+            elif a0 < 0 || a0 > 2147483647 || a1 < 0 || a1 > 2147483647 || a2 < 0 || a2 > 2147483647 || a3 < 0 || a3 > 2147483647 then
+                Error InvalidPublicInput
             elif poolCursors.[2] >= MAX_TX_SEQ then
                 Error ResourceExhausted
             else
@@ -593,6 +625,10 @@ module MbsSealing : gradeZero =
                 stTxEnvLen.[s] <- plaintextLen + MBS_OVERHEAD
                 stTxPhaseCode.[s] <- 0
                 stTxHasRange.[s] <- 0
+                stTxAttr0.[s] <- a0
+                stTxAttr1.[s] <- a1
+                stTxAttr2.[s] <- a2
+                stTxAttr3.[s] <- a3
                 let ringIdx = seq &&& POOL_TX_MASK
                 txRingSeq.[ringIdx] <- seq
                 txRingStoreIdx.[ringIdx] <- s
@@ -601,6 +637,9 @@ module MbsSealing : gradeZero =
                 txRingTxId.[ringIdx] <- txId
                 txRingPhase.[ringIdx] <- 0
                 Ok seq
+
+    let beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
+        beginWriteWithAttrs store handle plaintextLen 0 0 0 0
 
     let writePhaseOf (tx: MbsPendingWrite) : MbsWritePhase =
         let seq = tx
@@ -739,6 +778,10 @@ module MbsSealing : gradeZero =
             poolSlotGeneration.[mIdx] <- stTxTargetGen.[s]
             poolSlotKeyEpoch.[mIdx] <- stTxTargetEpoch.[s]
             poolSlotPlaintextLen.[mIdx] <- stTxPtLen.[s]
+            poolSlotAttr0.[mIdx] <- stTxAttr0.[s]
+            poolSlotAttr1.[mIdx] <- stTxAttr1.[s]
+            poolSlotAttr2.[mIdx] <- stTxAttr2.[s]
+            poolSlotAttr3.[mIdx] <- stTxAttr3.[s]
             poolSlotOccupied.[mIdx] <- 1
             poolSlotNeedsReclaim.[mIdx] <- 1
             stCommittedWrites.[s] <- stCommittedWrites.[s] + 1
@@ -766,8 +809,8 @@ module MbsSealing : gradeZero =
             stActiveTxId.[s] <- 0
             Ok ()
 
-    let putRecord (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
-        match beginWrite store handle (View.length plaintext) with
+    let putRecordWithAttrs (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (a0: int) (a1: int) (a2: int) (a3: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        match beginWriteWithAttrs store handle (View.length plaintext) a0 a1 a2 a3 with
         | Error e -> Error e
         | Ok tx ->
             match step1ReserveNonceRange store tx reservationCount with
@@ -783,6 +826,9 @@ module MbsSealing : gradeZero =
                         | Error e -> Error e
                         | Ok () ->
                             step5ReclaimPriorSlot store tx
+
+    let putRecord (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        putRecordWithAttrs store handle reservationCount 0 0 0 0 plaintext
 
     // Internal authentication-before-release unseal into volatile private staging first; zeroizes staging on ALL paths (ZERO heap alloc, #71).
     let openEnvelopeWithTrustedIdentityInto
@@ -874,6 +920,10 @@ module MbsSealing : gradeZero =
                 poolSlotInactiveLen.[mIdx] <- 0
                 poolSlotNeedsReclaim.[mIdx] <- 0
                 poolSlotPlaintextLen.[mIdx] <- 0
+                poolSlotAttr0.[mIdx] <- 0
+                poolSlotAttr1.[mIdx] <- 0
+                poolSlotAttr2.[mIdx] <- 0
+                poolSlotAttr3.[mIdx] <- 0
                 Ok ()
 
     let recoverStoreAfterRestart (store: MbsStore) (resumedKeyEpoch: int) (resumedKey32: ReadOnlyView<int>) : Result<unit, CryptoError> =
@@ -1309,6 +1359,18 @@ module MbsSealing : gradeZero =
             stHasActiveTx.[s] <- 0
             stActiveTxIsRekey.[s] <- 0
             stActiveTxId.[s] <- 0
+            let mBase = s * PER_STORE_META_SLOTS
+            let mutable zi = 0
+            while zi < stSlotCount.[s] && mBase + zi < poolSlotAttr0.Length do
+                poolSlotAttr0.[mBase + zi] <- 0
+                poolSlotAttr1.[mBase + zi] <- 0
+                poolSlotAttr2.[mBase + zi] <- 0
+                poolSlotAttr3.[mBase + zi] <- 0
+                zi <- zi + 1
+            stTxAttr0.[s] <- 0
+            stTxAttr1.[s] <- 0
+            stTxAttr2.[s] <- 0
+            stTxAttr3.[s] <- 0
             // Reclaim the store slot cleanly while preserving strict monotonic stGen (`#71 B2`):
             // old tokens fail closed with UnavailableCapability because stProvisioned/stBound = 0 and future reuse gets a strictly larger stGen!
             stPersistSeq.[s] <- 0
@@ -1319,9 +1381,9 @@ module MbsSealing : gradeZero =
     // ═══════════════════════════════════════════════════════════════════════════
     // Platform-backed authenticated durable serialization & rehydration (#59)
     // ═══════════════════════════════════════════════════════════════════════════
-    // Wire format `MBS1` (version 1, little-endian, authenticated by HMAC-SHA256 under store key):
+    // Wire format `MBS1` (version 2, little-endian, authenticated by HMAC-SHA256 under derived store MAC subkey):
     //   [0..3]   magic "MBS1" (0x4D, 0x42, 0x53, 0x31)
-    //   [4..7]   version = 1
+    //   [4..7]   version = 2
     //   [8..15]  persistSeq (u64 LE, >= 1)
     //   [16..19] storeId
     //   [20..23] slotCount (1..MAX_SLOTS)
@@ -1333,14 +1395,16 @@ module MbsSealing : gradeZero =
     //   [44..47] durableHighWaterMark (0..maxInvocationsPerEpoch)
     //   [48..51] committedWriteCount
     //   [52..55] nextRecordId (>= 1)
-    //   [56 .. 56 + slotCount*32 - 1] per-slot metadata (32B each):
+    //   [56 .. 56 + slotCount*40 - 1] per-slot metadata (40B each):
     //     +0..3 flags (bit0=allocated, bit1=occupied, bit2=activeBuf, bit3=needsReclaim)
-    //     +4..7 recordId, +8..11 generation, +12..15 slotKeyEpoch, +16..19 plaintextLen, +20..23 activeLen, +24..31 reserved=0
+    //     +4..7 recordId, +8..11 generation, +12..15 slotKeyEpoch, +16..19 plaintextLen, +20..23 activeLen,
+    //     +24..27 publicAttr0, +28..31 publicAttr1, +32..35 publicAttr2, +36..39 publicAttr3 (0 when unoccupied)
     //   [...]    concatenated active committed envelopes for occupied slots
-    //   [last 32] HMAC-SHA256(key32, "MBS-STORE-V1\0\0\0\0" || payload[0..payloadLen-1])
+    //   [last 32] HMAC-SHA256(derivedMacKey, "MBS-STORE-V1\0\0\0\0" || payload[0..payloadLen-1])
 
     let literal PERSIST_HDR_LEN = 56
-    let literal PERSIST_SLOT_META_LEN = 32
+    let literal PERSIST_FORMAT_VERSION = 2
+    let literal PERSIST_SLOT_META_LEN = 40
     let literal PERSIST_MAC_LEN = 32
     let literal PERSIST_STAGE_HDR_LEN = 28
 
@@ -1478,7 +1542,7 @@ module MbsSealing : gradeZero =
             else
                 // Header
                 writeMagic4View outBuf 77 66 83 49 // "MBS1"
-                writeLe32View outBuf 4 1
+                writeLe32View outBuf 4 PERSIST_FORMAT_VERSION
                 writeLe64View outBuf 8 nextPersistSeq
                 writeLe32View outBuf 16 stStoreId.[s]
                 writeLe32View outBuf 20 sCnt
@@ -1506,8 +1570,16 @@ module MbsSealing : gradeZero =
                     writeLe32View outBuf (pos + 12) poolSlotKeyEpoch.[mIdx]
                     writeLe32View outBuf (pos + 16) poolSlotPlaintextLen.[mIdx]
                     writeLe32View outBuf (pos + 20) (if poolSlotOccupied.[mIdx] <> 0 then poolSlotActiveLen.[mIdx] else 0)
-                    writeLe32View outBuf (pos + 24) 0
-                    writeLe32View outBuf (pos + 28) 0
+                    if poolSlotOccupied.[mIdx] <> 0 then
+                        writeLe32View outBuf (pos + 24) poolSlotAttr0.[mIdx]
+                        writeLe32View outBuf (pos + 28) poolSlotAttr1.[mIdx]
+                        writeLe32View outBuf (pos + 32) poolSlotAttr2.[mIdx]
+                        writeLe32View outBuf (pos + 36) poolSlotAttr3.[mIdx]
+                    else
+                        writeLe32View outBuf (pos + 24) 0
+                        writeLe32View outBuf (pos + 28) 0
+                        writeLe32View outBuf (pos + 32) 0
+                        writeLe32View outBuf (pos + 36) 0
                     pos <- pos + PERSIST_SLOT_META_LEN
                     i <- i + 1
 
@@ -1631,7 +1703,7 @@ module MbsSealing : gradeZero =
                         Error AuthenticationFailed
                     elif not (hasMagicMbs1 persistedBytes) then
                         Error AuthenticationFailed
-                    elif readLe32Ro persistedBytes 4 <> 1 then
+                    elif readLe32Ro persistedBytes 4 <> PERSIST_FORMAT_VERSION then
                         Error AuthenticationFailed
                     else
                         let persistSeq = readLe64Ro persistedBytes 8
@@ -1670,6 +1742,10 @@ module MbsSealing : gradeZero =
                                 let skEpoch = readLe32Ro persistedBytes (off + 12)
                                 let ptLen = readLe32Ro persistedBytes (off + 16)
                                 let actLen = readLe32Ro persistedBytes (off + 20)
+                                let attr0 = readLe32Ro persistedBytes (off + 24)
+                                let attr1 = readLe32Ro persistedBytes (off + 28)
+                                let attr2 = readLe32Ro persistedBytes (off + 32)
+                                let attr3 = readLe32Ro persistedBytes (off + 36)
                                 let isOcc = (flags &&& 2) <> 0
                                 let isAlloc = (flags &&& 1) <> 0
                                 if (flags &&& (~~~15)) <> 0 then
@@ -1677,12 +1753,17 @@ module MbsSealing : gradeZero =
                                 elif isOcc then
                                     if (not isAlloc) || recId <= 0 || recId >= nextRecId || gen <= 0
                                        || skEpoch <= 0 || skEpoch > keyEpoch
-                                       || ptLen < 0 || ptLen > maxPt || actLen <> ptLen + MBS_OVERHEAD || actLen > maxEnv then
+                                       || ptLen < 0 || ptLen > maxPt || actLen <> ptLen + MBS_OVERHEAD || actLen > maxEnv
+                                       || attr0 < 0 || attr0 > 2147483647
+                                       || attr1 < 0 || attr1 > 2147483647
+                                       || attr2 < 0 || attr2 > 2147483647
+                                       || attr3 < 0 || attr3 > 2147483647 then
                                         slotsValid <- false
                                     else
                                         expectedPayload <- expectedPayload + actLen
                                 else
-                                    if actLen <> 0 || ptLen <> 0 || gen <> 0 then
+                                    if actLen <> 0 || ptLen <> 0 || gen <> 0
+                                       || attr0 <> 0 || attr1 <> 0 || attr2 <> 0 || attr3 <> 0 then
                                         slotsValid <- false
                                     elif isAlloc && (recId <= 0 || recId >= nextRecId) then
                                         slotsValid <- false
@@ -1734,6 +1815,10 @@ module MbsSealing : gradeZero =
                                         let skEpoch = readLe32Ro persistedBytes (off + 12)
                                         let ptLen = readLe32Ro persistedBytes (off + 16)
                                         let actLen = readLe32Ro persistedBytes (off + 20)
+                                        let attr0 = readLe32Ro persistedBytes (off + 24)
+                                        let attr1 = readLe32Ro persistedBytes (off + 28)
+                                        let attr2 = readLe32Ro persistedBytes (off + 32)
+                                        let attr3 = readLe32Ro persistedBytes (off + 36)
                                         poolSlotAllocated.[mIdx] <- isAlloc
                                         poolSlotOccupied.[mIdx] <- isOcc
                                         poolSlotRecordId.[mIdx] <- recId
@@ -1744,6 +1829,10 @@ module MbsSealing : gradeZero =
                                         poolSlotActiveLen.[mIdx] <- actLen
                                         poolSlotInactiveLen.[mIdx] <- 0
                                         poolSlotNeedsReclaim.[mIdx] <- needsRec
+                                        poolSlotAttr0.[mIdx] <- if isOcc <> 0 then attr0 else 0
+                                        poolSlotAttr1.[mIdx] <- if isOcc <> 0 then attr1 else 0
+                                        poolSlotAttr2.[mIdx] <- if isOcc <> 0 then attr2 else 0
+                                        poolSlotAttr3.[mIdx] <- if isOcc <> 0 then attr3 else 0
                                         if isOcc <> 0 then
                                             let dstArr = slotBufferOf actBuf
                                             let dstOff = s * PER_STORE_SLOT_WORDS + i * maxEnv
@@ -1785,7 +1874,7 @@ module MbsSealing : gradeZero =
                         Error AuthenticationFailed
                     elif not (hasMagicMbs1 persistedBytes) then
                         Error AuthenticationFailed
-                    elif readLe32Ro persistedBytes 4 <> 1 then
+                    elif readLe32Ro persistedBytes 4 <> PERSIST_FORMAT_VERSION then
                         Error AuthenticationFailed
                     else
                         let slotCount = readLe32Ro persistedBytes 20
