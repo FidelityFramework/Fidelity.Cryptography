@@ -1,4 +1,4 @@
-(** Cryptography Tier 3 Independent Rocq Auditor for Fixed-Point Falcon / FN-DSA (#21).
+(** Fidelity.Cryptography Tier 3 Independent Rocq Auditor for Fixed-Point Falcon / FN-DSA (#21).
     Discharges end-to-end the named numerical precision premise from:
       De Almeida Braga, Fouque, Lachguel, Prest,
       "Toward a Secure Fixed-Point Implementation of the Falcon Signature Scheme"

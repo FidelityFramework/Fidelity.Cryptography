@@ -2,7 +2,7 @@
   "schema": "fidelity.cryptography.dossier.v1",
   "dossierId": "mldsa",
   "title": "ML-DSA 44 / 65 / 87 (FIPS 204) Tier 2-4 Substantiation Dossier",
-  "issueRef": "Cryptography#15",
+  "issueRef": "Fidelity.Cryptography#15",
   "adlRefs": [
     "CRYPTO-ADL-01",
     "CRYPTO-ADL-02",
@@ -28,7 +28,7 @@
   },
   "clefProofKernel": {
     "schema": "clef.dossier.v1",
-    "package": "Cryptography.Signature@0.2.0",
+    "package": "Fidelity.Cryptography.Signature@0.2.0",
     "callableInterfaceDigest": "9d9acf6cfe55deba",
     "fnCount": 447,
     "obligationsTotal": 1743,
@@ -280,12 +280,12 @@
     {
       "id": "OPEN-HASH-ARRBOUNDS-83",
       "category": "Tier 2 transitive Hash ArrBounds",
-      "statement": "Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Cryptography.Hash (tracked in Cryptography#83, M1)."
+      "statement": "Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Fidelity.Cryptography.Hash (tracked in Fidelity.Cryptography#83, M1)."
     },
     {
       "id": "OPEN-SIG-ARRBOUNDS-84",
       "category": "Tier 2 Signature loop ArrBounds",
-      "statement": "Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Cryptography#84, M4)."
+      "statement": "Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Fidelity.Cryptography#84, M4)."
     }
   ]
 }

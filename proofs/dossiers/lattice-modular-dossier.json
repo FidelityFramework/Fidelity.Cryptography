@@ -133,7 +133,7 @@
       "obligationsStatic": 54,
       "obligationsTotal": 54,
       "obligationsViolated": 0,
-      "package": "Cryptography.Lattice",
+      "package": "Fidelity.Cryptography.Lattice",
       "schema": "clef.dossier.v1",
       "version": "0.2.0"
     },

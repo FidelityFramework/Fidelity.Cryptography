@@ -1,7 +1,7 @@
 # ML-DSA 44 / 65 / 87 (FIPS 204) Tier 2-4 Substantiation Dossier
 
-- **Dossier ID:** `mldsa` (Cryptography#15, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-03, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-11, CRYPTO-ADL-12)
-- **Clef ProofKernel (`clef.dossier.v1`):** `Cryptography.Signature@0.2.0` (`callableInterfaceDigest=9d9acf6cfe55deba`, `fnCount=447`)
+- **Dossier ID:** `mldsa` (Fidelity.Cryptography#15, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-03, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-11, CRYPTO-ADL-12)
+- **Clef ProofKernel (`clef.dossier.v1`):** `Fidelity.Cryptography.Signature@0.2.0` (`callableInterfaceDigest=9d9acf6cfe55deba`, `fnCount=447`)
   - **Obligations:** `913/1743` static, `830` pending, `0` violated (`admissionVerdict=admitted_with_open_assumptions`)
   - **Contracts:** `355/355` proved (`T2=311`, `T3=0`, `T4=44`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
 - **Independent Rocq Auditor:** `MlDsaProofs.MlDsaDossier` (`proofs/rocq/mldsa/MlDsaDossier.v`) — `5/5` theorems `Closed under the global context`, `0` axioms, `0` `Admitted`, `rocqchk=True`, `fsharpDataRocq=True`, `1` Clef/Rocq lookup tables + `4` scalar constants cross-checked bit-for-bit.
@@ -91,5 +91,5 @@
 ### Programme-Tracked Open Proof Obligations
 - **`OPEN-CLUTCH-PRHL-MLDSA` (Tier 4b Clutch/Approxis probabilistic game-theory):** Formal Fiat-Shamir with Aborts EUF-CMA reduction, probabilistic rejection-sampling transcript indistinguishability (separating public abort count from secret s1/s2/t0), and rejection-loop termination tail in Clutch/Approxis (CRYPTO-ADL-10) consuming discharged T2/T4a/Rocq lemmas as mode-shift hypotheses.
 - **`OPEN-MLDSA-T2-LOWBITS-RECIPROCAL` (Tier 2 Clef ProofKernel lowBits exact reciprocal range):** Prove exact [-gamma2, gamma2] postconditions directly on production MlDsaRing.lowBits88/lowBits32 from the shift-reciprocal multipliers in cvc5 and link production NTT calls to a verified q=8380417 Barrett contract once array-element range tracking lands (Rocq MlDsaDossier.v proves the FIPS 204 mod_pm Decompose model; production lowBits88/32 are differentially verified against @noble/post-quantum 0.8.0 and NIST ACVP FIPS 204; production toCanonical, centerCoeff, highBits88/32, useHint88/32, makeHintScalar, power2RoundR1/R0, and mlDsaParamsOf are already T2-proved in cvc5).
-- **`OPEN-HASH-ARRBOUNDS-83` (Tier 2 transitive Hash ArrBounds):** Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Cryptography.Hash (tracked in Cryptography#83, M1).
-- **`OPEN-SIG-ARRBOUNDS-84` (Tier 2 Signature loop ArrBounds):** Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Cryptography#84, M4).
+- **`OPEN-HASH-ARRBOUNDS-83` (Tier 2 transitive Hash ArrBounds):** Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Fidelity.Cryptography.Hash (tracked in Fidelity.Cryptography#83, M1).
+- **`OPEN-SIG-ARRBOUNDS-84` (Tier 2 Signature loop ArrBounds):** Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Fidelity.Cryptography#84, M4).

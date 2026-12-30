@@ -1,4 +1,4 @@
-(** Cryptography Tier 3-4 Independent Rocq Auditor for ML-DSA 44/65/87 (#15, FIPS 204).
+(** Fidelity.Cryptography Tier 3-4 Independent Rocq Auditor for ML-DSA 44/65/87 (#15, FIPS 204).
     Independent Rocq 9.3.0 algebraic formalization whose zetas table and scalar constants are
     mechanically cross-checked bit-for-bit against src/Signature/MlDsaRing.clef, proving:
       1. Exact q = 8380417 primitive 512th root (zeta = 1753, 1753^256 = -1 mod q) and n^-1 = 8347681.

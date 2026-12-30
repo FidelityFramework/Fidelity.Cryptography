@@ -1,4 +1,4 @@
-(** Cryptography Tier 3-4 Independent Rocq Auditor for ML-KEM 512/768/1024 (#12, FIPS 203).
+(** Fidelity.Cryptography Tier 3-4 Independent Rocq Auditor for ML-KEM 512/768/1024 (#12, FIPS 203).
     Consumes Tier 1-2 Clef ProofKernel bounds from src/Kem/MlKemRing.clef & MlKem.clef and proves:
       1. Exact q = 3329 NTT root (zeta = 17, 17^128 = -1 mod 3329) and n^-1 = 3303 (128 * 3303 = 1 mod 3329).
       2. Exact 128-entry FIPS 203 zetas table inverse-pairing law across all 7 NTT layers and

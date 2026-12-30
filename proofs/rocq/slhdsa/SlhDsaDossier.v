@@ -1,4 +1,4 @@
-(** Cryptography Tier 3-4 Independent Rocq Auditor for SLH-DSA (#17, FIPS 205).
+(** Fidelity.Cryptography Tier 3-4 Independent Rocq Auditor for SLH-DSA (#17, FIPS 205).
     Independent Rocq 9.3.0 algebraic formalization whose ADRS_* domain tags are mechanically
     cross-checked bit-for-bit against src/Signature/SlhDsaCore.clef, proving:
       1. Exact 32-byte ADRS (SHAKE) and 22-byte ADRS^c (SHA2) byte-offset layout disjointness,

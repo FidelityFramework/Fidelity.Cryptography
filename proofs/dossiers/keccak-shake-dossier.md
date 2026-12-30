@@ -1,7 +1,7 @@
 # Keccak-f[1600] / SHA-3 / SHAKE Tier 2-4 Substantiation Dossier
 
-- **Dossier ID:** `keccak-shake` (Cryptography#7, CRYPTO-ADL-01, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
-- **Clef ProofKernel (`clef.dossier.v1`):** `Cryptography.Hash.Keccak@0.2.0` (`callableInterfaceDigest=8c5563e467cce53d`, `fnCount=55`)
+- **Dossier ID:** `keccak-shake` (Fidelity.Cryptography#7, CRYPTO-ADL-01, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
+- **Clef ProofKernel (`clef.dossier.v1`):** `Fidelity.Cryptography.Hash.Keccak@0.2.0` (`callableInterfaceDigest=8c5563e467cce53d`, `fnCount=55`)
   - **Obligations:** `88/88` static, `0` pending, `0` violated (`admissionVerdict=admitted`)
   - **Contracts:** `69/69` proved (`T2=65`, `T3=0`, `T4=4`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
 - **Independent Rocq Auditor:** `KeccakProofs.KeccakDossier` (`proofs/rocq/keccak/KeccakDossier.v`) — `10/10` theorems `Closed under the global context`, `0` axioms, `0` `Admitted`, `rocqchk=True`, `fsharpDataRocq=True`, `4` Clef/Rocq lookup tables cross-checked bit-for-bit.

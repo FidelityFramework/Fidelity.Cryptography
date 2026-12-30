@@ -1,7 +1,7 @@
 (** * FidelityCryptoProofs.LatticeModular
 
     Independent zero-axiom Rocq auditor for the unified lattice proof slice
-    ([Cryptography] #9 / #2, [HelloFHE] Tier 1-4 Proof Instrumentation,
+    ([Fidelity.Cryptography] #9 / #2, [HelloFHE] Tier 1-4 Proof Instrumentation,
     [CRYPTO-ADL-05], [CRYPTO-ADL-10]).
 
     Mode-shift discipline ([Decidable by Construction], [erasable-contracts.md] §7.4):

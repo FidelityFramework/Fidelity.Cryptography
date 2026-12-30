@@ -1,6 +1,6 @@
 {
   "schema": "fidelity.cryptography.quire-comparison-dossier.v1",
-  "issue": "Cryptography#23",
+  "issue": "Fidelity.Cryptography#23",
   "adl": "CRYPTO-ADL-09",
   "governingSpec": "clef-lang-spec/spec/numeric-selection.md §8, §10.2.1, §10.3.2, §10.5.1",
   "rocqModule": "FnDsaProofs.FnDsaQuireComparison",
