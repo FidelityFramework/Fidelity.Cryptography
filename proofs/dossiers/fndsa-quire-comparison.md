@@ -1,6 +1,6 @@
 # Bounded Posit/Quire Exact-Accumulation vs. Fixed-Point Falcon Comparative Dossier (`#23`, `CRYPTO-ADL-09`)
 
-> Governing references: `clef-lang-spec/spec/numeric-selection.md` §8, §10.2.1 (Quire adequacy), §10.3.2 (Exact accumulation & merge), §10.5.1 (Obligations by arithmetic family); `Fidelity.Cryptography` wiki `Numeric-Selection-and-Fixed-Point-Falcon` (`CRYPTO-ADL-09`).
+> Governing references: `clef-lang-spec/spec/numeric-selection.md` §8, §10.2.1 (Quire adequacy), §10.3.2 (Exact accumulation & merge), §10.5.1 (Obligations by arithmetic family); `Cryptography` wiki `Numeric-Selection-and-Fixed-Point-Falcon` (`CRYPTO-ADL-09`).
 
 ## 1. Machine-Checked Zero-Axiom Rocq Theorems (`FnDsaProofs.FnDsaQuireComparison`)
 

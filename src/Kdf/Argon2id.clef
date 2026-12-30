@@ -1,5 +1,5 @@
 ///{ First-party Pure-NTU Clef Argon2id (RFC 9106, version 0x13, type 2, SafeSSL#25).
-     Built directly over Fidelity.Cryptography.Hash.Blake2b caller-owned stack workspaces (streaming H0
+     Built directly over Cryptography.Hash.Blake2b caller-owned stack workspaces (streaming H0
      and stack-only H') with exact 32-bit split (hi, lo) arithmetic and 16-bit limb multiplication
      in fBlaMka and quadratic reference indexing (zero signed 64-bit overflow hazards, zero heap
      allocation inside the memory-fill and compression loops).
@@ -9,11 +9,11 @@
      exit and error path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Kdf.Argon2id
+module Cryptography.Kdf.Argon2id
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Blake2b
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.Blake2b
 
 signature
     val defaultMaxMemKiB : int

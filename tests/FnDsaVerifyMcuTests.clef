@@ -1,5 +1,5 @@
 ///{ Freestanding 32-bit ARM Cortex-M33 (--target mcu) FN-DSA-512 verify-only qualification harness (#22).
-     Links ONLY Fidelity.Cryptography.Core + Hash.KeccakMcu + Lattice + Signature.FnDsaVerify
+     Links ONLY Cryptography.Core + Hash.KeccakMcu + Lattice + Signature.FnDsaVerify
      (ZERO dynamic heap allocation, ZERO signing, ZERO keygen, ZERO FP64, ZERO hardware division).
      Verifies BOTH explicit wire profiles (CRYPTO-ADL-14) on pinned upstream KAT vectors:
        1. Positive FnDsaIpdV1   (pornin/c-fn-dsa api_vectors.txt line 1, logn=9, raw) -> 0 (SignatureValid)
@@ -13,9 +13,9 @@
        9. Exact-reason negative: Round-3 s2[0] = +2048 (> FN_B_INF_R3=2047)           -> 3 (MalformedSignature)
      Returns 0 iff all 9 controls pass; exit code 1..9 pinpoints any failure.
 }///
-module Fidelity.Cryptography.Tests.FnDsaVerifyMcuTests
+module Cryptography.Tests.FnDsaVerifyMcuTests
 
-open Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+open Cryptography.Signature.FnDsaVerifyMcu
 
 let ipdPk : int array =
         [

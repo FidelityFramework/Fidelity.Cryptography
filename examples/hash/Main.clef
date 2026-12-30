@@ -1,7 +1,7 @@
-module Fidelity.Cryptography.Examples.Hash
+module Cryptography.Examples.Hash
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.HashViews
+open Cryptography.Core.Octets
+open Cryptography.Hash.HashViews
 
 [<EntryPoint>]
 let main (_argv: string array) : int =

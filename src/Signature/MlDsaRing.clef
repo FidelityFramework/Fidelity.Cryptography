@@ -7,14 +7,14 @@
      bit-packing codecs (t1, t0, eta, z, w1, canonical hints).
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Signature.MlDsaRing
+module Cryptography.Signature.MlDsaRing
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Keccak
-open Fidelity.Cryptography.Hash.Shake
-open Fidelity.Cryptography.Lattice.Contracts
-open Fidelity.Cryptography.Lattice.Modular
-open Fidelity.Cryptography.Signature.VerifyContracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.Keccak
+open Cryptography.Hash.Shake
+open Cryptography.Lattice.Contracts
+open Cryptography.Lattice.Modular
+open Cryptography.Signature.VerifyContracts
 
 signature
     val mlDsaRingDescriptor () : LatticeRingDescriptor

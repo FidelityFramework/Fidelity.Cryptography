@@ -3,4 +3,4 @@
 *.clefc text eol=lf
 
 # Exclude transitional F# oracle validation harness from Clef/Rocq language statistics
-tests/Fidelity.Cryptography.Validation/** linguist-detectable=false
+tests/Cryptography.Validation/** linguist-detectable=false

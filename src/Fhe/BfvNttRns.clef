@@ -1,6 +1,6 @@
 ///{ First-party Pure-NTU Clef BFV Multi-Limb RNS Client Secret Custody, KeyGen + RNS-Gadget
      Relinearization KeyGen, Packed/Scalar Encrypt, and 0-Branch Constant-Time RNS Decrypt (#26).
-     Strictly enforces FHE-ADL-S03 (client-only module, NEVER linked into Fidelity.Cryptography.Fhe.Eval),
+     Strictly enforces FHE-ADL-S03 (client-only module, NEVER linked into Cryptography.Fhe.Eval),
      CRYPTO-ADL-04 (unforgeable BfvKeyProvenance on BfvRnsSecretKey & BfvRnsEncryptionKey), and
      branchless plaintext validation + constant-time 64-bit integer RNS decryption:
        - Generates s <- CBD_1, pk = (-(a*s + e), a), and 4-limb RNS gadget relinearization keys
@@ -11,16 +11,16 @@
        - Deterministic zeroization via Octets.zeroize & Keccak.zeroize on every secret buffer & exit path.
      Signature-sealed, gradeZero.
 }///
-module Fidelity.Cryptography.Fhe.BfvNttRns
+module Cryptography.Fhe.BfvNttRns
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Core.RandomSource
-open Fidelity.Cryptography.Hash.Keccak
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvEval
-open Fidelity.Cryptography.Fhe.Bfv
-open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Core.RandomSource
+open Cryptography.Hash.Keccak
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvEval
+open Cryptography.Fhe.Bfv
+open Cryptography.Fhe.BfvNttRnsEval
 
 signature
     type BfvRnsSecretKey

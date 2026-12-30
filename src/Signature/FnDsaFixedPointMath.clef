@@ -11,10 +11,10 @@
          ChaCha20 PRNG stream matching pinned fxp-falcon-py / c-fn-dsa KATs.
      Zero floating point, zero hardware div/idiv, zero early-exit timing channels, zero exceptions.
 }///
-module Fidelity.Cryptography.Signature.FnDsaFixedPointMath
+module Cryptography.Signature.FnDsaFixedPointMath
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
 
 signature
     // Unsigned 64-bit bit-level primitives (zero division, zero sign-extension bugs)

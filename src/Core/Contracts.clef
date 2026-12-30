@@ -1,4 +1,4 @@
-module Fidelity.Cryptography.Core.Contracts
+module Cryptography.Core.Contracts
 
 // Core Pure-NTU algebraic contracts: algorithm identities, key custody,
 // provider-selection policy records, and the 7-class cryptographic error taxonomy.
@@ -28,7 +28,7 @@ type KemAlgorithm =
     | WireGuardHybridPsk
 
 // Strictly post-quantum signature portfolio (CRYPTO-ADL-17, CRYPTO-ADL-S02).
-// Classical ECC signatures (P-256, Ed25519) are excluded from Fidelity.Cryptography.
+// Classical ECC signatures (P-256, Ed25519) are excluded from Cryptography.
 type SignatureAlgorithm =
     | MlDsa44
     | MlDsa65

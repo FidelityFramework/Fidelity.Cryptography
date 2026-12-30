@@ -9,9 +9,9 @@
           BFV (65537, + barrettMulBfv65537Verified), and ML-DSA (8380417).
      Returns 0 iff every check passes; non-zero exit code (1..4) identifies the failing phase.
 }///
-module Fidelity.Cryptography.Tests.LatticeModularMcuTests
+module Cryptography.Tests.LatticeModularMcuTests
 
-open Fidelity.Cryptography.Lattice.Modular
+open Cryptography.Lattice.Modular
 
 let refDiv (num: int) (den: int) : int =
     require (num >= 0 && den > 0)

@@ -1,10 +1,10 @@
-module Fidelity.Cryptography.Tests.FnDsaTests
+module Cryptography.Tests.FnDsaTests
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Lattice.Contracts
-open Fidelity.Cryptography.Lattice.Modular
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.FnDsaVerify
+open Cryptography.Core.Contracts
+open Cryptography.Lattice.Contracts
+open Cryptography.Lattice.Modular
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.FnDsaVerify
 
 let literal Q = 12289
 

@@ -12,10 +12,10 @@
              on public ciphertext/plaintext inputs.
      Signature-sealed, gradeZero, zero hardware division, zero floating point, zero exceptions.
 }///
-module Fidelity.Cryptography.Fhe.BfvRing
+module Cryptography.Fhe.BfvRing
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
 
 type BfvError =
     | InvalidBfvParameters

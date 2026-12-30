@@ -1,5 +1,5 @@
 ///{ Native Clef Hardware Provider Capability Records & Driver Integration Contracts (#31, CRYPTO-ADL-16).
-     Binds Fidelity.Cryptography contracts directly onto Fidelity.Platform.Contracts.CryptoHardware:
+     Binds Cryptography contracts directly onto Platform.Contracts.CryptoHardware:
        - Renesas EK-RA6M5 (R7FA6M5BH3CFC, Cortex-M33, FPv5-SP-D16, SCE9):
            * Pinned silicon/manual/board provenance (HW-1.50, DS-1.50, BOARD-1.01).
            * Protected-key custody: non-readable HUK NEVER exported to software AES (UnavailableCapability);
@@ -19,14 +19,14 @@
          timeout/reset cleanup + deterministic `Octets.zeroize` BEFORE buffer release (`DeviceFault` on early release).
      Zero vendor C bindings, zero hardware division, zero exceptions, zero fallbacks.
 }///
-module Fidelity.Cryptography.Providers.HardwareProviders
+module Cryptography.Providers.HardwareProviders
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Mac.HmacSha256
-open Fidelity.Cryptography.Symmetric.Aes256Gcm
-open Fidelity.Cryptography.Providers.Capabilities
-open Fidelity.Platform.Contracts.CryptoHardware
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Mac.HmacSha256
+open Cryptography.Symmetric.Aes256Gcm
+open Cryptography.Providers.Capabilities
+open Platform.Contracts.CryptoHardware
 
 type Sce9KeyCustodyOp =
     | Sce9ExportRawHuk

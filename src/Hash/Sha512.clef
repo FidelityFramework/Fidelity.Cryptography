@@ -4,10 +4,10 @@
      streaming one-/two-/three-part ReadOnlyView<int> entrypoints with deterministic scratch zeroization.
      Signature-sealed, gradeZero (CRYPTO-ADL-01, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Hash.Sha512
+module Cryptography.Hash.Sha512
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Sha256
+open Cryptography.Core.Octets
+open Cryptography.Hash.Sha256
 
 signature
     type Sha512State

@@ -1,18 +1,18 @@
 ///{ First-party Pure-NTU Clef PBKDF2-HMAC-SHA256 / SHA384 / SHA512 (RFC 8018 §5.2, NIST SP 800-132, SafeSSL#25).
-     Built directly over Fidelity.Cryptography.Mac.HmacSha256/384/512 caller-owned stack key pads
+     Built directly over Cryptography.Mac.HmacSha256/384/512 caller-owned stack key pads
      (zero heap allocation inside the iteration loop; exact transitive malloc == free).
      Enforces NIST SP 800-132 normative minimums (iterations >= 1000, salt >= 16 octets, dkLen >= 16 octets),
      explicit upper resource bounds, zero SHA-1/MD5 PRFs, full input/output overlap safety via private staging,
      and deterministic zeroization of all key/salt/chaining/output buffers on every exit and error path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Kdf.Pbkdf2
+module Cryptography.Kdf.Pbkdf2
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Mac.HmacSha256
-open Fidelity.Cryptography.Mac.HmacSha384
-open Fidelity.Cryptography.Mac.HmacSha512
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Mac.HmacSha256
+open Cryptography.Mac.HmacSha384
+open Cryptography.Mac.HmacSha512
 
 signature
     val minIterations : int

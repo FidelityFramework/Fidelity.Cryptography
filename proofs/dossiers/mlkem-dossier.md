@@ -1,7 +1,7 @@
 # ML-KEM 512 / 768 / 1024 (FIPS 203) Tier 2-4 Substantiation Dossier
 
-- **Dossier ID:** `mlkem` (Fidelity.Cryptography#12, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
-- **Clef ProofKernel (`clef.dossier.v1`):** `Fidelity.Cryptography.Kem@0.2.0` (`callableInterfaceDigest=fb57f1fb1e537a28`, `fnCount=163`)
+- **Dossier ID:** `mlkem` (Cryptography#12, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
+- **Clef ProofKernel (`clef.dossier.v1`):** `Cryptography.Kem@0.2.0` (`callableInterfaceDigest=fb57f1fb1e537a28`, `fnCount=163`)
   - **Obligations:** `251/251` static, `0` pending, `0` violated (`admissionVerdict=admitted`)
   - **Contracts:** `257/257` proved (`T2=229`, `T3=0`, `T4=28`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
 - **Independent Rocq Auditor:** `MlKemProofs.MlKemDossier` (`proofs/rocq/mlkem/MlKemDossier.v`) — `8/8` theorems `Closed under the global context`, `0` axioms, `0` `Admitted`, `rocqchk=True`, `fsharpDataRocq=True`, `1` Clef/Rocq lookup tables cross-checked bit-for-bit.

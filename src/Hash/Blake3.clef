@@ -5,10 +5,10 @@
      plus Wrangler-compatible case-preserving Cloudflare Pages Direct Upload asset hashing.
      Signature-sealed, gradeZero, zero width-named surface types, zero .NET/BCL, zero exceptions.
 }///
-module Fidelity.Cryptography.Hash.Blake3
+module Cryptography.Hash.Blake3
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
 
 let literal B3_WORD_MASK = 4294967295
 let literal B3_CHUNK_START = 1

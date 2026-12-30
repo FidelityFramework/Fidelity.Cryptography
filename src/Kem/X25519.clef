@@ -9,10 +9,10 @@
      and deterministic zeroization on every exit path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-12, CRYPTO-ADL-17).
 }///
-module Fidelity.Cryptography.Kem.X25519
+module Cryptography.Kem.X25519
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
 
 signature
     val scalarMultRawInto (scalar32: ReadOnlyView<int>) (uCoord32: ReadOnlyView<int>) (outShared32: View<int>) : Result<unit, CryptoError>

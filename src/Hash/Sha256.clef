@@ -2,9 +2,9 @@
      The word size is an algorithmic modulus (2^32), never a source representation type.
      Signature-sealed, gradeZero, zero hardware division, deterministic Octets.zeroize on working state.
 }///
-module Fidelity.Cryptography.Hash.Sha256
+module Cryptography.Hash.Sha256
 
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Octets
 
 type HashError =
     | InvalidDigestLength

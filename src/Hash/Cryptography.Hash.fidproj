@@ -1,0 +1,28 @@
+[package]
+name = "Cryptography.Hash"
+version = "0.2.0"
+description = "Pure-NTU Clef hash primitives: SHA-256/384/512 (FIPS 180-4), Keccak-f[1600] / SHA-3 / SHAKE / cSHAKE (FIPS 202 / SP 800-185), BLAKE2s/BLAKE2b (RFC 7693), BLAKE3 (hash/keyed/derive_key/XOF), non-cryptographic R2 ETag MD5, and native ReadOnlyView/View entrypoints (CRYPTO-ADL-11, CRYPTO-ADL-12)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Cryptography.Core = { path = "../Core/Cryptography.Core.fidproj" }
+Cryptography.Hash.Keccak = { path = "./Cryptography.Hash.Keccak.fidproj" }
+
+[build]
+output = "fidelity_cryptography_hash"
+output_kind = "library"
+sources = [
+    "Sha256.clef",
+    "Sha512.clef",
+    "Sha384.clef",
+    "Blake2s.clef",
+    "Blake2b.clef",
+    "Blake3.clef",
+    "Md5.clef",
+    "HashViews.clef"
+]

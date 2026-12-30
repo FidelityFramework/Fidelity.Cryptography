@@ -2,11 +2,11 @@
   "schemaVersion": "1.0",
   "status": "proposed-law-inventory-not-an-admitted-proof-package",
   "dossierState": "Open",
-  "issue": "FidelityFramework/Fidelity.Cryptography#25",
-  "package": "Fidelity.Cryptography.Fhe",
+  "issue": "FidelityFramework/Cryptography#25",
+  "package": "Cryptography.Fhe",
   "modules": [
-    "Fidelity.Cryptography.Fhe.BfvEval",
-    "Fidelity.Cryptography.Fhe.Bfv"
+    "Cryptography.Fhe.BfvEval",
+    "Cryptography.Fhe.Bfv"
   ],
   "governingReferences": [
     "CRYPTO-ADL-01",
@@ -33,7 +33,7 @@
       "id": "BFV-SCALAR-OBL-02",
       "tier": "Tier2-cvc5",
       "state": "Open",
-      "statement": "BfvEval.squareCt2 and BfvEval.addCt3Ct2 preserve input ciphertext immutability, enforce strict ProfileId and KeySetId compatibility, and link into Fidelity.Cryptography.Fhe.Eval with zero BfvSecretKey or decrypt symbol references (FHE-ADL-S03)."
+      "statement": "BfvEval.squareCt2 and BfvEval.addCt3Ct2 preserve input ciphertext immutability, enforce strict ProfileId and KeySetId compatibility, and link into Cryptography.Fhe.Eval with zero BfvSecretKey or decrypt symbol references (FHE-ADL-S03)."
     },
     {
       "id": "BFV-SCALAR-OBL-03",

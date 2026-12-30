@@ -4,11 +4,11 @@
      zeroization of key blocks, pad blocks, and hash state on every exit path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Mac.HmacSha512
+module Cryptography.Mac.HmacSha512
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Sha512
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.Sha512
 
 signature
     val keyPadWordCount : int

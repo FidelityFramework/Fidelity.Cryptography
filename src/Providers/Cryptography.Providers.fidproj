@@ -1,0 +1,26 @@
+[package]
+name = "Cryptography.Providers"
+version = "0.2.0"
+description = "Cryptographic provider admission policy, hardware/software capability descriptors, and native Clef EK-RA6M5 SCE9 & AML-S905X-CC-V2 adapter contracts (#31, CRYPTO-ADL-11, CRYPTO-ADL-16)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Cryptography.Core = { path = "../Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../Hash/Cryptography.Hash.fidproj" }
+Cryptography.Mac = { path = "../Mac/Cryptography.Mac.fidproj" }
+Cryptography.Symmetric = { path = "../Symmetric/Cryptography.Symmetric.fidproj" }
+Platform.CryptoHardware = { path = "../../../Platform/Contracts/Platform.CryptoHardware.fidproj" }
+
+[build]
+output = "fidelity_cryptography_providers"
+output_kind = "library"
+sources = [
+    "Capabilities.clef",
+    "Admission.clef",
+    "HardwareProviders.clef"
+]

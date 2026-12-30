@@ -5,10 +5,10 @@
      SAFESSL-ADL-07, SAFESSL-ADL-08).
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Symmetric.AesCore
+module Cryptography.Symmetric.AesCore
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
 
 signature
     type AesScratch

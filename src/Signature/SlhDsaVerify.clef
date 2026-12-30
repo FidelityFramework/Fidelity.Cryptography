@@ -1,5 +1,5 @@
 ///{ Pure-NTU Clef SLH-DSA verification core (FIPS 205 Algorithms 20, 24, 25; #16).
-     Lives in Fidelity.Cryptography.Signature.Verify (CRYPTO-ADL-11, CRYPTO-ADL-15) so constrained
+     Lives in Cryptography.Signature.Verify (CRYPTO-ADL-11, CRYPTO-ADL-15) so constrained
      verification targets link Core + Hash + Lattice + Signature.Verify without keygen or signing.
      Supports all 12 SHA2 and SHAKE 128/192/256 s/f parameter sets, pure SLH-DSA
      (M' = 0x00 || len(ctx) || ctx || M), HashSLH-DSA pre-hash framing
@@ -7,16 +7,16 @@
      and KeyStation standing root cross-endorsement verification (CRYPTO-ADL-08).
      Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Signature.SlhDsaVerify
+module Cryptography.Signature.SlhDsaVerify
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.HashViews
-open Fidelity.Cryptography.Hash.Sha512
-open Fidelity.Cryptography.Hash.Shake
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.MlDsaVerify
-open Fidelity.Cryptography.Signature.SlhDsaCore
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.HashViews
+open Cryptography.Hash.Sha512
+open Cryptography.Hash.Shake
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.MlDsaVerify
+open Cryptography.Signature.SlhDsaCore
 
 signature
     val checkSlhNativePreHashStrength (param: SlhDsaParameterSet) (hashAlg: HashAlgorithm) : bool
@@ -257,7 +257,7 @@ module SlhDsaVerify : gradeZero =
             Octets.zeroize (View.ofArray mPrime)
             res
 
-    // FIPS 205 Algorithm 25 (hash_slh_verify) using native Fidelity.Cryptography.Hash algorithms
+    // FIPS 205 Algorithm 25 (hash_slh_verify) using native Cryptography.Hash algorithms
     // with FIPS 205 §10.2 security-level floor enforcement.
     let verifyPreHash
         (param: SlhDsaParameterSet)

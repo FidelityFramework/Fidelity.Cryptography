@@ -3,9 +3,9 @@
      atomic fail-closed copy, and deterministic secret-buffer zeroization.
      Signature-sealed, gradeZero.
 }///
-module Fidelity.Cryptography.Core.Octets
+module Cryptography.Core.Octets
 
-open Fidelity.Cryptography.Core.Contracts
+open Cryptography.Core.Contracts
 
 signature
     val findInvalidOctet (src: ReadOnlyView<int>) : int

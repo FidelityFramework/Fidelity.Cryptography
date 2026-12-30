@@ -1,6 +1,6 @@
-module Fidelity.Cryptography.Kem.Contracts
+module Cryptography.Kem.Contracts
 
-open Fidelity.Cryptography.Core.Contracts
+open Cryptography.Core.Contracts
 
 // ML-KEM (FIPS 203) parameter-set contracts and deterministic/public separation (CRYPTO-ADL-04).
 // Implementations land in M3 (#10, #11, #12); zero placeholder success paths here.

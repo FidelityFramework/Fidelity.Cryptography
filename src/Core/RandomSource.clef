@@ -1,4 +1,4 @@
-module Fidelity.Cryptography.Core.RandomSource
+module Cryptography.Core.RandomSource
 
 // Entropy-source and deterministic-seed separation contracts (CRYPTO-ADL-04).
 // Deterministic *Internal entrypoints accept explicit seed views strictly for

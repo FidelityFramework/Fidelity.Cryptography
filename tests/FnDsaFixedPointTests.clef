@@ -1,13 +1,13 @@
-module Fidelity.Cryptography.Tests.FnDsaFixedPointTests
+module Cryptography.Tests.FnDsaFixedPointTests
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Random.Drbg
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.SignContracts
-open Fidelity.Cryptography.Signature.FnDsaVerify
-open Fidelity.Cryptography.Signature.FnDsaFixedPointMath
-open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Random.Drbg
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.SignContracts
+open Cryptography.Signature.FnDsaVerify
+open Cryptography.Signature.FnDsaFixedPointMath
+open Cryptography.Signature.FnDsaFixedPoint
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then

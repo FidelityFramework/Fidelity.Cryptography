@@ -5,10 +5,10 @@
      and deterministic zeroization of all keystream/Poly1305 working state on every exit path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+module Cryptography.Symmetric.ChaCha20Poly1305
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
 
 signature
     val chacha20BlockInto (key32: ReadOnlyView<int>) (counter: int) (nonce12: ReadOnlyView<int>) (outBlock64: View<int>) : Result<unit, CryptoError>

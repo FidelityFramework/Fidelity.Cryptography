@@ -1,6 +1,6 @@
-module Fidelity.Cryptography.Providers.Admission
+module Cryptography.Providers.Admission
 
-open Fidelity.Cryptography.Core.Contracts
+open Cryptography.Core.Contracts
 
 // Candidate filtering only. An admitted implementation, actual key handle,
 // nonce reservation and buffer ownership are still required before execution.

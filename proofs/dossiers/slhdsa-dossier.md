@@ -1,7 +1,7 @@
 # SLH-DSA (FIPS 205, 12 SHA2/SHAKE Sets) Tier 2-4 Substantiation Dossier
 
-- **Dossier ID:** `slhdsa` (Fidelity.Cryptography#17, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-08, CRYPTO-ADL-10, CRYPTO-ADL-11, CRYPTO-ADL-12)
-- **Clef ProofKernel (`clef.dossier.v1`):** `Fidelity.Cryptography.Signature@0.2.0` (`callableInterfaceDigest=9d9acf6cfe55deba`, `fnCount=447`)
+- **Dossier ID:** `slhdsa` (Cryptography#17, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-08, CRYPTO-ADL-10, CRYPTO-ADL-11, CRYPTO-ADL-12)
+- **Clef ProofKernel (`clef.dossier.v1`):** `Cryptography.Signature@0.2.0` (`callableInterfaceDigest=9d9acf6cfe55deba`, `fnCount=447`)
   - **Obligations:** `913/1743` static, `830` pending, `0` violated (`admissionVerdict=admitted_with_open_assumptions`)
   - **Contracts:** `355/355` proved (`T2=311`, `T3=0`, `T4=44`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
 - **Independent Rocq Auditor:** `SlhDsaProofs.SlhDsaDossier` (`proofs/rocq/slhdsa/SlhDsaDossier.v`) — `6/6` theorems `Closed under the global context`, `0` axioms, `0` `Admitted`, `rocqchk=True`, `fsharpDataRocq=True`, `0` Clef/Rocq lookup tables + `7` scalar constants cross-checked bit-for-bit.
@@ -87,5 +87,5 @@
 
 ### Programme-Tracked Open Proof Obligations
 - **`OPEN-CLUTCH-PRHL-SLHDSA` (Tier 4b Clutch/Approxis probabilistic game-theory):** Formal SLH-DSA / SPHINCS+ EUF-CMA multi-target tweakable-hash game-hopping reduction in Clutch/Approxis (CRYPTO-ADL-10) consuming discharged T2/T4a/Rocq lemmas as mode-shift hypotheses.
-- **`OPEN-HASH-ARRBOUNDS-83` (Tier 2 transitive Hash ArrBounds):** Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Fidelity.Cryptography.Hash (tracked in Fidelity.Cryptography#83, M1).
-- **`OPEN-SIG-ARRBOUNDS-84` (Tier 2 Signature loop ArrBounds):** Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Fidelity.Cryptography#84, M4).
+- **`OPEN-HASH-ARRBOUNDS-83` (Tier 2 transitive Hash ArrBounds):** Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Cryptography.Hash (tracked in Cryptography#83, M1).
+- **`OPEN-SIG-ARRBOUNDS-84` (Tier 2 Signature loop ArrBounds):** Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Cryptography#84, M4).

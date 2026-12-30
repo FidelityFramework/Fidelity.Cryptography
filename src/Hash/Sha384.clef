@@ -7,11 +7,11 @@
      buffers on every exit path.
      Signature-sealed, gradeZero (CRYPTO-ADL-01, CRYPTO-ADL-12, SafeSSL#2).
 }///
-module Fidelity.Cryptography.Hash.Sha384
+module Cryptography.Hash.Sha384
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Sha256
-open Fidelity.Cryptography.Hash.Sha512
+open Cryptography.Core.Octets
+open Cryptography.Hash.Sha256
+open Cryptography.Hash.Sha512
 
 signature
     type Sha384State

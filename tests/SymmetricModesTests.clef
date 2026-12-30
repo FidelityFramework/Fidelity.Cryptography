@@ -1,12 +1,12 @@
-module Fidelity.Cryptography.Tests.SymmetricModesTests
+module Cryptography.Tests.SymmetricModesTests
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Symmetric.AesCore
-open Fidelity.Cryptography.Symmetric.AesKeyWrap
-open Fidelity.Cryptography.Symmetric.AesCmac
-open Fidelity.Cryptography.Symmetric.AesAeadModes
-open Fidelity.Cryptography.Symmetric.AesAmberModes
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Symmetric.AesCore
+open Cryptography.Symmetric.AesKeyWrap
+open Cryptography.Symmetric.AesCmac
+open Cryptography.Symmetric.AesAeadModes
+open Cryptography.Symmetric.AesAmberModes
 
 let emptySliceArr : int array = Array.zeroCreate 0
 
@@ -1079,7 +1079,7 @@ let runAllTests () : int =
     checkCond counts "neg_aes256_cbc_non_multiple_16_rejected" (isErr InvalidLength rCbcBad1 && wCbcBad1 && isIntErr InvalidLength rCbcBad2 && wCbcBad2)
 
     let expectedPassed = 85
-    Console.writeln $"Fidelity.Cryptography.SymmetricModesTests: passed={counts.[0]} failed={counts.[1]} expected={expectedPassed}"
+    Console.writeln $"Cryptography.SymmetricModesTests: passed={counts.[0]} failed={counts.[1]} expected={expectedPassed}"
     if counts.[1] = 0 && counts.[0] = expectedPassed then 0 else 1
 
 let parseSmallInt (s: string) : int =

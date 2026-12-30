@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible Live OpenSSL 4.1.1 Oracle Cross-Check for SafeSSL#25 Phase 1 (Fidelity.Cryptography.Kdf)
+# Reproducible Live OpenSSL 4.1.1 Oracle Cross-Check for SafeSSL#25 Phase 1 (Cryptography.Kdf)
 # Asserts BOTH CLI `openssl version` and linked libcrypto `OpenSSL_version(OPENSSL_VERSION)` == OpenSSL 4.1.1,
 # and cross-checks PBKDF2-HMAC-SHA256/384/512, scrypt, and Argon2id outputs byte-for-byte.
 set -euo pipefail
 
-BIN="$(realpath "${1:-/home/hhh/repos/Fidelity.Cryptography/tests/build/Fidelity.Cryptography.PasswordKdfTests}")"
+BIN="$(realpath "${1:-/home/hhh/repos/Cryptography/tests/build/Cryptography.PasswordKdfTests}")"
 echo "ORACLE_BINARY=$BIN"
 echo "ORACLE_BINARY_SHA256=$(sha256sum "$BIN" | awk '{print $1}')"
 OSSL_VER="$(openssl version)"

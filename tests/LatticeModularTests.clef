@@ -1,7 +1,7 @@
-module Fidelity.Cryptography.Tests.LatticeModularTests
+module Cryptography.Tests.LatticeModularTests
 
-open Fidelity.Cryptography.Lattice.Contracts
-open Fidelity.Cryptography.Lattice.Modular
+open Cryptography.Lattice.Contracts
+open Cryptography.Lattice.Modular
 
 let modErrTag (e: ModError) : int =
     match e with

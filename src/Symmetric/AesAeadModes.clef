@@ -1,4 +1,4 @@
-///{ Tier Green AEAD symmetric modes in Fidelity.Cryptography (SafeSSL#24, SAFESSL-ADL-00,
+///{ Tier Green AEAD symmetric modes in Cryptography (SafeSSL#24, SAFESSL-ADL-00,
      SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08):
      - AES-192-GCM (NIST SP 800-38D) over constant-time bitsliced AesCore.
      - AES-256-GCM-SIV (RFC 8452) nonce-misuse-resistant AEAD over AesCore + constant-time POLYVAL.
@@ -7,12 +7,12 @@
      Every open path verifies tag in constant time and zeroizes outPlaintext on ANY error.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Symmetric.AesAeadModes
+module Cryptography.Symmetric.AesAeadModes
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Symmetric.AesCore
-open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Symmetric.AesCore
+open Cryptography.Symmetric.ChaCha20Poly1305
 
 signature
     val sealAes192GcmInto (key24: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>

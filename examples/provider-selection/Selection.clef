@@ -1,7 +1,7 @@
-module Fidelity.Cryptography.Examples.ProviderSelection
+module Cryptography.Examples.ProviderSelection
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Providers.Admission
+open Cryptography.Core.Contracts
+open Cryptography.Providers.Admission
 
 // Synthetic fixtures, not capability declarations for any existing device.
 let softwareCandidate = {

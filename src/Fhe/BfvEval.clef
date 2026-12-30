@@ -3,7 +3,7 @@
        - Carries ONLY public parameter profiles, read-only public evaluation context (pk0, pk1),
          and opaque 2-component / 3-component ciphertexts.
        - Imports ZERO secret-key types and exposes ZERO decryption routines; links cleanly into the
-         standalone Fidelity.Cryptography.Fhe.Eval evaluator library without Bfv.clef.
+         standalone Cryptography.Fhe.Eval evaluator library without Bfv.clef.
        - Unrelinearized 2 -> 3 Square computes separate owned output (never clobbering input ct),
          using exact 7-limb lifted scale/round (BfvScale.liftedBfvMulScaleRoundInto) with exact 2*t
          middle-term scaling d1 = round(2*t*(lift(c0)*lift(c1))/q) mod q.
@@ -11,11 +11,11 @@
          ProfileId / KeySetId matching (zero silent cross-context mixing).
      Signature-sealed, gradeZero, zero hardware division, zero floating point, zero exceptions.
 }///
-module Fidelity.Cryptography.Fhe.BfvEval
+module Cryptography.Fhe.BfvEval
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvScale
+open Cryptography.Core.Octets
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvScale
 
 type BfvSecretDistribution =
     | CenteredBinomialEta1

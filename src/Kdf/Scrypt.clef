@@ -1,17 +1,17 @@
 ///{ First-party Pure-NTU Clef scrypt (RFC 7914, SafeSSL#25).
      Implements Salsa20/8 Core, scryptBlockMix, scryptROMix, and internal single-iteration
-     PBKDF2-HMAC-SHA256 over Fidelity.Cryptography.Mac.HmacSha256 caller-owned stack key pads (zero heap
+     PBKDF2-HMAC-SHA256 over Cryptography.Mac.HmacSha256 caller-owned stack key pads (zero heap
      allocation inside Salsa20/8, BlockMix, ROMix, and PBKDF2 loops; exact transitive malloc == free).
      Enforces power-of-2 N >= 2, r >= 1, p >= 1, overflow-safe explicit memory resource budgets,
      full input/output overlap safety via private staging, and deterministic zeroization of all
      work arrays (B, V, X, Y, Salsa20 scratch, HMAC key state, output staging) on every exit path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Kdf.Scrypt
+module Cryptography.Kdf.Scrypt
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Mac.HmacSha256
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Mac.HmacSha256
 
 signature
     val defaultMaxMemBytes : int

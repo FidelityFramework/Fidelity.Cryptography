@@ -2,9 +2,9 @@
      built over Pure-NTU Clef Keccak-f[1600] and native ReadOnlyView<int> / View<int> (CRYPTO-ADL-12).
      Signature-sealed, gradeZero, deterministic state zeroization on one-shot paths.
 }///
-module Fidelity.Cryptography.Hash.Shake
+module Cryptography.Hash.Shake
 
-open Fidelity.Cryptography.Hash.Keccak
+open Cryptography.Hash.Keccak
 
 signature
     val sha3_256WithState (st: KeccakState) (input: ReadOnlyView<int>) (digest32: View<int>) : Result<unit, KeccakError>

@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.FnDsaQuireTests"
+name = "Cryptography.FnDsaQuireTests"
 version = "0.2.0"
 description = "Native Clef comparative benchmark and discriminating control harness for Posit/Quire exact accumulation vs stepwise 64.64 fixed-point Falcon dot products (#23, CRYPTO-ADL-09)."
 
@@ -12,11 +12,11 @@ arch = "x86_64"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Signature.FnDsaQuire = { path = "../src/Signature/Fidelity.Cryptography.Signature.FnDsaQuire.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Signature.FnDsaQuire = { path = "../src/Signature/Cryptography.Signature.FnDsaQuire.fidproj" }
 
 [build]
-output = "Fidelity.Cryptography.FnDsaQuireTests"
+output = "Cryptography.FnDsaQuireTests"
 output_kind = "executable"
 sources = [
     "FnDsaQuireTests.clef"

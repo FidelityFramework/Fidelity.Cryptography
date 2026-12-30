@@ -3,12 +3,12 @@
      across SHA-256, BLAKE3, and non-cryptographic MD5 while preserving existing array APIs.
      Signature-sealed, gradeZero.
 }///
-module Fidelity.Cryptography.Hash.HashViews
+module Cryptography.Hash.HashViews
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Sha256
-open Fidelity.Cryptography.Hash.Blake3
-open Fidelity.Cryptography.Hash.Md5
+open Cryptography.Core.Octets
+open Cryptography.Hash.Sha256
+open Cryptography.Hash.Blake3
+open Cryptography.Hash.Md5
 
 signature
     val sha256ViewInto (input: ReadOnlyView<int>) (digest: View<int>) : Result<unit, HashError>

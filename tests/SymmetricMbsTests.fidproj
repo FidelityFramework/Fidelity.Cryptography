@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.SymmetricMbsTests"
+name = "Cryptography.SymmetricMbsTests"
 version = "0.2.0"
 description = "Native Pure-NTU Clef validation harness for HMAC-SHA256, HKDF-SHA256, SP 800-90A DRBG, ChaCha20-Poly1305, and software AES-256-GCM / MBS sealing (#27)"
 
@@ -10,15 +10,15 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
-Fidelity.Cryptography.Mac = { path = "../src/Mac/Fidelity.Cryptography.Mac.fidproj" }
-Fidelity.Cryptography.Kdf = { path = "../src/Kdf/Fidelity.Cryptography.Kdf.fidproj" }
-Fidelity.Cryptography.Symmetric = { path = "../src/Symmetric/Fidelity.Cryptography.Symmetric.fidproj" }
-Fidelity.Cryptography.Mbs.Linux = { path = "../src/Symmetric/Fidelity.Cryptography.Mbs.Linux.fidproj" }
-Fidelity.Cryptography.Random = { path = "../src/Random/Fidelity.Cryptography.Random.fidproj" }
-Fidelity.Platform.DurableStorage = { path = "../../Fidelity.Platform/Contracts/Fidelity.Platform.DurableStorage.fidproj" }
-Fidelity.Platform.Storage.Linux = { path = "../../Fidelity.Platform/Environments/Linux/x86_64/Storage/Fidelity.Platform.Storage.Linux.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../src/Hash/Cryptography.Hash.fidproj" }
+Cryptography.Mac = { path = "../src/Mac/Cryptography.Mac.fidproj" }
+Cryptography.Kdf = { path = "../src/Kdf/Cryptography.Kdf.fidproj" }
+Cryptography.Symmetric = { path = "../src/Symmetric/Cryptography.Symmetric.fidproj" }
+Cryptography.Mbs.Linux = { path = "../src/Symmetric/Cryptography.Mbs.Linux.fidproj" }
+Cryptography.Random = { path = "../src/Random/Cryptography.Random.fidproj" }
+Platform.DurableStorage = { path = "../../Platform/Contracts/Platform.DurableStorage.fidproj" }
+Platform.Storage.Linux = { path = "../../Platform/Environments/Linux/x86_64/Storage/Platform.Storage.Linux.fidproj" }
 
 [build]
 output = "SymmetricMbsTests"

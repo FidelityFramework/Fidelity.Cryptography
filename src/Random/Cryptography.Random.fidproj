@@ -1,0 +1,23 @@
+[package]
+name = "Cryptography.Random"
+version = "0.2.0"
+description = "First-party Pure-NTU Clef SP 800-90A Rev. 1 DRBGs (HMAC_DRBG SHA-256 and CTR_DRBG AES-256) with SP 800-90B health tripwires and fail-closed RandomSource fault propagation (#27, CRYPTO-ADL-04, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Cryptography.Core = { path = "../Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../Hash/Cryptography.Hash.fidproj" }
+Cryptography.Mac = { path = "../Mac/Cryptography.Mac.fidproj" }
+Cryptography.Symmetric = { path = "../Symmetric/Cryptography.Symmetric.fidproj" }
+
+[build]
+output = "fidelity_cryptography_random"
+output_kind = "library"
+sources = [
+    "Drbg.clef"
+]

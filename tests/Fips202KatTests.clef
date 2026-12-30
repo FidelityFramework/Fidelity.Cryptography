@@ -1,8 +1,8 @@
-module Fidelity.Cryptography.Tests.Fips202KatTests
+module Cryptography.Tests.Fips202KatTests
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Keccak
-open Fidelity.Cryptography.Hash.Shake
+open Cryptography.Core.Octets
+open Cryptography.Hash.Keccak
+open Cryptography.Hash.Shake
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then

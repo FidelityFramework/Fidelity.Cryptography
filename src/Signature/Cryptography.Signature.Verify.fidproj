@@ -1,0 +1,27 @@
+[package]
+name = "Cryptography.Signature.Verify"
+version = "0.2.0"
+description = "Verify-only post-quantum and classical signature contracts for constrained targets (ML-DSA, SLH-DSA, FN-DSA.Verify; CRYPTO-ADL-11, CRYPTO-ADL-15)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Cryptography.Core = { path = "../Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../Hash/Cryptography.Hash.fidproj" }
+Cryptography.Lattice = { path = "../Lattice/Cryptography.Lattice.fidproj" }
+
+[build]
+output = "fidelity_cryptography_signature_verify"
+output_kind = "library"
+sources = [
+    "VerifyContracts.clef",
+    "MlDsaRing.clef",
+    "MlDsaVerify.clef",
+    "SlhDsaCore.clef",
+    "SlhDsaVerify.clef",
+    "FnDsaVerify.clef"
+]

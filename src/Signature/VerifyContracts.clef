@@ -1,6 +1,6 @@
-module Fidelity.Cryptography.Signature.VerifyContracts
+module Cryptography.Signature.VerifyContracts
 
-open Fidelity.Cryptography.Core.Contracts
+open Cryptography.Core.Contracts
 
 // Verify-only signature contracts (CRYPTO-ADL-11, CRYPTO-ADL-15).
 // Constrained targets (e.g., EK-RA6M5 Cortex-M33 running FN-DSA.Verify) link only

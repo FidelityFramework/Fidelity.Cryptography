@@ -4,11 +4,11 @@
      zero hardware division, and deterministic zeroization of PRK and chaining blocks on every exit path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Kdf.HkdfSha256
+module Cryptography.Kdf.HkdfSha256
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Mac.HmacSha256
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Mac.HmacSha256
 
 signature
     val extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk32: View<int>) : Result<unit, CryptoError>

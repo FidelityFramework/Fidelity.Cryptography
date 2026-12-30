@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.0",
-  "component": "Fidelity.Cryptography.Merkle",
+  "component": "Cryptography.Merkle",
   "issue": 29,
   "milestone": "M6",
   "status": "proposed-law-inventory-not-an-admitted-proof-package",

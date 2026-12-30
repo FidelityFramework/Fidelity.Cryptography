@@ -13,10 +13,10 @@
        3 = MalformedSignature
        4 = InvalidContextLength
 }///
-module Fidelity.Cryptography.Signature.FnDsaVerifyMcu
+module Cryptography.Signature.FnDsaVerifyMcu
 
-open Fidelity.Cryptography.Hash.KeccakMcu
-open Fidelity.Cryptography.Lattice.Modular
+open Cryptography.Hash.KeccakMcu
+open Cryptography.Lattice.Modular
 
 signature
     val outcomeValid : int

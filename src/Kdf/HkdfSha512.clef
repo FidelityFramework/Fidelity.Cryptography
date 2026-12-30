@@ -4,11 +4,11 @@
      of intermediate buffers on every exit path.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Kdf.HkdfSha512
+module Cryptography.Kdf.HkdfSha512
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Mac.HmacSha512
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Mac.HmacSha512
 
 signature
     val extractInto (salt: ReadOnlyView<int>) (ikm: ReadOnlyView<int>) (outPrk64: View<int>) : Result<unit, CryptoError>

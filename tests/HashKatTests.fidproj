@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.HashKatTests"
+name = "Cryptography.HashKatTests"
 version = "0.2.0"
 description = "Official KAT and fail-closed negative test harness for pure-NTU BLAKE3 and MD5 primitives (#32)"
 
@@ -10,8 +10,8 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../src/Hash/Cryptography.Hash.fidproj" }
 
 [build]
 output = "HashKatTests"

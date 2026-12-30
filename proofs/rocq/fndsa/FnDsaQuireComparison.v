@@ -1,8 +1,8 @@
-(** Fidelity.Cryptography Tier 3 Independent Rocq Proof for Posit/Quire Exact-Accumulation Comparison (#23).
+(** Cryptography Tier 3 Independent Rocq Proof for Posit/Quire Exact-Accumulation Comparison (#23).
     Governing references:
       - clef-lang-spec/spec/numeric-selection.md §8, §10.2.1 (Quire adequacy), §10.3 (Arithmetic construction
         contracts), §10.3.2 (Exact accumulation and merge), §10.5.1 (Obligations by arithmetic family).
-      - Fidelity.Cryptography wiki: Numeric-Selection-and-Fixed-Point-Falcon (CRYPTO-ADL-09).
+      - Cryptography wiki: Numeric-Selection-and-Fixed-Point-Falcon (CRYPTO-ADL-09).
     Zero axioms and zero incomplete proofs, verified by rocq check -norec and FSharp.Data.Rocq:
       1. Exact inductive dot-product error enclosure (`exact_accumulation_dot_product_enclosure`):
            |S_hat - sum(a_i * b_i)| <= rho + sum(|a_i| * beta_i + |b_i| * alpha_i + alpha_i * beta_i).

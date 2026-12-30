@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.Fips202KatTests"
+name = "Cryptography.Fips202KatTests"
 version = "0.2.0"
 description = "Native Pure-NTU Clef FIPS 202 (Keccak-f[1600], SHA3-256, SHA3-512, SHAKE128, SHAKE256) KAT, snapshot vs advancing XOF cursor, and negative test harness (#6)"
 
@@ -10,8 +10,8 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../src/Hash/Cryptography.Hash.fidproj" }
 
 [build]
 output = "Fips202KatTests"

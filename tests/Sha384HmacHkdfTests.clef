@@ -1,16 +1,16 @@
-module Fidelity.Cryptography.Tests.Sha384HmacHkdfTests
+module Cryptography.Tests.Sha384HmacHkdfTests
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Sha256
-open Fidelity.Cryptography.Hash.Sha384
-open Fidelity.Cryptography.Hash.Sha512
-open Fidelity.Cryptography.Mac.HmacSha384
-open Fidelity.Cryptography.Mac.HmacSha512
-open Fidelity.Cryptography.Kdf.HkdfSha256
-open Fidelity.Cryptography.Kdf.HkdfSha384
-open Fidelity.Cryptography.Kdf.HkdfSha512
-open Fidelity.Cryptography.Kdf.Tls13Hkdf
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.Sha256
+open Cryptography.Hash.Sha384
+open Cryptography.Hash.Sha512
+open Cryptography.Mac.HmacSha384
+open Cryptography.Mac.HmacSha512
+open Cryptography.Kdf.HkdfSha256
+open Cryptography.Kdf.HkdfSha384
+open Cryptography.Kdf.HkdfSha512
+open Cryptography.Kdf.Tls13Hkdf
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then

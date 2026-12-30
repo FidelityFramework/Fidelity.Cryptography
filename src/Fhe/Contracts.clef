@@ -1,6 +1,6 @@
-module Fidelity.Cryptography.Fhe.Contracts
+module Cryptography.Fhe.Contracts
 
-open Fidelity.Cryptography.Core.Contracts
+open Cryptography.Core.Contracts
 
 // First-party BFV contracts for HelloFHE (CRYPTO-ADL-06).
 // Worker evaluators hold EvaluatorOnly contracts with no decryption capability.

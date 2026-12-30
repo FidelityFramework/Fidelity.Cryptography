@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Reproducible Live OpenSSL 4.1.1 Oracle Cross-Check for SafeSSL#24
-# Cross-checks Fidelity.Cryptography symmetric modes byte-for-byte against live OpenSSL 4.1.1:
+# Cross-checks Cryptography symmetric modes byte-for-byte against live OpenSSL 4.1.1:
 #   AES-256-KW, AES-256-KWP, AES-256-CMAC, AES-192-GCM, AES-128-GCM, AES-256-GCM-SIV,
 #   AES-256-CCM, AES-256-XTS (full + CTS), AES-256-CTR, and decrypt-only AES-256-CBC (PKCS#7).
 set -euo pipefail
 
-BIN="$(realpath "${1:-/home/hhh/repos/Fidelity.Cryptography/tests/build/Fidelity.Cryptography.SymmetricModesTests}")"
+BIN="$(realpath "${1:-/home/hhh/repos/Cryptography/tests/build/Cryptography.SymmetricModesTests}")"
 OSSL_VER="$(openssl version)"
 echo "OPENSSL_VERSION=$OSSL_VER"
 echo "$OSSL_VER" | grep -q "^OpenSSL 4\.1\.1 "
@@ -224,7 +224,7 @@ run_check "aes256_ctr_20b" "\"$BIN\" --ctr \"$K32\" \"$IV16\" \"$PT20\"" "\"$TMP
 ZERO32=0000000000000000000000000000000000000000000000000000000000000000
 run_check "aes256_ctr_128bit_wrap" "\"$BIN\" --ctr \"$K32\" ffffffffffffffffffffffffffffffff \"$ZERO32\"" "\"$TMPDIR/evp_oracle\" ctr \"$K32\" ffffffffffffffffffffffffffffffff \"$ZERO32\""
 
-# 19-20. Decrypt-Only AES-256-CBC (OpenSSL 4.1.1 encrypts with PKCS#7 -> Fidelity.Cryptography decrypts & unpads!)
+# 19-20. Decrypt-Only AES-256-CBC (OpenSSL 4.1.1 encrypts with PKCS#7 -> Cryptography decrypts & unpads!)
 CBC_CT5=$("$TMPDIR/evp_oracle" cbc-enc "$K32" "$IV16" "$PT5")
 echo "ORACLE_CBC_CT_HEX [aes256_cbc_pkcs7_5b]: $CBC_CT5"
 run_check "aes256_cbc_pkcs7_5b" "\"$BIN\" --cbc-dec \"$K32\" \"$IV16\" \"$CBC_CT5\"" "printf '%s\n' \"$PT5\""

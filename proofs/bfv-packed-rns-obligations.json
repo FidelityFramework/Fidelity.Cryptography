@@ -4,9 +4,9 @@
   "status": "proposed-law-inventory-not-an-admitted-proof-package",
   "dossierState": "Open",
   "governingAuthority": [
-    "https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/26",
-    "https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Implementation-and-Acceptance",
-    "https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Architectural-Decision-Ledger"
+    "https://forge.brdpt.dev/FidelityFramework/Cryptography/issues/26",
+    "https://forge.brdpt.dev/FidelityFramework/HelloFHE/wiki/Implementation-and-Acceptance",
+    "https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Architectural-Decision-Ledger"
   ],
   "proofPipeline": "CCS/Baker -> Alex -> Composer batched cvc5 (Tier 1-3 lemmas) -> mode shift -> Tier 4 Rocq (no cold-start standalone proofs)",
   "obligations": [

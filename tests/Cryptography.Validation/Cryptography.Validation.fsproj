@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Cryptography.Validation</RootNamespace>
+    <AssemblyName>Cryptography.Validation</AssemblyName>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../../FSharp.Data.Rocq/src/FSharp.Data.Rocq/FSharp.Data.Rocq.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="FsiRunner.fs" />
+    <Compile Include="ProviderSelectionSuite.fs" />
+    <Compile Include="HardwareProvidersSuite.fs" />
+    <Compile Include="Sha256ArithmeticSuite.fs" />
+    <Compile Include="ManifestVerifierSuite.fs" />
+    <Compile Include="Fips202DifferentialSuite.fs" />
+    <Compile Include="LatticeModularSuite.fs" />
+    <Compile Include="LatticeDossierSuite.fs" />
+    <Compile Include="MlKemAcvpSuite.fs" />
+    <Compile Include="MlDsaAcvpSuite.fs" />
+    <Compile Include="SlhDsaAcvpSuite.fs" />
+    <Compile Include="FnDsaFixedPointSuite.fs" />
+    <Compile Include="FnDsaMcuQualificationSuite.fs" />
+    <Compile Include="FnDsaQuireComparisonSuite.fs" />
+    <Compile Include="PrimitiveDossierSuite.fs" />
+    <Compile Include="FnDsaKatSuite.fs" />
+    <Compile Include="SymmetricMbsSuite.fs" />
+    <Compile Include="HybridTransportSuite.fs" />
+    <Compile Include="MerkleSuite.fs" />
+    <Compile Include="BfvRingScaleSuite.fs" />
+    <Compile Include="BfvSuite.fs" />
+    <Compile Include="BfvPackedSuite.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+</Project>

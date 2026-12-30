@@ -7,7 +7,7 @@
          i32 arithmetic sign-extension on 32-bit ARMv8-M while staying bit-identical on 64-bit hosts.
        - Zero hardware division, zero floating point, deterministic scratch zeroization.
 }///
-module Fidelity.Cryptography.Hash.KeccakMcu
+module Cryptography.Hash.KeccakMcu
 
 signature
     val permuteLanesInPlace (aLo: int array) (aHi: int array) : unit

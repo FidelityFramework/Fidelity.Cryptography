@@ -14,20 +14,20 @@
          hooks (CRYPTO-ADL-04), and SP 800-90A CTR_DRBG signing with zero fallback.
      Zero floating point, zero hardware div/idiv, deterministic zeroization on every exit path.
 }///
-module Fidelity.Cryptography.Signature.FnDsaFixedPoint
+module Cryptography.Signature.FnDsaFixedPoint
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Keccak
-open Fidelity.Cryptography.Mac.HmacSha256
-open Fidelity.Cryptography.Symmetric.Aes256Gcm
-open Fidelity.Cryptography.Random.Drbg
-open Fidelity.Cryptography.Lattice.Contracts
-open Fidelity.Cryptography.Lattice.Modular
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.SignContracts
-open Fidelity.Cryptography.Signature.FnDsaVerify
-open Fidelity.Cryptography.Signature.FnDsaFixedPointMath
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.Keccak
+open Cryptography.Mac.HmacSha256
+open Cryptography.Symmetric.Aes256Gcm
+open Cryptography.Random.Drbg
+open Cryptography.Lattice.Contracts
+open Cryptography.Lattice.Modular
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.SignContracts
+open Cryptography.Signature.FnDsaVerify
+open Cryptography.Signature.FnDsaFixedPointMath
 
 type NtruKeyCheckOutcome =
     | NtruKeyAdmitted

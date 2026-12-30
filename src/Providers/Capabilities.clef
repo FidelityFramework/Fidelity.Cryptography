@@ -1,9 +1,9 @@
-module Fidelity.Cryptography.Providers.Capabilities
+module Cryptography.Providers.Capabilities
 
-open Fidelity.Cryptography.Core.Contracts
+open Cryptography.Core.Contracts
 
 // Hardware and software provider capability declarations (Architecture and Package Ownership).
-// Native Fidelity.Platform peripheral drivers bind through these contracts; zero C/Farscape bindings.
+// Native Platform peripheral drivers bind through these contracts; zero C/Farscape bindings.
 
 type ProviderForm =
     | PureClefSoftware

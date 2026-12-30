@@ -5,9 +5,9 @@
      Explicitly separates non-consuming snapshotDigestInto from advancing XOF squeezeInto cursor.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Hash.Keccak
+module Cryptography.Hash.Keccak
 
-open Fidelity.Cryptography.Core.Octets
+open Cryptography.Core.Octets
 
 type KeccakMode =
     | ModeSha3_256

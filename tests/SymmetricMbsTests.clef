@@ -1,17 +1,17 @@
-module Fidelity.Cryptography.Tests.SymmetricMbsTests
+module Cryptography.Tests.SymmetricMbsTests
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Core.RandomSource
-open Fidelity.Cryptography.Mac.HmacSha256
-open Fidelity.Cryptography.Kdf.HkdfSha256
-open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
-open Fidelity.Cryptography.Symmetric.Aes256Gcm
-open Fidelity.Cryptography.Symmetric.MbsSealing
-open Fidelity.Cryptography.Symmetric.MbsDurableStore
-open Fidelity.Cryptography.Random.Drbg
-open Fidelity.Platform.Contracts.DurableStorage
-open Fidelity.Platform.Storage.Linux.PosixDurableStore
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Core.RandomSource
+open Cryptography.Mac.HmacSha256
+open Cryptography.Kdf.HkdfSha256
+open Cryptography.Symmetric.ChaCha20Poly1305
+open Cryptography.Symmetric.Aes256Gcm
+open Cryptography.Symmetric.MbsSealing
+open Cryptography.Symmetric.MbsDurableStore
+open Cryptography.Random.Drbg
+open Platform.Contracts.DurableStorage
+open Platform.Storage.Linux.PosixDurableStore
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then
@@ -1410,7 +1410,7 @@ let runMbsTableExhaustProbe () : int =
     else 1
 
 // Platform-backed MBS durable persistence & real power-cut store-discard rebuild suite (#59).
-// Exercises Fidelity.Platform.Storage.Linux (creat/write/fsync/rename + dir fsync) across every
+// Exercises Platform.Storage.Linux (creat/write/fsync/rename + dir fsync) across every
 // 5-step boundary, mid-rekey crash, §9.10 target freshness statements, and tamper/truncation negatives.
 let runMbsDurablePowercutProbe (baseDir: string) : int =
     let st : int array = Array.zeroCreate 2
@@ -1778,7 +1778,7 @@ let runMbsDurableReopenCheck (storeDir: string) : int =
             Console.writeln "MBS_DURABLE_REOPEN_MISMATCH"
             1
 
-// Verify HMAC-authenticated non-secret per-slot public attribute header (#103 / Fidelity.Storage#30).
+// Verify HMAC-authenticated non-secret per-slot public attribute header (#103 / Storage#30).
 let runMbsPublicAttrHeaderTests (baseDir: string) : int =
     let st : int array = Array.zeroCreate 2
     let key1 = hexToBytes "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30"

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Reproducible Live OpenSSL 4.1.1 Oracle Cross-Check for SafeSSL#21
-# Verifies Fidelity.Cryptography BLAKE2b (unkeyed 512 + keyed BLAKE2BMAC 32/64) and
+# Verifies Cryptography BLAKE2b (unkeyed 512 + keyed BLAKE2BMAC 32/64) and
 # NIST SP 800-185 KMAC128/KMAC256/KMACXOF128/KMACXOF256 byte-for-byte against OpenSSL 4.1.1.
 set -euo pipefail
 
-BIN="$(realpath "${1:-/home/hhh/repos/Fidelity.Cryptography/tests/build/Fidelity.Cryptography.Blake3Blake2bKmacTests}")"
+BIN="$(realpath "${1:-/home/hhh/repos/Cryptography/tests/build/Cryptography.Blake3Blake2bKmacTests}")"
 OSSL_VER="$(openssl version)"
 echo "OPENSSL_VERSION=$OSSL_VER"
 echo "$OSSL_VER" | grep -q "^OpenSSL 4\.1\.1 "

@@ -1,4 +1,4 @@
-module Fidelity.Cryptography.Lattice.Contracts
+module Cryptography.Lattice.Contracts
 
 // Separate NTT and modular-reduction ring contracts (CRYPTO-ADL-03, CRYPTO-ADL-06).
 // Never reuse a transform whose modulus, root order, or reduction range differs.

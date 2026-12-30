@@ -2,7 +2,7 @@
   "schema": "fidelity.cryptography.dossier.v1",
   "dossierId": "mlkem",
   "title": "ML-KEM 512 / 768 / 1024 (FIPS 203) Tier 2-4 Substantiation Dossier",
-  "issueRef": "Fidelity.Cryptography#12",
+  "issueRef": "Cryptography#12",
   "adlRefs": [
     "CRYPTO-ADL-01",
     "CRYPTO-ADL-02",
@@ -24,7 +24,7 @@
   },
   "clefProofKernel": {
     "schema": "clef.dossier.v1",
-    "package": "Fidelity.Cryptography.Kem@0.2.0",
+    "package": "Cryptography.Kem@0.2.0",
     "callableInterfaceDigest": "fb57f1fb1e537a28",
     "fnCount": 163,
     "obligationsTotal": 251,

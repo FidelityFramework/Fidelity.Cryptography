@@ -14,7 +14,7 @@
        3. Pure integer branchless 64x64->128-bit unsigned multiplication (`u64MulHi`, `u64AddCarry`):
             Zero floating point, zero hardware div/idiv, constant-time operand-independent carry chains.
 }///
-module Fidelity.Cryptography.Signature.FnDsaQuireComparison
+module Cryptography.Signature.FnDsaQuireComparison
 
 signature
     type Quire256

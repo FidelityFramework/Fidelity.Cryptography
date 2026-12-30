@@ -1,15 +1,15 @@
 ///{ Pure-NTU Clef ML-DSA signing and key-generation ring helpers (FIPS 204; #13, #43).
-     Isolated in Fidelity.Cryptography.Signature (outside Fidelity.Cryptography.Signature.Verify)
+     Isolated in Cryptography.Signature (outside Cryptography.Signature.Verify)
      per CRYPTO-ADL-11 so verify-only targets never compile signing codecs or secret samplers.
      Zero hardware division (div/idiv), zero float arithmetic, deterministic scratch zeroization.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int> (CRYPTO-ADL-01, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Signature.MlDsaSignRing
+module Cryptography.Signature.MlDsaSignRing
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Shake
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.MlDsaRing
+open Cryptography.Core.Octets
+open Cryptography.Hash.Shake
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.MlDsaRing
 
 signature
     val power2RoundR1 (v: int) : int

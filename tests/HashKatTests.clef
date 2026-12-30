@@ -1,7 +1,7 @@
-module Fidelity.Cryptography.Tests.HashKatTests
+module Cryptography.Tests.HashKatTests
 
-open Fidelity.Cryptography.Hash.Blake3
-open Fidelity.Cryptography.Hash.Md5
+open Cryptography.Hash.Blake3
+open Cryptography.Hash.Md5
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then

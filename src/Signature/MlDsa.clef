@@ -7,18 +7,18 @@
      all secret/intermediate buffers on every return path.
      Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int> (CRYPTO-ADL-02, CRYPTO-ADL-12).
 }///
-module Fidelity.Cryptography.Signature.MlDsa
+module Cryptography.Signature.MlDsa
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Core.RandomSource
-open Fidelity.Cryptography.Hash.Shake
-open Fidelity.Cryptography.Lattice.Modular
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.SignContracts
-open Fidelity.Cryptography.Signature.MlDsaRing
-open Fidelity.Cryptography.Signature.MlDsaSignRing
-open Fidelity.Cryptography.Signature.MlDsaVerify
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Core.RandomSource
+open Cryptography.Hash.Shake
+open Cryptography.Lattice.Modular
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.SignContracts
+open Cryptography.Signature.MlDsaRing
+open Cryptography.Signature.MlDsaSignRing
+open Cryptography.Signature.MlDsaVerify
 
 signature
     val keygenInternal (param: MlDsaParameterSet) (seed32: ReadOnlyView<int>) (pkOut: View<int>) (skOut: View<int>) : Result<unit, SignError>
@@ -801,7 +801,7 @@ module MlDsa : gradeZero =
                 Octets.zeroize (View.ofArray mPrime)
                 res
 
-    // FIPS 204 Algorithm 4 (HashML-DSA.Sign) using native Fidelity.Cryptography.Hash algorithms
+    // FIPS 204 Algorithm 4 (HashML-DSA.Sign) using native Cryptography.Hash algorithms
     // with FIPS 204 §5.4 security-level floor enforcement.
     let signPreHashInternal
         (param: MlDsaParameterSet)

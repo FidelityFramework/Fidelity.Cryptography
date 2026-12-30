@@ -2,7 +2,7 @@
   "schema": "fidelity.cryptography.dossier.v1",
   "dossierId": "keccak-shake",
   "title": "Keccak-f[1600] / SHA-3 / SHAKE Tier 2-4 Substantiation Dossier",
-  "issueRef": "Fidelity.Cryptography#7",
+  "issueRef": "Cryptography#7",
   "adlRefs": [
     "CRYPTO-ADL-01",
     "CRYPTO-ADL-05",
@@ -21,7 +21,7 @@
   },
   "clefProofKernel": {
     "schema": "clef.dossier.v1",
-    "package": "Fidelity.Cryptography.Hash.Keccak@0.2.0",
+    "package": "Cryptography.Hash.Keccak@0.2.0",
     "callableInterfaceDigest": "8c5563e467cce53d",
     "fnCount": 55,
     "obligationsTotal": 88,

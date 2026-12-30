@@ -1,7 +1,7 @@
 [package]
-name = "Fidelity.Cryptography.MerkleTests"
+name = "Cryptography.MerkleTests"
 version = "0.2.0"
-description = "Native Pure-NTU Clef validation harness for Fidelity.Cryptography.Merkle (IETF PLANTS MTC draft-05, KeyStation offline delegation proofs, EK-RA6M5 wallet trust-update bundles, Cloudflare BYOK checkpoints, #29)"
+description = "Native Pure-NTU Clef validation harness for Cryptography.Merkle (IETF PLANTS MTC draft-05, KeyStation offline delegation proofs, EK-RA6M5 wallet trust-update bundles, Cloudflare BYOK checkpoints, #29)"
 
 [compilation]
 target = "executable"
@@ -10,12 +10,12 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
-Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
-Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
-Fidelity.Cryptography.Signature = { path = "../src/Signature/Fidelity.Cryptography.Signature.fidproj" }
-Fidelity.Cryptography.Merkle = { path = "../src/Merkle/Fidelity.Cryptography.Merkle.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../src/Hash/Cryptography.Hash.fidproj" }
+Cryptography.Lattice = { path = "../src/Lattice/Cryptography.Lattice.fidproj" }
+Cryptography.Signature.Verify = { path = "../src/Signature/Cryptography.Signature.Verify.fidproj" }
+Cryptography.Signature = { path = "../src/Signature/Cryptography.Signature.fidproj" }
+Cryptography.Merkle = { path = "../src/Merkle/Cryptography.Merkle.fidproj" }
 
 [build]
 output = "MerkleTests"

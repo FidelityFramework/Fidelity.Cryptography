@@ -1,0 +1,25 @@
+[package]
+name = "Cryptography.Kem.Hybrid"
+version = "0.2.0"
+description = "Pure-NTU Clef Post-Quantum Hybrid KEMs: wire-slot-only X25519 (RFC 7748), X-Wing (X25519 + ML-KEM-768), and WireGuard IKpsk2 hybrid PSK combiner (CRYPTO-ADL-11, CRYPTO-ADL-17, #28, #47)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Cryptography.Core = { path = "../Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../Hash/Cryptography.Hash.fidproj" }
+Cryptography.Mac = { path = "../Mac/Cryptography.Mac.fidproj" }
+Cryptography.Kdf = { path = "../Kdf/Cryptography.Kdf.fidproj" }
+Cryptography.Kem = { path = "./Cryptography.Kem.fidproj" }
+
+[build]
+output = "fidelity_cryptography_kem_hybrid"
+output_kind = "library"
+sources = [
+    "X25519.clef",
+    "Hybrid.clef"
+]

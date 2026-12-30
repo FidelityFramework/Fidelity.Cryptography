@@ -1,5 +1,5 @@
 ///{ Platform-backed Durable Modular Blob Storage (MBS) Store Controller (#59).
-     Binds pure-NTU MbsSealing to Fidelity.Platform.Storage.Linux.PosixDurableStore:
+     Binds pure-NTU MbsSealing to Platform.Storage.Linux.PosixDurableStore:
        - Initial creation (`createDurableStore`) takes NO caller `LastDurableEpoch` and refuses to overwrite
          an existing persisted store directory (`store.bin` already present -> fail closed).
        - Restart/recovery (`openDurableStore`) takes ONLY `(dirPath, key32)` and loads `KeyEpoch`,
@@ -16,15 +16,15 @@
              BEFORE `step1RekeyResealDurable` can reseal any slot.
            * `step2RekeyCommitDurable`: atomically switches `store.bin` to `(newKeyEpoch, newKey32)` in one
              atomic POSIX rename.
-       - Exposes §9.10 `TargetFreshnessStatement` directly from `Fidelity.Platform.Storage.Linux.PosixDurableStore`.
+       - Exposes §9.10 `TargetFreshnessStatement` directly from `Platform.Storage.Linux.PosixDurableStore`.
 }///
-module Fidelity.Cryptography.Symmetric.MbsDurableStore
+module Cryptography.Symmetric.MbsDurableStore
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Symmetric.MbsSealing
-open Fidelity.Platform.Contracts.DurableStorage
-open Fidelity.Platform.Storage.Linux.PosixDurableStore
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Symmetric.MbsSealing
+open Platform.Contracts.DurableStorage
+open Platform.Storage.Linux.PosixDurableStore
 
 /// Initial creation parameters for a brand-new durable MBS store.
 /// Deliberately carries NO `LastDurableEpoch` field: existing stores MUST be opened via `openDurableStore`,

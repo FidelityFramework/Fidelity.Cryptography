@@ -2,11 +2,11 @@
   "schemaVersion": "1.0",
   "status": "proposed-law-inventory-not-an-admitted-proof-package",
   "dossierState": "Open",
-  "issue": "FidelityFramework/Fidelity.Cryptography#24",
-  "package": "Fidelity.Cryptography.Fhe",
+  "issue": "FidelityFramework/Cryptography#24",
+  "package": "Cryptography.Fhe",
   "modules": [
-    "Fidelity.Cryptography.Fhe.BfvRing",
-    "Fidelity.Cryptography.Fhe.BfvScale"
+    "Cryptography.Fhe.BfvRing",
+    "Cryptography.Fhe.BfvScale"
   ],
   "governingReferences": [
     "CRYPTO-ADL-01",

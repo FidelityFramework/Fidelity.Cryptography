@@ -7,7 +7,7 @@ The source is a development scaffold. A native `abc` example passed with the loc
 ## Operation
 
 ```clef
-open Fidelity.Cryptography.Hash.Sha256
+open Cryptography.Hash.Sha256
 
 let message: int array = [| 97; 98; 99 |]
 let digest: int array = Array.zeroCreate 32
@@ -26,7 +26,7 @@ Each call allocates a state of eight elements, a schedule of 64 elements and a f
 
 ## Arithmetic evidence
 
-The algorithm follows the SHA-256 definitions in [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) and will publish its Tier 2-4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt` + `.NET` NIST ACVP KATs) under [Issue #2](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/issues/2).
+The algorithm follows the SHA-256 definitions in [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) and will publish its Tier 2-4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt` + `.NET` NIST ACVP KATs) under [Issue #2](https://forge.brdpt.dev/FidelityFramework/Cryptography/issues/2).
 
 The next proof work has concrete premises:
 
@@ -41,11 +41,11 @@ The next proof work has concrete premises:
 | Mutable arrays | Index bounds, distinct workspaces and state invariants survive every update |
 | Target lowering | Shifts, signedness and each explicit modulus preserve the established arithmetic |
 
-Clef must establish its own correspondence to an admitted FIPS 180-4 specification in managed Rocq and carry the applicable premises into the program hypergraph (see [Clef Proof Plan and Substantiation Dossiers](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)).
+Clef must establish its own correspondence to an admitted FIPS 180-4 specification in managed Rocq and carry the applicable premises into the program hypergraph (see [Clef Proof Plan and Substantiation Dossiers](https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Clef-Proof-Plan-and-Substantiation-Dossiers)).
 
 ## Focused checks (typed F# / `.NET` validation harness -- `#1`)
 
-The typed F# / `.NET` validation harness (`tests/Fidelity.Cryptography.Validation`, run via `dotnet run --project tests/Fidelity.Cryptography.Validation -- --sha256` under a Bozzetto lease) replaces the retired Python script (`#1`) and verifies official FIPS 180-4 SHA-256 KATs, boundary lengths, seeded differential inputs against `.NET` SHA-256, exact-reason rejection cases, an aliased destination case, and fault-injection negative controls under exact-integer semantics (`bigint`). Full NIST ACVP / Substantiation Dossier coverage is tracked in `#2` and `#4`.
+The typed F# / `.NET` validation harness (`tests/Cryptography.Validation`, run via `dotnet run --project tests/Cryptography.Validation -- --sha256` under a Bozzetto lease) replaces the retired Python script (`#1`) and verifies official FIPS 180-4 SHA-256 KATs, boundary lengths, seeded differential inputs against `.NET` SHA-256, exact-reason rejection cases, an aliased destination case, and fault-injection negative controls under exact-integer semantics (`bigint`). Full NIST ACVP / Substantiation Dossier coverage is tracked in `#2` and `#4`.
 
 ## Native example
 

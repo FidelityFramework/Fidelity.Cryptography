@@ -8,9 +8,9 @@
          4-way all-limb merged) outputs for exact .NET BigInteger cross-checking.
        - `--bench-step <n> <aHex> <bHex> <reps>` / `--bench-quire <n> <aHex> <bHex> <reps>`: separate live timing.
 }///
-module Fidelity.Cryptography.Tests.FnDsaQuireTests
+module Cryptography.Tests.FnDsaQuireTests
 
-open Fidelity.Cryptography.Signature.FnDsaQuireComparison
+open Cryptography.Signature.FnDsaQuireComparison
 
 let hexNibble (c: int) : int =
     if c >= 48 && c <= 57 then c - 48

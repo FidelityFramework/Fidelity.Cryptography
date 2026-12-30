@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.Sha256Example"
+name = "Cryptography.Sha256Example"
 version = "0.2.0"
 description = "Minimal native Clef SHA-256 smoke example linking only Core and Hash"
 
@@ -10,8 +10,8 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Cryptography.Core = { path = "../../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../../src/Hash/Cryptography.Hash.fidproj" }
 
 [build]
 sources = ["Main.clef"]

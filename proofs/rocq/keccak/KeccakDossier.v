@@ -1,4 +1,4 @@
-(** Fidelity.Cryptography Tier 3-4 Independent Rocq Auditor for Keccak / SHA-3 / SHAKE (#7).
+(** Cryptography Tier 3-4 Independent Rocq Auditor for Keccak / SHA-3 / SHAKE (#7).
     Consumes Tier 1-2 Clef ProofKernel bounds from src/Hash/Keccak.clef & Shake.clef and proves:
       1. FIPS 202 rate/capacity partition (r + c = 200) across all 6 instances.
       2. 5x5 lane index bijection (0 <= x,y < 5 <-> 0 <= x + 5*y < 25).

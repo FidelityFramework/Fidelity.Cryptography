@@ -11,12 +11,12 @@
          explicit epoch rekeying before nonce exhaustion, and authentication-before-release on open.
      Zero hardware division, zero floating point, zero exceptions, zero fallbacks, zero heap allocation.
 }///
-module Fidelity.Cryptography.Symmetric.MbsSealing
+module Cryptography.Symmetric.MbsSealing
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Mac.HmacSha256
-open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Mac.HmacSha256
+open Cryptography.Symmetric.Aes256Gcm
 
 type MbsWritePhase =
     | PhaseInitialized

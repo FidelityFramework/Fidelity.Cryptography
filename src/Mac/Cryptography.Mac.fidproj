@@ -1,0 +1,24 @@
+[package]
+name = "Cryptography.Mac"
+version = "0.2.0"
+description = "First-party Pure-NTU Clef message authentication codes: HMAC-SHA256/384/512 (RFC 2104 / RFC 4231) and NIST SP 800-185 cSHAKE128/256 & KMAC128/256/KMACXOF128/256 (CRYPTO-ADL-01, CRYPTO-ADL-11, CRYPTO-ADL-12)"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Cryptography.Core = { path = "../Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../Hash/Cryptography.Hash.fidproj" }
+
+[build]
+output = "fidelity_cryptography_mac"
+output_kind = "library"
+sources = [
+    "HmacSha256.clef",
+    "HmacSha384.clef",
+    "HmacSha512.clef",
+    "Kmac.clef"
+]

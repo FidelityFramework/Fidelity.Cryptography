@@ -12,7 +12,7 @@
      Note: Manual MagM scale witnesses bridge Clef Tier-2 contracts until native CCS fractional-exponent
      dimension types (`2^-f` units-of-measure) land and wire into the live signer (tracked in OPEN-CCS-FRACTIONAL-SCALE).
 }///
-module Fidelity.Cryptography.Signature.FnDsaFixedPointType2
+module Cryptography.Signature.FnDsaFixedPointType2
 
 // Tagged Type-2 fixed-point real scalar: value = 2^(MagM - 63) * Raw, with |Raw| < 2^63.
 type FxR63 = {

@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.SlhDsaTests"
+name = "Cryptography.SlhDsaTests"
 version = "0.2.0"
 description = "Native Pure-NTU Clef SHA-512 and SLH-DSA (FIPS 205, all 12 SHA2/SHAKE 128/192/256 s/f sets + KeyStation cosigner) verification harness (#16)"
 
@@ -10,11 +10,11 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
-Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
-Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
-Fidelity.Cryptography.Signature = { path = "../src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../src/Hash/Cryptography.Hash.fidproj" }
+Cryptography.Lattice = { path = "../src/Lattice/Cryptography.Lattice.fidproj" }
+Cryptography.Signature.Verify = { path = "../src/Signature/Cryptography.Signature.Verify.fidproj" }
+Cryptography.Signature = { path = "../src/Signature/Cryptography.Signature.fidproj" }
 
 [build]
 output = "SlhDsaTests"

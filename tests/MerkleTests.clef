@@ -1,12 +1,12 @@
-module Fidelity.Cryptography.Tests.MerkleTests
+module Cryptography.Tests.MerkleTests
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.SignContracts
-open Fidelity.Cryptography.Signature.MlDsa
-open Fidelity.Cryptography.Signature.SlhDsa
-open Fidelity.Cryptography.Merkle.MerkleTree
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.SignContracts
+open Cryptography.Signature.MlDsa
+open Cryptography.Signature.SlhDsa
+open Cryptography.Merkle.MerkleTree
 
 let checkTest (st: int array) (cond: bool) (label: string) : unit =
     if cond then

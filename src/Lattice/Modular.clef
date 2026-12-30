@@ -4,9 +4,9 @@
      CRYPTO-ADL-03 (separate per-ring contracts; never conflate incompatible moduli or root orders).
      Signature-sealed, gradeZero.
 }///
-module Fidelity.Cryptography.Lattice.Modular
+module Cryptography.Lattice.Modular
 
-open Fidelity.Cryptography.Lattice.Contracts
+open Cryptography.Lattice.Contracts
 
 signature
     val isCanonical (q: int) (a: int) : bool

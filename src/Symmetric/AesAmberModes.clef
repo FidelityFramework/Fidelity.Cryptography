@@ -1,4 +1,4 @@
-///{ Tier Amber opt-in symmetric primitives in Fidelity.Cryptography (SafeSSL#24,
+///{ Tier Amber opt-in symmetric primitives in Cryptography (SafeSSL#24,
      SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-08, SAFESSL-ADL-10):
      - AES-128-GCM (SP 800-38D): reduced 128-bit key margin (TLS 1.3 baseline interop; blocked under CNSA-2.0/PQ-STRICT).
      - AES-256-XTS (IEEE 1619): unauthenticated storage encryption with CTS and FIPS 140-3 K1 == K2 rejection.
@@ -7,11 +7,11 @@
      SafeSSL wraps every entrypoint behind SafeSSL.Policy opt-in flags and structured SAFESSL_WARN_* codes.
      Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Symmetric.AesAmberModes
+module Cryptography.Symmetric.AesAmberModes
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Symmetric.AesCore
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Symmetric.AesCore
 
 signature
     val sealAes128GcmInto (key16: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<unit, CryptoError>

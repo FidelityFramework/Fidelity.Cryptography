@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Cryptography.FnDsaTests"
+name = "Cryptography.FnDsaTests"
 version = "0.2.0"
 description = "Verify-only native Pure-NTU Clef FN-DSA-512 and FN-DSA-1024 verification harness (q=12289 NTT + SHAKE256; #18, CRYPTO-ADL-14, CRYPTO-ADL-15)"
 
@@ -10,10 +10,10 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../src/Hash/Fidelity.Cryptography.Hash.fidproj" }
-Fidelity.Cryptography.Lattice = { path = "../src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
-Fidelity.Cryptography.Signature.Verify = { path = "../src/Signature/Fidelity.Cryptography.Signature.Verify.fidproj" }
+Cryptography.Core = { path = "../src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../src/Hash/Cryptography.Hash.fidproj" }
+Cryptography.Lattice = { path = "../src/Lattice/Cryptography.Lattice.fidproj" }
+Cryptography.Signature.Verify = { path = "../src/Signature/Cryptography.Signature.Verify.fidproj" }
 
 [build]
 output = "FnDsaTests"

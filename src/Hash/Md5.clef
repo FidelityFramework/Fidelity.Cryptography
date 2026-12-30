@@ -1,11 +1,11 @@
 ///{ Pure-NTU Clef streaming RFC 1321 MD5 message-digest primitive.
      SECURITY NOTICE: NON-CRYPTOGRAPHIC USE ONLY.
      Implemented strictly for Cloudflare R2 single-part S3 ETag content-comparison parity
-     (Fidelity.Cryptography #32). NEVER use MD5 for authentication, digital signatures,
+     (Cryptography #32). NEVER use MD5 for authentication, digital signatures,
      password hashing, or collision-resistant integrity verification.
      Signature-sealed, gradeZero, zero width-named surface types, zero .NET/BCL, zero exceptions.
 }///
-module Fidelity.Cryptography.Hash.Md5
+module Cryptography.Hash.Md5
 
 let literal MD5_WORD_MASK = 4294967295
 let literal MD5_BLOCK_LEN = 64

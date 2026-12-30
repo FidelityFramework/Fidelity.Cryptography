@@ -1,20 +1,20 @@
 ///{ Pure-NTU Clef ML-DSA-44, ML-DSA-65, and ML-DSA-87 verification core (FIPS 204 Algorithms 3, 5, 8; #14).
-     Lives in Fidelity.Cryptography.Signature.Verify (CRYPTO-ADL-11, CRYPTO-ADL-15) so constrained
+     Lives in Cryptography.Signature.Verify (CRYPTO-ADL-11, CRYPTO-ADL-15) so constrained
      verification targets link Core + Hash + Lattice + Signature.Verify without keygen or signing.
      Supports pure ML-DSA (0x00 || len(ctx) || ctx || M), HashML-DSA pre-hash framing
      (0x01 || len(ctx) || ctx || OID || PH(M)), deterministic internal verification, and external-mu mode.
      Strictly rejects malformed public keys, non-canonical hint encodings, out-of-bound z norms,
      and invalid context lengths (> 255). Signature-sealed, gradeZero, native ReadOnlyView<int> / View<int>.
 }///
-module Fidelity.Cryptography.Signature.MlDsaVerify
+module Cryptography.Signature.MlDsaVerify
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.HashViews
-open Fidelity.Cryptography.Hash.Shake
-open Fidelity.Cryptography.Lattice.Modular
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.MlDsaRing
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.HashViews
+open Cryptography.Hash.Shake
+open Cryptography.Lattice.Modular
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.MlDsaRing
 
 signature
     val validateNistPreHashOid (oid11: ReadOnlyView<int>) (digestLen: int) : bool
@@ -93,7 +93,7 @@ module MlDsaVerify : gradeZero =
                 i <- i + 1
             oidOut11.[10] <- leaf
 
-    // Maps native Fidelity.Cryptography.Hash algorithms to their FIPS 204 DER OID and digest byte length.
+    // Maps native Cryptography.Hash algorithms to their FIPS 204 DER OID and digest byte length.
     let writeNativePreHashOid (hashAlg: HashAlgorithm) (oidOut11: View<int>) : Option<int> =
         if View.length oidOut11 <> 11 then
             None
@@ -388,7 +388,7 @@ module MlDsaVerify : gradeZero =
             copyRoToArrAt digest 0 mPrime (2 + ctxLen + 11) digLen
             verifyCore param pk (View.asReadOnly (View.ofArray mPrime)) false sig
 
-    // FIPS 204 Algorithm 5 (HashML-DSA.Verify) using native Fidelity.Cryptography.Hash algorithms
+    // FIPS 204 Algorithm 5 (HashML-DSA.Verify) using native Cryptography.Hash algorithms
     // with FIPS 204 §5.4 security-level floor enforcement.
     let verifyPreHash
         (param: MlDsaParameterSet)
