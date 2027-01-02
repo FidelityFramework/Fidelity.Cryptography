@@ -2,6 +2,8 @@
 
 First-party, **Pure-NTU Clef** cryptography for the Fidelity Framework -- targeting freestanding MCUs (including single-precision-only Cortex-M33), unikernels, desktop/server, and edge/WASM through [Platform](https://forge.brdpt.dev/FidelityFramework/Platform).
 
+[Wiki](https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Home) | [Decision Ledger](https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Architectural-Decision-Ledger.-) | [Architecture](https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Architecture-and-Package-Ownership) | [Roadmap](https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Implementation-Roadmap) | [Issues](https://forge.brdpt.dev/FidelityFramework/Cryptography/issues) | [Milestones](https://forge.brdpt.dev/FidelityFramework/Cryptography/milestones)
+
 This is a **full native Clef port**, not a C/C++ binding exercise (`CRYPTO-ADL-16`). Algorithms are written in Pure-NTU Clef with explicit mathematical moduli (`int`), explicit working regions, and `Result` error returns -- zero exceptions, zero fixed-width source coercions, and zero third-party C/WASM runtimes. Every admitted primitive pairs typed F# / `.NET` NIST ACVP & Wycheproof Known-Answer Tests (KATs) with a mechanically generated Tier 1-4 Substantiation Dossier (`FSharp.Data.Rocq` + Composer `SourceProofReceipt`).
 
 ## Porting Plan: Paul Miller's Noble Suite to Pure-NTU Clef
