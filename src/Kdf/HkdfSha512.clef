@@ -29,11 +29,14 @@ module HkdfSha512 : gradeZero =
                 i <- i + 1
 
     let copyArrRangeToView (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if len > 0 && len <= src.Length && dstOff >= 0 && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[i]
+                let idx = dstOff + i
+                if idx >= 0 && idx < dstLen then
+                    dst.[idx] <- src.[i]
                 i <- i + 1
 
     let hmacInfoBlockInto

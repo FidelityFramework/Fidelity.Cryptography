@@ -130,14 +130,16 @@ let bytesToHex (bytes: int array) : string =
     String.fromBytes out
 
 let makeSeedBytes (seed: int) (len: int) : int array =
-    let out : int array = Array.zeroCreate len
-    let mutable s = seed
-    let mutable i = 0
-    while i < len do
-        s <- (s * 1103515245 + 12345) &&& 2147483647
-        out.[i] <- (s >>> 16) &&& 255
-        i <- i + 1
-    out
+    if len <= 0 then Array.zeroCreate 0
+    else
+        let out : int array = Array.zeroCreate len
+        let mutable s = seed
+        let mutable i = 0
+        while i < len do
+            s <- (s * 1103515245 + 12345) &&& 2147483647
+            out.[i] <- (s >>> 16) &&& 255
+            i <- i + 1
+        out
 
 let parseParamName (name: string) : Option<SlhDsaParameterSet> =
     if name = "sha2-128s" then Some SlhDsaSha2_128s
@@ -163,21 +165,24 @@ let parseHashAlg (name: string) : Option<HashAlgorithm> =
     elif name = "shake256" then Some Shake256
     else None
 
+let argAt (argv: string array) (idx: int) : string =
+    if idx >= 0 && idx < argv.Length then argv.[idx] else ""
+
 let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
     let count = endExclusive - startIdx
-    if count < 1 then
+    if startIdx < 0 || endExclusive > argv.Length || count < 1 then
         Console.ewriteln "ERR:malformed-cmd"
         1
     else
-        let op = argv.[startIdx]
+        let op = argAt argv startIdx
         if op = "kg" && count = 5 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let p = slhDsaParamsOf param
-                let skSeed = hexToBytes argv.[startIdx + 2]
-                let skPrf = hexToBytes argv.[startIdx + 3]
-                let pkSeed = hexToBytes argv.[startIdx + 4]
+                let skSeed = hexToBytes (argAt argv (startIdx + 2))
+                let skPrf = hexToBytes (argAt argv (startIdx + 3))
+                let pkSeed = hexToBytes (argAt argv (startIdx + 4))
                 let pk : int array = Array.zeroCreate p.PublicKeyBytes
                 let sk : int array = Array.zeroCreate p.SecretKeyBytes
                 match SlhDsa.keygenInternal param (View.asReadOnly (View.ofArray skSeed)) (View.asReadOnly (View.ofArray skPrf)) (View.asReadOnly (View.ofArray pkSeed)) (View.ofArray pk) (View.ofArray sk) with
@@ -188,7 +193,7 @@ let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
                     0
                 | Error _ -> Console.writeln "ERR"; 0
         elif op = "scratch" && count = 2 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let est = SlhDsa.scratchEstimateOf param
@@ -200,13 +205,13 @@ let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
             Console.writeln "OK"
             0
         elif op = "bench-kg" && count = 5 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let p = slhDsaParamsOf param
-                let skSeed = hexToBytes argv.[startIdx + 2]
-                let skPrf = hexToBytes argv.[startIdx + 3]
-                let pkSeed = hexToBytes argv.[startIdx + 4]
+                let skSeed = hexToBytes (argAt argv (startIdx + 2))
+                let skPrf = hexToBytes (argAt argv (startIdx + 3))
+                let pkSeed = hexToBytes (argAt argv (startIdx + 4))
                 let pk : int array = Array.zeroCreate p.PublicKeyBytes
                 let sk : int array = Array.zeroCreate p.SecretKeyBytes
                 Console.writeln "BENCH_BEGIN"
@@ -220,16 +225,17 @@ let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
                     0
                 | Error _ -> Console.writeln "ERR"; 0
         elif op = "bench-sign" && count = 5 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let p = slhDsaParamsOf param
-                let sk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let rndStr = argv.[startIdx + 4]
+                let sk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let rndStr = argAt argv (startIdx + 4)
                 let rndArr = hexToBytes rndStr
                 let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
-                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                let sigLen = p.SignatureBytes
+                let sigOut : int array = if sigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate sigLen
                 Console.writeln "BENCH_BEGIN"
                 let r = SlhDsa.signInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) optRand (View.ofArray sigOut)
                 Console.writeln "BENCH_END"
@@ -237,128 +243,132 @@ let evalCommand (argv: string array) (startIdx: int) (endExclusive: int) : int =
                 | Ok _ -> Console.writeln (bytesToHex sigOut); 0
                 | Error _ -> Console.writeln "ERR"; 0
         elif op = "bench-ver" && count = 5 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "0"; 0
             | Some param ->
-                let pk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let sigB = hexToBytes argv.[startIdx + 4]
+                let pk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let sigB = hexToBytes (argAt argv (startIdx + 4))
                 Console.writeln "BENCH_BEGIN"
                 let o = SlhDsa.verifyInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigB))
                 Console.writeln "BENCH_END"
                 Console.writeln (if isVerifyValid o then "1" else "0")
                 0
         elif op = "sign-int" && count = 5 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let p = slhDsaParamsOf param
-                let sk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let rndStr = argv.[startIdx + 4]
+                let sk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let rndStr = argAt argv (startIdx + 4)
                 let rndArr = hexToBytes rndStr
                 let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
-                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                let sigLen = p.SignatureBytes
+                let sigOut : int array = if sigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate sigLen
                 match SlhDsa.signInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) optRand (View.ofArray sigOut) with
                 | Ok _ -> Console.writeln (bytesToHex sigOut); 0
                 | Error _ -> Console.writeln "ERR"; 0
         elif op = "sign-pure" && count = 6 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let p = slhDsaParamsOf param
-                let sk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let ctx = hexToBytes argv.[startIdx + 4]
-                let rndStr = argv.[startIdx + 5]
+                let sk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let ctx = hexToBytes (argAt argv (startIdx + 4))
+                let rndStr = argAt argv (startIdx + 5)
                 let rndArr = hexToBytes rndStr
                 let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
-                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                let sigLen = p.SignatureBytes
+                let sigOut : int array = if sigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate sigLen
                 match SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) optRand (View.ofArray sigOut) with
                 | Ok _ -> Console.writeln (bytesToHex sigOut); 0
                 | Error _ -> Console.writeln "ERR"; 0
         elif op = "sign-ph-dig" && count = 7 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "ERR"; 0
             | Some param ->
                 let p = slhDsaParamsOf param
-                let oid = hexToBytes argv.[startIdx + 2]
-                let dig = hexToBytes argv.[startIdx + 3]
-                let sk = hexToBytes argv.[startIdx + 4]
-                let ctx = hexToBytes argv.[startIdx + 5]
-                let rndStr = argv.[startIdx + 6]
+                let oid = hexToBytes (argAt argv (startIdx + 2))
+                let dig = hexToBytes (argAt argv (startIdx + 3))
+                let sk = hexToBytes (argAt argv (startIdx + 4))
+                let ctx = hexToBytes (argAt argv (startIdx + 5))
+                let rndStr = argAt argv (startIdx + 6)
                 let rndArr = hexToBytes rndStr
                 let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
-                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                let sigLen = p.SignatureBytes
+                let sigOut : int array = if sigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate sigLen
                 match SlhDsa.signPreHashDigestInternal param (View.asReadOnly (View.ofArray oid)) (View.asReadOnly (View.ofArray dig)) (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray ctx)) optRand (View.ofArray sigOut) with
                 | Ok _ -> Console.writeln (bytesToHex sigOut); 0
                 | Error _ -> Console.writeln "ERR"; 0
         elif op = "sign-ph-native" && count = 7 then
-            match parseParamName argv.[startIdx + 1], parseHashAlg argv.[startIdx + 2] with
+            match parseParamName (argAt argv (startIdx + 1)), parseHashAlg (argAt argv (startIdx + 2)) with
             | Some param, Some hAlg ->
                 let p = slhDsaParamsOf param
-                let sk = hexToBytes argv.[startIdx + 3]
-                let msg = hexToBytes argv.[startIdx + 4]
-                let ctx = hexToBytes argv.[startIdx + 5]
-                let rndStr = argv.[startIdx + 6]
+                let sk = hexToBytes (argAt argv (startIdx + 3))
+                let msg = hexToBytes (argAt argv (startIdx + 4))
+                let ctx = hexToBytes (argAt argv (startIdx + 5))
+                let rndStr = argAt argv (startIdx + 6)
                 let rndArr = hexToBytes rndStr
                 let optRand = if rndStr = "-" then None else Some (View.asReadOnly (View.ofArray rndArr))
-                let sigOut : int array = Array.zeroCreate p.SignatureBytes
+                let sigLen = p.SignatureBytes
+                let sigOut : int array = if sigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate sigLen
                 match SlhDsa.signPreHashInternal param hAlg (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) optRand (View.ofArray sigOut) with
                 | Ok _ -> Console.writeln (bytesToHex sigOut); 0
                 | Error _ -> Console.writeln "ERR"; 0
             | _ -> Console.writeln "ERR"; 0
         elif op = "ver-int" && count = 5 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "0"; 0
             | Some param ->
-                let pk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let sigB = hexToBytes argv.[startIdx + 4]
+                let pk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let sigB = hexToBytes (argAt argv (startIdx + 4))
                 let o = SlhDsa.verifyInternal param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray sigB))
                 Console.writeln (if isVerifyValid o then "1" else "0")
                 0
         elif op = "ver-pure" && count = 6 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "0"; 0
             | Some param ->
-                let pk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let ctx = hexToBytes argv.[startIdx + 4]
-                let sigB = hexToBytes argv.[startIdx + 5]
+                let pk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let ctx = hexToBytes (argAt argv (startIdx + 4))
+                let sigB = hexToBytes (argAt argv (startIdx + 5))
                 let o = SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
                 Console.writeln (if isVerifyValid o then "1" else "0")
                 0
         elif op = "ver-pure-tag" && count = 6 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "unavail"; 0
             | Some param ->
-                let pk = hexToBytes argv.[startIdx + 2]
-                let msg = hexToBytes argv.[startIdx + 3]
-                let ctx = hexToBytes argv.[startIdx + 4]
-                let sigB = hexToBytes argv.[startIdx + 5]
+                let pk = hexToBytes (argAt argv (startIdx + 2))
+                let msg = hexToBytes (argAt argv (startIdx + 3))
+                let ctx = hexToBytes (argAt argv (startIdx + 4))
+                let sigB = hexToBytes (argAt argv (startIdx + 5))
                 let o = SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
                 Console.writeln (outcomeToTag o)
                 0
         elif op = "ver-ph-dig" && count = 7 then
-            match parseParamName argv.[startIdx + 1] with
+            match parseParamName (argAt argv (startIdx + 1)) with
             | None -> Console.writeln "0"; 0
             | Some param ->
-                let oid = hexToBytes argv.[startIdx + 2]
-                let dig = hexToBytes argv.[startIdx + 3]
-                let pk = hexToBytes argv.[startIdx + 4]
-                let ctx = hexToBytes argv.[startIdx + 5]
-                let sigB = hexToBytes argv.[startIdx + 6]
+                let oid = hexToBytes (argAt argv (startIdx + 2))
+                let dig = hexToBytes (argAt argv (startIdx + 3))
+                let pk = hexToBytes (argAt argv (startIdx + 4))
+                let ctx = hexToBytes (argAt argv (startIdx + 5))
+                let sigB = hexToBytes (argAt argv (startIdx + 6))
                 let o = SlhDsa.verifyPreHashDigest param (View.asReadOnly (View.ofArray oid)) (View.asReadOnly (View.ofArray dig)) (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
                 Console.writeln (if isVerifyValid o then "1" else "0")
                 0
         elif op = "ver-ph-native" && count = 7 then
-            match parseParamName argv.[startIdx + 1], parseHashAlg argv.[startIdx + 2] with
+            match parseParamName (argAt argv (startIdx + 1)), parseHashAlg (argAt argv (startIdx + 2)) with
             | Some param, Some hAlg ->
-                let pk = hexToBytes argv.[startIdx + 3]
-                let msg = hexToBytes argv.[startIdx + 4]
-                let ctx = hexToBytes argv.[startIdx + 5]
-                let sigB = hexToBytes argv.[startIdx + 6]
+                let pk = hexToBytes (argAt argv (startIdx + 3))
+                let msg = hexToBytes (argAt argv (startIdx + 4))
+                let ctx = hexToBytes (argAt argv (startIdx + 5))
+                let sigB = hexToBytes (argAt argv (startIdx + 6))
                 let o = SlhDsa.verifyPreHash param hAlg (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx)) (View.asReadOnly (View.ofArray sigB))
                 Console.writeln (if isVerifyValid o then "1" else "0")
                 0
@@ -372,12 +382,18 @@ let runSlhRoundTrip (st: int array) (param: SlhDsaParameterSet) (label: string) 
     let skSeed = makeSeedBytes seedBase p.N
     let skPrf = makeSeedBytes (seedBase + 1) p.N
     let pkSeed = makeSeedBytes (seedBase + 2) p.N
-    let pk : int array = Array.zeroCreate p.PublicKeyBytes
-    let sk : int array = Array.zeroCreate p.SecretKeyBytes
+    let pkLen = p.PublicKeyBytes
+    let skLen = p.SecretKeyBytes
+    let sigLen = p.SignatureBytes
+    if pkLen <= 0 || skLen <= 0 || sigLen <= 0 then
+        checkTest st false $"{label}: invalid parameter lengths"
+    else
+    let pk : int array = Array.zeroCreate pkLen
+    let sk : int array = Array.zeroCreate skLen
     let rKg = SlhDsa.keygenInternal param (View.asReadOnly (View.ofArray skSeed)) (View.asReadOnly (View.ofArray skPrf)) (View.asReadOnly (View.ofArray pkSeed)) (View.ofArray pk) (View.ofArray sk)
     checkTest st (isSignOk rKg) $"{label}: keygenInternal succeeds"
 
-    let pkDer : int array = Array.zeroCreate p.PublicKeyBytes
+    let pkDer : int array = Array.zeroCreate pkLen
     let rDer = SlhDsa.getPublicKey param (View.asReadOnly (View.ofArray sk)) (View.ofArray pkDer)
     checkTest st (isSignOk rDer && arraysEqual pk pkDer) $"{label}: getPublicKey matches keygen pk"
 
@@ -387,22 +403,22 @@ let runSlhRoundTrip (st: int array) (param: SlhDsaParameterSet) (label: string) 
     let ctx256 = makeSeedBytes (seedBase + 30) 256
     let optRand = makeSeedBytes (seedBase + 40) p.N
 
-    let sigDet : int array = Array.zeroCreate p.SignatureBytes
+    let sigDet : int array = Array.zeroCreate sigLen
     let rS1 = SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) None (View.ofArray sigDet)
     checkTest st (isSignOk rS1 && isVerifyValid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigDet)))) $"{label}: deterministic pure sign+verify round-trip"
 
-    let sigHed : int array = Array.zeroCreate p.SignatureBytes
+    let sigHed : int array = Array.zeroCreate sigLen
     let rS2 = SlhDsa.signPureInternal param (View.asReadOnly (View.ofArray sk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx13)) (Some (View.asReadOnly (View.ofArray optRand))) (View.ofArray sigHed)
     checkTest st (isSignOk rS2 && isVerifyValid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctx13)) (View.asReadOnly (View.ofArray sigHed)))) $"{label}: hedged pure sign+verify with 13B ctx"
     checkTest st (isVerifyInvalid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigHed)))) $"{label}: wrong context rejected"
 
     // Flipped signature byte rejected
-    let sigBad : int array = Array.zeroCreate p.SignatureBytes
+    let sigBad : int array = Array.zeroCreate sigLen
     let mutable i = 0
-    while i < p.SignatureBytes do
+    while i < sigLen do
         sigBad.[i] <- sigDet.[i]
         i <- i + 1
-    sigBad.[p.SignatureBytes - 1] <- sigBad.[p.SignatureBytes - 1] ^^^ 1
+    sigBad.[sigLen - 1] <- sigBad.[sigLen - 1] ^^^ 1
     checkTest st (isVerifyInvalid (SlhDsa.verifyPure param (View.asReadOnly (View.ofArray pk)) (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray emptyCtx)) (View.asReadOnly (View.ofArray sigBad)))) $"{label}: flipped signature byte rejected"
 
     // Wrong length pk/sig and 256B context rejected with exact outcomes
@@ -551,7 +567,7 @@ let main (argv: string array) : int =
         let mutable i = 1
         while i < argv.Length && rc = 0 do
             let mutable j = i
-            while j < argv.Length && argv.[j] <> "--" do
+            while j < argv.Length && argAt argv j <> "--" do
                 j <- j + 1
             if j > i then
                 rc <- evalCommand argv i j

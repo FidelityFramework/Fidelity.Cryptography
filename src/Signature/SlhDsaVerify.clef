@@ -53,15 +53,19 @@ module SlhDsaVerify : gradeZero =
         strengthBits >= p.SecurityLevelBits
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let writeSlhNativePreHashOid (hashAlg: HashAlgorithm) (oidOut11: View<int>) : Option<int> =
-        if View.length oidOut11 <> 11 then
+        let pfx = nistOidPrefix
+        if View.length oidOut11 <> 11 || pfx.Length < 10 then
             None
         else
             match hashAlg with
@@ -69,7 +73,7 @@ module SlhDsaVerify : gradeZero =
                 let mutable i = 0
                 while i < 10 do
                     invariant (0 <= i && i <= 10)
-                    oidOut11.[i] <- nistOidPrefix.[i]
+                    oidOut11.[i] <- pfx.[i]
                     i <- i + 1
                 oidOut11.[10] <- 3
                 Some 64
@@ -95,6 +99,7 @@ module SlhDsaVerify : gradeZero =
         (sigBytes: ReadOnlyView<int>) : VerifyOutcome =
         let p = slhDsaParamsOf param
         let n = p.N
+        let twoN = 2 * n
         if View.length pk <> p.PublicKeyBytes || not (Octets.allOctetsValid pk) then
             MalformedPublicKey
         elif View.length sigBytes <> p.SignatureBytes || not (Octets.allOctetsValid sigBytes) then
@@ -103,11 +108,11 @@ module SlhDsaVerify : gradeZero =
             SignatureInvalid
         elif n < 16 || n > 32 || p.K < 1 || p.WotsBytes < 0 || p.WotsLen < 0 || p.MdBytes < 0 || p.A < 1 || p.A > 30 || p.TreeHeight < 1 || p.TreeHeight > 30 then
             VerifyUnavailable
-        elif View.length pk < 2 * n || View.length sigBytes < n then
+        elif View.length pk < twoN || View.length sigBytes < n then
             VerifyUnavailable
         else
             let pkSeed = View.slice 0 (n - 1) pk
-            let pubRoot = View.slice n (2 * n - 1) pk
+            let pubRoot = View.slice n (twoN - 1) pk
             let emptySk : int array = Array.zeroCreate 0
             let ctx = SlhDsaCore.createContext p pkSeed false (View.asReadOnly (View.ofArray emptySk))
             let wotsAdrs : int array = Array.zeroCreate 32

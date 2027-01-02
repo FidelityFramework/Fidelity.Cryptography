@@ -92,7 +92,7 @@ module Sha256 : gradeZero =
         (x &&& y) ^^^ (x &&& z) ^^^ (y &&& z)
 
     let readWord (input: int array) (offset: int) : int =
-        if offset >= 0 && offset + 4 <= input.Length then
+        if offset >= 0 && input.Length >= 4 && offset <= input.Length - 4 then
             input.[offset] * 16777216
             + input.[offset + 1] * 65536
             + input.[offset + 2] * 256
@@ -101,7 +101,7 @@ module Sha256 : gradeZero =
             0
 
     let writeWord (output: int array) (offset: int) (value: int) : unit =
-        if offset >= 0 && offset + 4 <= output.Length then
+        if offset >= 0 && output.Length >= 4 && offset <= output.Length - 4 then
             output.[offset] <- (value >>> 24) &&& 255
             output.[offset + 1] <- (value >>> 16) &&& 255
             output.[offset + 2] <- (value >>> 8) &&& 255
@@ -120,7 +120,8 @@ module Sha256 : gradeZero =
         (schedule: int array)
         (block: int array)
         (offset: int) : unit =
-        if state.Length >= 8 && schedule.Length >= 64 && offset >= 0 && offset + 64 <= block.Length then
+        let rc = roundConstants
+        if state.Length >= 8 && schedule.Length >= 64 && rc.Length >= 64 && offset >= 0 && block.Length >= 64 && offset <= block.Length - 64 then
             let mutable index : int = 0
             while index < 16 do
                 schedule.[index] <- readWord block (offset + index * 4)
@@ -146,7 +147,7 @@ module Sha256 : gradeZero =
             while index < 64 do
                 let t1 =
                     (h + bigSigma1 e + choose e f g
-                     + roundConstants.[index] + schedule.[index]) &&& wordMask
+                     + rc.[index] + schedule.[index]) &&& wordMask
                 let t2 = (bigSigma0 a + majority a b c) &&& wordMask
                 h <- g
                 g <- f
@@ -175,7 +176,7 @@ module Sha256 : gradeZero =
         (schedule: int array)
         (block: int array)
         (offset: int) : Result<unit, HashError> =
-        if state.Length <> 8 || schedule.Length <> 64 || offset < 0 || offset + 64 > block.Length then
+        if state.Length <> 8 || schedule.Length <> 64 || offset < 0 || block.Length < 64 || offset > block.Length - 64 then
             Error InvalidDigestLength
         else
             let mutable i = 0
@@ -253,10 +254,11 @@ module Sha256 : gradeZero =
                 writeWord finalBlock 56 lengthHigh
                 writeWord finalBlock 60 lengthLow
                 compressRaw state schedule finalBlock 0
-                index <- 0
-                while index < 8 do
-                    writeWord digest (index * 4) state.[index]
-                    index <- index + 1
+                if state.Length >= 8 then
+                    index <- 0
+                    while index < 8 do
+                        writeWord digest (index * 4) state.[index]
+                        index <- index + 1
                 Octets.zeroize (View.ofArray state)
                 Octets.zeroize (View.ofArray schedule)
                 Octets.zeroize (View.ofArray finalBlock)
@@ -315,10 +317,11 @@ module Sha256 : gradeZero =
                 compressRaw state schedule block 0
 
                 let outTmp : int array = Array.zeroCreate 32
-                i <- 0
-                while i < 8 do
-                    writeWord outTmp (i * 4) state.[i]
-                    i <- i + 1
+                if state.Length >= 8 then
+                    i <- 0
+                    while i < 8 do
+                        writeWord outTmp (i * 4) state.[i]
+                        i <- i + 1
                 i <- 0
                 while i < 32 do
                     digest.[i] <- outTmp.[i]
@@ -355,11 +358,14 @@ module Sha256 : gradeZero =
         Octets.zeroize (View.ofArray st.Meta)
 
     let updateState (st: Sha256State) (input: ReadOnlyView<int>) : Result<unit, HashError> =
-        if st.H.Length < 8 || st.Block.Length < 64 || st.Meta.Length < 2 then
+        let stH = st.H
+        let blk = st.Block
+        let stMeta = st.Meta
+        if stH.Length < 8 || blk.Length < 64 || stMeta.Length < 2 then
             Error InvalidDigestLength
         else
         let n = View.length input
-        let curTotal = st.Meta.[1]
+        let curTotal = stMeta.[1]
         if n > maxStreamBytes - curTotal then
             Error InputTooLong
         else
@@ -368,30 +374,36 @@ module Sha256 : gradeZero =
                 Error (InvalidOctet bad)
             else
                 let schedule : int array = Array.zeroCreate 64
-                let mutable pos = st.Meta.[0] &&& 63
+                let mutable pos = stMeta.[0] &&& 63
                 let mutable offset = 0
                 while offset < n do
                     let p = pos &&& 63
                     let space = 64 - p
                     let rem = n - offset
                     let take = if rem < space then rem else space
-                    if p + take <= st.Block.Length && offset >= 0 && offset + take <= n then
+                    if take >= 0 && take <= blk.Length && p <= blk.Length - take && offset >= 0 && take <= n && offset <= n - take then
                         let mutable i = 0
                         while i < take do
-                            st.Block.[p + i] <- input.[offset + i]
+                            invariant (0 <= i && i <= take)
+                            let srcIdx = offset + i
+                            if srcIdx >= 0 && srcIdx < n then
+                                blk.[p + i] <- input.[srcIdx]
                             i <- i + 1
                     pos <- p + take
                     offset <- offset + take
                     if pos = 64 then
-                        compressRaw st.H schedule st.Block 0
+                        compressRaw stH schedule blk 0
                         pos <- 0
-                st.Meta.[0] <- pos
-                st.Meta.[1] <- curTotal + n
+                stMeta.[0] <- pos
+                stMeta.[1] <- curTotal + n
                 Octets.zeroize (View.ofArray schedule)
                 Ok ()
 
     let snapshotDigestInto (st: Sha256State) (digest32: View<int>) : Result<unit, HashError> =
-        if View.length digest32 <> 32 || st.H.Length < 8 || st.Block.Length < 64 || st.Meta.Length < 2 then
+        let stH = st.H
+        let stBlock = st.Block
+        let stMeta = st.Meta
+        if View.length digest32 <> 32 || stH.Length < 8 || stBlock.Length < 64 || stMeta.Length < 2 then
             Octets.zeroize digest32
             Error InvalidDigestLength
         else
@@ -401,10 +413,10 @@ module Sha256 : gradeZero =
             let outTmp : int array = Array.zeroCreate 32
             let mutable i = 0
             while i < 8 do
-                hTmp.[i] <- st.H.[i]
+                hTmp.[i] <- stH.[i]
                 i <- i + 1
-            let pos = st.Meta.[0] &&& 63
-            let totalLen = st.Meta.[1]
+            let pos = stMeta.[0] &&& 63
+            let totalLen = stMeta.[1]
             i <- 0
             while i < pos do
                 invariant (0 <= i && i <= pos)

@@ -31,7 +31,9 @@ signature
     val multiplyNtts (aHat: int array) (aOff: int) (bHat: int array) (bOff: int) (dst: int array) (dstOff: int) : unit
     val multiplyNttsAcc (aHat: int array) (aOff: int) (bHat: int array) (bOff: int) (acc: int array) (accOff: int) : unit
     val polyCenter (poly: int array) (off: int) : unit
+        require (off >= 0 && poly.Length >= 256 && off <= poly.Length - 256)
     val polyChknormCentered (poly: int array) (off: int) (bound: int) : bool
+        require (off >= 0 && poly.Length >= 256 && off <= poly.Length - 256)
     val unpackT1 (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError>
     val unpackZ (gamma1: int) (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError>
     val packW1 (gamma2: int) (w1Poly: int array) (w1Off: int) (outBytes: View<int>) : Result<unit, MlDsaRingError>
@@ -156,7 +158,8 @@ module MlDsaRing : gradeZero =
     // FIPS 204 Algorithm 41: Forward NTT in place over poly[off .. off + 255].
     // Accepts coefficients in [-q, 2q - 1] and leaves canonical [0, q - 1] NTT output.
     let nttForward (poly: int array) (off: int) : unit =
-        if off >= 0 && off + N <= poly.Length then
+        let z = zetas
+        if off >= 0 && poly.Length >= N && off <= poly.Length - N && z.Length >= 256 then
             let barrett = Modular.mlDsaBarrett ()
             let mutable ci = 0
             while ci < N do
@@ -169,7 +172,7 @@ module MlDsaRing : gradeZero =
                 let mutable start = 0
                 while start < N do
                     k <- k + 1
-                    let zeta = zetas.[k &&& 255]
+                    let zeta = z.[k &&& 255]
                     let mutable j = start
                     let limit = start + len
                     while j < limit do
@@ -187,7 +190,8 @@ module MlDsaRing : gradeZero =
     // FIPS 204 Algorithm 42: Inverse NTT in place over poly[off .. off + 255].
     // Accepts canonical [0, q - 1] NTT coefficients and leaves canonical [0, q - 1] polynomial output.
     let nttInverse (poly: int array) (off: int) : unit =
-        if off >= 0 && off + N <= poly.Length then
+        let z = zetas
+        if off >= 0 && poly.Length >= N && off <= poly.Length - N && z.Length >= 256 then
             let barrett = Modular.mlDsaBarrett ()
             let mutable k = 256
             let mutable len = 1
@@ -195,7 +199,7 @@ module MlDsaRing : gradeZero =
                 let mutable start = 0
                 while start < N do
                     k <- k - 1
-                    let zeta = zetas.[k &&& 255]
+                    let zeta = z.[k &&& 255]
                     let mutable j = start
                     let limit = start + len
                     while j < limit do
@@ -218,7 +222,7 @@ module MlDsaRing : gradeZero =
 
     // FIPS 204 Algorithm 45: Pointwise NTT multiplication dst[dstOff..] = aHat * bHat mod q.
     let multiplyNtts (aHat: int array) (aOff: int) (bHat: int array) (bOff: int) (dst: int array) (dstOff: int) : unit =
-        if aOff >= 0 && aOff + N <= aHat.Length && bOff >= 0 && bOff + N <= bHat.Length && dstOff >= 0 && dstOff + N <= dst.Length then
+        if aOff >= 0 && aHat.Length >= N && aOff <= aHat.Length - N && bOff >= 0 && bHat.Length >= N && bOff <= bHat.Length - N && dstOff >= 0 && dst.Length >= N && dstOff <= dst.Length - N then
             let barrett = Modular.mlDsaBarrett ()
             let mutable i = 0
             while i < N do
@@ -228,7 +232,7 @@ module MlDsaRing : gradeZero =
 
     // Pointwise NTT multiply-accumulate: acc[accOff..] = (acc + aHat * bHat) mod q.
     let multiplyNttsAcc (aHat: int array) (aOff: int) (bHat: int array) (bOff: int) (acc: int array) (accOff: int) : unit =
-        if aOff >= 0 && aOff + N <= aHat.Length && bOff >= 0 && bOff + N <= bHat.Length && accOff >= 0 && accOff + N <= acc.Length then
+        if aOff >= 0 && aHat.Length >= N && aOff <= aHat.Length - N && bOff >= 0 && bHat.Length >= N && bOff <= bHat.Length - N && accOff >= 0 && acc.Length >= N && accOff <= acc.Length - N then
             let barrett = Modular.mlDsaBarrett ()
             let mutable i = 0
             while i < N do
@@ -239,115 +243,113 @@ module MlDsaRing : gradeZero =
 
     // Center all 256 canonical [0, q - 1] coefficients in place into [-(q - 1)/2, (q - 1)/2].
     let polyCenter (poly: int array) (off: int) : unit =
-        if off >= 0 && off + N <= poly.Length then
-            let mutable i = 0
-            while i < N do
-                invariant (0 <= i && i <= N)
-                poly.[off + i] <- centerCoeff poly.[off + i]
-                i <- i + 1
+        require (off >= 0 && poly.Length >= 256 && off <= poly.Length - 256)
+        let mutable i = 0
+        while i < N do
+            invariant (0 <= i && i <= N)
+            poly.[off + i] <- centerCoeff poly.[off + i]
+            i <- i + 1
 
     // Branchless infinity-norm check over centered coefficients in [-(q - 1)/2, (q - 1)/2].
     // Returns true iff ANY coefficient satisfies |v| >= bound. Scans all 256 lanes with no early exit.
     let polyChknormCentered (poly: int array) (off: int) (bound: int) : bool =
-        if off >= 0 && off + N <= poly.Length then
-            let mutable bad = 0
-            let mutable i = 0
-            while i < N do
-                invariant (0 <= i && i <= N)
-                let v = poly.[off + i]
-                let m = v >>> 63
-                let absV = (v ^^^ m) - m
-                bad <- bad ||| ((bound - 1 - absV) >>> 63)
-                i <- i + 1
-            bad <> 0
-        else
-            true
+        require (off >= 0 && poly.Length >= 256 && off <= poly.Length - 256)
+        let mutable bad = 0
+        let mutable i = 0
+        while i < N do
+            invariant (0 <= i && i <= N)
+            let v = poly.[off + i]
+            let m = v >>> 63
+            let absV = (v ^^^ m) - m
+            bad <- bad ||| ((bound - 1 - absV) >>> 63)
+            i <- i + 1
+        bad <> 0
 
     // Isolated constant-time verify-only bit-unpacking & w1 packing loops (1 loop-bound jump each).
 
     let unpackT1Loop (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : unit =
-        if outOff >= 0 && outOff + 256 <= outPoly.Length && View.length inBytes >= 320 then
-            let mutable i = 0
-            while i < 64 do
-                invariant (0 <= i && i <= 64)
-                let j = outOff + i * 4
-                let o = i * 5
-                let b0 = inBytes.[o]
-                let b1 = inBytes.[o + 1]
-                let b2 = inBytes.[o + 2]
-                let b3 = inBytes.[o + 3]
-                let b4 = inBytes.[o + 4]
-                outPoly.[j] <- b0 ||| ((b1 &&& 3) <<< 8)
-                outPoly.[j + 1] <- (b1 >>> 2) ||| ((b2 &&& 15) <<< 6)
-                outPoly.[j + 2] <- (b2 >>> 4) ||| ((b3 &&& 63) <<< 4)
-                outPoly.[j + 3] <- (b3 >>> 6) ||| (b4 <<< 2)
-                i <- i + 1
+        require (outOff >= 0 && outPoly.Length >= 256 && outOff <= outPoly.Length - 256 && View.length inBytes >= 320)
+        let mutable i = 0
+        while i < 64 do
+            invariant (0 <= i && i <= 64)
+            let j = outOff + i * 4
+            let o = i * 5
+            let b0 = inBytes.[o]
+            let b1 = inBytes.[o + 1]
+            let b2 = inBytes.[o + 2]
+            let b3 = inBytes.[o + 3]
+            let b4 = inBytes.[o + 4]
+            outPoly.[j] <- b0 ||| ((b1 &&& 3) <<< 8)
+            outPoly.[j + 1] <- (b1 >>> 2) ||| ((b2 &&& 15) <<< 6)
+            outPoly.[j + 2] <- (b2 >>> 4) ||| ((b3 &&& 63) <<< 4)
+            outPoly.[j + 3] <- (b3 >>> 6) ||| (b4 <<< 2)
+            i <- i + 1
 
     let unpackZ18Loop (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : unit =
-        if outOff >= 0 && outOff + 256 <= outPoly.Length && View.length inBytes >= 576 then
-            let mutable i = 0
-            while i < 64 do
-                invariant (0 <= i && i <= 64)
-                let j = outOff + i * 4
-                let o = i * 9
-                let b0 = inBytes.[o]
-                let b1 = inBytes.[o + 1]
-                let b2 = inBytes.[o + 2]
-                let b3 = inBytes.[o + 3]
-                let b4 = inBytes.[o + 4]
-                let b5 = inBytes.[o + 5]
-                let b6 = inBytes.[o + 6]
-                let b7 = inBytes.[o + 7]
-                let b8 = inBytes.[o + 8]
-                outPoly.[j] <- GAMMA1_17 - (b0 ||| (b1 <<< 8) ||| ((b2 &&& 3) <<< 16))
-                outPoly.[j + 1] <- GAMMA1_17 - ((b2 >>> 2) ||| (b3 <<< 6) ||| ((b4 &&& 15) <<< 14))
-                outPoly.[j + 2] <- GAMMA1_17 - ((b4 >>> 4) ||| (b5 <<< 4) ||| ((b6 &&& 63) <<< 12))
-                outPoly.[j + 3] <- GAMMA1_17 - ((b6 >>> 6) ||| (b7 <<< 2) ||| (b8 <<< 10))
-                i <- i + 1
+        require (outOff >= 0 && outPoly.Length >= 256 && outOff <= outPoly.Length - 256 && View.length inBytes >= 576)
+        let mutable i = 0
+        while i < 64 do
+            invariant (0 <= i && i <= 64)
+            let j = outOff + i * 4
+            let o = i * 9
+            let b0 = inBytes.[o]
+            let b1 = inBytes.[o + 1]
+            let b2 = inBytes.[o + 2]
+            let b3 = inBytes.[o + 3]
+            let b4 = inBytes.[o + 4]
+            let b5 = inBytes.[o + 5]
+            let b6 = inBytes.[o + 6]
+            let b7 = inBytes.[o + 7]
+            let b8 = inBytes.[o + 8]
+            outPoly.[j] <- GAMMA1_17 - (b0 ||| (b1 <<< 8) ||| ((b2 &&& 3) <<< 16))
+            outPoly.[j + 1] <- GAMMA1_17 - ((b2 >>> 2) ||| (b3 <<< 6) ||| ((b4 &&& 15) <<< 14))
+            outPoly.[j + 2] <- GAMMA1_17 - ((b4 >>> 4) ||| (b5 <<< 4) ||| ((b6 &&& 63) <<< 12))
+            outPoly.[j + 3] <- GAMMA1_17 - ((b6 >>> 6) ||| (b7 <<< 2) ||| (b8 <<< 10))
+            i <- i + 1
 
     let unpackZ20Loop (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : unit =
-        if outOff >= 0 && outOff + 256 <= outPoly.Length && View.length inBytes >= 640 then
-            let mutable i = 0
-            while i < 128 do
-                invariant (0 <= i && i <= 128)
-                let j = outOff + i * 2
-                let o = i * 5
-                let b0 = inBytes.[o]
-                let b1 = inBytes.[o + 1]
-                let b2 = inBytes.[o + 2]
-                let b3 = inBytes.[o + 3]
-                let b4 = inBytes.[o + 4]
-                outPoly.[j] <- GAMMA1_19 - (b0 ||| (b1 <<< 8) ||| ((b2 &&& 15) <<< 16))
-                outPoly.[j + 1] <- GAMMA1_19 - ((b2 >>> 4) ||| (b3 <<< 4) ||| (b4 <<< 12))
-                i <- i + 1
+        require (outOff >= 0 && outPoly.Length >= 256 && outOff <= outPoly.Length - 256 && View.length inBytes >= 640)
+        let mutable i = 0
+        while i < 128 do
+            invariant (0 <= i && i <= 128)
+            let j = outOff + i * 2
+            let o = i * 5
+            let b0 = inBytes.[o]
+            let b1 = inBytes.[o + 1]
+            let b2 = inBytes.[o + 2]
+            let b3 = inBytes.[o + 3]
+            let b4 = inBytes.[o + 4]
+            outPoly.[j] <- GAMMA1_19 - (b0 ||| (b1 <<< 8) ||| ((b2 &&& 15) <<< 16))
+            outPoly.[j + 1] <- GAMMA1_19 - ((b2 >>> 4) ||| (b3 <<< 4) ||| (b4 <<< 12))
+            i <- i + 1
 
     let packW1_4BitLoop (w1Poly: int array) (w1Off: int) (outBytes: View<int>) : unit =
-        if w1Off >= 0 && w1Off + 256 <= w1Poly.Length && View.length outBytes >= 128 then
-            let mutable i = 0
-            while i < 128 do
-                invariant (0 <= i && i <= 128)
-                let j = w1Off + i * 2
-                outBytes.[i] <- ((w1Poly.[j] &&& 15) ||| ((w1Poly.[j + 1] &&& 15) <<< 4)) &&& 255
-                i <- i + 1
+        require (w1Off >= 0 && w1Poly.Length >= 256 && w1Off <= w1Poly.Length - 256 && View.length outBytes >= 128)
+        let mutable i = 0
+        while i < 128 do
+            invariant (0 <= i && i <= 128)
+            let j = w1Off + i * 2
+            outBytes.[i] <- ((w1Poly.[j] &&& 15) ||| ((w1Poly.[j + 1] &&& 15) <<< 4)) &&& 255
+            i <- i + 1
 
     let packW1_6BitLoop (w1Poly: int array) (w1Off: int) (outBytes: View<int>) : unit =
-        if w1Off >= 0 && w1Off + 256 <= w1Poly.Length && View.length outBytes >= 192 then
-            let mutable i = 0
-            while i < 64 do
-                invariant (0 <= i && i <= 64)
-                let j = w1Off + i * 4
-                let o = i * 3
-                let h0 = w1Poly.[j] &&& 63
-                let h1 = w1Poly.[j + 1] &&& 63
-                let h2 = w1Poly.[j + 2] &&& 63
-                let h3 = w1Poly.[j + 3] &&& 63
-                outBytes.[o] <- (h0 ||| (h1 <<< 6)) &&& 255
-                outBytes.[o + 1] <- ((h1 >>> 2) ||| (h2 <<< 4)) &&& 255
-                outBytes.[o + 2] <- ((h2 >>> 4) ||| (h3 <<< 2)) &&& 255
-                i <- i + 1
+        require (w1Off >= 0 && w1Poly.Length >= 256 && w1Off <= w1Poly.Length - 256 && View.length outBytes >= 192)
+        let mutable i = 0
+        while i < 64 do
+            invariant (0 <= i && i <= 64)
+            let j = w1Off + i * 4
+            let o = i * 3
+            let h0 = w1Poly.[j] &&& 63
+            let h1 = w1Poly.[j + 1] &&& 63
+            let h2 = w1Poly.[j + 2] &&& 63
+            let h3 = w1Poly.[j + 3] &&& 63
+            outBytes.[o] <- (h0 ||| (h1 <<< 6)) &&& 255
+            outBytes.[o + 1] <- ((h1 >>> 2) ||| (h2 <<< 4)) &&& 255
+            outBytes.[o + 2] <- ((h2 >>> 4) ||| (h3 <<< 2)) &&& 255
+            i <- i + 1
 
     let unpackT1 (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError> =
-        if outOff < 0 || outOff + N > outPoly.Length then Error InvalidRingArgument
+        if outOff < 0 || outPoly.Length < N || outOff > outPoly.Length - N then Error InvalidRingArgument
         elif View.length inBytes <> 320 then Error InvalidRingLength
         else
             let badOct = Octets.findInvalidOctet inBytes
@@ -357,7 +359,7 @@ module MlDsaRing : gradeZero =
                 Ok ()
 
     let unpackZ (gamma1: int) (inBytes: ReadOnlyView<int>) (outPoly: int array) (outOff: int) : Result<unit, MlDsaRingError> =
-        if outOff < 0 || outOff + N > outPoly.Length then Error InvalidRingArgument
+        if outOff < 0 || outPoly.Length < N || outOff > outPoly.Length - N then Error InvalidRingArgument
         elif gamma1 = GAMMA1_17 then
             if View.length inBytes <> 576 then Error InvalidRingLength
             else
@@ -378,7 +380,7 @@ module MlDsaRing : gradeZero =
             Error InvalidRingArgument
 
     let packW1 (gamma2: int) (w1Poly: int array) (w1Off: int) (outBytes: View<int>) : Result<unit, MlDsaRingError> =
-        if w1Off < 0 || w1Off + N > w1Poly.Length then Error InvalidRingArgument
+        if w1Off < 0 || w1Poly.Length < N || w1Off > w1Poly.Length - N then Error InvalidRingArgument
         elif gamma2 = GAMMA2_32 then
             if View.length outBytes <> 128 then Error InvalidRingLength
             else
@@ -503,7 +505,7 @@ module MlDsaRing : gradeZero =
         (outOff: int) : Result<unit, MlDsaRingError> =
         if tau <= 0 || tau > 64 || View.length seed < 32 then
             Error InvalidRingArgument
-        elif outOff < 0 || outOff + N > outPoly.Length then
+        elif outOff < 0 || outPoly.Length < N || outOff > outPoly.Length - N then
             Error InvalidRingArgument
         else
             let badOct = Octets.findInvalidOctet seed

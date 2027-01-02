@@ -54,6 +54,7 @@ module KeccakMcu : gradeZero =
         ]
 
     let rotl64Lo (lo: int) (hi: int) (r: int) : int =
+        require (0 <= r && r < 64)
         if r = 0 then lo
         elif r < 32 then
             let inv = 32 - r
@@ -67,6 +68,7 @@ module KeccakMcu : gradeZero =
             (hi <<< s) ||| ((lo >>> inv) &&& loMask)
 
     let rotl64Hi (lo: int) (hi: int) (r: int) : int =
+        require (0 <= r && r < 64)
         if r = 0 then hi
         elif r < 32 then
             let inv = 32 - r
@@ -99,6 +101,11 @@ module KeccakMcu : gradeZero =
             hi.[initIdx] <- aHi.[initIdx] &&& m32
             initIdx <- initIdx + 1
 
+        let rho = rhoTable
+        let pi = piTable
+        let rcLo = rcLoTable
+        let rcHi = rcHiTable
+        if rho.Length >= 25 && pi.Length >= 25 && rcLo.Length >= 24 && rcHi.Length >= 24 then
         let mutable round = 0
         while round < KM_ROUNDS do
             invariant (0 <= round && round <= KM_ROUNDS)
@@ -123,13 +130,14 @@ module KeccakMcu : gradeZero =
             let mutable lane = 0
             let mutable lx = 0
             while lane < 25 do
-                invariant (0 <= lane && lane <= 25)
+                invariant (0 <= lane && lane <= 25 && 0 <= lx && lx < 5)
                 let tLo = lo.[lane] ^^^ dLo.[lx]
                 let tHi = hi.[lane] ^^^ dHi.[lx]
-                let r = rhoTable.[lane]
-                let dst = piTable.[lane]
-                bLo.[dst] <- (rotl64Lo tLo tHi r) &&& m32
-                bHi.[dst] <- (rotl64Hi tLo tHi r) &&& m32
+                let r = rho.[lane] &&& 63
+                let dst = pi.[lane]
+                if dst >= 0 && dst < 25 then
+                    bLo.[dst] <- (rotl64Lo tLo tHi r) &&& m32
+                    bHi.[dst] <- (rotl64Hi tLo tHi r) &&& m32
                 lane <- lane + 1
                 lx <- lx + 1
                 if lx = 5 then lx <- 0
@@ -161,8 +169,8 @@ module KeccakMcu : gradeZero =
                 hi.[row + 4] <- (h4 ^^^ ((~~~h0) &&& h1)) &&& m32
                 y <- y + 1
 
-            lo.[0] <- (lo.[0] ^^^ (rcLoTable.[round] &&& m32)) &&& m32
-            hi.[0] <- (hi.[0] ^^^ (rcHiTable.[round] &&& m32)) &&& m32
+            lo.[0] <- (lo.[0] ^^^ (rcLo.[round] &&& m32)) &&& m32
+            hi.[0] <- (hi.[0] ^^^ (rcHi.[round] &&& m32)) &&& m32
             round <- round + 1
 
         let mutable outIdx = 0

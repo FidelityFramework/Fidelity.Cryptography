@@ -26,10 +26,11 @@ module X25519 : gradeZero =
     let literal MASK16 = 65535
 
     let feSetZero (o: int array) : unit =
-        let mutable i = 0
-        while i < LIMBS do
-            o.[i] <- 0
-            i <- i + 1
+        if o.Length >= LIMBS then
+            let mutable i = 0
+            while i < LIMBS do
+                o.[i] <- 0
+                i <- i + 1
 
     let feCopy (dst: int array) (src: int array) : unit =
         let mutable i = 0

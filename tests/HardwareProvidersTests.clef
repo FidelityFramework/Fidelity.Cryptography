@@ -272,37 +272,38 @@ let main (_argv: string array) : int =
                 let mutable si = 0
                 while si < sizes.Length do
                     let ptLen = sizes.[si]
-                    let pt : int array = Array.zeroCreate ptLen
-                    if ptLen > 0 then fillPattern pt (100 + si)
-                    let ptView = View.asReadOnly (View.ofArray pt)
-                    let envHw : int array = Array.zeroCreate (ptLen + 34)
-                    let envSw : int array = Array.zeroCreate (ptLen + 34)
-                    let decHw : int array = Array.zeroCreate ptLen
-                    let id : MbsRecordIdentity = { StoreId = 3100 + si; RecordId = 7 + si; Generation = 1; KeyEpoch = 1 }
-                    match Aes256Gcm.createMbsNonceBudget 1 0 100, Aes256Gcm.createMbsNonceBudget 1 0 100 with
-                    | Ok bHw, Ok bSw ->
-                        match Aes256Gcm.reserveMbsNonceRange bHw 1, Aes256Gcm.reserveMbsNonceRange bSw 1 with
-                        | Ok rHw, Ok rSw ->
-                            let sHw = HardwareProviders.sce9SealMbsHybridInto dev unwrappedRef rHw id ptView (View.ofArray envHw)
-                            let sSw = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray keyA)) rSw id ptView (View.ofArray envSw)
-                            let sealedMatch =
-                                match sHw, sSw with
-                                | Ok (), Ok () -> arraysEqual envHw envSw (ptLen + 34)
-                                | _ -> false
-                            checkTest st sealedMatch $"sce9-sw-ghash-vs-pure-sw-mbs-byte-eq-len-{ptLen}"
-                            // Open via SCE9 hybrid (INCLUDING 0B empty envelope, #31 N5!)
-                            let oHw = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef id (View.asReadOnly (View.ofArray envHw)) (View.ofArray decHw)
-                            checkTest st ((match oHw with | Ok () -> arraysEqual decHw pt ptLen | Error _ -> false)) $"sce9-hybrid-open-len-{ptLen}"
-                            // Tamper tag -> AuthenticationFailed + caller buffer untouched
-                            let canary : int array = Array.zeroCreate ptLen
-                            if ptLen > 0 then fillPattern canary 222
-                            envHw.[18 + ptLen] <- envHw.[18 + ptLen] ^^^ 1
-                            let badOpen = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef id (View.asReadOnly (View.ofArray envHw)) (View.ofArray canary)
-                            let untouched : int array = Array.zeroCreate ptLen
-                            if ptLen > 0 then fillPattern untouched 222
-                            checkTest st ((match badOpen with | Error AuthenticationFailed -> true | _ -> false) && arraysEqual canary untouched ptLen) $"sce9-hybrid-tamper-untouched-len-{ptLen}"
-                        | _ -> checkTest st false $"sce9-equiv-range-{ptLen}"
-                    | _ -> checkTest st false $"sce9-equiv-budget-{ptLen}"
+                    if ptLen >= 0 && ptLen <= 1024 then
+                        let pt : int array = Array.zeroCreate ptLen
+                        if ptLen > 0 then fillPattern pt (100 + si)
+                        let ptView = View.asReadOnly (View.ofArray pt)
+                        let envHw : int array = Array.zeroCreate (ptLen + 34)
+                        let envSw : int array = Array.zeroCreate (ptLen + 34)
+                        let decHw : int array = Array.zeroCreate ptLen
+                        let id : MbsRecordIdentity = { StoreId = 3100 + si; RecordId = 7 + si; Generation = 1; KeyEpoch = 1 }
+                        match Aes256Gcm.createMbsNonceBudget 1 0 100, Aes256Gcm.createMbsNonceBudget 1 0 100 with
+                        | Ok bHw, Ok bSw ->
+                            match Aes256Gcm.reserveMbsNonceRange bHw 1, Aes256Gcm.reserveMbsNonceRange bSw 1 with
+                            | Ok rHw, Ok rSw ->
+                                let sHw = HardwareProviders.sce9SealMbsHybridInto dev unwrappedRef rHw id ptView (View.ofArray envHw)
+                                let sSw = Aes256Gcm.sealMbsEnvelopeWithRangeInto (View.asReadOnly (View.ofArray keyA)) rSw id ptView (View.ofArray envSw)
+                                let sealedMatch =
+                                    match sHw, sSw with
+                                    | Ok (), Ok () -> arraysEqual envHw envSw (ptLen + 34)
+                                    | _ -> false
+                                checkTest st sealedMatch $"sce9-sw-ghash-vs-pure-sw-mbs-byte-eq-len-{ptLen}"
+                                // Open via SCE9 hybrid (INCLUDING 0B empty envelope, #31 N5!)
+                                let oHw = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef id (View.asReadOnly (View.ofArray envHw)) (View.ofArray decHw)
+                                checkTest st ((match oHw with | Ok () -> arraysEqual decHw pt ptLen | Error _ -> false)) $"sce9-hybrid-open-len-{ptLen}"
+                                // Tamper tag -> AuthenticationFailed + caller buffer untouched
+                                let canary : int array = Array.zeroCreate ptLen
+                                if ptLen > 0 then fillPattern canary 222
+                                envHw.[18 + ptLen] <- envHw.[18 + ptLen] ^^^ 1
+                                let badOpen = HardwareProviders.sce9OpenMbsHybridInto dev aeadRef id (View.asReadOnly (View.ofArray envHw)) (View.ofArray canary)
+                                let untouched : int array = Array.zeroCreate ptLen
+                                if ptLen > 0 then fillPattern untouched 222
+                                checkTest st ((match badOpen with | Error AuthenticationFailed -> true | _ -> false) && arraysEqual canary untouched ptLen) $"sce9-hybrid-tamper-untouched-len-{ptLen}"
+                            | _ -> checkTest st false $"sce9-equiv-range-{ptLen}"
+                        | _ -> checkTest st false $"sce9-equiv-budget-{ptLen}"
                     si <- si + 1
 
                 // B2 exact-reason error parity controls vs Aes256Gcm:

@@ -1,21 +1,21 @@
 # Keccak-f[1600] / SHA-3 / SHAKE Tier 2-4 Substantiation Dossier
 
-- **Dossier ID:** `keccak-shake` (Fidelity.Cryptography#7, CRYPTO-ADL-01, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
-- **Clef ProofKernel (`clef.dossier.v1`):** `Fidelity.Cryptography.Hash.Keccak@0.2.0` (`callableInterfaceDigest=8c5563e467cce53d`, `fnCount=55`)
-  - **Obligations:** `88/88` static, `0` pending, `0` violated (`admissionVerdict=admitted`)
-  - **Contracts:** `69/69` proved (`T2=65`, `T3=0`, `T4=4`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
+- **Dossier ID:** `keccak-shake` (Cryptography#7, CRYPTO-ADL-01, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
+- **Clef ProofKernel (`clef.dossier.v1`):** `Cryptography.Hash.Keccak@0.2.0` (`callableInterfaceDigest=c70a0eb48d02976c`, `fnCount=57`)
+  - **Obligations:** `124/124` static, `0` pending, `0` violated (`admissionVerdict=admitted`)
+  - **Contracts:** `75/75` proved (`T2=71`, `T3=0`, `T4=4`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
 - **Independent Rocq Auditor:** `KeccakProofs.KeccakDossier` (`proofs/rocq/keccak/KeccakDossier.v`) — `10/10` theorems `Closed under the global context`, `0` axioms, `0` `Admitted`, `rocqchk=True`, `fsharpDataRocq=True`, `4` Clef/Rocq lookup tables cross-checked bit-for-bit.
 
 ## SourceProofReceipt
 
 | Field | Digest |
 | --- | --- |
-| `sourceKeccakSha256` | `94e4cd1e70f0acef173e9af8187d39759b580bc3a9083854e85aea8d56f8d01b` |
-| `sourceShakeSha256` | `f86fb311de05cba69f8cbf6a4fefd95fd5821279253274c6b36bb39f19d40bb2` |
-| `libraryCallableInterfaceDigest` | `8c5563e467cce53d` |
-| `libraryMlirSha256` | `abad44a671cb9cedf69a95222e7991abfe741be38ef973d10dd688a4d5cb1ea3` |
-| `executableCallableInterfaceDigest` | `80d58c290eb313ad` |
-| `executableBinarySha256` | `0f1c71a3c20399b32ed54801be2c018f650bf2a46239fba57a9d030ddf327642` |
+| `sourceKeccakSha256` | `0bbbb46b4ef6bd57bdf3023cc3db43b78d06df9107ca81b6ad6da3364ce494d2` |
+| `sourceShakeSha256` | `46c85b09725dc141c551362ab7e193621e0a09f13daf21981758476ae97b9bca` |
+| `libraryCallableInterfaceDigest` | `c70a0eb48d02976c` |
+| `libraryMlirSha256` | `5a14a470d86f857403c034c30a1cf6961449092be65b0801eb74b17c59761928` |
+| `executableCallableInterfaceDigest` | `f9c9f871ff45c803` |
+| `executableBinarySha256` | `05c871f784fcf4d29bfe0f18782588a02ed1605ce50ba153a4e3e17fc70e38a8` |
 | `rocqSourceMd5` | `342070422dd80db16b1e29643e449181` |
 | `rocqGlobMd5` | `ee6fea657649e937ca6bcec6a3f6ae3b` |
 

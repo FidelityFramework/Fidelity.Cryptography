@@ -1,6 +1,6 @@
 {
   "schema": "fidelity.cryptography.quire-comparison-dossier.v1",
-  "issue": "Fidelity.Cryptography#23",
+  "issue": "Cryptography#23",
   "adl": "CRYPTO-ADL-09",
   "governingSpec": "clef-lang-spec/spec/numeric-selection.md §8, §10.2.1, §10.3.2, §10.5.1",
   "rocqModule": "FnDsaProofs.FnDsaQuireComparison",
@@ -28,10 +28,10 @@
     { "symbol": "clef_m1_add256InPlace", "instructions": 66, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
     { "symbol": "clef_m1_condNeg256", "instructions": 45, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
     { "symbol": "clef_m1_abs128Into", "instructions": 25, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
-    { "symbol": "clef_m1_quireAccumulateProduct", "instructions": 194, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
-    { "symbol": "clef_m1_quireMerge", "instructions": 41, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
-    { "symbol": "clef_m1_quireFinalizeTrunc64_64", "instructions": 39, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
-    { "symbol": "clef_m1_quireFinalizeRoundNearest64_64", "instructions": 71, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireAccumulateProduct", "instructions": 219, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireMerge", "instructions": 18, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireFinalizeTrunc64_64", "instructions": 37, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
+    { "symbol": "clef_m1_quireFinalizeRoundNearest64_64", "instructions": 67, "condBranches": 0, "divInsns": 0, "fpInsns": 0 },
     { "symbol": "clef_m1_dotStepwise64_64Into", "instructions": 325, "condBranches": 1, "divInsns": 0, "fpInsns": 0 },
     { "symbol": "clef_m1_dotQuireRangeInto", "instructions": 111, "condBranches": 1, "divInsns": 0, "fpInsns": 0 }
   ]

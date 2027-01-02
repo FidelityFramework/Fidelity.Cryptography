@@ -138,13 +138,16 @@ let hexNibble (c: int) : int =
     else -1
 
 let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
-    let len = (endExclusive - startIdx) / 2
+    let diff = endExclusive - startIdx
+    let len = if diff <= 0 then 0 else diff / 2
     let out : int array = Array.zeroCreate len
     let mutable i = 0
     while i < len do
-        let hi = hexNibble raw.[startIdx + i * 2]
-        let lo = hexNibble raw.[startIdx + i * 2 + 1]
-        out.[i] <- (hi * 16) + lo
+        let p0 = startIdx + i * 2
+        if p0 >= 0 && raw.Length >= 2 && p0 <= raw.Length - 2 then
+            let hi = hexNibble raw.[p0]
+            let lo = hexNibble raw.[p0 + 1]
+            out.[i] <- (hi * 16) + lo
         i <- i + 1
     out
 
@@ -220,10 +223,11 @@ let parseHashAlg (bytes: int array) (startIdx: int) (endExclusive: int) : Option
     else None
 
 let makeSeedBytes (seed: int) (len: int) : int array =
-    let out : int array = Array.zeroCreate len
+    let safeLen = if len < 0 then 0 else len
+    let out : int array = Array.zeroCreate safeLen
     let mutable s = seed
     let mutable i = 0
-    while i < len do
+    while i < safeLen do
         s <- (s * 1103515245 + 12345) &&& 2147483647
         out.[i] <- (s >>> 16) &&& 255
         i <- i + 1
@@ -461,7 +465,8 @@ let evalSpec (spec: string) : int =
             let s2Poly = i32LeHexToPoly bytes (colons.[1] + 1) bytes.Length
             let t1 : int array = Array.zeroCreate N
             let t0 : int array = Array.zeroCreate N
-            MlDsaSignRing.power2RoundPoly tPoly 0 s2Poly 0 t1 0 t0 0
+            if tPoly.Length >= N && s2Poly.Length >= N then
+                MlDsaSignRing.power2RoundPoly tPoly 0 s2Poly 0 t1 0 t0 0
             let h1 = polyToI32LeHex t1
             let h0 = polyToI32LeHex t0
             Console.writeln $"{h1}:{h0}"
@@ -573,7 +578,8 @@ let evalSpec (spec: string) : int =
             let k = parseIntDecimal bytes (c0 + 1) colons.[1]
             let omega = parseIntDecimal bytes (colons.[1] + 1) colons.[2]
             let hBits = hexSliceToBytes bytes (colons.[2] + 1) bytes.Length
-            let buf : int array = Array.zeroCreate (omega + k)
+            let rawLen = omega + k
+            let buf : int array = if rawLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate rawLen
             let _ = MlDsaSignRing.packHints k omega hBits (View.ofArray buf)
             Console.writeln (bytesToHex buf)
             0

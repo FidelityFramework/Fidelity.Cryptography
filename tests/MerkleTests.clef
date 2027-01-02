@@ -23,15 +23,17 @@ let hexNibble (c: int) : int =
 
 let hexSliceToBytes (bytes: int array) (startIdx: int) (endExclusive: int) : int array =
     let hexLen = endExclusive - startIdx
-    let outLen = hexLen >>> 1
-    let out : int array = Array.zeroCreate outLen
-    let mutable i = 0
-    while i < outLen do
-        let hi = hexNibble bytes.[startIdx + (i <<< 1)]
-        let lo = hexNibble bytes.[startIdx + (i <<< 1) + 1]
-        out.[i] <- (hi <<< 4) ||| lo
-        i <- i + 1
-    out
+    if startIdx < 0 || hexLen <= 0 || endExclusive > bytes.Length then Array.zeroCreate 0
+    else
+        let outLen = hexLen >>> 1
+        let out : int array = Array.zeroCreate outLen
+        let mutable i = 0
+        while i < outLen do
+            let hi = hexNibble bytes.[startIdx + (i <<< 1)]
+            let lo = hexNibble bytes.[startIdx + (i <<< 1) + 1]
+            out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        out
 
 let hexToBytes (hex: string) : int array =
     let b = String.toBytes hex
@@ -78,10 +80,11 @@ let arraysEqual (a: int array) (b: int array) : bool =
         ok
 
 let copyRange (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-    let mutable i = 0
-    while i < len do
-        dst.[dstOff + i] <- src.[srcOff + i]
-        i <- i + 1
+    if len > 0 && dstOff >= 0 && srcOff >= 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= src.Length && srcOff <= src.Length - len then
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
 
 let cryptoErrTag (e: CryptoError) : string =
     match e with
@@ -157,7 +160,9 @@ let buildInclusionProof
     let tmp : int array = Array.zeroCreate (64 * 32)
     let cnt : int array = Array.zeroCreate 1
     buildInclusionHelper useDomain domain suite logId32 leavesFlat startIdx endIdx entryIdx tmp cnt
-    let res : int array = Array.zeroCreate (cnt.[0] <<< 5)
+    let n = cnt.[0]
+    let outLen = if n > 0 && n <= 64 then n <<< 5 else 0
+    let res : int array = Array.zeroCreate outLen
     copyRange res 0 tmp 0 res.Length
     res
 
@@ -238,7 +243,9 @@ let buildConsistencyProof
     let tmp : int array = Array.zeroCreate (64 * 32)
     let cnt : int array = Array.zeroCreate 1
     buildConsistencyHelper useDomain domain suite logId32 leavesFlat 0 treeSize subStart subEnd true tmp cnt
-    let res : int array = Array.zeroCreate (cnt.[0] <<< 5)
+    let n = cnt.[0]
+    let outLen = if n > 0 && n <= 64 then n <<< 5 else 0
+    let res : int array = Array.zeroCreate outLen
     copyRange res 0 tmp 0 res.Length
     res
 
@@ -255,15 +262,17 @@ let makeLeafPayload (idx: int) : int array =
     p
 
 let buildDomainLeaves (domain: MerkleProtocolDomain) (suite: MerkleHashSuite) (logId32: int array) (budget: MerkleProofBudget) (count: int) : int array =
-    let flat : int array = Array.zeroCreate (count <<< 5)
-    let h : int array = Array.zeroCreate 32
-    let mutable i = 0
-    while i < count do
-        let payload = makeLeafPayload i
-        let _ = MerkleTree.hashDomainLeafInto domain suite (View.asReadOnly (View.ofArray logId32)) budget (View.asReadOnly (View.ofArray payload)) (View.ofArray h)
-        copyRange flat (i <<< 5) h 0 32
-        i <- i + 1
-    flat
+    if count <= 0 || count > 1000000 then Array.zeroCreate 0
+    else
+        let flat : int array = Array.zeroCreate (count <<< 5)
+        let h : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < count do
+            let payload = makeLeafPayload i
+            let _ = MerkleTree.hashDomainLeafInto domain suite (View.asReadOnly (View.ofArray logId32)) budget (View.asReadOnly (View.ofArray payload)) (View.ofArray h)
+            copyRange flat (i <<< 5) h 0 32
+            i <- i + 1
+        flat
 
 let runBuiltInSuite () : int =
     let st : int array = Array.zeroCreate 2
@@ -385,7 +394,8 @@ let runBuiltInSuite () : int =
     checkTest st (isErrTag (MerkleTree.verifyDomainSubtreeInclusion PlantsMtcStandalone MerkleSha256 (View.asReadOnly (View.ofArray logIdB)) budget 0 9 5 (View.asReadOnly (View.ofArray pay5)) (View.asReadOnly (View.ofArray prf9_5)) (View.asReadOnly (View.ofArray root9))) "AuthenticationFailed") "Falsified: logIdA proof swapped into logIdB rejected"
 
     // Malformed proof lengths & explicit scratch budget refusal
-    let truncPrf : int array = Array.zeroCreate (prf9_5.Length - 32)
+    let truncLen = if prf9_5.Length >= 32 then prf9_5.Length - 32 else 0
+    let truncPrf : int array = Array.zeroCreate truncLen
     copyRange truncPrf 0 prf9_5 0 truncPrf.Length
     let extraPrf : int array = Array.zeroCreate (prf9_5.Length + 32)
     copyRange extraPrf 0 prf9_5 0 prf9_5.Length
@@ -476,7 +486,8 @@ let runBuiltInSuite () : int =
     let tr1 : int array = Array.zeroCreate 154
     let _ = MerkleTree.encodeCheckpointTranscriptInto KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 1 5 1 1 0 4 (View.asReadOnly (View.ofArray ksRoot5)) (View.asReadOnly (View.ofArray ksLmk1Root)) (View.ofArray tr1)
     let mlSig1 : int array = Array.zeroCreate mlP.SignatureBytes
-    let slhSig1 : int array = Array.zeroCreate slhP.SignatureBytes
+    let slhSigLen = slhP.SignatureBytes
+    let slhSig1 : int array = if slhSigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate slhSigLen
     signTranscript tr1 mlSig1 slhSig1
 
     match MerkleTree.createWalletTrustState
@@ -495,7 +506,7 @@ let runBuiltInSuite () : int =
         let tr2 : int array = Array.zeroCreate 154
         let _ = MerkleTree.encodeCheckpointTranscriptInto KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 2 9 2 2 4 8 (View.asReadOnly (View.ofArray ksRoot9)) (View.asReadOnly (View.ofArray ksLmk2Root)) (View.ofArray tr2)
         let mlSig2 : int array = Array.zeroCreate mlP.SignatureBytes
-        let slhSig2 : int array = Array.zeroCreate slhP.SignatureBytes
+        let slhSig2 : int array = if slhSigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate slhSigLen
         signTranscript tr2 mlSig2 slhSig2
         let pfxPrf = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 9 0 5
         let lmkPrf = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA ksLeaves 9 4 8
@@ -536,7 +547,7 @@ let runBuiltInSuite () : int =
         let trFork : int array = Array.zeroCreate 154
         let _ = MerkleTree.encodeCheckpointTranscriptInto KeyStationDelegationLog MerkleSha256 (View.asReadOnly (View.ofArray logIdA)) 2 9 2 2 4 8 (View.asReadOnly (View.ofArray forkedRoot9)) (View.asReadOnly (View.ofArray ksLmk2Root)) (View.ofArray trFork)
         let mlSigFork : int array = Array.zeroCreate mlP.SignatureBytes
-        let slhSigFork : int array = Array.zeroCreate slhP.SignatureBytes
+        let slhSigFork : int array = if slhSigLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate slhSigLen
         signTranscript trFork mlSigFork slhSigFork
         let forkPfxPrf = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA forkedLeaves 9 0 5
         let forkLmkPrf = buildConsistencyProof true KeyStationDelegationLog MerkleSha256 logIdA forkedLeaves 9 4 8
@@ -639,7 +650,7 @@ let runBuiltInSuite () : int =
     let plantsCosName = String.toBytes "oid/1.3.6.1.4.1.32473.1"
     let plantsLogOrig = String.toBytes "oid/1.3.6.1.4.1.32473.2"
     let plantsMsgLen = match MerkleTree.plantsCosignedMessageLength plantsCosName.Length plantsLogOrig.Length with Ok n -> n | Error _ -> 0
-    let plantsCosMsg : int array = Array.zeroCreate plantsMsgLen
+    let plantsCosMsg : int array = if plantsMsgLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate plantsMsgLen
     // PLANTS draft-05 §6.2 & §7 step 12.2: certificate subtree signature MUST use timestamp = 0;
     // §5.3.1 forbids non-zero timestamp when start <> 0.
     let rBadEncTs = MerkleTree.encodePlantsCosignedMessageInto (View.asReadOnly (View.ofArray plantsCosName)) 1797200000 (View.asReadOnly (View.ofArray plantsLogOrig)) 4 8 (View.asReadOnly (View.ofArray plantsSub48Root)) (View.ofArray plantsCosMsg)
@@ -813,7 +824,7 @@ let evalSpec (spec: string) : int =
             match MerkleTree.plantsCosignedMessageLength cosName.Length logOrig.Length with
             | Error err -> let t = cryptoErrTag err in Console.writeln $"ERR:{t}"; 0
             | Ok outLen ->
-                let outBuf : int array = Array.zeroCreate outLen
+                let outBuf : int array = if outLen <= 0 then Array.zeroCreate 0 else Array.zeroCreate outLen
                 match MerkleTree.encodePlantsCosignedMessageInto (View.asReadOnly (View.ofArray cosName)) ts (View.asReadOnly (View.ofArray logOrig)) s e (View.asReadOnly (View.ofArray subH)) (View.ofArray outBuf) with
                 | Ok () -> let h = bytesToHex outBuf in Console.writeln $"OK:{h}"; 0
                 | Error err -> let t = cryptoErrTag err in Console.writeln $"ERR:{t}"; 0

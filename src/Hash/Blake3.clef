@@ -150,7 +150,7 @@ module Blake3 : gradeZero =
             v.[id] <- vd2
 
     let writeLe32 (outBuf: int array) (off: int) (w: int) : unit =
-        if off >= 0 && off + 3 < outBuf.Length then
+        if off >= 0 && outBuf.Length >= 4 && off <= outBuf.Length - 4 then
             outBuf.[off] <- w &&& 255
             outBuf.[off + 1] <- (w >>> 8) &&& 255
             outBuf.[off + 2] <- (w >>> 16) &&& 255
@@ -179,7 +179,8 @@ module Blake3 : gradeZero =
         let v = st.StateBuf
         let m = st.MsgBuf
         let p = st.PermBuf
-        if v.Length >= 16 && m.Length >= 16 && p.Length >= 16 && cvOff >= 0 && cvOff + 8 <= cvIn.Length && msgWords.Length >= 16 then
+        let perm = msgPerm
+        if v.Length >= 16 && m.Length >= 16 && p.Length >= 16 && perm.Length >= 16 && cvOff >= 0 && cvIn.Length >= 8 && cvOff <= cvIn.Length - 8 && msgWords.Length >= 16 then
             let mutable i1 = 0
             while i1 < 8 do
                 v.[i1] <- cvIn.[cvOff + i1] &&& B3_WORD_MASK
@@ -210,7 +211,7 @@ module Blake3 : gradeZero =
                 if r < 6 then
                     let mutable k1 = 0
                     while k1 < 16 do
-                        p.[k1] <- m.[msgPerm.[k1] &&& 15]
+                        p.[k1] <- m.[perm.[k1] &&& 15]
                         k1 <- k1 + 1
                     let mutable k2 = 0
                     while k2 < 16 do
@@ -265,7 +266,7 @@ module Blake3 : gradeZero =
         (flags: int)
         (outWords: int array) (outOff: int) : unit =
         let pw = st.ParentWords
-        if pw.Length >= 16 && leftOff >= 0 && leftOff + 8 <= leftCv.Length && rightOff >= 0 && rightOff + 8 <= rightCv.Length then
+        if pw.Length >= 16 && leftOff >= 0 && leftCv.Length >= 8 && leftOff <= leftCv.Length - 8 && rightOff >= 0 && rightCv.Length >= 8 && rightOff <= rightCv.Length - 8 then
             let mutable i = 0
             while i < 8 do
                 pw.[i] <- leftCv.[leftOff + i] &&& B3_WORD_MASK
@@ -367,22 +368,24 @@ module Blake3 : gradeZero =
                 compressWords st st.Cv 0 st.BlockWords st.ChunkCounter st.BlockLen flags st.TmpCv 0
                 Octets.zeroize (View.ofArray st.Block)
                 Octets.zeroize (View.ofArray st.BlockWords)
+                let cvStk = st.CvStack
+                let tmpCv = st.TmpCv
                 let mutable remPops = pops
                 while remPops > 0 do
                     st.CvStackLen <- st.CvStackLen - 1
                     let leftOff = st.CvStackLen * 8
-                    compressParent st st.CvStack leftOff st.TmpCv 0 (B3_PARENT ||| st.ModeFlags) st.TmpCv 0
-                    if leftOff >= 0 && leftOff + 8 <= st.CvStack.Length then
+                    compressParent st cvStk leftOff tmpCv 0 (B3_PARENT ||| st.ModeFlags) tmpCv 0
+                    if leftOff >= 0 && cvStk.Length >= 8 && leftOff <= cvStk.Length - 8 then
                         let mutable zi = 0
                         while zi < 8 do
-                            st.CvStack.[leftOff + zi] <- 0
+                            cvStk.[leftOff + zi] <- 0
                             zi <- zi + 1
                     remPops <- remPops - 1
                 let dstOff = st.CvStackLen * 8
-                if dstOff >= 0 && dstOff + 8 <= st.CvStack.Length && st.TmpCv.Length >= 8 then
+                if dstOff >= 0 && cvStk.Length >= 8 && dstOff <= cvStk.Length - 8 && tmpCv.Length >= 8 then
                     let mutable i = 0
                     while i < 8 do
-                        st.CvStack.[dstOff + i] <- st.TmpCv.[i]
+                        cvStk.[dstOff + i] <- tmpCv.[i]
                         i <- i + 1
                 Octets.zeroize (View.ofArray st.TmpCv)
                 st.CvStackLen <- st.CvStackLen + 1
@@ -483,14 +486,15 @@ module Blake3 : gradeZero =
                     st.BlockLen <- 0
 
                 if errCode = 0 then
+                    let blk = st.Block
                     let bl = st.BlockLen &&& 63
                     let remIn = endPos - pos
                     let remBlock = B3_BLOCK_LEN - bl
                     let take = if remIn < remBlock then remIn else remBlock
-                    if bl >= 0 && bl + take <= st.Block.Length && pos >= 0 && pos + take <= input.Length then
+                    if take >= 0 && take <= blk.Length && bl <= blk.Length - take && pos >= 0 && take <= input.Length && pos <= input.Length - take then
                         let mutable k = 0
                         while k < take do
-                            st.Block.[bl + k] <- input.[pos + k]
+                            blk.[bl + k] <- input.[pos + k]
                             k <- k + 1
                     st.BlockLen <- bl + take
                     pos <- pos + take
@@ -550,14 +554,18 @@ module Blake3 : gradeZero =
                             st.BlocksCompressed <- st.BlocksCompressed + 1
                             st.BlockLen <- 0
                         if errCode = 0 then
+                            let blk = st.Block
                             let bl = st.BlockLen &&& 63
                             let remIn = len - pos
                             let remBlock = B3_BLOCK_LEN - bl
                             let take = if remIn < remBlock then remIn else remBlock
-                            if bl >= 0 && bl + take <= st.Block.Length && pos >= 0 && pos + take <= View.length input then
+                            if take >= 0 && take <= blk.Length && bl <= blk.Length - take && pos >= 0 && take <= len && pos <= len - take then
                                 let mutable k = 0
                                 while k < take do
-                                    st.Block.[bl + k] <- input.[pos + k]
+                                    invariant (0 <= k && k <= take)
+                                    let srcIdx = pos + k
+                                    if srcIdx >= 0 && srcIdx < len then
+                                        blk.[bl + k] <- input.[srcIdx]
                                     k <- k + 1
                             st.BlockLen <- bl + take
                             pos <- pos + take
@@ -648,10 +656,13 @@ module Blake3 : gradeZero =
                         wi <- wi + 1
                 let rem = outLen - outPos
                 let take = if rem < 64 then rem else 64
-                if outPos >= 0 && outPos + take <= View.length output && take <= blkBytes.Length then
+                if outPos >= 0 && take >= 0 && take <= outLen && outPos <= outLen - take && take <= blkBytes.Length then
                     let mutable bi = 0
                     while bi < take do
-                        output.[outPos + bi] <- blkBytes.[bi]
+                        invariant (0 <= bi && bi <= take)
+                        let dstIdx = outPos + bi
+                        if dstIdx >= 0 && dstIdx < outLen then
+                            output.[dstIdx] <- blkBytes.[bi]
                         bi <- bi + 1
                 Octets.zeroize (View.ofArray blkBytes)
                 Octets.zeroize (View.ofArray st.OutWords16)
@@ -814,12 +825,15 @@ module Blake3 : gradeZero =
             if badIdx >= 0 then
                 Blake3Status.InvalidOctet
             else
-                let mutable i = count - 1
-                while i >= 0 do
-                    let b = bytes.[i]
-                    outHexBytes.[i * 2 + 1] <- hexDigits.[b &&& 15]
-                    outHexBytes.[i * 2] <- hexDigits.[(b >>> 4) &&& 15]
-                    i <- i - 1
+                let hex = hexDigits
+                if hex.Length >= 16 then
+                    let mutable i = count - 1
+                    while i >= 0 do
+                        invariant (-1 <= i && i < count)
+                        let b = bytes.[i]
+                        outHexBytes.[i * 2 + 1] <- hex.[b &&& 15]
+                        outHexBytes.[i * 2] <- hex.[(b >>> 4) &&& 15]
+                        i <- i - 1
                 Blake3Status.Ok
 
     /// Convenience hex string wrapper (allocates the returned `string` once per call).
@@ -895,7 +909,8 @@ module Blake3 : gradeZero =
                     else
                         reset st
                         let b64Chunk = st.B64Chunk
-                        if b64Chunk.Length < 64 then
+                        let alpha = b64Alphabet
+                        if b64Chunk.Length < 64 || alpha.Length < 64 then
                             Blake3Status.InvalidSlice
                         else
                         let mutable pos = off
@@ -905,14 +920,15 @@ module Blake3 : gradeZero =
                             let mutable o = 0
                             let mutable k = 0
                             while k < 48 do
-                                if pos >= 0 && pos + k + 2 < content.Length && o >= 0 && o + 3 < 64 then
-                                    let a = content.[pos + k]
-                                    let b = content.[pos + k + 1]
-                                    let c = content.[pos + k + 2]
-                                    b64Chunk.[o] <- b64Alphabet.[(a >>> 2) &&& 63]
-                                    b64Chunk.[o + 1] <- b64Alphabet.[((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)]
-                                    b64Chunk.[o + 2] <- b64Alphabet.[((b &&& 15) <<< 2) ||| ((c >>> 6) &&& 3)]
-                                    b64Chunk.[o + 3] <- b64Alphabet.[c &&& 63]
+                                let p = pos + k
+                                if p >= 0 && content.Length >= 3 && p <= content.Length - 3 && o >= 0 && o <= 60 then
+                                    let a = content.[p]
+                                    let b = content.[p + 1]
+                                    let c = content.[p + 2]
+                                    b64Chunk.[o] <- alpha.[(a >>> 2) &&& 63]
+                                    b64Chunk.[o + 1] <- alpha.[(((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)) &&& 63]
+                                    b64Chunk.[o + 2] <- alpha.[(((b &&& 15) <<< 2) ||| ((c >>> 6) &&& 3)) &&& 63]
+                                    b64Chunk.[o + 3] <- alpha.[c &&& 63]
                                 o <- o + 4
                                 k <- k + 3
                             errCode <- updateValidated st b64Chunk 0 64
@@ -922,30 +938,30 @@ module Blake3 : gradeZero =
                         else
                             let mutable tailPos = 0
                             while pos + 3 <= endPos do
-                                if pos >= 0 && pos + 2 < content.Length && tailPos >= 0 && tailPos + 3 < 64 then
+                                if pos >= 0 && content.Length >= 3 && pos <= content.Length - 3 && tailPos >= 0 && tailPos <= 60 then
                                     let a = content.[pos]
                                     let b = content.[pos + 1]
                                     let c = content.[pos + 2]
-                                    b64Chunk.[tailPos] <- b64Alphabet.[(a >>> 2) &&& 63]
-                                    b64Chunk.[tailPos + 1] <- b64Alphabet.[((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)]
-                                    b64Chunk.[tailPos + 2] <- b64Alphabet.[((b &&& 15) <<< 2) ||| ((c >>> 6) &&& 3)]
-                                    b64Chunk.[tailPos + 3] <- b64Alphabet.[c &&& 63]
+                                    b64Chunk.[tailPos] <- alpha.[(a >>> 2) &&& 63]
+                                    b64Chunk.[tailPos + 1] <- alpha.[(((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)) &&& 63]
+                                    b64Chunk.[tailPos + 2] <- alpha.[(((b &&& 15) <<< 2) ||| ((c >>> 6) &&& 3)) &&& 63]
+                                    b64Chunk.[tailPos + 3] <- alpha.[c &&& 63]
                                 tailPos <- tailPos + 4
                                 pos <- pos + 3
                             let rem = endPos - pos
-                            if rem = 1 && pos >= 0 && pos < content.Length && tailPos >= 0 && tailPos + 3 < 64 then
+                            if rem = 1 && pos >= 0 && pos < content.Length && tailPos >= 0 && tailPos <= 60 then
                                 let a = content.[pos]
-                                b64Chunk.[tailPos] <- b64Alphabet.[(a >>> 2) &&& 63]
-                                b64Chunk.[tailPos + 1] <- b64Alphabet.[(a &&& 3) <<< 4]
+                                b64Chunk.[tailPos] <- alpha.[(a >>> 2) &&& 63]
+                                b64Chunk.[tailPos + 1] <- alpha.[((a &&& 3) <<< 4) &&& 63]
                                 b64Chunk.[tailPos + 2] <- 61
                                 b64Chunk.[tailPos + 3] <- 61
                                 tailPos <- tailPos + 4
-                            elif rem = 2 && pos >= 0 && pos + 1 < content.Length && tailPos >= 0 && tailPos + 3 < 64 then
+                            elif rem = 2 && pos >= 0 && content.Length >= 2 && pos <= content.Length - 2 && tailPos >= 0 && tailPos <= 60 then
                                 let a = content.[pos]
                                 let b = content.[pos + 1]
-                                b64Chunk.[tailPos] <- b64Alphabet.[(a >>> 2) &&& 63]
-                                b64Chunk.[tailPos + 1] <- b64Alphabet.[((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)]
-                                b64Chunk.[tailPos + 2] <- b64Alphabet.[(b &&& 15) <<< 2]
+                                b64Chunk.[tailPos] <- alpha.[(a >>> 2) &&& 63]
+                                b64Chunk.[tailPos + 1] <- alpha.[(((a &&& 3) <<< 4) ||| ((b >>> 4) &&& 15)) &&& 63]
+                                b64Chunk.[tailPos + 2] <- alpha.[((b &&& 15) <<< 2) &&& 63]
                                 b64Chunk.[tailPos + 3] <- 61
                                 tailPos <- tailPos + 4
                             let c1 = if tailPos > 0 then updateValidated st b64Chunk 0 tailPos else 0

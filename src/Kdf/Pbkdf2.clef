@@ -103,7 +103,7 @@ module Pbkdf2 : gradeZero =
                 i <- i + 1
 
     let copyBlockInto (src: int array) (dst: int array) (dstOff: int) (take: int) : unit =
-        if take > 0 && take <= src.Length && dstOff >= 0 && dstOff + take <= dst.Length then
+        if take > 0 && take <= src.Length && dstOff >= 0 && take <= dst.Length && dstOff <= dst.Length - take then
             let mutable k = 0
             while k < take do
                 invariant (0 <= k && k <= take)

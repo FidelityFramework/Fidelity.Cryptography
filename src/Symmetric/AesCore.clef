@@ -174,145 +174,145 @@ module AesCore : gradeZero =
 
     // Constant-time Boyar-Peralta (2012) 16-lane bitsliced AES forward SubBytes over q[0..7] (q[0]=LSB..q[7]=MSB).
     let bitsliceSboxInPlace (q: int array) : unit =
-        if q.Length >= 8 then
-            let u0 = q.[7]
-            let u1 = q.[6]
-            let u2 = q.[5]
-            let u3 = q.[4]
-            let u4 = q.[3]
-            let u5 = q.[2]
-            let u6 = q.[1]
-            let u7 = q.[0]
+        require (q.Length >= 8)
+        let u0 = q.[7]
+        let u1 = q.[6]
+        let u2 = q.[5]
+        let u3 = q.[4]
+        let u4 = q.[3]
+        let u5 = q.[2]
+        let u6 = q.[1]
+        let u7 = q.[0]
 
-            let y14 = u3 ^^^ u5
-            let y13 = u0 ^^^ u6
-            let y9 = u0 ^^^ u3
-            let y8 = u0 ^^^ u5
-            let t0 = u1 ^^^ u2
-            let y1 = t0 ^^^ u7
-            let y4 = y1 ^^^ u3
-            let y12 = y13 ^^^ y14
-            let y2 = y1 ^^^ u0
-            let y5 = y1 ^^^ u6
-            let y3 = y5 ^^^ y8
-            let t1 = u4 ^^^ y12
-            let y15 = t1 ^^^ u5
-            let y20 = t1 ^^^ u1
-            let y6 = y15 ^^^ u7
-            let y10 = y15 ^^^ t0
-            let y11 = y20 ^^^ y9
-            let y7 = u7 ^^^ y11
-            let y17 = y10 ^^^ y11
-            let y19 = y10 ^^^ y8
-            let y16 = t0 ^^^ y11
-            let y21 = y13 ^^^ y16
-            let y18 = u0 ^^^ y16
+        let y14 = u3 ^^^ u5
+        let y13 = u0 ^^^ u6
+        let y9 = u0 ^^^ u3
+        let y8 = u0 ^^^ u5
+        let t0 = u1 ^^^ u2
+        let y1 = t0 ^^^ u7
+        let y4 = y1 ^^^ u3
+        let y12 = y13 ^^^ y14
+        let y2 = y1 ^^^ u0
+        let y5 = y1 ^^^ u6
+        let y3 = y5 ^^^ y8
+        let t1 = u4 ^^^ y12
+        let y15 = t1 ^^^ u5
+        let y20 = t1 ^^^ u1
+        let y6 = y15 ^^^ u7
+        let y10 = y15 ^^^ t0
+        let y11 = y20 ^^^ y9
+        let y7 = u7 ^^^ y11
+        let y17 = y10 ^^^ y11
+        let y19 = y10 ^^^ y8
+        let y16 = t0 ^^^ y11
+        let y21 = y13 ^^^ y16
+        let y18 = u0 ^^^ y16
 
-            let t2 = y12 &&& y15
-            let t3 = y3 &&& y6
-            let t4 = t3 ^^^ t2
-            let t5 = y4 &&& u7
-            let t6 = t5 ^^^ t2
-            let t7 = y13 &&& y16
-            let t8 = y5 &&& y1
-            let t9 = t8 ^^^ t7
-            let t10 = y2 &&& y7
-            let t11 = t10 ^^^ t7
-            let t12 = y9 &&& y11
-            let t13 = y14 &&& y17
-            let t14 = t13 ^^^ t12
-            let t15 = y8 &&& y10
-            let t16 = t15 ^^^ t12
-            let t17 = t4 ^^^ t14
-            let t18 = t6 ^^^ t16
-            let t19 = t9 ^^^ t14
-            let t20 = t11 ^^^ t16
-            let t21 = t17 ^^^ y20
-            let t22 = t18 ^^^ y19
-            let t23 = t19 ^^^ y21
-            let t24 = t20 ^^^ y18
+        let t2 = y12 &&& y15
+        let t3 = y3 &&& y6
+        let t4 = t3 ^^^ t2
+        let t5 = y4 &&& u7
+        let t6 = t5 ^^^ t2
+        let t7 = y13 &&& y16
+        let t8 = y5 &&& y1
+        let t9 = t8 ^^^ t7
+        let t10 = y2 &&& y7
+        let t11 = t10 ^^^ t7
+        let t12 = y9 &&& y11
+        let t13 = y14 &&& y17
+        let t14 = t13 ^^^ t12
+        let t15 = y8 &&& y10
+        let t16 = t15 ^^^ t12
+        let t17 = t4 ^^^ t14
+        let t18 = t6 ^^^ t16
+        let t19 = t9 ^^^ t14
+        let t20 = t11 ^^^ t16
+        let t21 = t17 ^^^ y20
+        let t22 = t18 ^^^ y19
+        let t23 = t19 ^^^ y21
+        let t24 = t20 ^^^ y18
 
-            let t25 = t21 ^^^ t22
-            let t26 = t21 &&& t23
-            let t27 = t24 ^^^ t26
-            let t28 = t25 &&& t27
-            let t29 = t28 ^^^ t22
-            let t30 = t23 ^^^ t24
-            let t31 = t22 ^^^ t26
-            let t32 = t31 &&& t30
-            let t33 = t32 ^^^ t24
-            let t34 = t23 ^^^ t33
-            let t35 = t27 ^^^ t33
-            let t36 = t24 &&& t35
-            let t37 = t36 ^^^ t34
-            let t38 = t27 ^^^ t36
-            let t39 = t29 &&& t38
-            let t40 = t25 ^^^ t39
-            let t41 = t40 ^^^ t37
-            let t42 = t29 ^^^ t33
-            let t43 = t29 ^^^ t40
-            let t44 = t33 ^^^ t37
-            let t45 = t42 ^^^ t41
+        let t25 = t21 ^^^ t22
+        let t26 = t21 &&& t23
+        let t27 = t24 ^^^ t26
+        let t28 = t25 &&& t27
+        let t29 = t28 ^^^ t22
+        let t30 = t23 ^^^ t24
+        let t31 = t22 ^^^ t26
+        let t32 = t31 &&& t30
+        let t33 = t32 ^^^ t24
+        let t34 = t23 ^^^ t33
+        let t35 = t27 ^^^ t33
+        let t36 = t24 &&& t35
+        let t37 = t36 ^^^ t34
+        let t38 = t27 ^^^ t36
+        let t39 = t29 &&& t38
+        let t40 = t25 ^^^ t39
+        let t41 = t40 ^^^ t37
+        let t42 = t29 ^^^ t33
+        let t43 = t29 ^^^ t40
+        let t44 = t33 ^^^ t37
+        let t45 = t42 ^^^ t41
 
-            let z0 = t44 &&& y15
-            let z1 = t37 &&& y6
-            let z2 = t33 &&& u7
-            let z3 = t43 &&& y16
-            let z4 = t40 &&& y1
-            let z5 = t29 &&& y7
-            let z6 = t42 &&& y11
-            let z7 = t45 &&& y17
-            let z8 = t41 &&& y10
-            let z9 = t44 &&& y12
-            let z10 = t37 &&& y3
-            let z11 = t33 &&& y4
-            let z12 = t43 &&& y13
-            let z13 = t40 &&& y5
-            let z14 = t29 &&& y2
-            let z15 = t42 &&& y9
-            let z16 = t45 &&& y14
-            let z17 = t41 &&& y8
+        let z0 = t44 &&& y15
+        let z1 = t37 &&& y6
+        let z2 = t33 &&& u7
+        let z3 = t43 &&& y16
+        let z4 = t40 &&& y1
+        let z5 = t29 &&& y7
+        let z6 = t42 &&& y11
+        let z7 = t45 &&& y17
+        let z8 = t41 &&& y10
+        let z9 = t44 &&& y12
+        let z10 = t37 &&& y3
+        let z11 = t33 &&& y4
+        let z12 = t43 &&& y13
+        let z13 = t40 &&& y5
+        let z14 = t29 &&& y2
+        let z15 = t42 &&& y9
+        let z16 = t45 &&& y14
+        let z17 = t41 &&& y8
 
-            let t46 = z15 ^^^ z16
-            let t47 = z10 ^^^ z11
-            let t48 = z5 ^^^ z13
-            let t49 = z9 ^^^ z10
-            let t50 = z2 ^^^ z12
-            let t51 = z2 ^^^ z5
-            let t52 = z7 ^^^ z8
-            let t53 = z0 ^^^ z3
-            let t54 = z6 ^^^ z7
-            let t55 = z16 ^^^ z17
-            let t56 = z12 ^^^ t48
-            let t57 = t50 ^^^ t53
-            let t58 = z4 ^^^ t46
-            let t59 = z3 ^^^ t54
-            let t60 = t46 ^^^ t57
-            let t61 = z14 ^^^ t57
-            let t62 = t52 ^^^ t58
-            let t63 = t49 ^^^ t58
-            let t64 = z4 ^^^ t59
-            let t65 = t61 ^^^ t62
-            let t66 = z1 ^^^ t63
+        let t46 = z15 ^^^ z16
+        let t47 = z10 ^^^ z11
+        let t48 = z5 ^^^ z13
+        let t49 = z9 ^^^ z10
+        let t50 = z2 ^^^ z12
+        let t51 = z2 ^^^ z5
+        let t52 = z7 ^^^ z8
+        let t53 = z0 ^^^ z3
+        let t54 = z6 ^^^ z7
+        let t55 = z16 ^^^ z17
+        let t56 = z12 ^^^ t48
+        let t57 = t50 ^^^ t53
+        let t58 = z4 ^^^ t46
+        let t59 = z3 ^^^ t54
+        let t60 = t46 ^^^ t57
+        let t61 = z14 ^^^ t57
+        let t62 = t52 ^^^ t58
+        let t63 = t49 ^^^ t58
+        let t64 = z4 ^^^ t59
+        let t65 = t61 ^^^ t62
+        let t66 = z1 ^^^ t63
 
-            let s0 = (t59 ^^^ t63) &&& MASK16
-            let s6 = ((t56 ^^^ t62) ^^^ MASK16) &&& MASK16
-            let s7 = ((t48 ^^^ t60) ^^^ MASK16) &&& MASK16
-            let t67 = t64 ^^^ t65
-            let s3 = (t53 ^^^ t66) &&& MASK16
-            let s4 = (t51 ^^^ t66) &&& MASK16
-            let s5 = (t47 ^^^ t65) &&& MASK16
-            let s1 = ((t64 ^^^ s3) ^^^ MASK16) &&& MASK16
-            let s2 = ((t55 ^^^ t67) ^^^ MASK16) &&& MASK16
+        let s0 = (t59 ^^^ t63) &&& MASK16
+        let s6 = ((t56 ^^^ t62) ^^^ MASK16) &&& MASK16
+        let s7 = ((t48 ^^^ t60) ^^^ MASK16) &&& MASK16
+        let t67 = t64 ^^^ t65
+        let s3 = (t53 ^^^ t66) &&& MASK16
+        let s4 = (t51 ^^^ t66) &&& MASK16
+        let s5 = (t47 ^^^ t65) &&& MASK16
+        let s1 = ((t64 ^^^ s3) ^^^ MASK16) &&& MASK16
+        let s2 = ((t55 ^^^ t67) ^^^ MASK16) &&& MASK16
 
-            q.[0] <- s7
-            q.[1] <- s6
-            q.[2] <- s5
-            q.[3] <- s4
-            q.[4] <- s3
-            q.[5] <- s2
-            q.[6] <- s1
-            q.[7] <- s0
+        q.[0] <- s7
+        q.[1] <- s6
+        q.[2] <- s5
+        q.[3] <- s4
+        q.[4] <- s3
+        q.[5] <- s2
+        q.[6] <- s1
+        q.[7] <- s0
 
     // Constant-time 16-lane bitsliced GF(2^8) squaring mod (x^8 + x^4 + x^3 + x + 1).
     let gfSqInto (src: int array) (dst: int array) : unit =
@@ -406,7 +406,7 @@ module AesCore : gradeZero =
             gfMulInto sc sc.InvAcc sc.InvX2 q             // x^254
 
     let pack16Bytes (src: int array) (off: int) (q: int array) : unit =
-        if off >= 0 && off + 16 <= src.Length && q.Length >= 8 then
+        if off >= 0 && src.Length >= 16 && off <= src.Length - 16 && q.Length >= 8 then
             let mutable b = 0
             while b < 8 do
                 q.[b] <- 0
@@ -546,7 +546,8 @@ module AesCore : gradeZero =
                 let tmp4 = sc.Tmp4
                 let qTmp = sc.QTmp8
                 let rks = sc.Rks120
-                if wBytes.Length < 240 || tmp4.Length < 4 || qTmp.Length < 8 || rks.Length < 120 then
+                let rcon = rconTable
+                if wBytes.Length < 240 || tmp4.Length < 4 || qTmp.Length < 8 || rks.Length < 120 || rcon.Length < 10 then
                     zeroizeScratch sc
                     Error InvalidLength
                 else
@@ -568,7 +569,9 @@ module AesCore : gradeZero =
                         tmp4.[2] <- tmp4.[3]
                         tmp4.[3] <- t0
                         subWord4InPlace tmp4 qTmp
-                        tmp4.[0] <- tmp4.[0] ^^^ rconTable.[((wordIdx / nk) - 1) &&& 15]
+                        let rIdx = (wordIdx / nk) - 1
+                        if rIdx >= 0 && rIdx < rcon.Length then
+                            tmp4.[0] <- tmp4.[0] ^^^ rcon.[rIdx]
                     elif nk = 8 && rem = 4 then
                         subWord4InPlace tmp4 qTmp
                     let curOff = wordIdx * 4
@@ -583,9 +586,10 @@ module AesCore : gradeZero =
                 while r <= nr do
                     pack16Bytes wBytes (r * 16) qTmp
                     let rkOff = r * 8
-                    if rkOff >= 0 && rkOff + 8 <= 120 then
+                    if rkOff >= 0 && rks.Length >= 8 && rkOff <= rks.Length - 8 then
                         let mutable b = 0
                         while b < 8 do
+                            invariant (0 <= b && b <= 8)
                             rks.[rkOff + b] <- qTmp.[b]
                             b <- b + 1
                     r <- r + 1
@@ -683,7 +687,7 @@ module AesCore : gradeZero =
 
     let addRoundKeyInPlace (q: int array) (rks: int array) (round: int) : unit =
         let off = round * 8
-        if q.Length >= 8 && off >= 0 && off + 8 <= rks.Length then
+        if q.Length >= 8 && off >= 0 && rks.Length >= 8 && off <= rks.Length - 8 then
             q.[0] <- q.[0] ^^^ rks.[off]
             q.[1] <- q.[1] ^^^ rks.[off + 1]
             q.[2] <- q.[2] ^^^ rks.[off + 2]
@@ -698,20 +702,23 @@ module AesCore : gradeZero =
         if (nr = 10 || nr = 12 || nr = 14) && inBlock16.Length >= 16 && outBlock16.Length >= 16 then
             let q = sc.Q8
             let rks = sc.Rks120
-            pack16Bytes inBlock16 0 q
-            addRoundKeyInPlace q rks 0
-            let mutable r = 1
-            while r < nr do
+            if q.Length >= 8 then
+                pack16Bytes inBlock16 0 q
+                addRoundKeyInPlace q rks 0
+                let mutable r = 1
+                while r < nr do
+                    bitsliceSboxInPlace q
+                    shiftRowsInPlace q
+                    mixColumnsInPlace q
+                    addRoundKeyInPlace q rks r
+                    r <- r + 1
                 bitsliceSboxInPlace q
                 shiftRowsInPlace q
-                mixColumnsInPlace q
-                addRoundKeyInPlace q rks r
-                r <- r + 1
-            bitsliceSboxInPlace q
-            shiftRowsInPlace q
-            addRoundKeyInPlace q rks nr
-            unpack16Bytes q outBlock16
-            Octets.zeroize (View.ofArray q)
+                addRoundKeyInPlace q rks nr
+                unpack16Bytes q outBlock16
+                Octets.zeroize (View.ofArray q)
+            else
+                Octets.zeroize (View.ofArray outBlock16)
         else
             Octets.zeroize (View.ofArray outBlock16)
 
@@ -912,11 +919,14 @@ module AesCore : gradeZero =
             Octets.zeroize (View.ofArray tmp16)
 
     let copyRoSliceToBlk (src: ReadOnlyView<int>) (off: int) (dst: int array) (len: int) : unit =
-        if off >= 0 && len > 0 && len <= dst.Length && off + len <= View.length src then
+        let srcLen = View.length src
+        if off >= 0 && len > 0 && len <= dst.Length && len <= srcLen && off <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[i] <- src.[off + i]
+                let idx = off + i
+                if idx >= 0 && idx < srcLen then
+                    dst.[i] <- src.[idx]
                 i <- i + 1
 
     let ghashUpdateView (yW: int array) (hW: int array) (blk16: int array) (zW: int array) (vW: int array) (src: ReadOnlyView<int>) : unit =
@@ -925,14 +935,11 @@ module AesCore : gradeZero =
             let mutable off = 0
             while len - off >= 16 do
                 invariant (0 <= off && off <= len)
-                let mutable i = 0
-                while i < 16 do
-                    blk16.[i] <- src.[off + i]
-                    i <- i + 1
+                copyRoSliceToBlk src off blk16 16
                 ghashBlockBytes yW hW blk16 zW vW
                 off <- off + 16
             let rem = len - off
-            if rem > 0 && rem < 16 && off >= 0 && off + rem <= View.length src then
+            if rem > 0 && rem < 16 && off >= 0 && rem <= len && off <= len - rem then
                 let mutable z = 0
                 while z < 16 do
                     blk16.[z] <- 0
@@ -991,11 +998,14 @@ module AesCore : gradeZero =
             Octets.zeroize (View.ofArray sc.Blk16)
 
     let xorKsBlock (tmpIn: int array) (ks16: int array) (output: View<int>) (off: int) (take: int) : unit =
-        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= tmpIn.Length && off + take <= View.length output then
+        let outLen = View.length output
+        if off >= 0 && take > 0 && take <= ks16.Length && take <= tmpIn.Length && off <= tmpIn.Length - take && take <= outLen && off <= outLen - take then
             let mutable k = 0
             while k < take do
                 invariant (0 <= k && k <= take)
-                output.[off + k] <- tmpIn.[off + k] ^^^ ks16.[k]
+                let idx = off + k
+                if idx >= 0 && idx < outLen then
+                    output.[idx] <- tmpIn.[off + k] ^^^ ks16.[k]
                 k <- k + 1
 
     // Overlap-safe GCTR: snapshots input into private tmpIn before writing output so partially overlapping

@@ -19,13 +19,15 @@ let hexNibble (c: int) : int =
     else -1
 
 let hex16ToI64 (raw: int array) (off: int) : int =
-    let mutable acc = 0
-    let mutable i = 0
-    while i < 16 do
-        let nib = hexNibble raw.[off + i]
-        acc <- (acc <<< 4) ||| (nib &&& 15)
-        i <- i + 1
-    acc
+    if off < 0 || raw.Length < 16 || off > raw.Length - 16 then 0
+    else
+        let mutable acc = 0
+        let mutable i = 0
+        while i < 16 do
+            let nib = hexNibble raw.[off + i]
+            acc <- (acc <<< 4) ||| (nib &&& 15)
+            i <- i + 1
+        acc
 
 let i64ToHex16 (x: int) : string =
     let digits : int array = [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
@@ -39,11 +41,12 @@ let i64ToHex16 (x: int) : string =
     String.fromBytes out
 
 let checkCond (cnt: int array) (ok: bool) (label: string) : unit =
-    if ok then
-        cnt.[0] <- cnt.[0] + 1
-    else
-        cnt.[1] <- cnt.[1] + 1
-        Console.ewriteln $"[FAIL] {label}"
+    if cnt.Length >= 2 then
+        if ok then
+            cnt.[0] <- cnt.[0] + 1
+        else
+            cnt.[1] <- cnt.[1] + 1
+            Console.ewriteln $"[FAIL] {label}"
 
 let runBuiltInControls () : int =
     let cnt : int array = Array.zeroCreate 2
@@ -181,7 +184,7 @@ let runBuiltInControls () : int =
 let runHexDotEval (n: int) (aHex: string) (bHex: string) (reps: int) : int =
     let aRaw = String.toBytes aHex
     let bRaw = String.toBytes bHex
-    if aRaw.Length <> n * 32 || bRaw.Length <> n * 32 then
+    if n < 0 || n > 1048576 || aRaw.Length <> n * 32 || bRaw.Length <> n * 32 then
         Console.ewriteln "ERR:INVALID_HEX_LEN"
         1
     else
@@ -262,7 +265,7 @@ let parseDec (s: string) : int =
 let runSingleBench (mode: string) (n: int) (aHex: string) (bHex: string) (reps: int) : int =
     let aRaw = String.toBytes aHex
     let bRaw = String.toBytes bHex
-    if aRaw.Length <> n * 32 || bRaw.Length <> n * 32 then
+    if n < 0 || n > 1048576 || aRaw.Length <> n * 32 || bRaw.Length <> n * 32 then
         Console.ewriteln "ERR:INVALID_HEX_LEN"
         1
     else
@@ -299,6 +302,7 @@ let runSingleBench (mode: string) (n: int) (aHex: string) (bHex: string) (reps: 
             Console.writeln $"BENCH_QUIRE:{i64ToHex16 outHi.[0]}{i64ToHex16 outLo.[0]}"
             0
 
+[<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length >= 5 && argv.[0] = "--eval-dot" then
         runHexDotEval (parseDec argv.[1]) argv.[2] argv.[3] (parseDec argv.[4])

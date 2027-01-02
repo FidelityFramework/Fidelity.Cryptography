@@ -625,7 +625,7 @@ let private verifyConstantTimeDisassembly
             ("SlhDsaCore", "cleanContext", 16, 1, 1)
             ("SlhDsaCore", "shakeAbsorb3AndSqueeze", 0, 0, 1)
             ("SlhDsa", "keygenInternal", 8, 0, 0)
-            ("SlhDsa", "signInternal", 20, 0, 0)
+            ("SlhDsa", "signInternalCore", 20, 0, 0)
             ("SlhDsa", "signPreHashWithRandom", 1, 0, 0)
         ]
         let mutable zeroizePass = 0

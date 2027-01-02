@@ -296,7 +296,7 @@ module FnDsaVerifyMcu : gradeZero =
                         while accLen < 8 && ok do
                             if pos >= sigLen then ok <- false
                             else
-                                acc <- acc ||| (sig.[pos] <<< accLen)
+                                acc <- acc ||| (sig.[pos] <<< (accLen &&& 31))
                                 pos <- pos + 1
                                 accLen <- accLen + 8
                         if ok then
@@ -343,7 +343,7 @@ module FnDsaVerifyMcu : gradeZero =
                                 accLen <- accLen + 8
                         if ok then
                             accLen <- accLen - 8
-                            let b8 = (acc >>> accLen) &&& 255
+                            let b8 = (acc >>> (accLen &&& 31)) &&& 255
                             let signBit = (b8 >>> 7) &&& 1
                             let low7 = b8 &&& 127
                             let mutable high = 0
@@ -357,7 +357,7 @@ module FnDsaVerifyMcu : gradeZero =
                                         accLen <- 8
                                 if ok then
                                     accLen <- accLen - 1
-                                    let bit = (acc >>> accLen) &&& 1
+                                    let bit = (acc >>> (accLen &&& 31)) &&& 1
                                     if bit = 1 then doneHigh <- true
                                     else
                                         high <- high + 1
@@ -371,7 +371,7 @@ module FnDsaVerifyMcu : gradeZero =
                                     outS2.[u] <- if signBit = 1 then 0 - mag else mag
                         u <- u + 1
                     if ok && accLen > 0 then
-                        let remMask = (1 <<< accLen) - 1
+                        let remMask = (1 <<< (accLen &&& 31)) - 1
                         if (acc &&& remMask) <> 0 then ok <- false
                     while ok && pos < sigLen do
                         if sig.[pos] <> 0 then ok <- false

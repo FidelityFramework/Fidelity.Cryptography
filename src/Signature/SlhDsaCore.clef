@@ -92,7 +92,7 @@ module SlhDsaCore : gradeZero =
     }
 
     let copySlice (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len >= 0 && dstOff + len <= dst.Length && srcOff + len <= src.Length then
+        if dstOff >= 0 && srcOff >= 0 && len >= 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -100,19 +100,25 @@ module SlhDsaCore : gradeZero =
                 i <- i + 1
 
     let copyViewToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len >= 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
+        let srcLen = View.length src
+        if dstOff >= 0 && srcOff >= 0 && len >= 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= srcLen && srcOff <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len >= 0 && dstOff + len <= View.length dst && srcOff + len <= src.Length then
+        let dstLen = View.length dst
+        if dstOff >= 0 && srcOff >= 0 && len >= 0 && len <= dstLen && dstOff <= dstLen - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let clearAdrs (adrs: int array) : unit =
@@ -215,22 +221,24 @@ module SlhDsaCore : gradeZero =
     let rotr32 (v: int) (c: int) : int =
         require (0 <= c && c < 32)
         ensure fun r -> 0 <= r && r <= 4294967295
-        ((v >>> c) ||| (v <<< (32 - c))) &&& MASK32
+        let u = v &&& MASK32
+        let hiPart = ((u <<< (31 - c)) &&& 2147483647) <<< 1
+        ((u >>> c) ||| hiPart) &&& MASK32
 
     let readWord32BE (b: int array) (off: int) : int =
-        if off >= 0 && off + 4 <= b.Length then
+        if off >= 0 && b.Length >= 4 && off <= b.Length - 4 then
             (b.[off] <<< 24) ||| (b.[off + 1] <<< 16) ||| (b.[off + 2] <<< 8) ||| b.[off + 3]
         else
             0
 
     let writeWords32BE (dst: int array) (dstOff: int) (words: int array) (count: int) : unit =
-        if count >= 0 && count <= words.Length && dstOff >= 0 && dstOff + count * 4 <= dst.Length then
+        if count >= 0 && count <= words.Length && dstOff >= 0 && dstOff <= dst.Length then
             let mutable i = 0
             while i < count do
                 invariant (0 <= i && i <= count)
                 let w = words.[i]
                 let p = dstOff + i * 4
-                if p >= 0 && p + 3 < dst.Length then
+                if p >= 0 && dst.Length >= 4 && p <= dst.Length - 4 then
                     dst.[p] <- (w >>> 24) &&& 255
                     dst.[p + 1] <- (w >>> 16) &&& 255
                     dst.[p + 2] <- (w >>> 8) &&& 255
@@ -484,7 +492,7 @@ module SlhDsaCore : gradeZero =
         let pkSeed = ctx.PkSeed
         let aLo = Keccak.lanesLo ctx.ShakeLanes
         let aHi = Keccak.lanesHi ctx.ShakeLanes
-        if aLo.Length >= 25 && aHi.Length >= 25 && adrs.Length >= 32 && inpOff >= 0 && inpLen >= 0 && inpOff + inpLen <= inp.Length && dstOff >= 0 && dstOff + n <= dst.Length then
+        if aLo.Length >= 25 && aHi.Length >= 25 && adrs.Length >= 32 && inpOff >= 0 && inpLen >= 0 && inpLen <= inp.Length && inpOff <= inp.Length - inpLen && dstOff >= 0 && n <= dst.Length && dstOff <= dst.Length - n then
             let mutable pos = 0
             let mutable i = 0
             while i < n && i < pkSeed.Length do
@@ -1052,7 +1060,7 @@ module SlhDsaCore : gradeZero =
             false
         else
             let writeU64BE (off: int) (v: int) =
-                if off >= 0 && off + 8 <= payload80.Length then
+                if off >= 0 && payload80.Length >= 8 && off <= payload80.Length - 8 then
                     payload80.[off] <- (v >>> 56) &&& 255
                     payload80.[off + 1] <- (v >>> 48) &&& 255
                     payload80.[off + 2] <- (v >>> 40) &&& 255

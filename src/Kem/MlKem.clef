@@ -39,6 +39,7 @@ module MlKem : gradeZero =
     }
 
     let paramsOf (p: MlKemParameterSet) : KemParams =
+        ensure fun kp -> 2 <= kp.K && kp.K <= 4 && kp.EkBytes = 384 * kp.K + 32 && kp.DkBytes = 384 * kp.K + kp.EkBytes + 64 && 768 <= kp.CtBytes && kp.CtBytes <= 1568
         match p with
         | MlKem512Param -> { K = 2; Eta1 = 3; Eta2 = 2; Du = 10; Dv = 4; EkBytes = 800; DkBytes = 1632; CtBytes = 768 }
         | MlKem768Param -> { K = 3; Eta1 = 2; Eta2 = 2; Du = 10; Dv = 4; EkBytes = 1184; DkBytes = 2400; CtBytes = 1088 }
@@ -102,20 +103,24 @@ module MlKem : gradeZero =
                 let poly : int array = Array.zeroCreate N
                 let ekLen = View.length ek
                 let mutable i = 0
-                let mutable res : Result<unit, KemError> = Ok ()
-                while i < kp.K do
-                    match res with
-                    | Error _ -> i <- kp.K
-                    | Ok _ ->
-                        let startIdx = i * 384
-                        if startIdx >= 0 && startIdx + 383 < ekLen then
-                            let slice = View.slice startIdx (startIdx + 383) ek
-                            res <- MlKemRing.byteDecode 12 slice poly 0 true
-                        else
-                            res <- Error InvalidEncapsulationKeyLength
-                        i <- i + 1
+                let mutable hasErr = false
+                let mutable errVal : KemError = KemUnavailable
+                while i < kp.K && not hasErr do
+                    invariant (0 <= i && i <= kp.K)
+                    let startIdx = i * 384
+                    if startIdx >= 0 && ekLen >= 384 && startIdx <= ekLen - 384 then
+                        let slice = View.slice startIdx (startIdx + 383) ek
+                        match MlKemRing.byteDecode 12 slice poly 0 true with
+                        | Ok () -> ()
+                        | Error e ->
+                            errVal <- e
+                            hasErr <- true
+                    else
+                        errVal <- InvalidEncapsulationKeyLength
+                        hasErr <- true
+                    i <- i + 1
                 Octets.zeroize (View.ofArray poly)
-                res
+                if hasErr then Error errVal else Ok ()
 
     // FIPS 203 Section 7.3: Decapsulation key length, octet, and H(ek) hash check.
     let checkDecapsulationKey (param: MlKemParameterSet) (dk: ReadOnlyView<int>) : Result<unit, KemError> =

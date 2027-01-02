@@ -1224,9 +1224,9 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
     DossierMdRelPath = "proofs/dossiers/mldsa-dossier.md"
     LibraryFidprojRelPath = "src/Signature/Cryptography.Signature.fidproj"
     ExecutableFidprojRelPath = "tests/MlDsaTests.fidproj"
-    MaxAllowedPendingObligations = 830
-    MaxAllowedCompilerOpen = 15
-    AllowedAdmissionVerdicts = [ "admitted"; "admitted_with_open_assumptions" ]
+    MaxAllowedPendingObligations = 0
+    MaxAllowedCompilerOpen = 0
+    AllowedAdmissionVerdicts = [ "admitted" ]
     SourceFilesToHash = [
         ("sourceVerifyContractsSha256", "src/Signature/VerifyContracts.clef")
         ("sourceMlDsaRingSha256", "src/Signature/MlDsaRing.clef")
@@ -1311,7 +1311,7 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-MLDSA-PARAMS-BETA"
             Category = "Real-source production VerifyContracts.mlDsaParamsOf beta = tau*eta violation"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/VerifyContracts.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "        Eta = 2\n        Tau = 39\n        Beta = 78"
@@ -1322,7 +1322,7 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-MLDSA-TO-CANONICAL"
             Category = "Real-source production MlDsaRing.toCanonical (called by nttForward & power2RoundPoly) upper-bound off-by-one"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/MlDsaRing.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "        let v3 = Bits.select (v2 < 0) 0 v2\n        Bits.select (v3 >= 8380417) 0 v3"
@@ -1333,7 +1333,7 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-MLDSA-POWER2ROUND-R0"
             Category = "Real-source production MlDsaSignRing.power2RoundR0 (called by production power2RoundPoly) rounding overflow violation"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/MlDsaSignRing.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "        let s = v + 4095\n        prove (0 <= s && s < 8388608)"
@@ -1344,7 +1344,7 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-MLDSA-CT-HIGHBITS88"
             Category = "Real-source production MlDsaRing.highBits88 Tier 4a secret branch injection"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/MlDsaRing.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "    let highBits88 (v: int) : int =\n        ensure fun r -> 0 <= r && r <= 43\n        let h0 = (((v + 127) >>> 7) * 11275 + 8388608) >>> 24"
@@ -1355,7 +1355,7 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-MLDSA-CT-MAKEHINT"
             Category = "Real-source production MlDsaSignRing.makeHintScalar Tier 4a secret branch injection"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/MlDsaSignRing.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "    let makeHintScalar (gamma2: int) (r0: int) (ct0: int) (w1: int) : int =\n        ensure fun h -> 0 <= h && h <= 1\n        let z = r0 + ct0"
@@ -1374,13 +1374,11 @@ let private mlDsaDossierSpec : PrimitiveDossierSpec = {
         { Id = "REST-MLDSA-MLWE-MSIS"; Category = "Cryptographic assumption"; Statement = "Module-LWE and Module-SIS hardness over Z_8380417[X]/(X^256+1) for ML-DSA-44/65/87 (NIST FIPS 204)." }
         { Id = "REST-MLDSA-SHAKE-ROM"; Category = "Cryptographic assumption"; Statement = "SHAKE128 (ExpandA) and SHAKE256 (H, ExpandS, ExpandMask, SampleInBall) modeled as random oracles in the Fiat-Shamir with Aborts construction." }
         { Id = "REST-MLDSA-TARGET-CT"; Category = "Hardware/ISA contract"; Statement = "Target CPU integer multiply, shift, bitwise ops, and fixed-index loads execute in constant time; zero div/idiv and exact scalar/loop branch budgets verified on compiled ELF binary." }
-        { Id = "REST-MLDSA-TOOLCHAIN"; Category = "Verified toolchain"; Statement = "Clef ProofKernel (clef.dossier.v1, 355/355 contracts proved, 0 violated, 43/43 audited), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier." }
+        { Id = "REST-MLDSA-TOOLCHAIN"; Category = "Verified toolchain"; Statement = "Clef ProofKernel (clef.dossier.v1, 0 pending, 0 violated, admissionVerdict=admitted), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier." }
     ]
     PlannedOpenItems = [
         { Id = "OPEN-CLUTCH-PRHL-MLDSA"; Category = "Tier 4b Clutch/Approxis probabilistic game-theory"; Statement = "Formal Fiat-Shamir with Aborts EUF-CMA reduction, probabilistic rejection-sampling transcript indistinguishability (separating public abort count from secret s1/s2/t0), and rejection-loop termination tail in Clutch/Approxis (CRYPTO-ADL-10) consuming discharged T2/T4a/Rocq lemmas as mode-shift hypotheses." }
         { Id = "OPEN-MLDSA-T2-LOWBITS-RECIPROCAL"; Category = "Tier 2 Clef ProofKernel lowBits exact reciprocal range"; Statement = "Prove exact [-gamma2, gamma2] postconditions directly on production MlDsaRing.lowBits88/lowBits32 from the shift-reciprocal multipliers in cvc5 and link production NTT calls to a verified q=8380417 Barrett contract once array-element range tracking lands (Rocq MlDsaDossier.v proves the FIPS 204 mod_pm Decompose model; production lowBits88/32 are differentially verified against @noble/post-quantum 0.8.0 and NIST ACVP FIPS 204; production toCanonical, centerCoeff, highBits88/32, useHint88/32, makeHintScalar, power2RoundR1/R0, and mlDsaParamsOf are already T2-proved in cvc5)." }
-        { Id = "OPEN-HASH-ARRBOUNDS-83"; Category = "Tier 2 transitive Hash ArrBounds"; Statement = "Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Cryptography.Hash (tracked in Cryptography#83, M1)." }
-        { Id = "OPEN-SIG-ARRBOUNDS-84"; Category = "Tier 2 Signature loop ArrBounds"; Statement = "Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Cryptography#84, M4)." }
     ]
     NamedPremise = None
 }
@@ -1398,9 +1396,9 @@ let private slhDsaDossierSpec : PrimitiveDossierSpec = {
     DossierMdRelPath = "proofs/dossiers/slhdsa-dossier.md"
     LibraryFidprojRelPath = "src/Signature/Cryptography.Signature.fidproj"
     ExecutableFidprojRelPath = "tests/SlhDsaTests.fidproj"
-    MaxAllowedPendingObligations = 830
-    MaxAllowedCompilerOpen = 15
-    AllowedAdmissionVerdicts = [ "admitted"; "admitted_with_open_assumptions" ]
+    MaxAllowedPendingObligations = 0
+    MaxAllowedCompilerOpen = 0
+    AllowedAdmissionVerdicts = [ "admitted" ]
     SourceFilesToHash = [
         ("sourceVerifyContractsSha256", "src/Signature/VerifyContracts.clef")
         ("sourceSlhDsaCoreSha256", "src/Signature/SlhDsaCore.clef")
@@ -1484,18 +1482,18 @@ let private slhDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-SLHDSA-PARAMS-HEIGHT"
             Category = "Real-source production VerifyContracts.slhDsaParamsOf h = d * treeHeight violation"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/VerifyContracts.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
-            OldSnippet = "| SlhDsaSha2_128f -> build SlhDsaSha2_128f SlhHashSha2Cat1 16 66 22 3 6 33 25 63 8 1 128"
-            NewSnippet = "| SlhDsaSha2_128f -> build SlhDsaSha2_128f SlhHashSha2Cat1 16 67 22 3 6 33 25 63 8 1 128"
+            OldSnippet = "| SlhDsaSha2_128f -> buildSlhDsaParams SlhDsaSha2_128f SlhHashSha2Cat1 16 66 22 3 6 33 25 63 8 1 128"
+            NewSnippet = "| SlhDsaSha2_128f -> buildSlhDsaParams SlhDsaSha2_128f SlhHashSha2Cat1 16 67 22 3 6 33 25 63 8 1 128"
             RequiredCode = "CCS8482"
             RequiredTag = "[PreconditionRefuted]"
         }
         {
             Id = "MUT-SLHDSA-ADRS-LEN"
             Category = "Real-source production SlhDsaCore.adrsBytesOf invalid compressed length violation"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/SlhDsaCore.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "    let adrsBytesOf (p: SlhDsaParams) : int =\n        ensure fun r -> r = 22 || r = 32\n        if p.IsCompressedAdrs then 22 else 32"
@@ -1506,7 +1504,7 @@ let private slhDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-SLHDSA-ADRS-ALLOC"
             Category = "Real-source production SlhDsaVerify undersized ADRS buffer (22 < 32) rejected by setType/wotsChainVer require"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/SlhDsaVerify.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
             OldSnippet = "            let wotsAdrs : int array = Array.zeroCreate 32"
@@ -1517,11 +1515,11 @@ let private slhDsaDossierSpec : PrimitiveDossierSpec = {
         {
             Id = "MUT-SLHDSA-CT-ROTR32"
             Category = "Real-source production SlhDsaCore.rotr32 Tier 4a secret branch injection"
-            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
+            RelativeCopyDirs = [ ("src/Core", "Core"); ("src/Hash", "Hash"); ("src/Mac", "Mac"); ("src/Symmetric", "Symmetric"); ("src/Random", "Random"); ("src/Lattice", "Lattice"); ("src/Signature", "Signature") ]
             TargetRelativeFile = "Signature/SlhDsaCore.clef"
             FidprojRelativePath = "Signature/Cryptography.Signature.fidproj"
-            OldSnippet = "    let rotr32 (v: int) (c: int) : int =\n        require (0 <= c && c < 32)\n        ensure fun r -> 0 <= r && r <= 4294967295\n        ((v >>> c) ||| (v <<< (32 - c))) &&& MASK32"
-            NewSnippet = "    let rotr32 (v: int) (c: int) : int =\n        require (0 <= c && c < 32)\n        ensure fun r -> 0 <= r && r <= 4294967295\n        if v = 0 then 0 else ((v >>> c) ||| (v <<< (32 - c))) &&& MASK32"
+            OldSnippet = "    let rotr32 (v: int) (c: int) : int =\n        require (0 <= c && c < 32)\n        ensure fun r -> 0 <= r && r <= 4294967295\n        let u = v &&& MASK32\n        let hiPart = ((u <<< (31 - c)) &&& 2147483647) <<< 1\n        ((u >>> c) ||| hiPart) &&& MASK32"
+            NewSnippet = "    let rotr32 (v: int) (c: int) : int =\n        require (0 <= c && c < 32)\n        ensure fun r -> 0 <= r && r <= 4294967295\n        let u = v &&& MASK32\n        let hiPart = ((u <<< (31 - c)) &&& 2147483647) <<< 1\n        if v = 0 then 0 else ((u >>> c) ||| hiPart) &&& MASK32"
             RequiredCode = "CCS8482"
             RequiredTag = "[ContractRefuted]"
         }
@@ -1535,12 +1533,10 @@ let private slhDsaDossierSpec : PrimitiveDossierSpec = {
     RestsOn = [
         { Id = "REST-SLHDSA-HASH"; Category = "Cryptographic assumption"; Statement = "SHA-256, SHA-512, and SHAKE256 tweakable-hash (T_l, F, H, PRF, PRF_msg, H_msg) collision, second-preimage, and pseudorandom-function security (NIST FIPS 205)." }
         { Id = "REST-SLHDSA-TARGET-CT"; Category = "Hardware/ISA contract"; Statement = "Target CPU word shifts, bitwise ops, and fixed-index hash state loads execute in constant time; zero div/idiv and exact Octets/Keccak zeroize call counts verified on compiled ELF binary." }
-        { Id = "REST-SLHDSA-TOOLCHAIN"; Category = "Verified toolchain"; Statement = "Clef ProofKernel (clef.dossier.v1, 355/355 contracts proved, 0 violated, 43/43 audited), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier." }
+        { Id = "REST-SLHDSA-TOOLCHAIN"; Category = "Verified toolchain"; Statement = "Clef ProofKernel (clef.dossier.v1, 0 pending, 0 violated, admissionVerdict=admitted), Rocq 9.3.0 independent checker (rocq check -norec), and FSharp.Data.Rocq .glob verifier." }
     ]
     PlannedOpenItems = [
         { Id = "OPEN-CLUTCH-PRHL-SLHDSA"; Category = "Tier 4b Clutch/Approxis probabilistic game-theory"; Statement = "Formal SLH-DSA / SPHINCS+ EUF-CMA multi-target tweakable-hash game-hopping reduction in Clutch/Approxis (CRYPTO-ADL-10) consuming discharged T2/T4a/Rocq lemmas as mode-shift hypotheses." }
-        { Id = "OPEN-HASH-ARRBOUNDS-83"; Category = "Tier 2 transitive Hash ArrBounds"; Statement = "Discharge remaining 341 pending ArrBounds obligations in non-Keccak modules of Cryptography.Hash (tracked in Cryptography#83, M1)." }
-        { Id = "OPEN-SIG-ARRBOUNDS-84"; Category = "Tier 2 Signature loop ArrBounds"; Statement = "Discharge remaining 489 pending ArrBounds obligations across Signature packing/sampling loops and tighten MaxAllowedPendingObligations to 0 (tracked in Cryptography#84, M4)." }
     ]
     NamedPremise = None
 }

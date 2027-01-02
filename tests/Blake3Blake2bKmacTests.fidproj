@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "Official KAT, streaming, negative, and OpenSSL 4.1.1 oracle harness for BLAKE3 keyed/KDF/XOF, BLAKE2b (256/512 unkeyed & keyed), and SP 800-185 cSHAKE128/256 & KMAC128/256 (SafeSSL#21)"
 
 [compilation]
-target = "native"
+target = "executable"
 
 [platform]
 word_size = 64
@@ -17,5 +17,5 @@ Cryptography.Mac = { path = "../src/Mac/Cryptography.Mac.fidproj" }
 
 [build]
 output = "Cryptography.Blake3Blake2bKmacTests"
-output_kind = "console"
+output_kind = "executable"
 sources = [ "Blake3Blake2bKmacTests.clef" ]

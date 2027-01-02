@@ -21,7 +21,7 @@ module HkdfSha256 : gradeZero =
     let literal MAX_OKM_LEN = 8160
 
     let copyRoRangeToArr (src: ReadOnlyView<int>) (dst: int array) (dstOff: int) (len: int) : unit =
-        if len > 0 && len <= View.length src && dstOff >= 0 && dstOff + len <= dst.Length then
+        if len > 0 && len <= View.length src && dstOff >= 0 && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -29,11 +29,14 @@ module HkdfSha256 : gradeZero =
                 i <- i + 1
 
     let copyArrRangeToView (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if len > 0 && len <= src.Length && dstOff >= 0 && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[i]
+                let idx = dstOff + i
+                if idx >= 0 && idx < dstLen then
+                    dst.[idx] <- src.[i]
                 i <- i + 1
 
     // RFC 5869 §2.2: PRK = HMAC-Hash(salt, IKM). Empty salt uses HashLen (32) zero octets.

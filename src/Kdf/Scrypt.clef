@@ -57,13 +57,13 @@ module Scrypt : gradeZero =
         (((v <<< k) ||| (v >>> (32 - k))) &&& W32)
 
     let loadLe32 (src: int array) (off: int) : int =
-        if off >= 0 && off + 3 < src.Length then
+        if off >= 0 && src.Length >= 4 && off <= src.Length - 4 then
             src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
         else
             0
 
     let storeLe32 (dst: int array) (off: int) (w: int) : unit =
-        if off >= 0 && off + 3 < dst.Length then
+        if off >= 0 && dst.Length >= 4 && off <= dst.Length - 4 then
             dst.[off] <- w &&& 255
             dst.[off + 1] <- (w >>> 8) &&& 255
             dst.[off + 2] <- (w >>> 16) &&& 255
@@ -141,7 +141,7 @@ module Scrypt : gradeZero =
         (salsaScratch16: int array) : unit =
         let twoR = r <<< 1
         let lastOff = (twoR - 1) <<< 4
-        if t16.Length >= 16 && r >= 1 && lastOff >= 0 && lastOff + 16 <= srcWords.Length then
+        if t16.Length >= 16 && r >= 1 && lastOff >= 0 && srcWords.Length >= 16 && lastOff <= srcWords.Length - 16 then
             let mutable k0 = 0
             while k0 < 16 do
                 t16.[k0] <- srcWords.[lastOff + k0]
@@ -149,7 +149,7 @@ module Scrypt : gradeZero =
             let mutable i = 0
             while i < twoR do
                 let srcOff = i <<< 4
-                if srcOff >= 0 && srcOff + 16 <= srcWords.Length then
+                if srcOff >= 0 && srcOff <= srcWords.Length - 16 then
                     let mutable k1 = 0
                     while k1 < 16 do
                         t16.[k1] <- t16.[k1] ^^^ srcWords.[srcOff + k1]
@@ -159,7 +159,7 @@ module Scrypt : gradeZero =
                     if (i &&& 1) = 0 then i >>> 1
                     else r + (i >>> 1)
                 let dstOff = dstChunk <<< 4
-                if dstOff >= 0 && dstOff + 16 <= dstWords.Length then
+                if dstOff >= 0 && dstWords.Length >= 16 && dstOff <= dstWords.Length - 16 then
                     let mutable k2 = 0
                     while k2 < 16 do
                         dstWords.[dstOff + k2] <- t16.[k2]
@@ -192,7 +192,7 @@ module Scrypt : gradeZero =
             let mutable i1 = 0
             while i1 < nCost do
                 let vOff = i1 * wordsPerBlock
-                if vOff >= 0 && vOff + wordsPerBlock <= vWords.Length then
+                if vOff >= 0 && wordsPerBlock <= vWords.Length && vOff <= vWords.Length - wordsPerBlock then
                     let mutable w1 = 0
                     while w1 < wordsPerBlock do
                         invariant (0 <= w1 && w1 <= wordsPerBlock)
@@ -212,7 +212,7 @@ module Scrypt : gradeZero =
             while i2 < nCost do
                 let j = xWords.[lastChunkWordOff] &&& nMask
                 let vOff = j * wordsPerBlock
-                if vOff >= 0 && vOff + wordsPerBlock <= vWords.Length then
+                if vOff >= 0 && wordsPerBlock <= vWords.Length && vOff <= vWords.Length - wordsPerBlock then
                     let mutable w3 = 0
                     while w3 < wordsPerBlock do
                         invariant (0 <= w3 && w3 <= wordsPerBlock)
@@ -257,7 +257,7 @@ module Scrypt : gradeZero =
             | Ok () ->
                 let rem = outLen - written
                 let take = if rem < 32 then rem else 32
-                if take > 0 && take <= u32.Length && written >= 0 && written + take <= outBuf.Length then
+                if take > 0 && take <= u32.Length && written >= 0 && take <= outBuf.Length && written <= outBuf.Length - take then
                     let mutable k = 0
                     while k < take do
                         invariant (0 <= k && k <= take)

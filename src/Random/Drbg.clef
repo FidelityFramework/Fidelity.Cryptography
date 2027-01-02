@@ -95,6 +95,7 @@ module Drbg : gradeZero =
             let mutable failed = false
             let mutable i = 1
             while i < n && not failed do
+                invariant (1 <= i && i <= n)
                 let cur = samples.[i]
                 if cur = prev then
                     run <- run + 1
@@ -114,14 +115,15 @@ module Drbg : gradeZero =
         else
             let mutable off = 0
             let mutable failed = false
-            while off + windowSize <= n && not failed do
+            while off <= n - windowSize && not failed do
                 invariant (0 <= off && off <= n)
                 let target = samples.[off]
                 let mutable count = 1
                 let mutable j = 1
                 while j < windowSize && not failed do
                     invariant (1 <= j && j <= windowSize)
-                    if samples.[off + j] = target then
+                    let sIdx = off + j
+                    if sIdx >= 0 && sIdx < n && samples.[sIdx] = target then
                         count <- count + 1
                         if count >= cutoffC then
                             failed <- true
@@ -130,7 +132,7 @@ module Drbg : gradeZero =
             if failed then Error HealthTestFailed else Ok ()
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (dst: int array) (dstOff: int) (len: int) : unit =
-        if dstOff >= 0 && len > 0 && len <= View.length src && dstOff + len <= dst.Length then
+        if dstOff >= 0 && len > 0 && len <= View.length src && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -138,11 +140,14 @@ module Drbg : gradeZero =
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if dstOff >= 0 && len > 0 && len <= src.Length && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if dstOff >= 0 && len > 0 && len <= src.Length && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[i]
+                let idx = dstOff + i
+                if idx >= 0 && idx < dstLen then
+                    dst.[idx] <- src.[i]
                 i <- i + 1
 
     let validateOctetsOk (v: ReadOnlyView<int>) : bool =
@@ -378,7 +383,7 @@ module Drbg : gradeZero =
                 i <- i - 1
 
     let storeU32BeArr (dst: int array) (off: int) (w: int) : unit =
-        if off >= 0 && off + 4 <= dst.Length then
+        if off >= 0 && dst.Length >= 4 && off <= dst.Length - 4 then
             dst.[off] <- (w >>> 24) &&& 255
             dst.[off + 1] <- (w >>> 16) &&& 255
             dst.[off + 2] <- (w >>> 8) &&& 255
@@ -392,7 +397,7 @@ module Drbg : gradeZero =
         let mutable stepOk = true
         let mutable errOpt : Option<RandomError> = None
         while off < dataLen && stepOk do
-            if off >= 0 && off + 16 <= data.Length then
+            if off >= 0 && data.Length >= 16 && off <= data.Length - 16 then
                 let mutable i = 0
                 while i < 16 do
                     blk.[i] <- chain.[i] ^^^ data.[off + i]
@@ -573,11 +578,13 @@ module Drbg : gradeZero =
                     if useDerivationFunction then
                         blockCipherDf48 entropy nonce personalization seed48
                     else
+                        let entLen = View.length entropy
                         let persLen = View.length personalization
                         let mutable i = 0
                         while i < CTR_SEED_LEN do
+                            let eByte = if i < entLen then entropy.[i] else 0
                             let pByte = if i < persLen then personalization.[i] else 0
-                            seed48.[i] <- entropy.[i] ^^^ pByte
+                            seed48.[i] <- eByte ^^^ pByte
                             i <- i + 1
                         Ok ()
                 match seedRes with

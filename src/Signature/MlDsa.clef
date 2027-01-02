@@ -96,15 +96,18 @@ module MlDsa : gradeZero =
         | Error _ -> false
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToArrAt (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= dst.Length then
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -112,23 +115,31 @@ module MlDsa : gradeZero =
                 i <- i + 1
 
     let copyRoToViewAt (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= View.length dst then
+        let srcLen = View.length src
+        let dstLen = View.length dst
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                let dIdx = dstOff + i
+                if sIdx >= 0 && sIdx < srcLen && dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let zeroPolyRow (a: int array) (off: int) : unit =
-        if off >= 0 && off + N <= a.Length then
+        if off >= 0 && a.Length >= N && off <= a.Length - N then
             let mutable c = 0
             while c < N do
                 invariant (0 <= c && c <= N)
@@ -138,60 +149,58 @@ module MlDsa : gradeZero =
     // Isolated constant-time loops for secret-touching signing sub-steps (1 loop-bound jump each).
 
     let highBitsRow32 (w: int array) (wOff: int) (w1: int array) (w1Off: int) : unit =
-        if wOff >= 0 && wOff + N <= w.Length && w1Off >= 0 && w1Off + N <= w1.Length then
-            let mutable c = 0
-            while c < N do
-                invariant (0 <= c && c <= N)
-                w1.[w1Off + c] <- MlDsaRing.highBits32 w.[wOff + c]
-                c <- c + 1
+        require (wOff >= 0 && w.Length >= 256 && wOff <= w.Length - 256 && w1Off >= 0 && w1.Length >= 256 && w1Off <= w1.Length - 256)
+        let mutable c = 0
+        while c < N do
+            invariant (0 <= c && c <= N)
+            w1.[w1Off + c] <- MlDsaRing.highBits32 w.[wOff + c]
+            c <- c + 1
 
     let highBitsRow88 (w: int array) (wOff: int) (w1: int array) (w1Off: int) : unit =
-        if wOff >= 0 && wOff + N <= w.Length && w1Off >= 0 && w1Off + N <= w1.Length then
-            let mutable c = 0
-            while c < N do
-                invariant (0 <= c && c <= N)
-                w1.[w1Off + c] <- MlDsaRing.highBits88 w.[wOff + c]
-                c <- c + 1
+        require (wOff >= 0 && w.Length >= 256 && wOff <= w.Length - 256 && w1Off >= 0 && w1.Length >= 256 && w1Off <= w1.Length - 256)
+        let mutable c = 0
+        while c < N do
+            invariant (0 <= c && c <= N)
+            w1.[w1Off + c] <- MlDsaRing.highBits88 w.[wOff + c]
+            c <- c + 1
 
     let lowBitsSubRow32 (w: int array) (wOff: int) (cs2: int array) (r0: int array) (r0Off: int) : unit =
-        if wOff >= 0 && wOff + N <= w.Length && cs2.Length >= N && r0Off >= 0 && r0Off + N <= r0.Length then
-            let mutable c = 0
-            while c < N do
-                invariant (0 <= c && c <= N)
-                let v = Modular.modSub Q w.[wOff + c] cs2.[c]
-                r0.[r0Off + c] <- MlDsaRing.lowBits32 v
-                c <- c + 1
+        require (wOff >= 0 && w.Length >= 256 && wOff <= w.Length - 256 && cs2.Length >= 256 && r0Off >= 0 && r0.Length >= 256 && r0Off <= r0.Length - 256)
+        let mutable c = 0
+        while c < N do
+            invariant (0 <= c && c <= N)
+            let v = Modular.modSub Q w.[wOff + c] cs2.[c]
+            r0.[r0Off + c] <- MlDsaRing.lowBits32 v
+            c <- c + 1
 
     let lowBitsSubRow88 (w: int array) (wOff: int) (cs2: int array) (r0: int array) (r0Off: int) : unit =
-        if wOff >= 0 && wOff + N <= w.Length && cs2.Length >= N && r0Off >= 0 && r0Off + N <= r0.Length then
-            let mutable c = 0
-            while c < N do
-                invariant (0 <= c && c <= N)
-                let v = Modular.modSub Q w.[wOff + c] cs2.[c]
-                r0.[r0Off + c] <- MlDsaRing.lowBits88 v
-                c <- c + 1
+        require (wOff >= 0 && w.Length >= 256 && wOff <= w.Length - 256 && cs2.Length >= 256 && r0Off >= 0 && r0.Length >= 256 && r0Off <= r0.Length - 256)
+        let mutable c = 0
+        while c < N do
+            invariant (0 <= c && c <= N)
+            let v = Modular.modSub Q w.[wOff + c] cs2.[c]
+            r0.[r0Off + c] <- MlDsaRing.lowBits88 v
+            c <- c + 1
 
     let addCenteredPolyLoop (y: int array) (yOff: int) (cs1: int array) (zOut: int array) (zOff: int) : unit =
-        if yOff >= 0 && yOff + N <= y.Length && cs1.Length >= N && zOff >= 0 && zOff + N <= zOut.Length then
-            let mutable c = 0
-            while c < N do
-                invariant (0 <= c && c <= N)
-                zOut.[zOff + c] <- y.[yOff + c] + cs1.[c]
-                c <- c + 1
+        require (yOff >= 0 && y.Length >= 256 && yOff <= y.Length - 256 && cs1.Length >= 256 && zOff >= 0 && zOut.Length >= 256 && zOff <= zOut.Length - 256)
+        let mutable c = 0
+        while c < N do
+            invariant (0 <= c && c <= N)
+            zOut.[zOff + c] <- y.[yOff + c] + cs1.[c]
+            c <- c + 1
 
     let makeHintRowLoop (gamma2: int) (r0: int array) (r0Off: int) (ct0: int array) (w1: int array) (w1Off: int) (hints: int array) (hOff: int) : int =
-        if r0Off >= 0 && r0Off + N <= r0.Length && ct0.Length >= N && w1Off >= 0 && w1Off + N <= w1.Length && hOff >= 0 && hOff + N <= hints.Length then
-            let mutable count = 0
-            let mutable c = 0
-            while c < N do
-                invariant (0 <= c && c <= N)
-                let hBit = MlDsaSignRing.makeHintScalar gamma2 r0.[r0Off + c] ct0.[c] w1.[w1Off + c]
-                hints.[hOff + c] <- hBit
-                count <- count + hBit
-                c <- c + 1
-            count
-        else
-            0
+        require (r0Off >= 0 && r0.Length >= 256 && r0Off <= r0.Length - 256 && ct0.Length >= 256 && w1Off >= 0 && w1.Length >= 256 && w1Off <= w1.Length - 256 && hOff >= 0 && hints.Length >= 256 && hOff <= hints.Length - 256)
+        let mutable count = 0
+        let mutable c = 0
+        while c < N do
+            invariant (0 <= c && c <= N)
+            let hBit = MlDsaSignRing.makeHintScalar gamma2 r0.[r0Off + c] ct0.[c] w1.[w1Off + c]
+            hints.[hOff + c] <- hBit
+            count <- count + hBit
+            c <- c + 1
+        count
 
     // FIPS 204 Algorithm 6 (ML-DSA.KeyGen_internal): deterministic key generation from 32-byte seed xi.
     let keygenInternal
@@ -272,10 +281,12 @@ module MlDsa : gradeZero =
                             copyRoToViewAt keyK 0 skOut 32 32
 
                             // Pack s1 and s2 into sk[64 + TR_BYTES ..].
+                            let skOutLen = View.length skOut
+                            let pkOutLen = View.length pkOut
                             let mutable skOff = 64 + p.TrBytes
                             i <- 0
                             while i < p.L && ok do
-                                if skOff < 0 || p.EtaPolyBytes <= 0 || skOff + p.EtaPolyBytes > View.length skOut then
+                                if skOff < 0 || p.EtaPolyBytes <= 0 || p.EtaPolyBytes > skOutLen || skOff > skOutLen - p.EtaPolyBytes then
                                     ok <- false
                                 else
                                     let dstS1 = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
@@ -285,7 +296,7 @@ module MlDsa : gradeZero =
                                 i <- i + 1
                             i <- 0
                             while i < p.K && ok do
-                                if skOff < 0 || p.EtaPolyBytes <= 0 || skOff + p.EtaPolyBytes > View.length skOut then
+                                if skOff < 0 || p.EtaPolyBytes <= 0 || p.EtaPolyBytes > skOutLen || skOff > skOutLen - p.EtaPolyBytes then
                                     ok <- false
                                 else
                                     let dstS2 = View.slice skOff (skOff + p.EtaPolyBytes - 1) skOut
@@ -298,6 +309,7 @@ module MlDsa : gradeZero =
                             let mutable pkOff = 32
                             i <- 0
                             while i < p.K && ok do
+                                invariant (0 <= i && i <= p.K)
                                 zeroPolyRow tPoly 0
                                 let mutable j = 0
                                 while j < p.L && ok do
@@ -309,7 +321,7 @@ module MlDsa : gradeZero =
                                 if ok then
                                     MlDsaRing.nttInverse tPoly 0
                                     MlDsaSignRing.power2RoundPoly tPoly 0 s2 (i * N) t1Poly 0 t0Poly 0
-                                    if pkOff < 0 || pkOff + 320 > View.length pkOut || skOff < 0 || skOff + 416 > View.length skOut then
+                                    if pkOff < 0 || 320 > pkOutLen || pkOff > pkOutLen - 320 || skOff < 0 || 416 > skOutLen || skOff > skOutLen - 416 then
                                         ok <- false
                                     else
                                         let pkSlice = View.slice pkOff (pkOff + 319) pkOut
@@ -382,11 +394,13 @@ module MlDsa : gradeZero =
                 let t0Poly : int array = Array.zeroCreate N
 
                 let res : Result<unit, SignError> =
+                    let skLen = View.length sk
+                    let pkOutLen = View.length pkOut
                     let mutable off = 64 + p.TrBytes
                     let mutable ok = true
                     let mutable i = 0
                     while i < p.L && ok do
-                        if off < 0 || p.EtaPolyBytes <= 0 || off + p.EtaPolyBytes > View.length sk then
+                        if off < 0 || p.EtaPolyBytes <= 0 || p.EtaPolyBytes > skLen || off > skLen - p.EtaPolyBytes then
                             ok <- false
                         else
                             let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
@@ -398,7 +412,7 @@ module MlDsa : gradeZero =
                         i <- i + 1
                     i <- 0
                     while i < p.K && ok do
-                        if off < 0 || p.EtaPolyBytes <= 0 || off + p.EtaPolyBytes > View.length sk then
+                        if off < 0 || p.EtaPolyBytes <= 0 || p.EtaPolyBytes > skLen || off > skLen - p.EtaPolyBytes then
                             ok <- false
                         else
                             let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
@@ -413,6 +427,7 @@ module MlDsa : gradeZero =
                         let mutable pkOff = 32
                         i <- 0
                         while i < p.K && ok do
+                            invariant (0 <= i && i <= p.K)
                             zeroPolyRow tmp 0
                             let mutable j = 0
                             while j < p.L && ok do
@@ -424,7 +439,7 @@ module MlDsa : gradeZero =
                             if ok then
                                 MlDsaRing.nttInverse tmp 0
                                 MlDsaSignRing.power2RoundPoly tmp 0 s2 (i * N) t1Poly 0 t0Poly 0
-                                if pkOff < 0 || pkOff + 320 > View.length pkOut then
+                                if pkOff < 0 || 320 > pkOutLen || pkOff > pkOutLen - 320 then
                                     ok <- false
                                 else
                                     let pkSlice = View.slice pkOff (pkOff + 319) pkOut
@@ -503,11 +518,13 @@ module MlDsa : gradeZero =
                 let hints : int array = Array.zeroCreate (p.K * N)
 
                 let res : Result<unit, SignError> =
+                    let skLen = View.length sk
+                    let sigOutLen = View.length sigOut
                     let mutable off = 64 + p.TrBytes
                     let mutable decodeOk = true
                     let mutable i = 0
                     while i < p.L && decodeOk do
-                        if off < 0 || p.EtaPolyBytes <= 0 || off + p.EtaPolyBytes > View.length sk then
+                        if off < 0 || p.EtaPolyBytes <= 0 || p.EtaPolyBytes > skLen || off > skLen - p.EtaPolyBytes then
                             decodeOk <- false
                         else
                             let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
@@ -519,7 +536,7 @@ module MlDsa : gradeZero =
                         i <- i + 1
                     i <- 0
                     while i < p.K && decodeOk do
-                        if off < 0 || p.EtaPolyBytes <= 0 || off + p.EtaPolyBytes > View.length sk then
+                        if off < 0 || p.EtaPolyBytes <= 0 || p.EtaPolyBytes > skLen || off > skLen - p.EtaPolyBytes then
                             decodeOk <- false
                         else
                             let sl = View.slice off (off + p.EtaPolyBytes - 1) sk
@@ -531,7 +548,7 @@ module MlDsa : gradeZero =
                         i <- i + 1
                     i <- 0
                     while i < p.K && decodeOk do
-                        if off < 0 || off + 416 > View.length sk then
+                        if off < 0 || 416 > skLen || off > skLen - 416 then
                             decodeOk <- false
                         else
                             let sl = View.slice off (off + 415) sk
@@ -599,6 +616,7 @@ module MlDsa : gradeZero =
                                 // 2. w <- NTT^-1(A * NTT(y)), w1 <- HighBits(w), pack w1 into cTildeIn[64..]
                                 i <- 0
                                 while i < p.K && not internalFail do
+                                    invariant (0 <= i && i <= p.K)
                                     let wOff = i * N
                                     zeroPolyRow w wOff
                                     let mutable j = 0
@@ -632,6 +650,7 @@ module MlDsa : gradeZero =
                                 let mutable rejected = false
                                 li <- 0
                                 while li < p.L && not rejected && not internalFail do
+                                    invariant (0 <= li && li <= p.L)
                                     let zOff = li * N
                                     MlDsaRing.multiplyNtts s1Hat zOff cHat 0 tmp 0
                                     MlDsaRing.nttInverse tmp 0
@@ -644,6 +663,7 @@ module MlDsa : gradeZero =
                                 // 5. r0 <- LowBits(w - NTT^-1(cHat * s2Hat)); reject if ||r0||_inf >= gamma2 - beta
                                 i <- 0
                                 while i < p.K && not rejected && not internalFail do
+                                    invariant (0 <= i && i <= p.K)
                                     let rOff = i * N
                                     MlDsaRing.multiplyNtts s2Hat rOff cHat 0 tmp 0
                                     MlDsaRing.nttInverse tmp 0
@@ -659,6 +679,7 @@ module MlDsa : gradeZero =
                                 let mutable hintCount = 0
                                 i <- 0
                                 while i < p.K && not rejected && not internalFail do
+                                    invariant (0 <= i && i <= p.K)
                                     let hOff = i * N
                                     MlDsaRing.multiplyNtts t0Hat hOff cHat 0 tmp 0
                                     MlDsaRing.nttInverse tmp 0
@@ -678,7 +699,7 @@ module MlDsa : gradeZero =
                                     let mutable sigOff = p.CTildeBytes
                                     li <- 0
                                     while li < p.L && not internalFail do
-                                        if sigOff < 0 || p.ZPolyBytes <= 0 || sigOff + p.ZPolyBytes > View.length sigOut then
+                                        if sigOff < 0 || p.ZPolyBytes <= 0 || p.ZPolyBytes > sigOutLen || sigOff > sigOutLen - p.ZPolyBytes then
                                             internalFail <- true
                                         else
                                             let zDest = View.slice sigOff (sigOff + p.ZPolyBytes - 1) sigOut

@@ -94,11 +94,14 @@ module AesCmac : gradeZero =
                 }
 
     let copyRoRangeToBuf (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyTag16ToView (src: int array) (dst: View<int>) : unit =

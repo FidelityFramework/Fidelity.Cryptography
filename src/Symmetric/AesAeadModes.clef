@@ -39,11 +39,14 @@ module AesAeadModes : gradeZero =
     let literal CHACHA_C3 = 1797285236
 
     let copyRoAtToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToView (src: int array) (dst: View<int>) (len: int) : unit =
@@ -55,11 +58,14 @@ module AesAeadModes : gradeZero =
                 i <- i + 1
 
     let xorRoWithKsIntoArr (input: ReadOnlyView<int>) (ks16: int array) (tmpOut: int array) (off: int) (take: int) : unit =
-        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= View.length input && off + take <= tmpOut.Length then
+        let inLen = View.length input
+        if off >= 0 && take > 0 && take <= ks16.Length && take <= inLen && off <= inLen - take && take <= tmpOut.Length && off <= tmpOut.Length - take then
             let mutable k = 0
             while k < take do
                 invariant (0 <= k && k <= take)
-                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                let idx = off + k
+                if idx >= 0 && idx < inLen then
+                    tmpOut.[off + k] <- input.[idx] ^^^ ks16.[k]
                 k <- k + 1
 
     // =========================================================================
@@ -489,7 +495,7 @@ module AesAeadModes : gradeZero =
         let nLen = View.length nonce
         let tLen = View.length outTag
         let ptLen = View.length plaintext
-        if View.length key32 <> 32 || nLen < 7 || nLen > 13 || not (isValidCcmTagLen tLen)
+        if View.length key32 <> 32 || nLen < 7 || nLen > 13 || tLen < 8 || tLen > 16 || not (isValidCcmTagLen tLen)
            || ptLen <> View.length outCiphertext || not (ccmPayloadFitsL ptLen (15 - nLen)) then
             Octets.zeroize outCiphertext
             Octets.zeroize outTag
@@ -554,7 +560,7 @@ module AesAeadModes : gradeZero =
         let nLen = View.length nonce
         let tLen = View.length tag
         let ctLen = View.length ciphertext
-        if View.length key32 <> 32 || nLen < 7 || nLen > 13 || not (isValidCcmTagLen tLen)
+        if View.length key32 <> 32 || nLen < 7 || nLen > 13 || tLen < 8 || tLen > 16 || not (isValidCcmTagLen tLen)
            || ctLen <> View.length outPlaintext || not (ccmPayloadFitsL ctLen (15 - nLen)) then
             Octets.zeroize outPlaintext
             Error InvalidLength
@@ -620,7 +626,8 @@ module AesAeadModes : gradeZero =
         ((x <<< n) ||| (x >>> (32 - n))) &&& W32
 
     let loadU32LeView (src: ReadOnlyView<int>) (off: int) : int =
-        if off >= 0 && off + 4 <= View.length src then
+        let srcLen = View.length src
+        if off >= 0 && srcLen >= 4 && off <= srcLen - 4 then
             src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
         else
             0

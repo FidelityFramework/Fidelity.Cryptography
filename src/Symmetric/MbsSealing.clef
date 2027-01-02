@@ -263,16 +263,25 @@ module MbsSealing : gradeZero =
         elif c = 5 then Phase5Reclaimed
         else PhaseAborted
 
+    let arrGet (arr: int array) (idx: int) : int =
+        if idx >= 0 && idx < arr.Length then arr.[idx] else 0
+
+    let arrSet (arr: int array) (idx: int) (v: int) : unit =
+        if idx >= 0 && idx < arr.Length then arr.[idx] <- v
+
     let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
+        let srcLen = View.length src
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= srcLen && srcOff <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToArr (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= src.Length then
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -280,24 +289,32 @@ module MbsSealing : gradeZero =
                 i <- i + 1
 
     let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= View.length dst && srcOff + len <= src.Length then
+        let dstLen = View.length dst
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dstLen && dstOff <= dstLen - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let copyViewToArr (dst: int array) (dstOff: int) (src: View<int>) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
+        let srcLen = View.length src
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= srcLen && srcOff <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let zeroizeSlice (arr: int array) (offset: int) (len: int) : unit =
-        if offset >= 0 && len > 0 && offset + len <= arr.Length then
-            Octets.zeroize (View.slice offset (offset + len - 1) (View.ofArray arr))
+        let arrV = View.ofArray arr
+        let arrLen = View.length arrV
+        if offset >= 0 && len > 0 && len <= arrLen && offset <= arrLen - len then
+            Octets.zeroize (View.slice offset (offset + len - 1) arrV)
 
     let slotBufferOf (bufSel: int) : int array =
         if bufSel = 0 then poolSlotBufA else poolSlotBufB
@@ -305,13 +322,13 @@ module MbsSealing : gradeZero =
     let backingSlotOf (backing: MbsStaticBacking) : int =
         let s = backing &&& POOL_STORES_MASK
         let g = backing >>> 4
-        if backing > 0 && s >= 0 && s < POOL_STORES && stProvisioned.[s] <> 0 && stGen.[s] = g then s
+        if backing > 0 && s >= 0 && s < POOL_STORES && arrGet stProvisioned s <> 0 && arrGet stGen s = g then s
         else -1
 
     let storeSlotOf (store: MbsStore) : int =
         let s = store &&& POOL_STORES_MASK
         let g = store >>> 4
-        if store > 0 && s >= 0 && s < POOL_STORES && stBound.[s] <> 0 && stZeroized.[s] = 0 && stGen.[s] = g then s
+        if store > 0 && s >= 0 && s < POOL_STORES && arrGet stBound s <> 0 && arrGet stZeroized s = 0 && arrGet stGen s = g then s
         else -1
 
     let packHandle (storeGen: int) (storeIdx: int) (slotIdx: int) (recId: int) : MbsHandle =
@@ -331,13 +348,13 @@ module MbsSealing : gradeZero =
             let hStoreIdx = (handle >>> 38) &&& POOL_STORES_MASK
             let slotIdx = (handle >>> 30) &&& 255
             let recId = handle &&& MAX_RECORD_ID
-            if hStoreIdx <> s || hStoreGen <> stGen.[s] then
+            if hStoreIdx <> s || hStoreGen <> arrGet stGen s then
                 Error InvalidPublicInput
-            elif slotIdx < 0 || slotIdx >= stSlotCount.[s] then
+            elif slotIdx < 0 || slotIdx >= arrGet stSlotCount s then
                 Error InvalidPublicInput
             else
                 let mIdx = s * PER_STORE_META_SLOTS + slotIdx
-                if poolSlotAllocated.[mIdx] = 0 || poolSlotRecordId.[mIdx] <> recId then
+                if arrGet poolSlotAllocated mIdx = 0 || arrGet poolSlotRecordId mIdx <> recId then
                     Error StaleKeyReference
                 else
                     Ok slotIdx
@@ -348,11 +365,11 @@ module MbsSealing : gradeZero =
         let ringIdx = seq &&& POOL_TX_MASK
         if s < 0 then
             Error UnavailableCapability
-        elif seq <= 0 || txRingSeq.[ringIdx] <> seq
-             || txRingStoreIdx.[ringIdx] <> s || txRingStoreGen.[ringIdx] <> stGen.[s] || txRingStoreId.[ringIdx] <> stStoreId.[s]
-             || stHasActiveTx.[s] = 0 || stActiveTxIsRekey.[s] <> 0 || stActiveTxId.[s] <> txRingTxId.[ringIdx] then
+        elif seq <= 0 || arrGet txRingSeq ringIdx <> seq
+             || arrGet txRingStoreIdx ringIdx <> s || arrGet txRingStoreGen ringIdx <> arrGet stGen s || arrGet txRingStoreId ringIdx <> arrGet stStoreId s
+             || arrGet stHasActiveTx s = 0 || arrGet stActiveTxIsRekey s <> 0 || arrGet stActiveTxId s <> arrGet txRingTxId ringIdx then
             Error StaleKeyReference
-        elif stTxPhaseCode.[s] <> phaseToCode expectedPhase then
+        elif arrGet stTxPhaseCode s <> phaseToCode expectedPhase then
             Error InvalidPublicInput
         else
             Ok s
@@ -363,9 +380,9 @@ module MbsSealing : gradeZero =
         let ringIdx = seq &&& POOL_TX_MASK
         if s < 0 then
             Error UnavailableCapability
-        elif seq <= 0 || txRingSeq.[ringIdx] <> seq
-             || txRingStoreIdx.[ringIdx] <> s || txRingStoreGen.[ringIdx] <> stGen.[s] || txRingStoreId.[ringIdx] <> stStoreId.[s]
-             || stHasActiveTx.[s] = 0 || stActiveTxIsRekey.[s] = 0 || stActiveTxId.[s] <> txRingTxId.[ringIdx] || stRkCompleted.[s] <> 0 then
+        elif seq <= 0 || arrGet txRingSeq ringIdx <> seq
+             || arrGet txRingStoreIdx ringIdx <> s || arrGet txRingStoreGen ringIdx <> arrGet stGen s || arrGet txRingStoreId ringIdx <> arrGet stStoreId s
+             || arrGet stHasActiveTx s = 0 || arrGet stActiveTxIsRekey s = 0 || arrGet stActiveTxId s <> arrGet txRingTxId ringIdx || arrGet stRkCompleted s <> 0 then
             Error StaleKeyReference
         else
             Ok s
@@ -378,54 +395,54 @@ module MbsSealing : gradeZero =
             let totalSlotBytes = slotCount * maxEnv
             if totalSlotBytes > PER_STORE_SLOT_WORDS || maxEnv > PER_STORE_STAGE_WORDS then
                 Error ResourceExhausted
-            elif poolCursors.[1] >= MAX_STORE_GEN then
+            elif arrGet poolCursors 1 >= MAX_STORE_GEN then
                 Error ResourceExhausted
             else
                 // Scan reclaimable static store pool for any free slot (released by zeroizeStore).
-                let startS = poolCursors.[0]
+                let startS = arrGet poolCursors 0
                 let mutable found = -1
                 let mutable k = 0
                 while k < POOL_STORES && found = -1 do
                     let cand = (startS + k) &&& POOL_STORES_MASK
-                    if stProvisioned.[cand] = 0 then found <- cand
+                    if arrGet stProvisioned cand = 0 then found <- cand
                     k <- k + 1
                 if found = -1 then
                     Error ResourceExhausted
                 else
                     let s = found
-                    let gen = poolCursors.[1] + 1
-                    poolCursors.[0] <- (s + 1) &&& POOL_STORES_MASK
-                    poolCursors.[1] <- gen
-                    stGen.[s] <- gen
-                    stProvisioned.[s] <- 1
-                    stBound.[s] <- 0
-                    stZeroized.[s] <- 0
-                    stSlotCount.[s] <- slotCount
-                    stMaxPlaintext.[s] <- maxPlaintextBytes
-                    stMaxEnvelope.[s] <- maxEnv
-                    stHasBudget.[s] <- 0
-                    stHasActiveTx.[s] <- 0
-                    stActiveTxIsRekey.[s] <- 0
-                    stActiveTxId.[s] <- 0
-                    stTxHasRange.[s] <- 0
-                    stRkHasBudget.[s] <- 0
-                    stRkHasRange.[s] <- 0
-                    stRkResealed.[s] <- 0
-                    stRkCompleted.[s] <- 0
+                    let gen = arrGet poolCursors 1 + 1
+                    arrSet poolCursors 0 ((s + 1) &&& POOL_STORES_MASK)
+                    arrSet poolCursors 1 gen
+                    arrSet stGen s gen
+                    arrSet stProvisioned s 1
+                    arrSet stBound s 0
+                    arrSet stZeroized s 0
+                    arrSet stSlotCount s slotCount
+                    arrSet stMaxPlaintext s maxPlaintextBytes
+                    arrSet stMaxEnvelope s maxEnv
+                    arrSet stHasBudget s 0
+                    arrSet stHasActiveTx s 0
+                    arrSet stActiveTxIsRekey s 0
+                    arrSet stActiveTxId s 0
+                    arrSet stTxHasRange s 0
+                    arrSet stRkHasBudget s 0
+                    arrSet stRkHasRange s 0
+                    arrSet stRkResealed s 0
+                    arrSet stRkCompleted s 0
                     let mBase = s * PER_STORE_META_SLOTS
                     let mutable mi = 0
                     while mi < slotCount do
                         let mIdx = mBase + mi
-                        poolSlotAllocated.[mIdx] <- 0
-                        poolSlotOccupied.[mIdx] <- 0
-                        poolSlotRecordId.[mIdx] <- 0
-                        poolSlotGeneration.[mIdx] <- 0
-                        poolSlotKeyEpoch.[mIdx] <- 0
-                        poolSlotPlaintextLen.[mIdx] <- 0
-                        poolSlotActiveBuf.[mIdx] <- 0
-                        poolSlotActiveLen.[mIdx] <- 0
-                        poolSlotInactiveLen.[mIdx] <- 0
-                        poolSlotNeedsReclaim.[mIdx] <- 0
+                        arrSet poolSlotAllocated mIdx 0
+                        arrSet poolSlotOccupied mIdx 0
+                        arrSet poolSlotRecordId mIdx 0
+                        arrSet poolSlotGeneration mIdx 0
+                        arrSet poolSlotKeyEpoch mIdx 0
+                        arrSet poolSlotPlaintextLen mIdx 0
+                        arrSet poolSlotActiveBuf mIdx 0
+                        arrSet poolSlotActiveLen mIdx 0
+                        arrSet poolSlotInactiveLen mIdx 0
+                        arrSet poolSlotNeedsReclaim mIdx 0
                         mi <- mi + 1
                     Ok ((gen <<< 4) ||| s)
 
@@ -433,15 +450,15 @@ module MbsSealing : gradeZero =
         let s = backingSlotOf backing
         if s < 0 then
             Error InvalidPublicInput
-        elif stBound.[s] <> 0 then
+        elif arrGet stBound s <> 0 then
             Error ResourceExhausted
         elif not (Aes256Gcm.isMbsBudgetTableValid privBudgetTbl) || not (Aes256Gcm.isMbsRangeTableValid privRangeTbl) then
             Error ResourceExhausted
         elif View.length initialKey32 <> KEY_LEN then
             Error InvalidLength
         elif cfg.StoreId < 0
-             || cfg.SlotCount <> stSlotCount.[s]
-             || cfg.MaxPlaintextBytes <> stMaxPlaintext.[s]
+             || cfg.SlotCount <> arrGet stSlotCount s
+             || cfg.MaxPlaintextBytes <> arrGet stMaxPlaintext s
              || cfg.RekeyReserveMargin <= 0 || cfg.RekeyReserveMargin >= cfg.MaxInvocationsPerEpoch then
             Error InvalidPublicInput
         else
@@ -452,39 +469,40 @@ module MbsSealing : gradeZero =
                 match Aes256Gcm.createMbsNonceBudget cfg.InitialKeyEpoch cfg.LastDurableEpoch cfg.MaxInvocationsPerEpoch with
                 | Error e -> Error e
                 | Ok budget ->
-                    stBound.[s] <- 1
-                    stZeroized.[s] <- 0
-                    stStoreId.[s] <- cfg.StoreId
-                    stMaxInvocations.[s] <- cfg.MaxInvocationsPerEpoch
-                    stRekeyMargin.[s] <- cfg.RekeyReserveMargin
+                    arrSet stBound s 1
+                    arrSet stZeroized s 0
+                    arrSet stStoreId s cfg.StoreId
+                    arrSet stMaxInvocations s cfg.MaxInvocationsPerEpoch
+                    arrSet stRekeyMargin s cfg.RekeyReserveMargin
                     copyRoToArr poolKey32 (s * KEY_LEN) initialKey32 0 KEY_LEN
-                    stKeyEpoch.[s] <- cfg.InitialKeyEpoch
-                    stHighestEpoch.[s] <- cfg.InitialKeyEpoch
-                    stDurableHwm.[s] <- 0
+                    arrSet stKeyEpoch s cfg.InitialKeyEpoch
+                    arrSet stHighestEpoch s cfg.InitialKeyEpoch
+                    arrSet stDurableHwm s 0
                     Aes256Gcm.setMbsBudgetTableSlot privBudgetTbl s budget
-                    stHasBudget.[s] <- 1
-                    stCommittedWrites.[s] <- 0
-                    stNextRecordId.[s] <- 1
-                    stHasActiveTx.[s] <- 0
-                    stActiveTxIsRekey.[s] <- 0
-                    stActiveTxId.[s] <- 0
-                    stNextTxId.[s] <- 1
-                    stPersistSeq.[s] <- 0
+                    arrSet stHasBudget s 1
+                    arrSet stCommittedWrites s 0
+                    arrSet stNextRecordId s 1
+                    arrSet stHasActiveTx s 0
+                    arrSet stActiveTxIsRekey s 0
+                    arrSet stActiveTxId s 0
+                    arrSet stNextTxId s 1
+                    arrSet stPersistSeq s 0
                     let mBase = s * PER_STORE_META_SLOTS
+                    let sCnt = arrGet stSlotCount s
                     let mutable ai = 0
-                    while ai < stSlotCount.[s] && mBase + ai < poolSlotAttr0.Length do
-                        poolSlotAttr0.[mBase + ai] <- 0
-                        poolSlotAttr1.[mBase + ai] <- 0
-                        poolSlotAttr2.[mBase + ai] <- 0
-                        poolSlotAttr3.[mBase + ai] <- 0
+                    while ai < sCnt do
+                        arrSet poolSlotAttr0 (mBase + ai) 0
+                        arrSet poolSlotAttr1 (mBase + ai) 0
+                        arrSet poolSlotAttr2 (mBase + ai) 0
+                        arrSet poolSlotAttr3 (mBase + ai) 0
                         ai <- ai + 1
                     Ok backing
 
     let releaseUnboundBacking (backing: MbsStaticBacking) : unit =
         let s = backingSlotOf backing
-        if s >= 0 && stBound.[s] = 0 then
-            stProvisioned.[s] <- 0
-            stZeroized.[s] <- 1
+        if s >= 0 && arrGet stBound s = 0 then
+            arrSet stProvisioned s 0
+            arrSet stZeroized s 1
 
     let createStore (cfg: MbsStoreConfig) (initialKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError> =
         if View.length initialKey32 <> KEY_LEN then
@@ -510,29 +528,30 @@ module MbsSealing : gradeZero =
         else
             let mutable activeCount = 0
             let mBase = s * PER_STORE_META_SLOTS
-            let sCnt = stSlotCount.[s]
+            let sCnt = arrGet stSlotCount s
             let mutable i = 0
             while i < sCnt do
-                if poolSlotOccupied.[mBase + i] <> 0 then
+                if arrGet poolSlotOccupied (mBase + i) <> 0 then
                     activeCount <- activeCount + 1
                 i <- i + 1
-            let remTotal = if stHasBudget.[s] <> 0 then Aes256Gcm.remainingMbsNonces (Aes256Gcm.getMbsBudgetTableSlot privBudgetTbl s) else 0
+            let remTotal = if arrGet stHasBudget s <> 0 then Aes256Gcm.remainingMbsNonces (Aes256Gcm.getMbsBudgetTableSlot privBudgetTbl s) else 0
+            let margin = arrGet stRekeyMargin s
             let remBeforeRekey =
-                if remTotal > stRekeyMargin.[s] then remTotal - stRekeyMargin.[s]
+                if remTotal > margin then remTotal - margin
                 else 0
             {
-                StoreId = stStoreId.[s]
+                StoreId = arrGet stStoreId s
                 SlotCount = sCnt
-                MaxPlaintextBytes = stMaxPlaintext.[s]
-                KeyEpoch = stKeyEpoch.[s]
-                HighestAttemptedEpoch = stHighestEpoch.[s]
-                DurableHighWaterMark = stDurableHwm.[s]
-                MaxInvocations = stMaxInvocations.[s]
-                RekeyReserveMargin = stRekeyMargin.[s]
+                MaxPlaintextBytes = arrGet stMaxPlaintext s
+                KeyEpoch = arrGet stKeyEpoch s
+                HighestAttemptedEpoch = arrGet stHighestEpoch s
+                DurableHighWaterMark = arrGet stDurableHwm s
+                MaxInvocations = arrGet stMaxInvocations s
+                RekeyReserveMargin = margin
                 RemainingBeforeRekey = remBeforeRekey
-                CommittedWriteCount = stCommittedWrites.[s]
+                CommittedWriteCount = arrGet stCommittedWrites s
                 ActiveRecordCount = activeCount
-                HasPendingWrite = stHasActiveTx.[s] <> 0
+                HasPendingWrite = arrGet stHasActiveTx s <> 0
             }
 
     let snapshotSlot (store: MbsStore) (handle: MbsHandle) : Result<MbsSlotSnapshot, CryptoError> =
@@ -542,17 +561,17 @@ module MbsSealing : gradeZero =
             let s = storeSlotOf store
             let mIdx = s * PER_STORE_META_SLOTS + idx
             Ok {
-                RecordId = poolSlotRecordId.[mIdx]
-                Generation = poolSlotGeneration.[mIdx]
-                KeyEpoch = poolSlotKeyEpoch.[mIdx]
-                PlaintextLength = poolSlotPlaintextLen.[mIdx]
-                ActiveBuf = poolSlotActiveBuf.[mIdx]
-                InactiveBufDirty = poolSlotInactiveLen.[mIdx] <> 0 || poolSlotNeedsReclaim.[mIdx] <> 0
-                Occupied = poolSlotOccupied.[mIdx] <> 0
-                PublicAttr0 = poolSlotAttr0.[mIdx]
-                PublicAttr1 = poolSlotAttr1.[mIdx]
-                PublicAttr2 = poolSlotAttr2.[mIdx]
-                PublicAttr3 = poolSlotAttr3.[mIdx]
+                RecordId = arrGet poolSlotRecordId mIdx
+                Generation = arrGet poolSlotGeneration mIdx
+                KeyEpoch = arrGet poolSlotKeyEpoch mIdx
+                PlaintextLength = arrGet poolSlotPlaintextLen mIdx
+                ActiveBuf = arrGet poolSlotActiveBuf mIdx
+                InactiveBufDirty = arrGet poolSlotInactiveLen mIdx <> 0 || arrGet poolSlotNeedsReclaim mIdx <> 0
+                Occupied = arrGet poolSlotOccupied mIdx <> 0
+                PublicAttr0 = arrGet poolSlotAttr0 mIdx
+                PublicAttr1 = arrGet poolSlotAttr1 mIdx
+                PublicAttr2 = arrGet poolSlotAttr2 mIdx
+                PublicAttr3 = arrGet poolSlotAttr3 mIdx
             }
 
     let allocateRecordHandle (store: MbsStore) : Result<MbsHandle, CryptoError> =
@@ -561,81 +580,81 @@ module MbsSealing : gradeZero =
             Error UnavailableCapability
         else
             let mBase = s * PER_STORE_META_SLOTS
-            let sCnt = stSlotCount.[s]
+            let sCnt = arrGet stSlotCount s
             let mutable freeIdx = -1
             let mutable i = 0
             while i < sCnt && freeIdx = -1 do
-                if poolSlotAllocated.[mBase + i] = 0 then
+                if arrGet poolSlotAllocated (mBase + i) = 0 then
                     freeIdx <- i
                 i <- i + 1
-            let recId = stNextRecordId.[s]
+            let recId = arrGet stNextRecordId s
             if freeIdx = -1 || recId <= 0 || recId > MAX_RECORD_ID then
                 Error ResourceExhausted
             else
-                stNextRecordId.[s] <- recId + 1
+                arrSet stNextRecordId s (recId + 1)
                 let mIdx = mBase + freeIdx
-                poolSlotAllocated.[mIdx] <- 1
-                poolSlotOccupied.[mIdx] <- 0
-                poolSlotRecordId.[mIdx] <- recId
-                poolSlotGeneration.[mIdx] <- 0
-                poolSlotActiveBuf.[mIdx] <- 0
-                poolSlotActiveLen.[mIdx] <- 0
-                poolSlotInactiveLen.[mIdx] <- 0
-                poolSlotNeedsReclaim.[mIdx] <- 0
-                poolSlotPlaintextLen.[mIdx] <- 0
-                poolSlotKeyEpoch.[mIdx] <- stKeyEpoch.[s]
-                poolSlotAttr0.[mIdx] <- 0
-                poolSlotAttr1.[mIdx] <- 0
-                poolSlotAttr2.[mIdx] <- 0
-                poolSlotAttr3.[mIdx] <- 0
-                Ok (packHandle stGen.[s] s freeIdx recId)
+                arrSet poolSlotAllocated mIdx 1
+                arrSet poolSlotOccupied mIdx 0
+                arrSet poolSlotRecordId mIdx recId
+                arrSet poolSlotGeneration mIdx 0
+                arrSet poolSlotActiveBuf mIdx 0
+                arrSet poolSlotActiveLen mIdx 0
+                arrSet poolSlotInactiveLen mIdx 0
+                arrSet poolSlotNeedsReclaim mIdx 0
+                arrSet poolSlotPlaintextLen mIdx 0
+                arrSet poolSlotKeyEpoch mIdx (arrGet stKeyEpoch s)
+                arrSet poolSlotAttr0 mIdx 0
+                arrSet poolSlotAttr1 mIdx 0
+                arrSet poolSlotAttr2 mIdx 0
+                arrSet poolSlotAttr3 mIdx 0
+                Ok (packHandle (arrGet stGen s) s freeIdx recId)
 
     let beginWriteWithAttrs (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) (a0: int) (a1: int) (a2: int) (a3: int) : Result<MbsPendingWrite, CryptoError> =
         match validateHandle store handle with
         | Error e -> Error e
         | Ok idx ->
             let s = storeSlotOf store
-            if stHasActiveTx.[s] <> 0 then
+            if arrGet stHasActiveTx s <> 0 then
                 Error ResourceExhausted
             elif plaintextLen < 0 then
                 Error InvalidLength
-            elif plaintextLen > stMaxPlaintext.[s] then
+            elif plaintextLen > arrGet stMaxPlaintext s then
                 Error ResourceExhausted
             elif a0 < 0 || a0 > 2147483647 || a1 < 0 || a1 > 2147483647 || a2 < 0 || a2 > 2147483647 || a3 < 0 || a3 > 2147483647 then
                 Error InvalidPublicInput
-            elif poolCursors.[2] >= MAX_TX_SEQ then
+            elif arrGet poolCursors 2 >= MAX_TX_SEQ then
                 Error ResourceExhausted
             else
-                let txId = stNextTxId.[s]
-                let seq = poolCursors.[2] + 1
-                stNextTxId.[s] <- txId + 1
-                poolCursors.[2] <- seq
+                let txId = arrGet stNextTxId s
+                let seq = arrGet poolCursors 2 + 1
+                arrSet stNextTxId s (txId + 1)
+                arrSet poolCursors 2 seq
                 let mIdx = s * PER_STORE_META_SLOTS + idx
-                let targetBuf = 1 - poolSlotActiveBuf.[mIdx]
-                let targetGen = poolSlotGeneration.[mIdx] + 1
-                stHasActiveTx.[s] <- 1
-                stActiveTxIsRekey.[s] <- 0
-                stActiveTxId.[s] <- txId
-                stTxSlotIdx.[s] <- idx
-                stTxRecordId.[s] <- poolSlotRecordId.[mIdx]
-                stTxTargetGen.[s] <- targetGen
-                stTxTargetBuf.[s] <- targetBuf
-                stTxTargetEpoch.[s] <- stKeyEpoch.[s]
-                stTxPtLen.[s] <- plaintextLen
-                stTxEnvLen.[s] <- plaintextLen + MBS_OVERHEAD
-                stTxPhaseCode.[s] <- 0
-                stTxHasRange.[s] <- 0
-                stTxAttr0.[s] <- a0
-                stTxAttr1.[s] <- a1
-                stTxAttr2.[s] <- a2
-                stTxAttr3.[s] <- a3
+                let targetBuf = 1 - arrGet poolSlotActiveBuf mIdx
+                let targetGen = arrGet poolSlotGeneration mIdx + 1
+                arrSet stHasActiveTx s 1
+                arrSet stActiveTxIsRekey s 0
+                arrSet stActiveTxId s txId
+                arrSet stTxSlotIdx s idx
+                arrSet stTxRecordId s (arrGet poolSlotRecordId mIdx)
+                arrSet stTxTargetGen s targetGen
+                arrSet stTxTargetBuf s targetBuf
+                arrSet stTxTargetEpoch s (arrGet stKeyEpoch s)
+                arrSet stTxPtLen s plaintextLen
+                arrSet stTxEnvLen s (plaintextLen + MBS_OVERHEAD)
+                arrSet stTxPhaseCode s 0
+                arrSet stTxHasRange s 0
+                arrSet stTxAttr0 s a0
+                arrSet stTxAttr1 s a1
+                arrSet stTxAttr2 s a2
+                arrSet stTxAttr3 s a3
                 let ringIdx = seq &&& POOL_TX_MASK
-                txRingSeq.[ringIdx] <- seq
-                txRingStoreIdx.[ringIdx] <- s
-                txRingStoreGen.[ringIdx] <- stGen.[s]
-                txRingStoreId.[ringIdx] <- stStoreId.[s]
-                txRingTxId.[ringIdx] <- txId
-                txRingPhase.[ringIdx] <- 0
+                arrSet txRingSeq ringIdx seq
+                arrSet txRingStoreIdx ringIdx s
+                arrSet txRingStoreGen ringIdx (arrGet stGen s)
+                arrSet txRingStoreId ringIdx (arrGet stStoreId s)
+                arrSet txRingTxId ringIdx txId
+                arrSet txRingPhase ringIdx 0
                 Ok seq
 
     let beginWrite (store: MbsStore) (handle: MbsHandle) (plaintextLen: int) : Result<MbsPendingWrite, CryptoError> =
@@ -644,44 +663,45 @@ module MbsSealing : gradeZero =
     let writePhaseOf (tx: MbsPendingWrite) : MbsWritePhase =
         let seq = tx
         let ringIdx = seq &&& POOL_TX_MASK
-        if seq > 0 && txRingSeq.[ringIdx] = seq then codeToPhase txRingPhase.[ringIdx]
+        if seq > 0 && arrGet txRingSeq ringIdx = seq then codeToPhase (arrGet txRingPhase ringIdx)
         else PhaseAborted
 
     let setTxPhase (s: int) (tx: MbsPendingWrite) (phase: MbsWritePhase) : unit =
         let code = phaseToCode phase
-        stTxPhaseCode.[s] <- code
+        arrSet stTxPhaseCode s code
         let ringIdx = tx &&& POOL_TX_MASK
-        if txRingSeq.[ringIdx] = tx then
-            txRingPhase.[ringIdx] <- code
+        if arrGet txRingSeq ringIdx = tx then
+            arrSet txRingPhase ringIdx code
 
     let abortPendingWrite (store: MbsStore) (tx: MbsPendingWrite) : unit =
         let s = storeSlotOf store
         let seq = tx
         let ringIdx = seq &&& POOL_TX_MASK
-        if s >= 0 && seq > 0 && txRingSeq.[ringIdx] = seq
-           && txRingStoreIdx.[ringIdx] = s && txRingStoreGen.[ringIdx] = stGen.[s] && txRingStoreId.[ringIdx] = stStoreId.[s]
-           && stHasActiveTx.[s] <> 0 && stActiveTxIsRekey.[s] = 0 && stActiveTxId.[s] = txRingTxId.[ringIdx] then
-            zeroizeSlice poolPrivStage (s * PER_STORE_STAGE_WORDS) stMaxEnvelope.[s]
-            let slotIdx = stTxSlotIdx.[s]
+        if s >= 0 && seq > 0 && arrGet txRingSeq ringIdx = seq
+           && arrGet txRingStoreIdx ringIdx = s && arrGet txRingStoreGen ringIdx = arrGet stGen s && arrGet txRingStoreId ringIdx = arrGet stStoreId s
+           && arrGet stHasActiveTx s <> 0 && arrGet stActiveTxIsRekey s = 0 && arrGet stActiveTxId s = arrGet txRingTxId ringIdx then
+            let maxEnv = arrGet stMaxEnvelope s
+            zeroizeSlice poolPrivStage (s * PER_STORE_STAGE_WORDS) maxEnv
+            let slotIdx = arrGet stTxSlotIdx s
             let mIdx = s * PER_STORE_META_SLOTS + slotIdx
-            let maxEnv = stMaxEnvelope.[s]
             let slotOff = s * PER_STORE_SLOT_WORDS + slotIdx * maxEnv
-            if stTxPhaseCode.[s] = 3 then
-                let targetArr = slotBufferOf stTxTargetBuf.[s]
+            let pCode = arrGet stTxPhaseCode s
+            if pCode = 3 then
+                let targetArr = slotBufferOf (arrGet stTxTargetBuf s)
                 zeroizeSlice targetArr slotOff maxEnv
-                poolSlotInactiveLen.[mIdx] <- 0
-            elif stTxPhaseCode.[s] = 4 then
-                let priorBuf = 1 - poolSlotActiveBuf.[mIdx]
+                arrSet poolSlotInactiveLen mIdx 0
+            elif pCode = 4 then
+                let priorBuf = 1 - arrGet poolSlotActiveBuf mIdx
                 let priorArr = slotBufferOf priorBuf
                 zeroizeSlice priorArr slotOff maxEnv
-                poolSlotInactiveLen.[mIdx] <- 0
-                poolSlotNeedsReclaim.[mIdx] <- 0
-            if stTxHasRange.[s] <> 0 then
+                arrSet poolSlotInactiveLen mIdx 0
+                arrSet poolSlotNeedsReclaim mIdx 0
+            if arrGet stTxHasRange s <> 0 then
                 Aes256Gcm.clearMbsRangeTableSlot privRangeTbl s
-                stTxHasRange.[s] <- 0
+                arrSet stTxHasRange s 0
             setTxPhase s tx PhaseAborted
-            stHasActiveTx.[s] <- 0
-            stActiveTxId.[s] <- 0
+            arrSet stHasActiveTx s 0
+            arrSet stActiveTxId s 0
 
     // Step 1: Durably reserve an unused nonce range under the current key epoch, forcing rekey before exhaustion.
     let step1ReserveNonceRange (store: MbsStore) (tx: MbsPendingWrite) (reservationCount: int) : Result<unit, CryptoError> =
@@ -694,7 +714,7 @@ module MbsSealing : gradeZero =
             else
                 let bud = Aes256Gcm.getMbsBudgetTableSlot privBudgetTbl s
                 let remTotal = Aes256Gcm.remainingMbsNonces bud
-                if remTotal < reservationCount || (remTotal - reservationCount) < stRekeyMargin.[s] then
+                if remTotal < reservationCount || (remTotal - reservationCount) < arrGet stRekeyMargin s then
                     abortPendingWrite store tx
                     Error ExhaustedRandomness
                 else
@@ -703,9 +723,9 @@ module MbsSealing : gradeZero =
                         abortPendingWrite store tx
                         Error e
                     | Ok rng ->
-                        stDurableHwm.[s] <- Aes256Gcm.currentMbsHighWaterMark bud
+                        arrSet stDurableHwm s (Aes256Gcm.currentMbsHighWaterMark bud)
                         Aes256Gcm.setMbsRangeTableSlot privRangeTbl s rng
-                        stTxHasRange.[s] <- 1
+                        arrSet stTxHasRange s 1
                         setTxPhase s tx Phase1NonceReserved
                         Ok ()
 
@@ -714,29 +734,35 @@ module MbsSealing : gradeZero =
         match validateTx store tx Phase1NonceReserved with
         | Error e -> Error e
         | Ok s ->
-            if View.length plaintext <> stTxPtLen.[s] then
+            if View.length plaintext <> arrGet stTxPtLen s then
                 abortPendingWrite store tx
                 Error InvalidLength
-            elif stTxHasRange.[s] = 0 then
+            elif arrGet stTxHasRange s = 0 then
                 abortPendingWrite store tx
                 Error StaleKeyReference
             else
                 let stageOff = s * PER_STORE_STAGE_WORDS
-                zeroizeSlice poolPrivStage stageOff stMaxEnvelope.[s]
+                zeroizeSlice poolPrivStage stageOff (arrGet stMaxEnvelope s)
                 let id : MbsRecordIdentity = {
-                    StoreId = stStoreId.[s]
-                    RecordId = stTxRecordId.[s]
-                    Generation = stTxTargetGen.[s]
-                    KeyEpoch = stTxTargetEpoch.[s]
+                    StoreId = arrGet stStoreId s
+                    RecordId = arrGet stTxRecordId s
+                    Generation = arrGet stTxTargetGen s
+                    KeyEpoch = arrGet stTxTargetEpoch s
                 }
                 let keyOff = s * KEY_LEN
-                let txEnvLen = stTxEnvLen.[s]
-                if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || stageOff < 0 || txEnvLen <= 0 || stageOff + txEnvLen > poolPrivStage.Length then
+                let txEnvLen = arrGet stTxEnvLen s
+                let keyPool = poolKey32
+                let stagePool = poolPrivStage
+                let keyPoolLen = keyPool.Length
+                let stagePoolLen = stagePool.Length
+                if keyOff < 0 || KEY_LEN > keyPoolLen || keyOff > keyPoolLen - KEY_LEN || stageOff < 0 || txEnvLen <= 0 || txEnvLen > stagePoolLen || stageOff > stagePoolLen - txEnvLen then
                     abortPendingWrite store tx
                     Error InvalidLength
                 else
-                let keyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
-                let envSlice = View.slice stageOff (stageOff + txEnvLen - 1) (View.ofArray poolPrivStage)
+                let keyPoolV = View.ofArray keyPool
+                let stagePoolV = View.ofArray stagePool
+                let keyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) keyPoolV)
+                let envSlice = View.slice stageOff (stageOff + txEnvLen - 1) stagePoolV
                 let sealRes = Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) keyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl s) id plaintext envSlice
                 match sealRes with
                 | Error e ->
@@ -751,15 +777,16 @@ module MbsSealing : gradeZero =
         match validateTx store tx Phase2SealedPrivate with
         | Error e -> Error e
         | Ok s ->
-            let slotIdx = stTxSlotIdx.[s]
+            let slotIdx = arrGet stTxSlotIdx s
             let mIdx = s * PER_STORE_META_SLOTS + slotIdx
-            let maxEnv = stMaxEnvelope.[s]
+            let maxEnv = arrGet stMaxEnvelope s
             let slotOff = s * PER_STORE_SLOT_WORDS + slotIdx * maxEnv
             let stageOff = s * PER_STORE_STAGE_WORDS
-            let targetArr = slotBufferOf stTxTargetBuf.[s]
+            let targetArr = slotBufferOf (arrGet stTxTargetBuf s)
+            let txEnvLen = arrGet stTxEnvLen s
             zeroizeSlice targetArr slotOff maxEnv
-            copyArrToArr targetArr slotOff poolPrivStage stageOff stTxEnvLen.[s]
-            poolSlotInactiveLen.[mIdx] <- stTxEnvLen.[s]
+            copyArrToArr targetArr slotOff poolPrivStage stageOff txEnvLen
+            arrSet poolSlotInactiveLen mIdx txEnvLen
             zeroizeSlice poolPrivStage stageOff maxEnv
             setTxPhase s tx Phase3InactiveSlotDurable
             Ok ()
@@ -769,22 +796,22 @@ module MbsSealing : gradeZero =
         match validateTx store tx Phase3InactiveSlotDurable with
         | Error e -> Error e
         | Ok s ->
-            let idx = stTxSlotIdx.[s]
+            let idx = arrGet stTxSlotIdx s
             let mIdx = s * PER_STORE_META_SLOTS + idx
-            let prevLen = poolSlotActiveLen.[mIdx]
-            poolSlotActiveBuf.[mIdx] <- stTxTargetBuf.[s]
-            poolSlotActiveLen.[mIdx] <- stTxEnvLen.[s]
-            poolSlotInactiveLen.[mIdx] <- prevLen
-            poolSlotGeneration.[mIdx] <- stTxTargetGen.[s]
-            poolSlotKeyEpoch.[mIdx] <- stTxTargetEpoch.[s]
-            poolSlotPlaintextLen.[mIdx] <- stTxPtLen.[s]
-            poolSlotAttr0.[mIdx] <- stTxAttr0.[s]
-            poolSlotAttr1.[mIdx] <- stTxAttr1.[s]
-            poolSlotAttr2.[mIdx] <- stTxAttr2.[s]
-            poolSlotAttr3.[mIdx] <- stTxAttr3.[s]
-            poolSlotOccupied.[mIdx] <- 1
-            poolSlotNeedsReclaim.[mIdx] <- 1
-            stCommittedWrites.[s] <- stCommittedWrites.[s] + 1
+            let prevLen = arrGet poolSlotActiveLen mIdx
+            arrSet poolSlotActiveBuf mIdx (arrGet stTxTargetBuf s)
+            arrSet poolSlotActiveLen mIdx (arrGet stTxEnvLen s)
+            arrSet poolSlotInactiveLen mIdx prevLen
+            arrSet poolSlotGeneration mIdx (arrGet stTxTargetGen s)
+            arrSet poolSlotKeyEpoch mIdx (arrGet stTxTargetEpoch s)
+            arrSet poolSlotPlaintextLen mIdx (arrGet stTxPtLen s)
+            arrSet poolSlotAttr0 mIdx (arrGet stTxAttr0 s)
+            arrSet poolSlotAttr1 mIdx (arrGet stTxAttr1 s)
+            arrSet poolSlotAttr2 mIdx (arrGet stTxAttr2 s)
+            arrSet poolSlotAttr3 mIdx (arrGet stTxAttr3 s)
+            arrSet poolSlotOccupied mIdx 1
+            arrSet poolSlotNeedsReclaim mIdx 1
+            arrSet stCommittedWrites s (arrGet stCommittedWrites s + 1)
             setTxPhase s tx Phase4Committed
             Ok ()
 
@@ -793,20 +820,20 @@ module MbsSealing : gradeZero =
         match validateTx store tx Phase4Committed with
         | Error e -> Error e
         | Ok s ->
-            let idx = stTxSlotIdx.[s]
+            let idx = arrGet stTxSlotIdx s
             let mIdx = s * PER_STORE_META_SLOTS + idx
-            let maxEnv = stMaxEnvelope.[s]
-            let priorBuf = 1 - poolSlotActiveBuf.[mIdx]
+            let maxEnv = arrGet stMaxEnvelope s
+            let priorBuf = 1 - arrGet poolSlotActiveBuf mIdx
             let priorArr = slotBufferOf priorBuf
             zeroizeSlice priorArr (s * PER_STORE_SLOT_WORDS + idx * maxEnv) maxEnv
-            poolSlotInactiveLen.[mIdx] <- 0
-            poolSlotNeedsReclaim.[mIdx] <- 0
-            if stTxHasRange.[s] <> 0 then
+            arrSet poolSlotInactiveLen mIdx 0
+            arrSet poolSlotNeedsReclaim mIdx 0
+            if arrGet stTxHasRange s <> 0 then
                 Aes256Gcm.clearMbsRangeTableSlot privRangeTbl s
-                stTxHasRange.[s] <- 0
+                arrSet stTxHasRange s 0
             setTxPhase s tx Phase5Reclaimed
-            stHasActiveTx.[s] <- 0
-            stActiveTxId.[s] <- 0
+            arrSet stHasActiveTx s 0
+            arrSet stActiveTxId s 0
             Ok ()
 
     let putRecordWithAttrs (store: MbsStore) (handle: MbsHandle) (reservationCount: int) (a0: int) (a1: int) (a2: int) (a3: int) (plaintext: ReadOnlyView<int>) : Result<unit, CryptoError> =
@@ -850,20 +877,26 @@ module MbsSealing : gradeZero =
                     Error InvalidLength
                 else
                     let openOff = s * PER_STORE_STAGE_WORDS
-                    let maxPt = stMaxPlaintext.[s]
+                    let maxPt = arrGet stMaxPlaintext s
                     let keyOff = s * KEY_LEN
-                    if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length then
+                    let keyPool = poolKey32
+                    let keyPoolLen = keyPool.Length
+                    if keyOff < 0 || KEY_LEN > keyPoolLen || keyOff > keyPoolLen - KEY_LEN then
                         Error InvalidLength
                     else
-                    let keyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
+                    let keyPoolV = View.ofArray keyPool
+                    let keyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) keyPoolV)
                     zeroizeSlice poolOpenStage openOff maxPt
+                    let openStage = poolOpenStage
+                    let openStageLen = openStage.Length
                     let openRes : Result<unit, CryptoError> =
                         if ptLen = 0 then
                             Aes256Gcm.openMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) keyView id candidateEnvelope outPlaintext
-                        elif openOff < 0 || openOff + ptLen > poolOpenStage.Length then
+                        elif openOff < 0 || ptLen < 0 || ptLen > openStageLen || openOff > openStageLen - ptLen then
                             Error InvalidLength
                         else
-                            let stageSlice = View.slice openOff (openOff + ptLen - 1) (View.ofArray poolOpenStage)
+                            let openStageV = View.ofArray openStage
+                            let stageSlice = View.slice openOff (openOff + ptLen - 1) openStageV
                             match Aes256Gcm.openMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) keyView id candidateEnvelope stageSlice with
                             | Error e -> Error e
                             | Ok () ->
@@ -879,51 +912,53 @@ module MbsSealing : gradeZero =
         | Ok idx ->
             let s = storeSlotOf store
             let mIdx = s * PER_STORE_META_SLOTS + idx
-            if poolSlotOccupied.[mIdx] = 0 then
+            if arrGet poolSlotOccupied mIdx = 0 then
                 Error StaleKeyReference
             else
-                let actBuf = slotBufferOf poolSlotActiveBuf.[mIdx]
-                let actOff = s * PER_STORE_SLOT_WORDS + idx * stMaxEnvelope.[s]
-                let actLen = poolSlotActiveLen.[mIdx]
-                if actOff < 0 || actLen <= 0 || actOff + actLen > actBuf.Length then
+                let actBuf = slotBufferOf (arrGet poolSlotActiveBuf mIdx)
+                let actOff = s * PER_STORE_SLOT_WORDS + idx * arrGet stMaxEnvelope s
+                let actLen = arrGet poolSlotActiveLen mIdx
+                let actBufLen = actBuf.Length
+                if actOff < 0 || actLen <= 0 || actLen > actBufLen || actOff > actBufLen - actLen then
                     Error InvalidLength
                 else
-                let envView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) (View.ofArray actBuf))
+                let actBufV = View.ofArray actBuf
+                let envView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) actBufV)
                 let id : MbsRecordIdentity = {
-                    StoreId = stStoreId.[s]
-                    RecordId = poolSlotRecordId.[mIdx]
-                    Generation = poolSlotGeneration.[mIdx]
-                    KeyEpoch = poolSlotKeyEpoch.[mIdx]
+                    StoreId = arrGet stStoreId s
+                    RecordId = arrGet poolSlotRecordId mIdx
+                    Generation = arrGet poolSlotGeneration mIdx
+                    KeyEpoch = arrGet poolSlotKeyEpoch mIdx
                 }
-                openEnvelopeWithTrustedIdentityInto store id poolSlotPlaintextLen.[mIdx] envView outPlaintext
+                openEnvelopeWithTrustedIdentityInto store id (arrGet poolSlotPlaintextLen mIdx) envView outPlaintext
 
     let evictRecord (store: MbsStore) (handle: MbsHandle) : Result<unit, CryptoError> =
         match validateHandle store handle with
         | Error e -> Error e
         | Ok idx ->
             let s = storeSlotOf store
-            if stHasActiveTx.[s] <> 0 then
+            if arrGet stHasActiveTx s <> 0 then
                 Error ResourceExhausted
             else
                 let mIdx = s * PER_STORE_META_SLOTS + idx
-                let maxEnv = stMaxEnvelope.[s]
+                let maxEnv = arrGet stMaxEnvelope s
                 let slotOff = s * PER_STORE_SLOT_WORDS + idx * maxEnv
                 zeroizeSlice poolSlotBufA slotOff maxEnv
                 zeroizeSlice poolSlotBufB slotOff maxEnv
-                poolSlotAllocated.[mIdx] <- 0
-                poolSlotOccupied.[mIdx] <- 0
-                poolSlotRecordId.[mIdx] <- 0
-                poolSlotGeneration.[mIdx] <- 0
-                poolSlotKeyEpoch.[mIdx] <- 0
-                poolSlotActiveBuf.[mIdx] <- 0
-                poolSlotActiveLen.[mIdx] <- 0
-                poolSlotInactiveLen.[mIdx] <- 0
-                poolSlotNeedsReclaim.[mIdx] <- 0
-                poolSlotPlaintextLen.[mIdx] <- 0
-                poolSlotAttr0.[mIdx] <- 0
-                poolSlotAttr1.[mIdx] <- 0
-                poolSlotAttr2.[mIdx] <- 0
-                poolSlotAttr3.[mIdx] <- 0
+                arrSet poolSlotAllocated mIdx 0
+                arrSet poolSlotOccupied mIdx 0
+                arrSet poolSlotRecordId mIdx 0
+                arrSet poolSlotGeneration mIdx 0
+                arrSet poolSlotKeyEpoch mIdx 0
+                arrSet poolSlotActiveBuf mIdx 0
+                arrSet poolSlotActiveLen mIdx 0
+                arrSet poolSlotInactiveLen mIdx 0
+                arrSet poolSlotNeedsReclaim mIdx 0
+                arrSet poolSlotPlaintextLen mIdx 0
+                arrSet poolSlotAttr0 mIdx 0
+                arrSet poolSlotAttr1 mIdx 0
+                arrSet poolSlotAttr2 mIdx 0
+                arrSet poolSlotAttr3 mIdx 0
                 Ok ()
 
     let recoverStoreAfterRestart (store: MbsStore) (resumedKeyEpoch: int) (resumedKey32: ReadOnlyView<int>) : Result<unit, CryptoError> =
@@ -939,59 +974,61 @@ module MbsSealing : gradeZero =
             else
                 let stageOff = s * PER_STORE_STAGE_WORDS
                 let openOff = s * PER_STORE_STAGE_WORDS
-                zeroizeSlice poolPrivStage stageOff stMaxEnvelope.[s]
-                zeroizeSlice poolOpenStage openOff stMaxPlaintext.[s]
+                zeroizeSlice poolPrivStage stageOff (arrGet stMaxEnvelope s)
+                zeroizeSlice poolOpenStage openOff (arrGet stMaxPlaintext s)
                 let mBase = s * PER_STORE_META_SLOTS
-                let sCnt = stSlotCount.[s]
+                let sCnt = arrGet stSlotCount s
                 let mutable hasOccupied = false
                 let mutable checkI = 0
                 while checkI < sCnt do
-                    if poolSlotOccupied.[mBase + checkI] <> 0 then hasOccupied <- true
+                    if arrGet poolSlotOccupied (mBase + checkI) <> 0 then hasOccupied <- true
                     checkI <- checkI + 1
-                if resumedKeyEpoch > stKeyEpoch.[s] && hasOccupied then
+                let curEpoch = arrGet stKeyEpoch s
+                let hiEpoch = arrGet stHighestEpoch s
+                if resumedKeyEpoch > curEpoch && hasOccupied then
                     Error StaleKeyReference
-                elif resumedKeyEpoch > stKeyEpoch.[s] && resumedKeyEpoch <= stHighestEpoch.[s] then
+                elif resumedKeyEpoch > curEpoch && resumedKeyEpoch <= hiEpoch then
                     Error StaleKeyReference
                 else
                     let nextHwm =
-                        if resumedKeyEpoch > stKeyEpoch.[s] then 0
-                        else stDurableHwm.[s]
-                    match Aes256Gcm.resumeMbsNonceBudget resumedKeyEpoch stKeyEpoch.[s] nextHwm stMaxInvocations.[s] with
+                        if resumedKeyEpoch > curEpoch then 0
+                        else arrGet stDurableHwm s
+                    match Aes256Gcm.resumeMbsNonceBudget resumedKeyEpoch curEpoch nextHwm (arrGet stMaxInvocations s) with
                     | Error e -> Error e
                     | Ok resumedBudget ->
-                        if stHasBudget.[s] <> 0 then
+                        if arrGet stHasBudget s <> 0 then
                             Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl s
-                        if stTxHasRange.[s] <> 0 then
+                        if arrGet stTxHasRange s <> 0 then
                             Aes256Gcm.clearMbsRangeTableSlot privRangeTbl s
-                            stTxHasRange.[s] <- 0
-                        if stRkHasBudget.[s] <> 0 then
+                            arrSet stTxHasRange s 0
+                        if arrGet stRkHasBudget s <> 0 then
                             Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
-                            stRkHasBudget.[s] <- 0
-                        if stRkHasRange.[s] <> 0 then
+                            arrSet stRkHasBudget s 0
+                        if arrGet stRkHasRange s <> 0 then
                             Aes256Gcm.clearMbsRangeTableSlot privRangeTbl (POOL_STORES + s)
-                            stRkHasRange.[s] <- 0
+                            arrSet stRkHasRange s 0
                         zeroizeSlice poolRekeyKey32 (s * KEY_LEN) KEY_LEN
                         let kOff = s * KEY_LEN
                         zeroizeSlice poolKey32 kOff KEY_LEN
                         copyRoToArr poolKey32 kOff resumedKey32 0 KEY_LEN
-                        stKeyEpoch.[s] <- resumedKeyEpoch
-                        if resumedKeyEpoch > stHighestEpoch.[s] then
-                            stHighestEpoch.[s] <- resumedKeyEpoch
-                        stDurableHwm.[s] <- Aes256Gcm.currentMbsHighWaterMark resumedBudget
+                        arrSet stKeyEpoch s resumedKeyEpoch
+                        if resumedKeyEpoch > hiEpoch then
+                            arrSet stHighestEpoch s resumedKeyEpoch
+                        arrSet stDurableHwm s (Aes256Gcm.currentMbsHighWaterMark resumedBudget)
                         Aes256Gcm.setMbsBudgetTableSlot privBudgetTbl s resumedBudget
-                        stHasBudget.[s] <- 1
-                        stHasActiveTx.[s] <- 0
-                        stActiveTxIsRekey.[s] <- 0
-                        stActiveTxId.[s] <- 0
-                        let maxEnv = stMaxEnvelope.[s]
+                        arrSet stHasBudget s 1
+                        arrSet stHasActiveTx s 0
+                        arrSet stActiveTxIsRekey s 0
+                        arrSet stActiveTxId s 0
+                        let maxEnv = arrGet stMaxEnvelope s
                         let mutable i = 0
                         while i < sCnt do
                             let mIdx = mBase + i
-                            let inactiveSel = 1 - poolSlotActiveBuf.[mIdx]
+                            let inactiveSel = 1 - arrGet poolSlotActiveBuf mIdx
                             let inactiveArr = slotBufferOf inactiveSel
                             zeroizeSlice inactiveArr (s * PER_STORE_SLOT_WORDS + i * maxEnv) maxEnv
-                            poolSlotInactiveLen.[mIdx] <- 0
-                            poolSlotNeedsReclaim.[mIdx] <- 0
+                            arrSet poolSlotInactiveLen mIdx 0
+                            arrSet poolSlotNeedsReclaim mIdx 0
                             i <- i + 1
                         Ok ()
 
@@ -999,15 +1036,15 @@ module MbsSealing : gradeZero =
         let s = storeSlotOf store
         if s < 0 then
             Error UnavailableCapability
-        elif stHasActiveTx.[s] <> 0 then
+        elif arrGet stHasActiveTx s <> 0 then
             Error ResourceExhausted
         elif View.length newKey32 <> KEY_LEN then
             Error InvalidLength
         elif newKeyEpoch < 0 || newKeyEpoch > W32 then
             Error InvalidPublicInput
-        elif newKeyEpoch <= stKeyEpoch.[s] || newKeyEpoch <= stHighestEpoch.[s] then
+        elif newKeyEpoch <= arrGet stKeyEpoch s || newKeyEpoch <= arrGet stHighestEpoch s then
             Error StaleKeyReference
-        elif poolCursors.[2] >= MAX_TX_SEQ then
+        elif arrGet poolCursors 2 >= MAX_TX_SEQ then
             Error ResourceExhausted
         else
             let badKey = Octets.findInvalidOctet newKey32
@@ -1015,18 +1052,19 @@ module MbsSealing : gradeZero =
                 Error (InvalidOctet badKey)
             else
                 let mBase = s * PER_STORE_META_SLOTS
-                let sCnt = stSlotCount.[s]
+                let sCnt = arrGet stSlotCount s
                 let mutable occCount = 0
                 let mutable i = 0
                 while i < sCnt do
-                    if poolSlotOccupied.[mBase + i] <> 0 then
+                    if arrGet poolSlotOccupied (mBase + i) <> 0 then
                         occCount <- occCount + 1
                     i <- i + 1
                 let neededNonces = if occCount > 0 then occCount else 1
-                if neededNonces + stRekeyMargin.[s] > stMaxInvocations.[s] then
+                let maxInv = arrGet stMaxInvocations s
+                if neededNonces + arrGet stRekeyMargin s > maxInv then
                     Error ExhaustedRandomness
                 else
-                    match Aes256Gcm.createMbsNonceBudget newKeyEpoch stHighestEpoch.[s] stMaxInvocations.[s] with
+                    match Aes256Gcm.createMbsNonceBudget newKeyEpoch (arrGet stHighestEpoch s) maxInv with
                     | Error e -> Error e
                     | Ok newBudget ->
                         Aes256Gcm.setMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s) newBudget
@@ -1035,28 +1073,28 @@ module MbsSealing : gradeZero =
                             Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
                             Error e
                         | Ok rekeyRange ->
-                            let txId = stNextTxId.[s]
-                            let seq = poolCursors.[2] + 1
-                            stHighestEpoch.[s] <- newKeyEpoch
-                            stNextTxId.[s] <- txId + 1
-                            poolCursors.[2] <- seq
-                            stHasActiveTx.[s] <- 1
-                            stActiveTxIsRekey.[s] <- 1
-                            stActiveTxId.[s] <- txId
+                            let txId = arrGet stNextTxId s
+                            let seq = arrGet poolCursors 2 + 1
+                            arrSet stHighestEpoch s newKeyEpoch
+                            arrSet stNextTxId s (txId + 1)
+                            arrSet poolCursors 2 seq
+                            arrSet stHasActiveTx s 1
+                            arrSet stActiveTxIsRekey s 1
+                            arrSet stActiveTxId s txId
                             copyRoToArr poolRekeyKey32 (s * KEY_LEN) newKey32 0 KEY_LEN
-                            stRkNewEpoch.[s] <- newKeyEpoch
-                            stRkHasBudget.[s] <- 1
+                            arrSet stRkNewEpoch s newKeyEpoch
+                            arrSet stRkHasBudget s 1
                             Aes256Gcm.setMbsRangeTableSlot privRangeTbl (POOL_STORES + s) rekeyRange
-                            stRkHasRange.[s] <- 1
-                            stRkResealed.[s] <- 0
-                            stRkCompleted.[s] <- 0
+                            arrSet stRkHasRange s 1
+                            arrSet stRkResealed s 0
+                            arrSet stRkCompleted s 0
                             let ringIdx = seq &&& POOL_TX_MASK
-                            txRingSeq.[ringIdx] <- seq
-                            txRingStoreIdx.[ringIdx] <- s
-                            txRingStoreGen.[ringIdx] <- stGen.[s]
-                            txRingStoreId.[ringIdx] <- stStoreId.[s]
-                            txRingTxId.[ringIdx] <- txId
-                            txRingPhase.[ringIdx] <- 0
+                            arrSet txRingSeq ringIdx seq
+                            arrSet txRingStoreIdx ringIdx s
+                            arrSet txRingStoreGen ringIdx (arrGet stGen s)
+                            arrSet txRingStoreId ringIdx (arrGet stStoreId s)
+                            arrSet txRingTxId ringIdx txId
+                            arrSet txRingPhase ringIdx 0
                             Ok seq
 
     // Re-seal all occupied slots into inactive slots under newKey32 (ZERO heap alloc in ELF, #71).
@@ -1064,49 +1102,60 @@ module MbsSealing : gradeZero =
         match validateRekey store rk with
         | Error e -> Error e
         | Ok s ->
-            if stRkResealed.[s] <> 0 then
+            if arrGet stRkResealed s <> 0 then
                 Error InvalidPublicInput
             else
                 let mBase = s * PER_STORE_META_SLOTS
-                let sCnt = stSlotCount.[s]
-                let maxEnv = stMaxEnvelope.[s]
-                let maxPt = stMaxPlaintext.[s]
+                let sCnt = arrGet stSlotCount s
+                let maxEnv = arrGet stMaxEnvelope s
+                let maxPt = arrGet stMaxPlaintext s
                 let openOff = s * PER_STORE_STAGE_WORDS
                 let keyOff = s * KEY_LEN
-                if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || keyOff + KEY_LEN > poolRekeyKey32.Length then
+                let keyPool = poolKey32
+                let rekeyPool = poolRekeyKey32
+                let openStage = poolOpenStage
+                let keyPoolLen = keyPool.Length
+                let rekeyPoolLen = rekeyPool.Length
+                let openStageLen = openStage.Length
+                if keyOff < 0 || KEY_LEN > keyPoolLen || keyOff > keyPoolLen - KEY_LEN || KEY_LEN > rekeyPoolLen || keyOff > rekeyPoolLen - KEY_LEN then
                     Error InvalidLength
                 else
-                let oldKeyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
-                let newKeyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolRekeyKey32))
+                let keyPoolV = View.ofArray keyPool
+                let rekeyPoolV = View.ofArray rekeyPool
+                let openStageV = View.ofArray openStage
+                let oldKeyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) keyPoolV)
+                let newKeyView = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) rekeyPoolV)
                 let emptyArr : int array = [ ]
                 let mutable hasErr = false
                 let mutable firstErr = DeviceFault
                 let mutable i = 0
                 while i < sCnt && not hasErr do
                     let mIdx = mBase + i
-                    if poolSlotOccupied.[mIdx] <> 0 then
-                        let ptLen = poolSlotPlaintextLen.[mIdx]
+                    if arrGet poolSlotOccupied mIdx <> 0 then
+                        let ptLen = arrGet poolSlotPlaintextLen mIdx
                         let actOff = s * PER_STORE_SLOT_WORDS + i * maxEnv
-                        let actLen = poolSlotActiveLen.[mIdx]
-                        let actArr = slotBufferOf poolSlotActiveBuf.[mIdx]
-                        if actOff < 0 || actLen <= 0 || actOff + actLen > actArr.Length then
+                        let actLen = arrGet poolSlotActiveLen mIdx
+                        let actArr = slotBufferOf (arrGet poolSlotActiveBuf mIdx)
+                        let actArrLen = actArr.Length
+                        if actOff < 0 || actLen <= 0 || actLen > actArrLen || actOff > actArrLen - actLen then
                             hasErr <- true
                             firstErr <- InvalidLength
                         else
-                        let actView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) (View.ofArray actArr))
+                        let actArrV = View.ofArray actArr
+                        let actView = View.asReadOnly (View.slice actOff (actOff + actLen - 1) actArrV)
                         let oldId : MbsRecordIdentity = {
-                            StoreId = stStoreId.[s]
-                            RecordId = poolSlotRecordId.[mIdx]
-                            Generation = poolSlotGeneration.[mIdx]
-                            KeyEpoch = poolSlotKeyEpoch.[mIdx]
+                            StoreId = arrGet stStoreId s
+                            RecordId = arrGet poolSlotRecordId mIdx
+                            Generation = arrGet poolSlotGeneration mIdx
+                            KeyEpoch = arrGet poolSlotKeyEpoch mIdx
                         }
                         let openRes : Result<unit, CryptoError> =
                             if ptLen = 0 then
                                 Aes256Gcm.openMbsEmptyEnvelopeWithScratch (Aes256Gcm.createMbsScratch ()) oldKeyView oldId actView
-                            elif openOff < 0 || ptLen < 0 || openOff + ptLen > poolOpenStage.Length then
+                            elif openOff < 0 || ptLen < 0 || ptLen > openStageLen || openOff > openStageLen - ptLen then
                                 Error InvalidLength
                             else
-                                let ptSlice = View.slice openOff (openOff + ptLen - 1) (View.ofArray poolOpenStage)
+                                let ptSlice = View.slice openOff (openOff + ptLen - 1) openStageV
                                 Aes256Gcm.openMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) oldKeyView oldId actView ptSlice
                         match openRes with
                         | Error e ->
@@ -1114,35 +1163,37 @@ module MbsSealing : gradeZero =
                             firstErr <- e
                         | Ok () ->
                             let newId : MbsRecordIdentity = {
-                                StoreId = stStoreId.[s]
-                                RecordId = poolSlotRecordId.[mIdx]
-                                Generation = poolSlotGeneration.[mIdx] + 1
-                                KeyEpoch = stRkNewEpoch.[s]
+                                StoreId = arrGet stStoreId s
+                                RecordId = arrGet poolSlotRecordId mIdx
+                                Generation = arrGet poolSlotGeneration mIdx + 1
+                                KeyEpoch = arrGet stRkNewEpoch s
                             }
                             let envLen = ptLen + MBS_OVERHEAD
-                            let targetSel = 1 - poolSlotActiveBuf.[mIdx]
+                            let targetSel = 1 - arrGet poolSlotActiveBuf mIdx
                             let targetArr = slotBufferOf targetSel
+                            let targetArrLen = targetArr.Length
                             zeroizeSlice targetArr actOff maxEnv
-                            if actOff < 0 || envLen <= 0 || actOff + envLen > targetArr.Length then
+                            if actOff < 0 || envLen <= 0 || envLen > targetArrLen || actOff > targetArrLen - envLen then
                                 hasErr <- true
                                 firstErr <- InvalidLength
                             else
-                                let envOut = View.slice actOff (actOff + envLen - 1) (View.ofArray targetArr)
+                                let targetArrV = View.ofArray targetArr
+                                let envOut = View.slice actOff (actOff + envLen - 1) targetArrV
                                 let sealRes =
                                     if ptLen = 0 then
                                         let ptRo = View.asReadOnly (View.ofArray emptyArr)
                                         Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) newKeyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl (POOL_STORES + s)) newId ptRo envOut
-                                    elif openOff < 0 || ptLen < 0 || openOff + ptLen > poolOpenStage.Length then
+                                    elif openOff < 0 || ptLen < 0 || ptLen > openStageLen || openOff > openStageLen - ptLen then
                                         Error InvalidLength
                                     else
-                                        let ptRo = View.asReadOnly (View.slice openOff (openOff + ptLen - 1) (View.ofArray poolOpenStage))
+                                        let ptRo = View.asReadOnly (View.slice openOff (openOff + ptLen - 1) openStageV)
                                         Aes256Gcm.sealMbsEnvelopeWithScratchInto (Aes256Gcm.createMbsScratch ()) newKeyView (Aes256Gcm.getMbsRangeTableSlot privRangeTbl (POOL_STORES + s)) newId ptRo envOut
                                 match sealRes with
                                 | Error e ->
                                     hasErr <- true
                                     firstErr <- e
                                 | Ok () ->
-                                    poolSlotInactiveLen.[mIdx] <- envLen
+                                    arrSet poolSlotInactiveLen mIdx envLen
                         zeroizeSlice poolOpenStage openOff maxPt
                     i <- i + 1
                 if hasErr then
@@ -1150,72 +1201,73 @@ module MbsSealing : gradeZero =
                     i <- 0
                     while i < sCnt do
                         let mIdx = mBase + i
-                        let inactiveSel = 1 - poolSlotActiveBuf.[mIdx]
+                        let inactiveSel = 1 - arrGet poolSlotActiveBuf mIdx
                         let inactiveArr = slotBufferOf inactiveSel
                         zeroizeSlice inactiveArr (s * PER_STORE_SLOT_WORDS + i * maxEnv) maxEnv
-                        poolSlotInactiveLen.[mIdx] <- 0
+                        arrSet poolSlotInactiveLen mIdx 0
                         i <- i + 1
-                    if stRkHasRange.[s] <> 0 then
+                    if arrGet stRkHasRange s <> 0 then
                         Aes256Gcm.clearMbsRangeTableSlot privRangeTbl (POOL_STORES + s)
-                        stRkHasRange.[s] <- 0
-                    if stRkHasBudget.[s] <> 0 then
+                        arrSet stRkHasRange s 0
+                    if arrGet stRkHasBudget s <> 0 then
                         Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
-                        stRkHasBudget.[s] <- 0
-                    stRkCompleted.[s] <- 1
-                    stHasActiveTx.[s] <- 0
-                    stActiveTxIsRekey.[s] <- 0
-                    stActiveTxId.[s] <- 0
+                        arrSet stRkHasBudget s 0
+                    arrSet stRkCompleted s 1
+                    arrSet stHasActiveTx s 0
+                    arrSet stActiveTxIsRekey s 0
+                    arrSet stActiveTxId s 0
                     Error firstErr
                 else
-                    stRkResealed.[s] <- 1
+                    arrSet stRkResealed s 1
                     Ok ()
 
     let step2RekeyAtomicCommit (store: MbsStore) (rk: MbsPendingRekey) : Result<unit, CryptoError> =
         match validateRekey store rk with
         | Error e -> Error e
         | Ok s ->
-            if stRkResealed.[s] = 0 then
+            if arrGet stRkResealed s = 0 then
                 Error InvalidPublicInput
             else
                 let keyOff = s * KEY_LEN
                 zeroizeSlice poolKey32 keyOff KEY_LEN
                 copyArrToArr poolKey32 keyOff poolRekeyKey32 keyOff KEY_LEN
                 zeroizeSlice poolRekeyKey32 keyOff KEY_LEN
-                if stHasBudget.[s] <> 0 then
+                if arrGet stHasBudget s <> 0 then
                     Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl s
-                if stRkHasRange.[s] <> 0 then
+                if arrGet stRkHasRange s <> 0 then
                     Aes256Gcm.clearMbsRangeTableSlot privRangeTbl (POOL_STORES + s)
-                    stRkHasRange.[s] <- 0
+                    arrSet stRkHasRange s 0
                 let newBud = Aes256Gcm.getMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
-                stKeyEpoch.[s] <- stRkNewEpoch.[s]
+                let newEp = arrGet stRkNewEpoch s
+                arrSet stKeyEpoch s newEp
                 Aes256Gcm.setMbsBudgetTableSlot privBudgetTbl s newBud
                 Aes256Gcm.detachMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
-                stHasBudget.[s] <- 1
-                stRkHasBudget.[s] <- 0
-                stDurableHwm.[s] <- Aes256Gcm.currentMbsHighWaterMark newBud
+                arrSet stHasBudget s 1
+                arrSet stRkHasBudget s 0
+                arrSet stDurableHwm s (Aes256Gcm.currentMbsHighWaterMark newBud)
                 let mBase = s * PER_STORE_META_SLOTS
-                let sCnt = stSlotCount.[s]
-                let maxEnv = stMaxEnvelope.[s]
+                let sCnt = arrGet stSlotCount s
+                let maxEnv = arrGet stMaxEnvelope s
                 let mutable i = 0
                 while i < sCnt do
                     let mIdx = mBase + i
-                    if poolSlotOccupied.[mIdx] <> 0 then
-                        let oldSel = poolSlotActiveBuf.[mIdx]
+                    if arrGet poolSlotOccupied mIdx <> 0 then
+                        let oldSel = arrGet poolSlotActiveBuf mIdx
                         let newSel = 1 - oldSel
-                        let newLen = poolSlotInactiveLen.[mIdx]
-                        poolSlotActiveBuf.[mIdx] <- newSel
-                        poolSlotActiveLen.[mIdx] <- newLen
-                        poolSlotGeneration.[mIdx] <- poolSlotGeneration.[mIdx] + 1
-                        poolSlotKeyEpoch.[mIdx] <- stRkNewEpoch.[s]
-                        poolSlotInactiveLen.[mIdx] <- 0
-                        poolSlotNeedsReclaim.[mIdx] <- 0
+                        let newLen = arrGet poolSlotInactiveLen mIdx
+                        arrSet poolSlotActiveBuf mIdx newSel
+                        arrSet poolSlotActiveLen mIdx newLen
+                        arrSet poolSlotGeneration mIdx (arrGet poolSlotGeneration mIdx + 1)
+                        arrSet poolSlotKeyEpoch mIdx newEp
+                        arrSet poolSlotInactiveLen mIdx 0
+                        arrSet poolSlotNeedsReclaim mIdx 0
                         let oldArr = slotBufferOf oldSel
                         zeroizeSlice oldArr (s * PER_STORE_SLOT_WORDS + i * maxEnv) maxEnv
                     i <- i + 1
-                stRkCompleted.[s] <- 1
-                stHasActiveTx.[s] <- 0
-                stActiveTxIsRekey.[s] <- 0
-                stActiveTxId.[s] <- 0
+                arrSet stRkCompleted s 1
+                arrSet stHasActiveTx s 0
+                arrSet stActiveTxIsRekey s 0
+                arrSet stActiveTxId s 0
                 Ok ()
 
     let abortPendingRekey (store: MbsStore) (rk: MbsPendingRekey) : unit =
@@ -1224,26 +1276,26 @@ module MbsSealing : gradeZero =
         | Ok s ->
             zeroizeSlice poolRekeyKey32 (s * KEY_LEN) KEY_LEN
             let mBase = s * PER_STORE_META_SLOTS
-            let sCnt = stSlotCount.[s]
-            let maxEnv = stMaxEnvelope.[s]
+            let sCnt = arrGet stSlotCount s
+            let maxEnv = arrGet stMaxEnvelope s
             let mutable i = 0
             while i < sCnt do
                 let mIdx = mBase + i
-                let inactiveSel = 1 - poolSlotActiveBuf.[mIdx]
+                let inactiveSel = 1 - arrGet poolSlotActiveBuf mIdx
                 let inactiveArr = slotBufferOf inactiveSel
                 zeroizeSlice inactiveArr (s * PER_STORE_SLOT_WORDS + i * maxEnv) maxEnv
-                poolSlotInactiveLen.[mIdx] <- 0
+                arrSet poolSlotInactiveLen mIdx 0
                 i <- i + 1
-            if stRkHasRange.[s] <> 0 then
+            if arrGet stRkHasRange s <> 0 then
                 Aes256Gcm.clearMbsRangeTableSlot privRangeTbl (POOL_STORES + s)
-                stRkHasRange.[s] <- 0
-            if stRkHasBudget.[s] <> 0 then
+                arrSet stRkHasRange s 0
+            if arrGet stRkHasBudget s <> 0 then
                 Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
-                stRkHasBudget.[s] <- 0
-            stRkCompleted.[s] <- 1
-            stHasActiveTx.[s] <- 0
-            stActiveTxIsRekey.[s] <- 0
-            stActiveTxId.[s] <- 0
+                arrSet stRkHasBudget s 0
+            arrSet stRkCompleted s 1
+            arrSet stHasActiveTx s 0
+            arrSet stActiveTxIsRekey s 0
+            arrSet stActiveTxId s 0
 
     let rekeyStore (store: MbsStore) (newKeyEpoch: int) (newKey32: ReadOnlyView<int>) : Result<unit, CryptoError> =
         match beginRekey store newKeyEpoch newKey32 with
@@ -1259,15 +1311,15 @@ module MbsSealing : gradeZero =
         | Ok idx ->
             let s = storeSlotOf store
             let mIdx = s * PER_STORE_META_SLOTS + idx
-            if poolSlotOccupied.[mIdx] = 0 then
+            if arrGet poolSlotOccupied mIdx = 0 then
                 Error StaleKeyReference
             else
-                let actLen = poolSlotActiveLen.[mIdx]
+                let actLen = arrGet poolSlotActiveLen mIdx
                 if View.length outEnvelope < actLen then
                     Error InvalidLength
                 else
-                    let actArr = slotBufferOf poolSlotActiveBuf.[mIdx]
-                    copyArrToView outEnvelope 0 actArr (s * PER_STORE_SLOT_WORDS + idx * stMaxEnvelope.[s]) actLen
+                    let actArr = slotBufferOf (arrGet poolSlotActiveBuf mIdx)
+                    copyArrToView outEnvelope 0 actArr (s * PER_STORE_SLOT_WORDS + idx * arrGet stMaxEnvelope s) actLen
                     Ok actLen
 
     let openExternalEnvelopeAgainstSlotInto
@@ -1280,16 +1332,16 @@ module MbsSealing : gradeZero =
         | Ok idx ->
             let s = storeSlotOf store
             let mIdx = s * PER_STORE_META_SLOTS + idx
-            if poolSlotOccupied.[mIdx] = 0 then
+            if arrGet poolSlotOccupied mIdx = 0 then
                 Error StaleKeyReference
             else
                 let id : MbsRecordIdentity = {
-                    StoreId = stStoreId.[s]
-                    RecordId = poolSlotRecordId.[mIdx]
-                    Generation = poolSlotGeneration.[mIdx]
-                    KeyEpoch = poolSlotKeyEpoch.[mIdx]
+                    StoreId = arrGet stStoreId s
+                    RecordId = arrGet poolSlotRecordId mIdx
+                    Generation = arrGet poolSlotGeneration mIdx
+                    KeyEpoch = arrGet poolSlotKeyEpoch mIdx
                 }
-                openEnvelopeWithTrustedIdentityInto store id poolSlotPlaintextLen.[mIdx] candidateEnvelope outPlaintext
+                openEnvelopeWithTrustedIdentityInto store id (arrGet poolSlotPlaintextLen mIdx) candidateEnvelope outPlaintext
 
     let isPrivateStagingClear (store: MbsStore) : bool =
         let s = storeSlotOf store
@@ -1297,18 +1349,18 @@ module MbsSealing : gradeZero =
         else
             let mutable ok = true
             let stageOff = s * PER_STORE_STAGE_WORDS
-            let maxEnv = stMaxEnvelope.[s]
+            let maxEnv = arrGet stMaxEnvelope s
             let mutable i1 = 0
             while i1 < maxEnv && ok do
                 let idx = stageOff + i1
-                if idx >= 0 && idx < poolPrivStage.Length && poolPrivStage.[idx] <> 0 then ok <- false
+                if arrGet poolPrivStage idx <> 0 then ok <- false
                 i1 <- i1 + 1
             let openOff = s * PER_STORE_STAGE_WORDS
-            let maxPt = stMaxPlaintext.[s]
+            let maxPt = arrGet stMaxPlaintext s
             let mutable i2 = 0
             while i2 < maxPt && ok do
                 let idx = openOff + i2
-                if idx >= 0 && idx < poolOpenStage.Length && poolOpenStage.[idx] <> 0 then ok <- false
+                if arrGet poolOpenStage idx <> 0 then ok <- false
                 i2 <- i2 + 1
             ok
 
@@ -1318,65 +1370,67 @@ module MbsSealing : gradeZero =
         | Ok idx ->
             let s = storeSlotOf store
             let mIdx = s * PER_STORE_META_SLOTS + idx
-            let inactiveArr = slotBufferOf (1 - poolSlotActiveBuf.[mIdx])
-            let maxEnv = stMaxEnvelope.[s]
+            let inactiveArr = slotBufferOf (1 - arrGet poolSlotActiveBuf mIdx)
+            let maxEnv = arrGet stMaxEnvelope s
             let slotOff = s * PER_STORE_SLOT_WORDS + idx * maxEnv
             let mutable ok = true
             let mutable i = 0
             while i < maxEnv && ok do
                 let pos = slotOff + i
-                if pos >= 0 && pos < inactiveArr.Length && inactiveArr.[pos] <> 0 then ok <- false
+                if arrGet inactiveArr pos <> 0 then ok <- false
                 i <- i + 1
             Ok ok
 
     let zeroizeStore (store: MbsStore) : unit =
         let s = storeSlotOf store
         if s >= 0 then
-            let totalSlotBytes = stSlotCount.[s] * stMaxEnvelope.[s]
+            let sCnt = arrGet stSlotCount s
+            let maxEnv = arrGet stMaxEnvelope s
+            let totalSlotBytes = sCnt * maxEnv
             let keyOff = s * KEY_LEN
             let stageOff = s * PER_STORE_STAGE_WORDS
             let openOff = s * PER_STORE_STAGE_WORDS
             let slotOff = s * PER_STORE_SLOT_WORDS
             zeroizeSlice poolKey32 keyOff KEY_LEN
             zeroizeSlice poolRekeyKey32 keyOff KEY_LEN
-            zeroizeSlice poolPrivStage stageOff stMaxEnvelope.[s]
-            zeroizeSlice poolOpenStage openOff stMaxPlaintext.[s]
+            zeroizeSlice poolPrivStage stageOff maxEnv
+            zeroizeSlice poolOpenStage openOff (arrGet stMaxPlaintext s)
             zeroizeSlice poolSlotBufA slotOff totalSlotBytes
             zeroizeSlice poolSlotBufB slotOff totalSlotBytes
             Aes256Gcm.zeroizeMbsScratch (Aes256Gcm.createMbsScratch ())
-            if stTxHasRange.[s] <> 0 then
+            if arrGet stTxHasRange s <> 0 then
                 Aes256Gcm.clearMbsRangeTableSlot privRangeTbl s
-                stTxHasRange.[s] <- 0
-            if stRkHasRange.[s] <> 0 then
+                arrSet stTxHasRange s 0
+            if arrGet stRkHasRange s <> 0 then
                 Aes256Gcm.clearMbsRangeTableSlot privRangeTbl (POOL_STORES + s)
-                stRkHasRange.[s] <- 0
-            if stRkHasBudget.[s] <> 0 then
+                arrSet stRkHasRange s 0
+            if arrGet stRkHasBudget s <> 0 then
                 Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl (POOL_STORES + s)
-                stRkHasBudget.[s] <- 0
-            if stHasBudget.[s] <> 0 then
+                arrSet stRkHasBudget s 0
+            if arrGet stHasBudget s <> 0 then
                 Aes256Gcm.clearMbsBudgetTableSlot privBudgetTbl s
-                stHasBudget.[s] <- 0
-            stHasActiveTx.[s] <- 0
-            stActiveTxIsRekey.[s] <- 0
-            stActiveTxId.[s] <- 0
+                arrSet stHasBudget s 0
+            arrSet stHasActiveTx s 0
+            arrSet stActiveTxIsRekey s 0
+            arrSet stActiveTxId s 0
             let mBase = s * PER_STORE_META_SLOTS
             let mutable zi = 0
-            while zi < stSlotCount.[s] && mBase + zi < poolSlotAttr0.Length do
-                poolSlotAttr0.[mBase + zi] <- 0
-                poolSlotAttr1.[mBase + zi] <- 0
-                poolSlotAttr2.[mBase + zi] <- 0
-                poolSlotAttr3.[mBase + zi] <- 0
+            while zi < sCnt do
+                arrSet poolSlotAttr0 (mBase + zi) 0
+                arrSet poolSlotAttr1 (mBase + zi) 0
+                arrSet poolSlotAttr2 (mBase + zi) 0
+                arrSet poolSlotAttr3 (mBase + zi) 0
                 zi <- zi + 1
-            stTxAttr0.[s] <- 0
-            stTxAttr1.[s] <- 0
-            stTxAttr2.[s] <- 0
-            stTxAttr3.[s] <- 0
+            arrSet stTxAttr0 s 0
+            arrSet stTxAttr1 s 0
+            arrSet stTxAttr2 s 0
+            arrSet stTxAttr3 s 0
             // Reclaim the store slot cleanly while preserving strict monotonic stGen (`#71 B2`):
             // old tokens fail closed with UnavailableCapability because stProvisioned/stBound = 0 and future reuse gets a strictly larger stGen!
-            stPersistSeq.[s] <- 0
-            stZeroized.[s] <- 1
-            stBound.[s] <- 0
-            stProvisioned.[s] <- 0
+            arrSet stPersistSeq s 0
+            arrSet stZeroized s 1
+            arrSet stBound s 0
+            arrSet stProvisioned s 0
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Platform-backed authenticated durable serialization & rehydration (#59)
@@ -1409,7 +1463,8 @@ module MbsSealing : gradeZero =
     let literal PERSIST_STAGE_HDR_LEN = 28
 
     let writeLe32View (dst: View<int>) (off: int) (v: int) : unit =
-        if off >= 0 && off + 4 <= View.length dst then
+        let dstLen = View.length dst
+        if off >= 0 && dstLen >= 4 && off <= dstLen - 4 then
             dst.[off] <- v &&& 255
             dst.[off + 1] <- (v >>> 8) &&& 255
             dst.[off + 2] <- (v >>> 16) &&& 255
@@ -1420,7 +1475,8 @@ module MbsSealing : gradeZero =
         writeLe32View dst (off + 4) ((v >>> 32) &&& W32)
 
     let readLe32Ro (src: ReadOnlyView<int>) (off: int) : int =
-        if off >= 0 && off + 4 <= View.length src then
+        let srcLen = View.length src
+        if off >= 0 && srcLen >= 4 && off <= srcLen - 4 then
             (src.[off] &&& 255)
             ||| ((src.[off + 1] &&& 255) <<< 8)
             ||| ((src.[off + 2] &&& 255) <<< 16)
@@ -1448,17 +1504,21 @@ module MbsSealing : gradeZero =
 
     let setStoreDomainTag () : unit =
         // "MBS-STORE-V1\0\0\0\0"
-        persistDomScratch.[0] <- 77; persistDomScratch.[1] <- 66; persistDomScratch.[2] <- 83; persistDomScratch.[3] <- 45
-        persistDomScratch.[4] <- 83; persistDomScratch.[5] <- 84; persistDomScratch.[6] <- 79; persistDomScratch.[7] <- 82
-        persistDomScratch.[8] <- 69; persistDomScratch.[9] <- 45; persistDomScratch.[10] <- 86; persistDomScratch.[11] <- 49
-        persistDomScratch.[12] <- 0; persistDomScratch.[13] <- 0; persistDomScratch.[14] <- 0; persistDomScratch.[15] <- 0
+        let d = persistDomScratch
+        if d.Length >= 16 then
+            d.[0] <- 77; d.[1] <- 66; d.[2] <- 83; d.[3] <- 45
+            d.[4] <- 83; d.[5] <- 84; d.[6] <- 79; d.[7] <- 82
+            d.[8] <- 69; d.[9] <- 45; d.[10] <- 86; d.[11] <- 49
+            d.[12] <- 0; d.[13] <- 0; d.[14] <- 0; d.[15] <- 0
 
     let setStageDomainTag () : unit =
         // "MBS-STAGE-V1\0\0\0\0"
-        persistDomScratch.[0] <- 77; persistDomScratch.[1] <- 66; persistDomScratch.[2] <- 83; persistDomScratch.[3] <- 45
-        persistDomScratch.[4] <- 83; persistDomScratch.[5] <- 84; persistDomScratch.[6] <- 65; persistDomScratch.[7] <- 71
-        persistDomScratch.[8] <- 69; persistDomScratch.[9] <- 45; persistDomScratch.[10] <- 86; persistDomScratch.[11] <- 49
-        persistDomScratch.[12] <- 0; persistDomScratch.[13] <- 0; persistDomScratch.[14] <- 0; persistDomScratch.[15] <- 0
+        let d = persistDomScratch
+        if d.Length >= 16 then
+            d.[0] <- 77; d.[1] <- 66; d.[2] <- 83; d.[3] <- 45
+            d.[4] <- 83; d.[5] <- 84; d.[6] <- 65; d.[7] <- 71
+            d.[8] <- 69; d.[9] <- 45; d.[10] <- 86; d.[11] <- 49
+            d.[12] <- 0; d.[13] <- 0; d.[14] <- 0; d.[15] <- 0
 
     // Dedicated persistence MAC subkey derivation (#59 M3):
     // K_mac = HMAC-SHA256(masterKey32, "MBS-MAC-SUBKEY-1"); never reuses AES-256-GCM sealing key directly for HMAC.
@@ -1466,14 +1526,19 @@ module MbsSealing : gradeZero =
         (masterKey32: ReadOnlyView<int>)
         (domRo: ReadOnlyView<int>)
         (payRo: ReadOnlyView<int>) : Result<unit, CryptoError> =
-        persistKdfLabelScratch.[0] <- 77; persistKdfLabelScratch.[1] <- 66; persistKdfLabelScratch.[2] <- 83; persistKdfLabelScratch.[3] <- 45
-        persistKdfLabelScratch.[4] <- 77; persistKdfLabelScratch.[5] <- 65; persistKdfLabelScratch.[6] <- 67; persistKdfLabelScratch.[7] <- 45
-        persistKdfLabelScratch.[8] <- 83; persistKdfLabelScratch.[9] <- 85; persistKdfLabelScratch.[10] <- 66; persistKdfLabelScratch.[11] <- 75
-        persistKdfLabelScratch.[12] <- 69; persistKdfLabelScratch.[13] <- 89; persistKdfLabelScratch.[14] <- 45; persistKdfLabelScratch.[15] <- 49
-        if persistKdfLabelScratch.Length < 16 then
+        let lbl = persistKdfLabelScratch
+        if lbl.Length < 16 then
             Error InvalidLength
         else
-        let labelRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistKdfLabelScratch))
+        lbl.[0] <- 77; lbl.[1] <- 66; lbl.[2] <- 83; lbl.[3] <- 45
+        lbl.[4] <- 77; lbl.[5] <- 65; lbl.[6] <- 67; lbl.[7] <- 45
+        lbl.[8] <- 83; lbl.[9] <- 85; lbl.[10] <- 66; lbl.[11] <- 75
+        lbl.[12] <- 69; lbl.[13] <- 89; lbl.[14] <- 45; lbl.[15] <- 49
+        let labelV = View.ofArray lbl
+        if View.length labelV < 16 then
+            Error InvalidLength
+        else
+        let labelRo = View.asReadOnly (View.slice 0 15 labelV)
         match HmacSha256.computeInto masterKey32 labelRo (View.ofArray persistMacKeyScratch) with
         | Error e ->
             zeroizeSlice persistMacKeyScratch 0 PERSIST_MAC_LEN
@@ -1486,18 +1551,18 @@ module MbsSealing : gradeZero =
 
     let persistSeqOf (store: MbsStore) : int =
         let s = storeSlotOf store
-        if s < 0 then 0 else stPersistSeq.[s]
+        if s < 0 then 0 else arrGet stPersistSeq s
 
     let anySlotNeedsReclaim (store: MbsStore) : bool =
         let s = storeSlotOf store
         if s < 0 then false
         else
             let mBase = s * PER_STORE_META_SLOTS
-            let sCnt = stSlotCount.[s]
+            let sCnt = arrGet stSlotCount s
             let mutable found = false
             let mutable i = 0
             while i < sCnt && not found do
-                if poolSlotNeedsReclaim.[mBase + i] <> 0 then
+                if arrGet poolSlotNeedsReclaim (mBase + i) <> 0 then
                     found <- true
                 i <- i + 1
             found
@@ -1506,34 +1571,34 @@ module MbsSealing : gradeZero =
         let s = storeSlotOf store
         if s >= 0 then
             let mBase = s * PER_STORE_META_SLOTS
-            let sCnt = stSlotCount.[s]
-            let maxEnv = stMaxEnvelope.[s]
+            let sCnt = arrGet stSlotCount s
+            let maxEnv = arrGet stMaxEnvelope s
             let mutable i = 0
             while i < sCnt do
-                if poolSlotNeedsReclaim.[mBase + i] <> 0 then
-                    let inactiveBuf = 1 - poolSlotActiveBuf.[mBase + i]
+                if arrGet poolSlotNeedsReclaim (mBase + i) <> 0 then
+                    let inactiveBuf = 1 - arrGet poolSlotActiveBuf (mBase + i)
                     let inactiveArr = slotBufferOf inactiveBuf
                     zeroizeSlice inactiveArr (s * PER_STORE_SLOT_WORDS + i * maxEnv) maxEnv
-                    poolSlotInactiveLen.[mBase + i] <- 0
-                    poolSlotNeedsReclaim.[mBase + i] <- 0
+                    arrSet poolSlotInactiveLen (mBase + i) 0
+                    arrSet poolSlotNeedsReclaim (mBase + i) 0
                 i <- i + 1
 
     let serializeStoreInto (store: MbsStore) (nextPersistSeq: int) (outBuf: View<int>) : Result<int, CryptoError> =
         let s = storeSlotOf store
         if s < 0 then
             Error UnavailableCapability
-        elif nextPersistSeq <= 0 || nextPersistSeq < stPersistSeq.[s] then
+        elif nextPersistSeq <= 0 || nextPersistSeq < arrGet stPersistSeq s then
             Error InvalidPublicInput
         else
-            let sCnt = stSlotCount.[s]
-            let maxEnv = stMaxEnvelope.[s]
+            let sCnt = arrGet stSlotCount s
+            let maxEnv = arrGet stMaxEnvelope s
             let mBase = s * PER_STORE_META_SLOTS
             // Compute exact required byte length
             let mutable envBytesTotal = 0
             let mutable i = 0
             while i < sCnt do
-                if poolSlotOccupied.[mBase + i] <> 0 then
-                    envBytesTotal <- envBytesTotal + poolSlotActiveLen.[mBase + i]
+                if arrGet poolSlotOccupied (mBase + i) <> 0 then
+                    envBytesTotal <- envBytesTotal + arrGet poolSlotActiveLen (mBase + i)
                 i <- i + 1
             let payloadLen = PERSIST_HDR_LEN + sCnt * PERSIST_SLOT_META_LEN + envBytesTotal
             let totalLen = payloadLen + PERSIST_MAC_LEN
@@ -1544,37 +1609,38 @@ module MbsSealing : gradeZero =
                 writeMagic4View outBuf 77 66 83 49 // "MBS1"
                 writeLe32View outBuf 4 PERSIST_FORMAT_VERSION
                 writeLe64View outBuf 8 nextPersistSeq
-                writeLe32View outBuf 16 stStoreId.[s]
+                writeLe32View outBuf 16 (arrGet stStoreId s)
                 writeLe32View outBuf 20 sCnt
-                writeLe32View outBuf 24 stMaxPlaintext.[s]
-                writeLe32View outBuf 28 stMaxInvocations.[s]
-                writeLe32View outBuf 32 stRekeyMargin.[s]
-                writeLe32View outBuf 36 stKeyEpoch.[s]
-                writeLe32View outBuf 40 stHighestEpoch.[s]
-                writeLe32View outBuf 44 stDurableHwm.[s]
-                writeLe32View outBuf 48 stCommittedWrites.[s]
-                writeLe32View outBuf 52 stNextRecordId.[s]
+                writeLe32View outBuf 24 (arrGet stMaxPlaintext s)
+                writeLe32View outBuf 28 (arrGet stMaxInvocations s)
+                writeLe32View outBuf 32 (arrGet stRekeyMargin s)
+                writeLe32View outBuf 36 (arrGet stKeyEpoch s)
+                writeLe32View outBuf 40 (arrGet stHighestEpoch s)
+                writeLe32View outBuf 44 (arrGet stDurableHwm s)
+                writeLe32View outBuf 48 (arrGet stCommittedWrites s)
+                writeLe32View outBuf 52 (arrGet stNextRecordId s)
 
                 // Per-slot metadata table
                 let mutable pos = PERSIST_HDR_LEN
                 i <- 0
                 while i < sCnt do
                     let mIdx = mBase + i
-                    let f0 = if poolSlotAllocated.[mIdx] <> 0 then 1 else 0
-                    let f1 = if poolSlotOccupied.[mIdx] <> 0 then 2 else 0
-                    let f2 = if poolSlotActiveBuf.[mIdx] <> 0 then 4 else 0
-                    let f3 = if poolSlotNeedsReclaim.[mIdx] <> 0 then 8 else 0
+                    let isOcc = arrGet poolSlotOccupied mIdx
+                    let f0 = if arrGet poolSlotAllocated mIdx <> 0 then 1 else 0
+                    let f1 = if isOcc <> 0 then 2 else 0
+                    let f2 = if arrGet poolSlotActiveBuf mIdx <> 0 then 4 else 0
+                    let f3 = if arrGet poolSlotNeedsReclaim mIdx <> 0 then 8 else 0
                     writeLe32View outBuf pos (f0 ||| f1 ||| f2 ||| f3)
-                    writeLe32View outBuf (pos + 4) poolSlotRecordId.[mIdx]
-                    writeLe32View outBuf (pos + 8) poolSlotGeneration.[mIdx]
-                    writeLe32View outBuf (pos + 12) poolSlotKeyEpoch.[mIdx]
-                    writeLe32View outBuf (pos + 16) poolSlotPlaintextLen.[mIdx]
-                    writeLe32View outBuf (pos + 20) (if poolSlotOccupied.[mIdx] <> 0 then poolSlotActiveLen.[mIdx] else 0)
-                    if poolSlotOccupied.[mIdx] <> 0 then
-                        writeLe32View outBuf (pos + 24) poolSlotAttr0.[mIdx]
-                        writeLe32View outBuf (pos + 28) poolSlotAttr1.[mIdx]
-                        writeLe32View outBuf (pos + 32) poolSlotAttr2.[mIdx]
-                        writeLe32View outBuf (pos + 36) poolSlotAttr3.[mIdx]
+                    writeLe32View outBuf (pos + 4) (arrGet poolSlotRecordId mIdx)
+                    writeLe32View outBuf (pos + 8) (arrGet poolSlotGeneration mIdx)
+                    writeLe32View outBuf (pos + 12) (arrGet poolSlotKeyEpoch mIdx)
+                    writeLe32View outBuf (pos + 16) (arrGet poolSlotPlaintextLen mIdx)
+                    writeLe32View outBuf (pos + 20) (if isOcc <> 0 then arrGet poolSlotActiveLen mIdx else 0)
+                    if isOcc <> 0 then
+                        writeLe32View outBuf (pos + 24) (arrGet poolSlotAttr0 mIdx)
+                        writeLe32View outBuf (pos + 28) (arrGet poolSlotAttr1 mIdx)
+                        writeLe32View outBuf (pos + 32) (arrGet poolSlotAttr2 mIdx)
+                        writeLe32View outBuf (pos + 36) (arrGet poolSlotAttr3 mIdx)
                     else
                         writeLe32View outBuf (pos + 24) 0
                         writeLe32View outBuf (pos + 28) 0
@@ -1587,9 +1653,9 @@ module MbsSealing : gradeZero =
                 i <- 0
                 while i < sCnt do
                     let mIdx = mBase + i
-                    if poolSlotOccupied.[mIdx] <> 0 then
-                        let aLen = poolSlotActiveLen.[mIdx]
-                        let activeArr = slotBufferOf poolSlotActiveBuf.[mIdx]
+                    if arrGet poolSlotOccupied mIdx <> 0 then
+                        let aLen = arrGet poolSlotActiveLen mIdx
+                        let activeArr = slotBufferOf (arrGet poolSlotActiveBuf mIdx)
                         let srcOff = s * PER_STORE_SLOT_WORDS + i * maxEnv
                         copyArrToView outBuf pos activeArr srcOff aLen
                         pos <- pos + aLen
@@ -1599,13 +1665,17 @@ module MbsSealing : gradeZero =
                 copyViewToArr persistCopyScratch 0 outBuf 0 payloadLen
                 setStoreDomainTag ()
                 let keyOff = s * KEY_LEN
-                if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen > persistCopyScratch.Length then
+                let keyPoolV = View.ofArray poolKey32
+                let domV = View.ofArray persistDomScratch
+                let copyV = View.ofArray persistCopyScratch
+                let keyPoolLen = View.length keyPoolV
+                if keyOff < 0 || KEY_LEN > keyPoolLen || keyOff > keyPoolLen - KEY_LEN || View.length domV < 16 || payloadLen <= 0 || payloadLen > View.length copyV then
                     zeroizeSlice persistCopyScratch 0 payloadLen
                     Error InvalidLength
                 else
-                let keyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
-                let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
-                let payRo = View.asReadOnly (View.slice 0 (payloadLen - 1) (View.ofArray persistCopyScratch))
+                let keyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) keyPoolV)
+                let domRo = View.asReadOnly (View.slice 0 15 domV)
+                let payRo = View.asReadOnly (View.slice 0 (payloadLen - 1) copyV)
                 let macRes = computePersistMacWithDerivedKey keyRo domRo payRo
                 zeroizeSlice persistCopyScratch 0 payloadLen
                 match macRes with
@@ -1615,44 +1685,48 @@ module MbsSealing : gradeZero =
                 | Ok () ->
                     copyArrToView outBuf payloadLen persistMacScratch 0 PERSIST_MAC_LEN
                     zeroizeSlice persistMacScratch 0 PERSIST_MAC_LEN
-                    stPersistSeq.[s] <- nextPersistSeq
+                    arrSet stPersistSeq s nextPersistSeq
                     Ok totalLen
 
     let serializePendingStageInto (store: MbsStore) (tx: MbsPendingWrite) (outBuf: View<int>) : Result<int, CryptoError> =
         match validateTx store tx Phase3InactiveSlotDurable with
         | Error e -> Error e
         | Ok s ->
-            if stTxPhaseCode.[s] <> phaseToCode Phase3InactiveSlotDurable then
+            if arrGet stTxPhaseCode s <> phaseToCode Phase3InactiveSlotDurable then
                 Error InvalidPublicInput
             else
-                let envLen = stTxEnvLen.[s]
+                let envLen = arrGet stTxEnvLen s
                 let payloadLen = PERSIST_STAGE_HDR_LEN + envLen
                 let totalLen = payloadLen + PERSIST_MAC_LEN
                 if envLen <= 0 || totalLen > View.length outBuf || payloadLen > 8192 then
                     Error InvalidLength
                 else
-                    let idx = stTxSlotIdx.[s]
-                    let maxEnv = stMaxEnvelope.[s]
-                    let targetArr = slotBufferOf stTxTargetBuf.[s]
+                    let idx = arrGet stTxSlotIdx s
+                    let maxEnv = arrGet stMaxEnvelope s
+                    let targetArr = slotBufferOf (arrGet stTxTargetBuf s)
                     let srcOff = s * PER_STORE_SLOT_WORDS + idx * maxEnv
                     writeMagic4View outBuf 77 66 83 84 // "MBST"
                     writeLe32View outBuf 4 1
-                    writeLe32View outBuf 8 stStoreId.[s]
+                    writeLe32View outBuf 8 (arrGet stStoreId s)
                     writeLe32View outBuf 12 idx
-                    writeLe32View outBuf 16 stTxRecordId.[s]
-                    writeLe32View outBuf 20 stTxTargetGen.[s]
+                    writeLe32View outBuf 16 (arrGet stTxRecordId s)
+                    writeLe32View outBuf 20 (arrGet stTxTargetGen s)
                     writeLe32View outBuf 24 envLen
                     copyArrToView outBuf PERSIST_STAGE_HDR_LEN targetArr srcOff envLen
                     copyViewToArr persistCopyScratch 0 outBuf 0 payloadLen
                     setStageDomainTag ()
                     let keyOff = s * KEY_LEN
-                    if keyOff < 0 || keyOff + KEY_LEN > poolKey32.Length || persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen > persistCopyScratch.Length then
+                    let keyPoolV = View.ofArray poolKey32
+                    let domV = View.ofArray persistDomScratch
+                    let copyV = View.ofArray persistCopyScratch
+                    let keyPoolLen = View.length keyPoolV
+                    if keyOff < 0 || KEY_LEN > keyPoolLen || keyOff > keyPoolLen - KEY_LEN || View.length domV < 16 || payloadLen <= 0 || payloadLen > View.length copyV then
                         zeroizeSlice persistCopyScratch 0 payloadLen
                         Error InvalidLength
                     else
-                    let keyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray poolKey32))
-                    let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
-                    let payRo = View.asReadOnly (View.slice 0 (payloadLen - 1) (View.ofArray persistCopyScratch))
+                    let keyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) keyPoolV)
+                    let domRo = View.asReadOnly (View.slice 0 15 domV)
+                    let payRo = View.asReadOnly (View.slice 0 (payloadLen - 1) copyV)
                     let macRes = computePersistMacWithDerivedKey keyRo domRo payRo
                     zeroizeSlice persistCopyScratch 0 payloadLen
                     match macRes with
@@ -1670,7 +1744,7 @@ module MbsSealing : gradeZero =
         (persistedLen: int)
         (resumedKey32: ReadOnlyView<int>) : Result<MbsStore, CryptoError> =
         let s = backingSlotOf backing
-        if s < 0 || stBound.[s] <> 0 then
+        if s < 0 || arrGet stBound s <> 0 then
             Error UnavailableCapability
         elif not (Aes256Gcm.isMbsBudgetTableValid privBudgetTbl) || not (Aes256Gcm.isMbsRangeTableValid privRangeTbl) then
             Error ResourceExhausted
@@ -1686,10 +1760,11 @@ module MbsSealing : gradeZero =
                 let payloadLen = persistedLen - PERSIST_MAC_LEN
                 // Verify HMAC-SHA256 authentication tag BEFORE parsing/trusting any persisted metadata
                 setStoreDomainTag ()
-                if persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen + PERSIST_MAC_LEN > View.length persistedBytes then
+                let domV = View.ofArray persistDomScratch
+                if View.length domV < 16 || payloadLen <= 0 || payloadLen + PERSIST_MAC_LEN > View.length persistedBytes then
                     Error InvalidLength
                 else
-                let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
+                let domRo = View.asReadOnly (View.slice 0 15 domV)
                 let payRo = View.slice 0 (payloadLen - 1) persistedBytes
                 let tagRo = View.slice payloadLen (payloadLen + PERSIST_MAC_LEN - 1) persistedBytes
                 match computePersistMacWithDerivedKey resumedKey32 domRo payRo with
@@ -1721,8 +1796,8 @@ module MbsSealing : gradeZero =
                         let metaEnd = PERSIST_HDR_LEN + slotCount * PERSIST_SLOT_META_LEN
                         if persistSeq <= 0
                            || storeId < 0
-                           || slotCount <> stSlotCount.[s]
-                           || maxPt <> stMaxPlaintext.[s]
+                           || slotCount <> arrGet stSlotCount s
+                           || maxPt <> arrGet stMaxPlaintext s
                            || rekeyMargin <= 0 || rekeyMargin >= maxInv
                            || keyEpoch <= 0 || highestEpoch < keyEpoch
                            || durableHwm < 0 || durableHwm > maxInv
@@ -1780,24 +1855,24 @@ module MbsSealing : gradeZero =
                                 match Aes256Gcm.resumeMbsNonceBudget keyEpoch prevEpochForResume durableHwm maxInv with
                                 | Error e -> Error e
                                 | Ok resumedBudget ->
-                                    stBound.[s] <- 1
-                                    stZeroized.[s] <- 0
-                                    stStoreId.[s] <- storeId
-                                    stMaxInvocations.[s] <- maxInv
-                                    stRekeyMargin.[s] <- rekeyMargin
+                                    arrSet stBound s 1
+                                    arrSet stZeroized s 0
+                                    arrSet stStoreId s storeId
+                                    arrSet stMaxInvocations s maxInv
+                                    arrSet stRekeyMargin s rekeyMargin
                                     copyRoToArr poolKey32 (s * KEY_LEN) resumedKey32 0 KEY_LEN
-                                    stKeyEpoch.[s] <- keyEpoch
-                                    stHighestEpoch.[s] <- highestEpoch
-                                    stDurableHwm.[s] <- durableHwm
+                                    arrSet stKeyEpoch s keyEpoch
+                                    arrSet stHighestEpoch s highestEpoch
+                                    arrSet stDurableHwm s durableHwm
                                     Aes256Gcm.setMbsBudgetTableSlot privBudgetTbl s resumedBudget
-                                    stHasBudget.[s] <- 1
-                                    stCommittedWrites.[s] <- committedWrites
-                                    stNextRecordId.[s] <- nextRecId
-                                    stHasActiveTx.[s] <- 0
-                                    stActiveTxIsRekey.[s] <- 0
-                                    stActiveTxId.[s] <- 0
-                                    stNextTxId.[s] <- 1
-                                    stPersistSeq.[s] <- persistSeq
+                                    arrSet stHasBudget s 1
+                                    arrSet stCommittedWrites s committedWrites
+                                    arrSet stNextRecordId s nextRecId
+                                    arrSet stHasActiveTx s 0
+                                    arrSet stActiveTxIsRekey s 0
+                                    arrSet stActiveTxId s 0
+                                    arrSet stNextTxId s 1
+                                    arrSet stPersistSeq s persistSeq
 
                                     let mBase = s * PER_STORE_META_SLOTS
                                     let mutable envCursor = metaEnd
@@ -1819,20 +1894,20 @@ module MbsSealing : gradeZero =
                                         let attr1 = readLe32Ro persistedBytes (off + 28)
                                         let attr2 = readLe32Ro persistedBytes (off + 32)
                                         let attr3 = readLe32Ro persistedBytes (off + 36)
-                                        poolSlotAllocated.[mIdx] <- isAlloc
-                                        poolSlotOccupied.[mIdx] <- isOcc
-                                        poolSlotRecordId.[mIdx] <- recId
-                                        poolSlotGeneration.[mIdx] <- gen
-                                        poolSlotKeyEpoch.[mIdx] <- skEpoch
-                                        poolSlotPlaintextLen.[mIdx] <- ptLen
-                                        poolSlotActiveBuf.[mIdx] <- actBuf
-                                        poolSlotActiveLen.[mIdx] <- actLen
-                                        poolSlotInactiveLen.[mIdx] <- 0
-                                        poolSlotNeedsReclaim.[mIdx] <- needsRec
-                                        poolSlotAttr0.[mIdx] <- if isOcc <> 0 then attr0 else 0
-                                        poolSlotAttr1.[mIdx] <- if isOcc <> 0 then attr1 else 0
-                                        poolSlotAttr2.[mIdx] <- if isOcc <> 0 then attr2 else 0
-                                        poolSlotAttr3.[mIdx] <- if isOcc <> 0 then attr3 else 0
+                                        arrSet poolSlotAllocated mIdx isAlloc
+                                        arrSet poolSlotOccupied mIdx isOcc
+                                        arrSet poolSlotRecordId mIdx recId
+                                        arrSet poolSlotGeneration mIdx gen
+                                        arrSet poolSlotKeyEpoch mIdx skEpoch
+                                        arrSet poolSlotPlaintextLen mIdx ptLen
+                                        arrSet poolSlotActiveBuf mIdx actBuf
+                                        arrSet poolSlotActiveLen mIdx actLen
+                                        arrSet poolSlotInactiveLen mIdx 0
+                                        arrSet poolSlotNeedsReclaim mIdx needsRec
+                                        arrSet poolSlotAttr0 mIdx (if isOcc <> 0 then attr0 else 0)
+                                        arrSet poolSlotAttr1 mIdx (if isOcc <> 0 then attr1 else 0)
+                                        arrSet poolSlotAttr2 mIdx (if isOcc <> 0 then attr2 else 0)
+                                        arrSet poolSlotAttr3 mIdx (if isOcc <> 0 then attr3 else 0)
                                         if isOcc <> 0 then
                                             let dstArr = slotBufferOf actBuf
                                             let dstOff = s * PER_STORE_SLOT_WORDS + i * maxEnv
@@ -1857,10 +1932,11 @@ module MbsSealing : gradeZero =
                 // Verify HMAC-SHA256 BEFORE trusting header geometry for provisionStaticBacking
                 let payloadLen = persistedLen - PERSIST_MAC_LEN
                 setStoreDomainTag ()
-                if persistDomScratch.Length < 16 || payloadLen <= 0 || payloadLen + PERSIST_MAC_LEN > View.length persistedBytes then
+                let domV = View.ofArray persistDomScratch
+                if View.length domV < 16 || payloadLen <= 0 || payloadLen + PERSIST_MAC_LEN > View.length persistedBytes then
                     Error InvalidLength
                 else
-                let domRo = View.asReadOnly (View.slice 0 15 (View.ofArray persistDomScratch))
+                let domRo = View.asReadOnly (View.slice 0 15 domV)
                 let payRo = View.slice 0 (payloadLen - 1) persistedBytes
                 let tagRo = View.slice payloadLen (payloadLen + PERSIST_MAC_LEN - 1) persistedBytes
                 match computePersistMacWithDerivedKey resumedKey32 domRo payRo with
@@ -1896,15 +1972,15 @@ module MbsSealing : gradeZero =
             Error InvalidPublicInput
         else
             let mBase = s * PER_STORE_META_SLOTS
-            let sCnt = stSlotCount.[s]
+            let sCnt = arrGet stSlotCount s
             let mutable foundIdx = -1
             let mutable i = 0
             while i < sCnt && foundIdx < 0 do
                 let mIdx = mBase + i
-                if poolSlotAllocated.[mIdx] <> 0 && poolSlotRecordId.[mIdx] = recordId then
+                if arrGet poolSlotAllocated mIdx <> 0 && arrGet poolSlotRecordId mIdx = recordId then
                     foundIdx <- i
                 i <- i + 1
             if foundIdx < 0 then
                 Error StaleKeyReference
             else
-                Ok (packHandle stGen.[s] s foundIdx recordId)
+                Ok (packHandle (arrGet stGen s) s foundIdx recordId)

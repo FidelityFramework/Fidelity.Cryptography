@@ -72,13 +72,16 @@ let hexNibble (c: int) : int =
     else -1
 
 let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
-    let len = (endExclusive - startIdx) / 2
+    let diff = endExclusive - startIdx
+    let len = if diff <= 0 then 0 else diff / 2
     let out : int array = Array.zeroCreate len
     let mutable i = 0
     while i < len do
-        let hi = hexNibble raw.[startIdx + i * 2]
-        let lo = hexNibble raw.[startIdx + i * 2 + 1]
-        out.[i] <- (hi * 16) + lo
+        let p0 = startIdx + i * 2
+        if p0 >= 0 && raw.Length >= 2 && p0 <= raw.Length - 2 then
+            let hi = hexNibble raw.[p0]
+            let lo = hexNibble raw.[p0 + 1]
+            out.[i] <- (hi * 16) + lo
         i <- i + 1
     out
 
@@ -173,10 +176,11 @@ let schoolbookNegacyclicMul (a: int array) (b: int array) : int array =
     out
 
 let makeSeedBytes (seed: int) (len: int) : int array =
-    let out : int array = Array.zeroCreate len
+    let safeLen = if len < 0 then 0 else len
+    let out : int array = Array.zeroCreate safeLen
     let mutable s = seed
     let mutable i = 0
-    while i < len do
+    while i < safeLen do
         s <- (s * 1103515245 + 12345) &&& 2147483647
         out.[i] <- (s >>> 16) &&& 255
         i <- i + 1
@@ -310,11 +314,15 @@ let evalSpec (spec: string) : int =
                 0
         elif sliceEqualsAscii bytes 0 c0 "ring-enc" && nCol = 2 then
             let d = parseIntDecimal bytes (c0 + 1) colons.[1]
-            let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
-            let out : int array = Array.zeroCreate (32 * d)
-            match MlKemRing.byteEncode d p 0 (View.ofArray out) with
-            | Ok _ -> Console.writeln (bytesToHex out); 0
-            | Error _ -> Console.writeln "ERR"; 0
+            if d < 1 || d > 12 then
+                Console.writeln "ERR"
+                0
+            else
+                let p = u16LeHexToPoly bytes (colons.[1] + 1) bytes.Length
+                let out : int array = Array.zeroCreate (32 * d)
+                match MlKemRing.byteEncode d p 0 (View.ofArray out) with
+                | Ok _ -> Console.writeln (bytesToHex out); 0
+                | Error _ -> Console.writeln "ERR"; 0
         elif sliceEqualsAscii bytes 0 c0 "ring-dec" && nCol = 3 then
             let d = parseIntDecimal bytes (c0 + 1) colons.[1]
             let strict = parseIntDecimal bytes (colons.[1] + 1) colons.[2] <> 0
@@ -376,7 +384,9 @@ let runKemRoundTrip (st: int array) (param: MlKemParameterSet) (label: string) (
     while i < ctLen do
         ctBad.[i] <- ct.[i]
         i <- i + 1
-    ctBad.[ctLen / 2] <- ctBad.[ctLen / 2] ^^^ 1
+    let ctHalf = ctLen / 2
+    if ctHalf >= 0 && ctHalf < ctBad.Length then
+        ctBad.[ctHalf] <- ctBad.[ctHalf] ^^^ 1
     let ssRej : int array = Array.zeroCreate 32
     let rRej = MlKem.decapsInternal param (View.asReadOnly (View.ofArray dk)) (View.asReadOnly (View.ofArray ctBad)) (View.ofArray ssRej)
     checkTest st (isOkUnit rRej) $"{label}: tampered ciphertext decaps returns Ok (implicit rejection)"
@@ -474,17 +484,18 @@ let runBuiltInSuite () : int =
     let mutable wIdx = 0
     while wIdx < widths.Length do
         let d = widths.[wIdx]
-        let limit = if d = 12 then Q else (1 <<< d)
-        let polyIn : int array = Array.zeroCreate N
-        let polyOut : int array = Array.zeroCreate N
-        i <- 0
-        while i < N do
-            polyIn.[i] <- (i * 197 + 13) % limit
-            i <- i + 1
-        let encoded : int array = Array.zeroCreate (32 * d)
-        let rE = MlKemRing.byteEncode d polyIn 0 (View.ofArray encoded)
-        let rD = MlKemRing.byteDecode d (View.asReadOnly (View.ofArray encoded)) polyOut 0 (d = 12)
-        checkTest st (isOkUnit rE && isOkUnit rD && arraysEqual polyIn polyOut) $"ring: ByteEncode_{d}/ByteDecode_{d} round-trip"
+        if d >= 1 && d <= 12 then
+            let limit = if d = 12 then Q else (1 <<< d)
+            let polyIn : int array = Array.zeroCreate N
+            let polyOut : int array = Array.zeroCreate N
+            i <- 0
+            while i < N do
+                polyIn.[i] <- (i * 197 + 13) % limit
+                i <- i + 1
+            let encoded : int array = Array.zeroCreate (32 * d)
+            let rE = MlKemRing.byteEncode d polyIn 0 (View.ofArray encoded)
+            let rD = MlKemRing.byteDecode d (View.asReadOnly (View.ofArray encoded)) polyOut 0 (d = 12)
+            checkTest st (isOkUnit rE && isOkUnit rD && arraysEqual polyIn polyOut) $"ring: ByteEncode_{d}/ByteDecode_{d} round-trip"
         wIdx <- wIdx + 1
 
     // Strict d=12 rejects 3329 (0xD01) and 4095 (0xFFF)

@@ -262,7 +262,7 @@ module FnDsaVerify : gradeZero =
     let decodePublicKeyIntoArray (param: FnDsaParameterSet) (profile: FnDsaWireProfile) (pk: ReadOnlyView<int>) (outArr: int array) : VerifyOutcome =
         let p = fnDsaParamsOf param
         let pkLen = View.length pk
-        if pkLen <> p.PublicKeyBytes || pkLen < 1 || outArr.Length < p.N || not (checkOctets pk) then
+        if pkLen <> p.PublicKeyBytes || pkLen < 1 || pkLen > 2048 || outArr.Length < p.N || not (checkOctets pk) then
             MalformedPublicKey
         elif pk.[0] <> p.LogN then
             MalformedPublicKey
@@ -273,7 +273,7 @@ module FnDsaVerify : gradeZero =
             match profile with
             | FnDsaIpdV1 ->
                 while i < p.N && ok do
-                    if j >= 0 && j + 6 < pkLen && i >= 0 && i + 3 < outArr.Length then
+                    if j >= 0 && pkLen >= 7 && j <= pkLen - 7 && i >= 0 && outArr.Length >= 4 && i <= outArr.Length - 4 then
                         let d0 = pk.[j]
                         let d1 = pk.[j + 1]
                         let d2 = pk.[j + 2]
@@ -298,7 +298,7 @@ module FnDsaVerify : gradeZero =
                     j <- j + 7
             | FalconRound3 ->
                 while i < p.N && ok do
-                    if j >= 0 && j + 6 < pkLen && i >= 0 && i + 3 < outArr.Length then
+                    if j >= 0 && pkLen >= 7 && j <= pkLen - 7 && i >= 0 && outArr.Length >= 4 && i <= outArr.Length - 4 then
                         let d0 = pk.[j]
                         let d1 = pk.[j + 1]
                         let d2 = pk.[j + 2]
@@ -716,12 +716,16 @@ module FnDsaVerify : gradeZero =
                         inputOk <- false
                     else
                         hdr2.[0] <- 1
-                        let mutable i = 0
-                        while i < 10 do
-                            oidArr.[i] <- nistOidPrefix.[i]
-                            i <- i + 1
-                        oidArr.[10] <- leaf
-                        useOid <- true
+                        let pfx = nistOidPrefix
+                        if pfx.Length < 10 then
+                            inputOk <- false
+                        else
+                            let mutable i = 0
+                            while i < 10 do
+                                oidArr.[i] <- pfx.[i]
+                                i <- i + 1
+                            oidArr.[10] <- leaf
+                            useOid <- true
             if not inputOk then
                 Keccak.zeroize st
                 VerifyUnavailable

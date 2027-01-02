@@ -79,7 +79,8 @@ module MlKemRing : gradeZero =
 
     // FIPS 203 Algorithm 9: NTT (in-place over poly.[off .. off + 255], canonical [0, 3328]).
     let nttForward (poly: int array) (off: int) : unit =
-        if off >= 0 && off + N <= poly.Length && zetas.Length >= 128 then
+        let z = zetas
+        if off >= 0 && poly.Length >= N && off <= poly.Length - N && z.Length >= 128 then
             let bc = Modular.mlKemBarrett ()
             let mutable k = 1
             let mutable len = 128
@@ -88,7 +89,7 @@ module MlKemRing : gradeZero =
                 let mutable start = 0
                 while start < N do
                     invariant (0 <= start && k >= 1 && k <= 128)
-                    let zeta = if k < 128 then zetas.[k] else 1
+                    let zeta = if k < 128 then z.[k] else 1
                     if k < 128 then k <- k + 1
                     let mutable j = start
                     let stop = start + len
@@ -108,7 +109,8 @@ module MlKemRing : gradeZero =
 
     // FIPS 203 Algorithm 10: NTT^-1 (in-place over poly.[off .. off + 255], canonical [0, 3328]).
     let nttInverse (poly: int array) (off: int) : unit =
-        if off >= 0 && off + N <= poly.Length && zetas.Length >= 128 then
+        let z = zetas
+        if off >= 0 && poly.Length >= N && off <= poly.Length - N && z.Length >= 128 then
             let bc = Modular.mlKemBarrett ()
             let mutable k = 127
             let mutable len = 2
@@ -117,7 +119,7 @@ module MlKemRing : gradeZero =
                 let mutable start = 0
                 while start < N do
                     invariant (0 <= start && k >= 0 && k <= 127)
-                    let zeta = zetas.[k]
+                    let zeta = z.[k]
                     if k > 0 then k <- k - 1
                     let mutable j = start
                     let stop = start + len
@@ -146,7 +148,8 @@ module MlKemRing : gradeZero =
         (gOff: int)
         (outHat: int array)
         (outOff: int) : unit =
-        if fOff >= 0 && fOff + N <= fHat.Length && gOff >= 0 && gOff + N <= gHat.Length && outOff >= 0 && outOff + N <= outHat.Length && gammas.Length >= 128 then
+        let g = gammas
+        if fOff >= 0 && fHat.Length >= N && fOff <= fHat.Length - N && gOff >= 0 && gHat.Length >= N && gOff <= gHat.Length - N && outOff >= 0 && outHat.Length >= N && outOff <= outHat.Length - N && g.Length >= 128 then
             let bc = Modular.mlKemBarrett ()
             let mutable i = 0
             while i < 128 do
@@ -156,7 +159,7 @@ module MlKemRing : gradeZero =
                 let a1 = fHat.[fOff + i2 + 1]
                 let b0 = gHat.[gOff + i2]
                 let b1 = gHat.[gOff + i2 + 1]
-                let gamma = gammas.[i]
+                let gamma = g.[i]
                 let a0b0 = Modular.barrettMulRaw bc a0 b0
                 let a1b1 = Modular.barrettMulRaw bc a1 b1
                 let a1b1g = Modular.barrettMulRaw bc a1b1 gamma
@@ -172,7 +175,7 @@ module MlKemRing : gradeZero =
                 i <- i + 1
 
     let polyAddAcc (acc: int array) (accOff: int) (rhs: int array) (rhsOff: int) : unit =
-        if accOff >= 0 && accOff + N <= acc.Length && rhsOff >= 0 && rhsOff + N <= rhs.Length then
+        if accOff >= 0 && acc.Length >= N && accOff <= acc.Length - N && rhsOff >= 0 && rhs.Length >= N && rhsOff <= rhs.Length - N then
             let mutable i = 0
             while i < N do
                 invariant (0 <= i && i <= N)
@@ -180,7 +183,7 @@ module MlKemRing : gradeZero =
                 i <- i + 1
 
     let polySubInto (lhs: int array) (lhsOff: int) (rhs: int array) (rhsOff: int) (dst: int array) (dstOff: int) : unit =
-        if lhsOff >= 0 && lhsOff + N <= lhs.Length && rhsOff >= 0 && rhsOff + N <= rhs.Length && dstOff >= 0 && dstOff + N <= dst.Length then
+        if lhsOff >= 0 && lhs.Length >= N && lhsOff <= lhs.Length - N && rhsOff >= 0 && rhs.Length >= N && rhsOff <= rhs.Length - N && dstOff >= 0 && dst.Length >= N && dstOff <= dst.Length - N then
             let mutable i = 0
             while i < N do
                 invariant (0 <= i && i <= N)
@@ -286,9 +289,11 @@ module MlKemRing : gradeZero =
 
     // FIPS 203 Algorithm 5: ByteEncode_d (exact little-endian bit packing for d in {1,4,5,10,11,12}).
     let byteEncode (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, KemError> =
-        if d < 1 || d > 12 || not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+        if d < 1 || d > 12 || not (isValidWidth d) || polyOff < 0 || poly.Length < N || polyOff > poly.Length - N then
             Error KemUnavailable
-        elif View.length outBytes <> 32 * d then
+        else
+        let outLen = 32 * d
+        if View.length outBytes <> outLen then
             Error InvalidCiphertextLength
         else
             let maxVal = if d = 12 then Q else (1 <<< d)
@@ -308,7 +313,6 @@ module MlKemRing : gradeZero =
                     firstBad <- firstBad + 1
                 Error (InvalidOctetInput firstBad)
             else
-                let outLen = 32 * d
                 prove (0 <= outLen && outLen <= 384)
                 let outBuf : int array = Array.zeroCreate 384
                 byteEncodeLoop d poly polyOff outBuf
@@ -322,16 +326,17 @@ module MlKemRing : gradeZero =
 
     // FIPS 203 Algorithm 6: ByteDecode_d (with strict d=12 < q check when strictModulus = true).
     let byteDecode (d: int) (inBytes: ReadOnlyView<int>) (poly: int array) (polyOff: int) (strictModulus: bool) : Result<unit, KemError> =
-        if d < 1 || d > 12 || not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+        if d < 1 || d > 12 || not (isValidWidth d) || polyOff < 0 || poly.Length < N || polyOff > poly.Length - N then
             Error KemUnavailable
-        elif View.length inBytes <> 32 * d then
+        else
+        let inLen = 32 * d
+        if View.length inBytes <> inLen then
             Error InvalidEncapsulationKeyLength
         else
             let badOct = Octets.findInvalidOctet inBytes
             if badOct <> -1 then
                 Error (InvalidOctetInput badOct)
             else
-                let inLen = 32 * d
                 prove (0 <= inLen && inLen <= 384)
                 let inBuf : int array = Array.zeroCreate 384
                 let mutable ci = 0
@@ -364,7 +369,7 @@ module MlKemRing : gradeZero =
                     Ok ()
 
     let compressAndEncode (d: int) (poly: int array) (polyOff: int) (outBytes: View<int>) : Result<unit, KemError> =
-        if d < 1 || d > 11 || not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+        if d < 1 || d > 11 || not (isValidWidth d) || polyOff < 0 || poly.Length < N || polyOff > poly.Length - N then
             Error KemUnavailable
         elif View.length outBytes <> 32 * d then
             Error InvalidCiphertextLength
@@ -380,7 +385,7 @@ module MlKemRing : gradeZero =
             res
 
     let decodeAndDecompress (d: int) (inBytes: ReadOnlyView<int>) (poly: int array) (polyOff: int) : Result<unit, KemError> =
-        if d < 1 || d > 11 || not (isValidWidth d) || polyOff < 0 || polyOff + N > poly.Length then
+        if d < 1 || d > 11 || not (isValidWidth d) || polyOff < 0 || poly.Length < N || polyOff > poly.Length - N then
             Error KemUnavailable
         elif View.length inBytes <> 32 * d then
             Error InvalidCiphertextLength
@@ -406,7 +411,7 @@ module MlKemRing : gradeZero =
             Error InvalidSeedLength
         elif iByte < 0 || iByte > 255 || jByte < 0 || jByte > 255 then
             Error (InvalidOctetInput 32)
-        elif outOff < 0 || outOff + N > outPoly.Length then
+        elif outOff < 0 || outPoly.Length < N || outOff > outPoly.Length - N then
             Error KemUnavailable
         else
             let badOct = Octets.findInvalidOctet rho32
@@ -471,7 +476,7 @@ module MlKemRing : gradeZero =
         (nonce: int)
         (outPoly: int array)
         (outOff: int) : Result<unit, KemError> =
-        if (eta <> 2 && eta <> 3) || outOff < 0 || outOff + N > outPoly.Length then
+        if (eta <> 2 && eta <> 3) || outOff < 0 || outPoly.Length < N || outOff > outPoly.Length - N then
             Error KemUnavailable
         elif View.length sigma32 <> 32 then
             Error InvalidSeedLength

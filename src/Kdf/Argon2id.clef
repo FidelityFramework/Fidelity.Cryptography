@@ -66,14 +66,14 @@ module Argon2id : gradeZero =
     let maxTagLen : int = MAX_TAG_LEN
 
     let storeLe32 (dst: int array) (off: int) (v: int) : unit =
-        if off >= 0 && off + 4 <= dst.Length then
+        if off >= 0 && dst.Length >= 4 && off <= dst.Length - 4 then
             dst.[off] <- v &&& 255
             dst.[off + 1] <- (v >>> 8) &&& 255
             dst.[off + 2] <- (v >>> 16) &&& 255
             dst.[off + 3] <- (v >>> 24) &&& 255
 
     let loadLe32 (src: int array) (off: int) : int =
-        if off >= 0 && off + 4 <= src.Length then
+        if off >= 0 && src.Length >= 4 && off <= src.Length - 4 then
             src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
         else
             0
@@ -212,9 +212,9 @@ module Argon2id : gradeZero =
         (rHi: int array) (rLo: int array)
         (zHi: int array) (zLo: int array) : unit =
         require (rHi.Length >= BLOCK_WORDS && rLo.Length >= BLOCK_WORDS && zHi.Length >= BLOCK_WORDS && zLo.Length >= BLOCK_WORDS)
-        if xOff >= 0 && xOff + BLOCK_WORDS <= xHi.Length && xOff + BLOCK_WORDS <= xLo.Length
-           && yOff >= 0 && yOff + BLOCK_WORDS <= yHi.Length && yOff + BLOCK_WORDS <= yLo.Length
-           && dstOff >= 0 && dstOff + BLOCK_WORDS <= dstHi.Length && dstOff + BLOCK_WORDS <= dstLo.Length then
+        if xOff >= 0 && xHi.Length >= BLOCK_WORDS && xOff <= xHi.Length - BLOCK_WORDS && xLo.Length >= BLOCK_WORDS && xOff <= xLo.Length - BLOCK_WORDS
+           && yOff >= 0 && yHi.Length >= BLOCK_WORDS && yOff <= yHi.Length - BLOCK_WORDS && yLo.Length >= BLOCK_WORDS && yOff <= yLo.Length - BLOCK_WORDS
+           && dstOff >= 0 && dstHi.Length >= BLOCK_WORDS && dstOff <= dstHi.Length - BLOCK_WORDS && dstLo.Length >= BLOCK_WORDS && dstOff <= dstLo.Length - BLOCK_WORDS then
             let mutable i = 0
             while i < BLOCK_WORDS do
                 let rh = xHi.[xOff + i] ^^^ yHi.[yOff + i]
@@ -304,7 +304,7 @@ module Argon2id : gradeZero =
                             while k1 < 64 do
                                 vCur64.[k1] <- vNext64.[k1]
                                 k1 <- k1 + 1
-                        if written >= 0 && written + 32 <= outBuf.Length && vCur64.Length >= 32 then
+                        if written >= 0 && outBuf.Length >= 32 && written <= outBuf.Length - 32 && vCur64.Length >= 32 then
                             let mutable k2 = 0
                             while k2 < 32 do
                                 outBuf.[written + k2] <- vCur64.[k2]
@@ -315,14 +315,15 @@ module Argon2id : gradeZero =
                     Error errVal
                 else
                     let rem = tau - written
-                    if written >= 0 && rem >= 1 && written + rem <= outBuf.Length then
-                        let remSlice = View.slice written (written + rem - 1) (View.ofArray outBuf)
+                    if written >= 0 && rem >= 1 && written <= outBuf.Length && rem <= outBuf.Length - written then
+                        let outView = View.ofArray outBuf
+                        let remSlice = View.slice written (written + rem - 1) outView
                         Blake2b.hashStackInto vCurRo remSlice
                     else
                         Error InvalidLength
 
     let loadBlockFromBytes (srcBytes: int array) (dstHi: int array) (dstLo: int array) (dstOff: int) : unit =
-        if dstOff >= 0 && dstOff + BLOCK_WORDS <= dstHi.Length && dstOff + BLOCK_WORDS <= dstLo.Length then
+        if dstOff >= 0 && dstHi.Length >= BLOCK_WORDS && dstOff <= dstHi.Length - BLOCK_WORDS && dstLo.Length >= BLOCK_WORDS && dstOff <= dstLo.Length - BLOCK_WORDS then
             let mutable w = 0
             while w < BLOCK_WORDS do
                 let bOff = w <<< 3
@@ -373,7 +374,7 @@ module Argon2id : gradeZero =
                 i <- i + 1
 
     let xorLastBlock (memHi: int array) (memLo: int array) (lastBase: int) (cHi: int array) (cLo: int array) : unit =
-        if lastBase >= 0 && lastBase + BLOCK_WORDS <= memHi.Length && lastBase + BLOCK_WORDS <= memLo.Length && cHi.Length >= BLOCK_WORDS && cLo.Length >= BLOCK_WORDS then
+        if lastBase >= 0 && memHi.Length >= BLOCK_WORDS && lastBase <= memHi.Length - BLOCK_WORDS && memLo.Length >= BLOCK_WORDS && lastBase <= memLo.Length - BLOCK_WORDS && cHi.Length >= BLOCK_WORDS && cLo.Length >= BLOCK_WORDS then
             let mutable w = 0
             while w < BLOCK_WORDS do
                 cHi.[w] <- cHi.[w] ^^^ memHi.[lastBase + w]

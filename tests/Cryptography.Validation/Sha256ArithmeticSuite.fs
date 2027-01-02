@@ -51,6 +51,12 @@ let private (>>>) (value: bigint) (count: bigint) =
 
 let private (<<<) (value: bigint) (count: bigint) =
     Microsoft.FSharp.Core.Operators.(<<<) value (int32 count)
+
+let private require (cond: bool) : unit =
+    if not cond then failwith "Clef require contract violated in host bigint check"
+
+let private invariant (cond: bool) : unit =
+    if not cond then failwith "Clef invariant contract violated in host bigint check"
 """
 
 let private docBlockRegex = Regex(@"///\{[\s\S]*?\}///", RegexOptions.Compiled)

@@ -76,6 +76,14 @@ let mlDsaParamsOf (param: MlDsaParameterSet) : MlDsaParams =
         && p.K >= 4 && p.K <= 8
         && p.L >= 4 && p.L <= 7
         && 8192 * p.L < 65536
+        && p.CTildeBytes >= 32 && p.CTildeBytes <= 64
+        && p.CrhBytes = 64 && p.TrBytes = 64
+        && p.EtaPolyBytes >= 96 && p.EtaPolyBytes <= 128
+        && p.ZPolyBytes >= 576 && p.ZPolyBytes <= 640
+        && p.W1PolyBytes >= 128 && p.W1PolyBytes <= 192
+        && p.PublicKeyBytes >= 1312 && p.PublicKeyBytes <= 2592
+        && p.SecretKeyBytes >= 2560 && p.SecretKeyBytes <= 4896
+        && p.SignatureBytes >= 2420 && p.SignatureBytes <= 4627
     match param with
     | MlDsa44Param -> {
         ParameterSet = MlDsa44Param
@@ -191,69 +199,86 @@ type SlhDsaParams = {
 }
 
 // Exact FIPS 205 Table 2 parameters for all 12 SHA2 and SHAKE 128/192/256 s/f parameter sets.
+let private buildSlhDsaParams (ps: SlhDsaParameterSet) (fam: SlhDsaHashFamily) (n: int) (h: int) (d: int) (th: int) (a: int) (k: int) (mdB: int) (treeBits: int) (treeB: int) (leafB: int) (secBits: int) : SlhDsaParams =
+    require (
+        (n = 16 || n = 24 || n = 32)
+        && h = d * th
+        && th >= 3 && th <= 9
+        && k * a <= 8 * mdB
+        && treeBits + th = h
+        && d >= 1 && d <= 22
+        && k >= 1 && k <= 35
+        && a >= 1 && a <= 14
+        && mdB >= 1 && mdB <= 64
+        && treeB >= 1 && treeB <= 16
+        && leafB >= 1 && leafB <= 4
+    )
+    ensure fun p ->
+        16 <= p.N && p.N <= 32
+        && p.PublicKeyBytes = 2 * p.N
+        && p.SeedBytes = 3 * p.N
+        && p.SecretKeyBytes = 4 * p.N
+    let isComp =
+        match fam with
+        | SlhHashShake -> false
+        | _ -> true
+    let wotsLen1 = n * 2
+    let wotsLen2 = 3
+    let wotsLen = wotsLen1 + wotsLen2
+    prove (wotsLen = 2 * n + 3 && wotsLen1 = 2 * n && 15 * wotsLen1 < 4096)
+    let wotsBytes = wotsLen * n
+    let authBytes = th * n
+    let forsBytes = k * (a + 1) * n
+    let htLayerBytes = wotsBytes + authBytes
+    {
+        ParameterSet = ps
+        HashFamily = fam
+        IsCompressedAdrs = isComp
+        N = n
+        H = h
+        D = d
+        TreeHeight = th
+        A = a
+        K = k
+        WotsLen1 = wotsLen1
+        WotsLen2 = wotsLen2
+        WotsLen = wotsLen
+        WotsBytes = wotsBytes
+        AuthBytes = authBytes
+        ForsBytes = forsBytes
+        HtLayerBytes = htLayerBytes
+        MdBytes = mdB
+        TreeBits = treeBits
+        TreeBytes = treeB
+        LeafBits = th
+        LeafBytes = leafB
+        HashMsgLen = mdB + treeB + leafB
+        SeedBytes = 3 * n
+        PublicKeyBytes = 2 * n
+        SecretKeyBytes = 4 * n
+        SignatureBytes = n + forsBytes + d * htLayerBytes
+        SecurityLevelBits = secBits
+    }
+
 let slhDsaParamsOf (param: SlhDsaParameterSet) : SlhDsaParams =
-    let build (ps: SlhDsaParameterSet) (fam: SlhDsaHashFamily) (n: int) (h: int) (d: int) (th: int) (a: int) (k: int) (mdB: int) (treeBits: int) (treeB: int) (leafB: int) (secBits: int) : SlhDsaParams =
-        require (
-            (n = 16 || n = 24 || n = 32)
-            && h = d * th
-            && th >= 3 && th <= 9
-            && k * a <= 8 * mdB
-            && treeBits + th = h
-        )
-        let isComp =
-            match fam with
-            | SlhHashShake -> false
-            | _ -> true
-        let wotsLen1 = n * 2
-        let wotsLen2 = 3
-        let wotsLen = wotsLen1 + wotsLen2
-        prove (wotsLen = 2 * n + 3 && wotsLen1 = 2 * n && 15 * wotsLen1 < 4096)
-        let wotsBytes = wotsLen * n
-        let authBytes = th * n
-        let forsBytes = k * (a + 1) * n
-        let htLayerBytes = wotsBytes + authBytes
-        {
-            ParameterSet = ps
-            HashFamily = fam
-            IsCompressedAdrs = isComp
-            N = n
-            H = h
-            D = d
-            TreeHeight = th
-            A = a
-            K = k
-            WotsLen1 = wotsLen1
-            WotsLen2 = wotsLen2
-            WotsLen = wotsLen
-            WotsBytes = wotsBytes
-            AuthBytes = authBytes
-            ForsBytes = forsBytes
-            HtLayerBytes = htLayerBytes
-            MdBytes = mdB
-            TreeBits = treeBits
-            TreeBytes = treeB
-            LeafBits = th
-            LeafBytes = leafB
-            HashMsgLen = mdB + treeB + leafB
-            SeedBytes = 3 * n
-            PublicKeyBytes = 2 * n
-            SecretKeyBytes = 4 * n
-            SignatureBytes = n + forsBytes + d * htLayerBytes
-            SecurityLevelBits = secBits
-        }
+    ensure fun p ->
+        16 <= p.N && p.N <= 32
+        && p.PublicKeyBytes = 2 * p.N
+        && p.SeedBytes = 3 * p.N
+        && p.SecretKeyBytes = 4 * p.N
     match param with
-    | SlhDsaSha2_128f -> build SlhDsaSha2_128f SlhHashSha2Cat1 16 66 22 3 6 33 25 63 8 1 128
-    | SlhDsaSha2_128s -> build SlhDsaSha2_128s SlhHashSha2Cat1 16 63 7 9 12 14 21 54 7 2 128
-    | SlhDsaSha2_192f -> build SlhDsaSha2_192f SlhHashSha2Cat35 24 66 22 3 8 33 33 63 8 1 192
-    | SlhDsaSha2_192s -> build SlhDsaSha2_192s SlhHashSha2Cat35 24 63 7 9 14 17 30 54 7 2 192
-    | SlhDsaSha2_256f -> build SlhDsaSha2_256f SlhHashSha2Cat35 32 68 17 4 9 35 40 64 8 1 256
-    | SlhDsaSha2_256s -> build SlhDsaSha2_256s SlhHashSha2Cat35 32 64 8 8 14 22 39 56 7 1 256
-    | SlhDsaShake_128f -> build SlhDsaShake_128f SlhHashShake 16 66 22 3 6 33 25 63 8 1 128
-    | SlhDsaShake_128s -> build SlhDsaShake_128s SlhHashShake 16 63 7 9 12 14 21 54 7 2 128
-    | SlhDsaShake_192f -> build SlhDsaShake_192f SlhHashShake 24 66 22 3 8 33 33 63 8 1 192
-    | SlhDsaShake_192s -> build SlhDsaShake_192s SlhHashShake 24 63 7 9 14 17 30 54 7 2 192
-    | SlhDsaShake_256f -> build SlhDsaShake_256f SlhHashShake 32 68 17 4 9 35 40 64 8 1 256
-    | SlhDsaShake_256s -> build SlhDsaShake_256s SlhHashShake 32 64 8 8 14 22 39 56 7 1 256
+    | SlhDsaSha2_128f -> buildSlhDsaParams SlhDsaSha2_128f SlhHashSha2Cat1 16 66 22 3 6 33 25 63 8 1 128
+    | SlhDsaSha2_128s -> buildSlhDsaParams SlhDsaSha2_128s SlhHashSha2Cat1 16 63 7 9 12 14 21 54 7 2 128
+    | SlhDsaSha2_192f -> buildSlhDsaParams SlhDsaSha2_192f SlhHashSha2Cat35 24 66 22 3 8 33 33 63 8 1 192
+    | SlhDsaSha2_192s -> buildSlhDsaParams SlhDsaSha2_192s SlhHashSha2Cat35 24 63 7 9 14 17 30 54 7 2 192
+    | SlhDsaSha2_256f -> buildSlhDsaParams SlhDsaSha2_256f SlhHashSha2Cat35 32 68 17 4 9 35 40 64 8 1 256
+    | SlhDsaSha2_256s -> buildSlhDsaParams SlhDsaSha2_256s SlhHashSha2Cat35 32 64 8 8 14 22 39 56 7 1 256
+    | SlhDsaShake_128f -> buildSlhDsaParams SlhDsaShake_128f SlhHashShake 16 66 22 3 6 33 25 63 8 1 128
+    | SlhDsaShake_128s -> buildSlhDsaParams SlhDsaShake_128s SlhHashShake 16 63 7 9 12 14 21 54 7 2 128
+    | SlhDsaShake_192f -> buildSlhDsaParams SlhDsaShake_192f SlhHashShake 24 66 22 3 8 33 33 63 8 1 192
+    | SlhDsaShake_192s -> buildSlhDsaParams SlhDsaShake_192s SlhHashShake 24 63 7 9 14 17 30 54 7 2 192
+    | SlhDsaShake_256f -> buildSlhDsaParams SlhDsaShake_256f SlhHashShake 32 68 17 4 9 35 40 64 8 1 256
+    | SlhDsaShake_256s -> buildSlhDsaParams SlhDsaShake_256s SlhHashShake 32 64 8 8 14 22 39 56 7 1 256
 
 // Standing root cross-endorsement contract for post-quantum-credential / KeyStation delegation log (CRYPTO-ADL-08, #16).
 // Domain-separated under fixed FIPS 205 context "fidelity.keystation.root.endorsement.v1" (39 bytes).

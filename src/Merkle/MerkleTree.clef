@@ -349,23 +349,29 @@ module MerkleTree : gradeZero =
         && budget.MaxLeafPayloadBytes > 0 && budget.MaxLeafPayloadBytes <= HARD_MAX_LEAF_BYTES
 
     let copyRoToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= View.length src then
+        let srcLen = View.length src
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= srcLen && srcOff <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= View.length dst && srcOff + len <= src.Length then
+        let dstLen = View.length dst
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dstLen && dstOff <= dstLen - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let copyArrToArr (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= dst.Length && srcOff + len <= src.Length then
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dst.Length && dstOff <= dst.Length - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -373,7 +379,7 @@ module MerkleTree : gradeZero =
                 i <- i + 1
 
     let storeU64Be (dst: int array) (off: int) (v: int) : unit =
-        if off >= 0 && off + 8 <= dst.Length then
+        if off >= 0 && dst.Length >= 8 && off <= dst.Length - 8 then
             dst.[off] <- (v >>> 56) &&& 255
             dst.[off + 1] <- (v >>> 48) &&& 255
             dst.[off + 2] <- (v >>> 40) &&& 255
@@ -1500,7 +1506,8 @@ module MerkleTree : gradeZero =
     // =========================================================================
 
     let loadU64BeNonNeg (src: ReadOnlyView<int>) (off: int) : Result<int, CryptoError> =
-        if off < 0 || off + 8 > View.length src then
+        let srcLen = View.length src
+        if off < 0 || srcLen < 8 || off > srcLen - 8 then
             Error InvalidLength
         else
             let b0 = src.[off]
@@ -1565,12 +1572,15 @@ module MerkleTree : gradeZero =
             else
                 let total = 70 + cLen + oLen
                 let buf : int array = Array.zeroCreate total
-                let mutable pos = 0
+                let lbl = plantsCosignedLabel
+                if lbl.Length < PLANTS_LABEL_LEN then
+                    Error DeviceFault
+                else
                 let mutable i = 0
                 while i < PLANTS_LABEL_LEN do
-                    buf.[pos] <- plantsCosignedLabel.[i]
-                    pos <- pos + 1
+                    buf.[i] <- lbl.[i]
                     i <- i + 1
+                let mutable pos = PLANTS_LABEL_LEN
                 if pos >= 0 && pos < total then buf.[pos] <- cLen
                 pos <- pos + 1
                 copyRoToArr buf pos cosignerName 0 cLen
@@ -1627,16 +1637,19 @@ module MerkleTree : gradeZero =
                 else
                     // 2. Parse cosigner_name<1..255>, timestamp(8), log_origin<1..255>, start(8), end(8), subtree_hash(32)
                     let cLen = if PLANTS_LABEL_LEN < msgLen then presentedCosignedMsg.[PLANTS_LABEL_LEN] else 0
-                    let tsOff = PLANTS_LABEL_LEN + 1 + cLen
-                    if cLen < 1 || tsOff + 9 > msgLen then
+                    if cLen < 1 || cLen > 255 || msgLen < PLANTS_LABEL_LEN + 1 + cLen + 9 then
                         Error InvalidPublicInput
                     else
+                        let tsOff = PLANTS_LABEL_LEN + 1 + cLen
                         let oLenOff = tsOff + 8
                         let oLen = if oLenOff >= 0 && oLenOff < msgLen then presentedCosignedMsg.[oLenOff] else 0
+                        if oLen < 1 || oLen > 255 then
+                            Error InvalidPublicInput
+                        else
                         let startOff = oLenOff + 1 + oLen
                         let endOff = startOff + 8
                         let hashOff = endOff + 8
-                        if oLen < 1 || oLenOff + 1 < 0 || startOff > msgLen || hashOff + HASH_LEN <> msgLen then
+                        if startOff > msgLen || hashOff + HASH_LEN <> msgLen then
                             Error InvalidPublicInput
                         else
                             let cView = View.slice (PLANTS_LABEL_LEN + 1) (tsOff - 1) presentedCosignedMsg
@@ -1653,8 +1666,6 @@ module MerkleTree : gradeZero =
                                     // PLANTS draft-05 §6.2 & §7 step 12.2: certificate subtree signature timestamp MUST be 0
                                     // (refusing non-zero timestamps prevents checkpoint-signature confusion!).
                                     if ts <> 0 || not (isValidSubtree msgStart msgEnd) || msgStart <> expectedStart || msgEnd <> expectedEnd then
-                                        Error InvalidPublicInput
-                                    elif hashOff < 0 || hashOff + HASH_LEN > msgLen then
                                         Error InvalidPublicInput
                                     else
                                         let hView = View.slice hashOff (hashOff + HASH_LEN - 1) presentedCosignedMsg

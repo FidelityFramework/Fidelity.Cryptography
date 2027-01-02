@@ -52,27 +52,38 @@ module SlhDsa : gradeZero =
         | Error _ -> false
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyRoToViewAt (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= View.length dst then
+        let srcLen = View.length src
+        let dstLen = View.length dst
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                let dIdx = dstOff + i
+                if sIdx >= 0 && sIdx < srcLen && dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToView (dst: View<int>) (dstOff: int) (src: int array) (srcOff: int) (len: int) : unit =
-        if dstOff >= 0 && srcOff >= 0 && len > 0 && dstOff + len <= View.length dst && srcOff + len <= src.Length then
+        let dstLen = View.length dst
+        if dstOff >= 0 && srcOff >= 0 && len > 0 && len <= dstLen && dstOff <= dstLen - len && len <= src.Length && srcOff <= src.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let scratchEstimateOf (param: SlhDsaParameterSet) : SlhScratchEstimate =
@@ -295,13 +306,16 @@ module SlhDsa : gradeZero =
             elif View.length optRand <> n then Error InvalidSeedLength
             else
                 let badR = Octets.findInvalidOctet optRand
+                let twoN = 2 * n
+                let threeN = 3 * n
+                let fourN = 4 * n
                 if badR <> -1 then Error (InvalidSignOctet badR)
-                elif n < 16 || n > 32 || 4 * n > View.length sk || p.K < 1 || p.A < 1 || p.A > 30 || p.AuthBytes < 0 || p.WotsBytes < 0 || p.WotsLen < 0 || p.MdBytes < 0 || p.TreeHeight < 1 || p.TreeHeight > 30 then Error SignUnavailable
+                elif n < 16 || n > 32 || fourN > View.length sk || p.K < 1 || p.A < 1 || p.A > 30 || p.AuthBytes < 0 || p.WotsBytes < 0 || p.WotsLen < 0 || p.MdBytes < 0 || p.TreeHeight < 1 || p.TreeHeight > 30 then Error SignUnavailable
                 else
-                    let pkSeed = View.slice (2 * n) (3 * n - 1) sk
+                    let pkSeed = View.slice twoN (threeN - 1) sk
                     let skSeed = View.slice 0 (n - 1) sk
-                    let skPrf = View.slice n (2 * n - 1) sk
-                    let pk = View.slice (2 * n) (4 * n - 1) sk
+                    let skPrf = View.slice n (twoN - 1) sk
+                    let pk = View.slice twoN (fourN - 1) sk
                     let ctx = SlhDsaCore.createContext p pkSeed true skSeed
                     let wotsAdrs : int array = Array.zeroCreate 32
                     let forsLeaf : int array = Array.zeroCreate 32
@@ -416,11 +430,13 @@ module SlhDsa : gradeZero =
         (sigOut: View<int>) : Result<unit, SignError> =
         let p = slhDsaParamsOf param
         let n = p.N
+        let twoN = 2 * n
+        let threeN = 3 * n
         if View.length sk <> p.SecretKeyBytes then
             Error InvalidSecretKeyLength
         elif View.length optRand = 0 then
-            if n <= 0 || 3 * n > View.length sk then Error InvalidSecretKeyLength
-            else signInternalCore param sk mPrime (View.slice (2 * n) (3 * n - 1) sk) sigOut
+            if n <= 0 || threeN > View.length sk then Error InvalidSecretKeyLength
+            else signInternalCore param sk mPrime (View.slice twoN (threeN - 1) sk) sigOut
         else
             signInternalCore param sk mPrime optRand sigOut
 
@@ -434,13 +450,15 @@ module SlhDsa : gradeZero =
         (sigOut: View<int>) : Result<unit, SignError> =
         let p = slhDsaParamsOf param
         let n = p.N
+        let twoN = 2 * n
+        let threeN = 3 * n
         if View.length sk <> p.SecretKeyBytes then
             Error InvalidSecretKeyLength
         else
             match optRandOpt with
             | None ->
-                if n <= 0 || 3 * n > View.length sk then Error InvalidSecretKeyLength
-                else signInternalCore param sk mPrime (View.slice (2 * n) (3 * n - 1) sk) sigOut
+                if n <= 0 || threeN > View.length sk then Error InvalidSecretKeyLength
+                else signInternalCore param sk mPrime (View.slice twoN (threeN - 1) sk) sigOut
             | Some rView -> signInternalCore param sk mPrime rView sigOut
 
     // FIPS 205 Algorithm 22 (slh_sign) with non-escaping ReadOnlyView optRand (0 bytes = deterministic, N bytes = hedged).
@@ -579,17 +597,19 @@ module SlhDsa : gradeZero =
         (skOut: View<int>) : Result<unit, SignError> =
         let p = slhDsaParamsOf param
         let n = p.N
-        let req = { ByteCount = 3 * n; RequirePredictionResistance = false }
+        let twoN = 2 * n
+        let threeN = 3 * n
+        let req = { ByteCount = threeN; RequirePredictionResistance = false }
         let res : Result<unit, SignError> =
             if not (isRandOk (validateRandomRequest rngDesc requestsIssued req)) then
                 Error EntropyFailure
-            elif n <= 0 || View.length entropy3N <> 3 * n then
+            elif n <= 0 || View.length entropy3N <> threeN then
                 Error InvalidSeedLength
             else
                 let ro = View.asReadOnly entropy3N
                 let skSeed = View.slice 0 (n - 1) ro
-                let skPrf = View.slice n (2 * n - 1) ro
-                let pkSeed = View.slice (2 * n) (3 * n - 1) ro
+                let skPrf = View.slice n (twoN - 1) ro
+                let pkSeed = View.slice twoN (threeN - 1) ro
                 keygenInternal param skSeed skPrf pkSeed pkOut skOut
         Octets.zeroize entropy3N
         res

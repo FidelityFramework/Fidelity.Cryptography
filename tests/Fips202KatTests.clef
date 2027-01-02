@@ -49,9 +49,10 @@ let bytesToHex (bytes: int array) : string =
     String.fromBytes out
 
 let makePattern (len: int) : int array =
-    let a : int array = Array.zeroCreate len
+    let n = if len < 0 then 0 else len
+    let a : int array = Array.zeroCreate n
     let mutable i = 0
-    while i < len do
+    while i < n do
         a.[i] <- (i * 37 + 11) % 256
         i <- i + 1
     a
@@ -72,17 +73,21 @@ let absorbChunked (state: KeccakState) (data: int array) (stride: int) : Result<
         Keccak.absorb state (View.asReadOnly (View.ofArray data))
     else
         let fullRo = View.asReadOnly (View.ofArray data)
+        let dataLen = data.Length
         let mutable pos = 0
         let mutable res : Result<unit, KeccakError> = Ok ()
-        while pos < data.Length do
+        while pos < dataLen do
             match res with
-            | Error _ -> pos <- data.Length
+            | Error _ -> pos <- dataLen
             | Ok _ ->
-                let rem = data.Length - pos
+                let rem = dataLen - pos
                 let take = if stride < rem then stride else rem
-                let sub = View.slice pos (pos + take - 1) fullRo
-                res <- Keccak.absorb state sub
-                pos <- pos + take
+                if pos >= 0 && take > 0 && pos <= dataLen - take then
+                    let sub = View.slice pos (pos + take - 1) fullRo
+                    res <- Keccak.absorb state sub
+                    pos <- pos + take
+                else
+                    pos <- dataLen
         res
 
 let squeezeChunked (state: KeccakState) (outBuf: int array) (stride: int) : Result<unit, KeccakError> =
@@ -92,17 +97,21 @@ let squeezeChunked (state: KeccakState) (outBuf: int array) (stride: int) : Resu
         Keccak.squeezeInto state (View.ofArray outBuf)
     else
         let fullV = View.ofArray outBuf
+        let outLen = outBuf.Length
         let mutable pos = 0
         let mutable res : Result<unit, KeccakError> = Ok ()
-        while pos < outBuf.Length do
+        while pos < outLen do
             match res with
-            | Error _ -> pos <- outBuf.Length
+            | Error _ -> pos <- outLen
             | Ok _ ->
-                let rem = outBuf.Length - pos
+                let rem = outLen - pos
                 let take = if stride < rem then stride else rem
-                let sub = View.slice pos (pos + take - 1) fullV
-                res <- Keccak.squeezeInto state sub
-                pos <- pos + take
+                if pos >= 0 && take > 0 && pos <= outLen - take then
+                    let sub = View.slice pos (pos + take - 1) fullV
+                    res <- Keccak.squeezeInto state sub
+                    pos <- pos + take
+                else
+                    pos <- outLen
         res
 
 // Evaluate one batch spec: "<modeCode>:<outLen>:<stride>:<msgHex>"
@@ -127,7 +136,7 @@ let evalSpec (spec: string) : int =
         let outLen = parseIntDecimal bytes (c1 + 1) c2
         let stride = parseIntDecimal bytes (c2 + 1) c3
         let hexLen = bytes.Length - (c3 + 1)
-        let msgLen = hexLen / 2
+        let msgLen = if hexLen < 0 then 0 else hexLen / 2
         let msg : int array = Array.zeroCreate msgLen
         i <- 0
         while i < msgLen do
@@ -135,7 +144,8 @@ let evalSpec (spec: string) : int =
             let lo = hexNibble bytes.[c3 + 1 + i * 2 + 1]
             msg.[i] <- (hi * 16) + lo
             i <- i + 1
-        let outBuf : int array = Array.zeroCreate outLen
+        let safeOutLen = if outLen < 0 then 0 else outLen
+        let outBuf : int array = Array.zeroCreate safeOutLen
         let res : Result<unit, KeccakError> =
             if modeCode = 0 then
                 let st = Keccak.createSha3_256 ()
@@ -188,9 +198,10 @@ let evalSpec (spec: string) : int =
             2
 
 let testSplitXofEquivalence (st: int array) (isShake128: bool) (msgLen: int) (outLen: int) (absorbStride: int) (squeezeStride: int) : unit =
+    let safeOut = if outLen < 0 then 0 else outLen
     let msg = makePattern msgLen
-    let singleOut : int array = Array.zeroCreate outLen
-    let splitOut : int array = Array.zeroCreate outLen
+    let singleOut : int array = Array.zeroCreate safeOut
+    let splitOut : int array = Array.zeroCreate safeOut
     let rSingle =
         if isShake128 then Shake.shake128Into (View.asReadOnly (View.ofArray msg)) (View.ofArray singleOut)
         else Shake.shake256Into (View.asReadOnly (View.ofArray msg)) (View.ofArray singleOut)

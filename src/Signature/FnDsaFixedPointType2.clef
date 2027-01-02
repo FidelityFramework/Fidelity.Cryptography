@@ -78,7 +78,7 @@ module FnDsaFixedPointType2 : gradeZero =
 
     // Widening retag by shift in [0, 62] (new MagM = a.MagM + shift); negative tightening shift is refuted at compile time.
     let retagWidenFxR63 (a: FxR63) (shift: int) : FxR63 =
-        require (0 <= shift && shift < 63)
+        require (0 <= shift && shift < 63 && a.MagM >= -16 && a.MagM <= 30)
         ensure fun r -> r.MagM = a.MagM + shift
         { Raw = a.Raw >>> shift; MagM = a.MagM + shift }
 

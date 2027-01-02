@@ -81,13 +81,13 @@ module Blake2b : gradeZero =
     }
 
     let loadU32Le (src: int array) (off: int) : int =
-        if off >= 0 && off + 4 <= src.Length then
+        if off >= 0 && src.Length >= 4 && off <= src.Length - 4 then
             src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
         else
             0
 
     let storeU32Le (dst: int array) (off: int) (w: int) : unit =
-        if off >= 0 && off + 4 <= dst.Length then
+        if off >= 0 && dst.Length >= 4 && off <= dst.Length - 4 then
             dst.[off] <- w &&& 255
             dst.[off + 1] <- (w >>> 8) &&& 255
             dst.[off + 2] <- (w >>> 16) &&& 255
@@ -161,13 +161,16 @@ module Blake2b : gradeZero =
         let vLo = st.VLo
         let mHi = st.MHi
         let mLo = st.MLo
-        if st.HHi.Length >= 8 && st.HLo.Length >= 8 && vHi.Length >= 16 && vLo.Length >= 16 && mHi.Length >= 16 && mLo.Length >= 16 && st.Buf.Length >= BLOCK_LEN then
+        let ivH = ivHi
+        let ivL = ivLo
+        let sigma = sigmaTable
+        if st.HHi.Length >= 8 && st.HLo.Length >= 8 && vHi.Length >= 16 && vLo.Length >= 16 && mHi.Length >= 16 && mLo.Length >= 16 && st.Buf.Length >= BLOCK_LEN && ivH.Length >= 8 && ivL.Length >= 8 && sigma.Length >= 160 then
             let mutable i = 0
             while i < 8 do
                 vHi.[i] <- st.HHi.[i]
                 vLo.[i] <- st.HLo.[i]
-                vHi.[8 + i] <- ivHi.[i]
-                vLo.[8 + i] <- ivLo.[i]
+                vHi.[8 + i] <- ivH.[i]
+                vLo.[8 + i] <- ivL.[i]
                 i <- i + 1
             vHi.[12] <- vHi.[12] ^^^ st.T0Hi
             vLo.[12] <- vLo.[12] ^^^ st.T0Lo
@@ -184,24 +187,25 @@ module Blake2b : gradeZero =
                 i <- i + 1
             let mutable r = 0
             while r < 12 do
+                invariant (0 <= r && r <= 12)
                 let row = if r < 10 then r else r - 10
                 let sOff = row <<< 4
-                let s0 = sigmaTable.[sOff] &&& 15
-                let s1 = sigmaTable.[sOff + 1] &&& 15
-                let s2 = sigmaTable.[sOff + 2] &&& 15
-                let s3 = sigmaTable.[sOff + 3] &&& 15
-                let s4 = sigmaTable.[sOff + 4] &&& 15
-                let s5 = sigmaTable.[sOff + 5] &&& 15
-                let s6 = sigmaTable.[sOff + 6] &&& 15
-                let s7 = sigmaTable.[sOff + 7] &&& 15
-                let s8 = sigmaTable.[sOff + 8] &&& 15
-                let s9 = sigmaTable.[sOff + 9] &&& 15
-                let s10 = sigmaTable.[sOff + 10] &&& 15
-                let s11 = sigmaTable.[sOff + 11] &&& 15
-                let s12 = sigmaTable.[sOff + 12] &&& 15
-                let s13 = sigmaTable.[sOff + 13] &&& 15
-                let s14 = sigmaTable.[sOff + 14] &&& 15
-                let s15 = sigmaTable.[sOff + 15] &&& 15
+                let s0 = sigma.[sOff] &&& 15
+                let s1 = sigma.[sOff + 1] &&& 15
+                let s2 = sigma.[sOff + 2] &&& 15
+                let s3 = sigma.[sOff + 3] &&& 15
+                let s4 = sigma.[sOff + 4] &&& 15
+                let s5 = sigma.[sOff + 5] &&& 15
+                let s6 = sigma.[sOff + 6] &&& 15
+                let s7 = sigma.[sOff + 7] &&& 15
+                let s8 = sigma.[sOff + 8] &&& 15
+                let s9 = sigma.[sOff + 9] &&& 15
+                let s10 = sigma.[sOff + 10] &&& 15
+                let s11 = sigma.[sOff + 11] &&& 15
+                let s12 = sigma.[sOff + 12] &&& 15
+                let s13 = sigma.[sOff + 13] &&& 15
+                let s14 = sigma.[sOff + 14] &&& 15
+                let s15 = sigma.[sOff + 15] &&& 15
                 mixG vHi vLo 0 4 8 12 mHi.[s0] mLo.[s0] mHi.[s1] mLo.[s1]
                 mixG vHi vLo 1 5 9 13 mHi.[s2] mLo.[s2] mHi.[s3] mLo.[s3]
                 mixG vHi vLo 2 6 10 14 mHi.[s4] mLo.[s4] mHi.[s5] mLo.[s5]
@@ -262,15 +266,23 @@ module Blake2b : gradeZero =
             else
                 let hHi : int array = Array.zeroCreate 8
                 let hLo : int array = Array.zeroCreate 8
-                let mutable i = 0
-                while i < 8 do
-                    hHi.[i] <- ivHi.[i]
-                    hLo.[i] <- ivLo.[i]
-                    i <- i + 1
+                let ivH = ivHi
+                let ivL = ivLo
+                if ivH.Length >= 8 && ivL.Length >= 8 then
+                    let mutable i = 0
+                    while i < 8 do
+                        hHi.[i] <- ivH.[i]
+                        hLo.[i] <- ivL.[i]
+                        i <- i + 1
                 // RFC 7693 §2.5 parameter block low 32 bits of word 0:
                 // digest_len | (key_len << 8) | (fanout=1 << 16) | (depth=1 << 24)
                 hLo.[0] <- hLo.[0] ^^^ (16842752 ||| (keyLen <<< 8) ||| digestLen)
                 let buf : int array = Array.zeroCreate BLOCK_LEN
+                if keyLen > 0 then
+                    let mutable ki = 0
+                    while ki < keyLen do
+                        buf.[ki] <- key.[ki]
+                        ki <- ki + 1
                 let st : Blake2bState = {
                     HHi = hHi
                     HLo = hLo
@@ -281,19 +293,13 @@ module Blake2b : gradeZero =
                     MLo = Array.zeroCreate 16
                     Out64 = Array.zeroCreate 64
                     DigestLen = digestLen
-                    BufPos = 0
+                    BufPos = if keyLen > 0 then BLOCK_LEN else 0
                     T0Lo = 0
                     T0Hi = 0
                     T1Lo = 0
                     T1Hi = 0
                     Retired = false
                 }
-                if keyLen > 0 then
-                    i <- 0
-                    while i < keyLen do
-                        st.Buf.[i] <- key.[i]
-                        i <- i + 1
-                    st.BufPos <- BLOCK_LEN
                 Ok st
 
     let update (st: Blake2bState) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
@@ -359,7 +365,8 @@ module Blake2b : gradeZero =
         Octets.zeroize ws152
 
     let loadU32LeView (src: View<int>) (off: int) : int =
-        if off >= 0 && off + 4 <= View.length src then
+        let srcLen = View.length src
+        if off >= 0 && srcLen >= 4 && off <= srcLen - 4 then
             src.[off] ||| (src.[off + 1] <<< 8) ||| (src.[off + 2] <<< 16) ||| (src.[off + 3] <<< 24)
         else
             0
@@ -380,7 +387,10 @@ module Blake2b : gradeZero =
                     ws.[149] <- (ws.[149] + c2) &&& W32
 
     let compressWs (ws: View<int>) (isLast: bool) : unit =
-        if View.length ws >= WS_WORD_COUNT then
+        let ivH = ivHi
+        let ivL = ivLo
+        let sigma = sigmaTable
+        if View.length ws >= WS_WORD_COUNT && ivH.Length >= 8 && ivL.Length >= 8 && sigma.Length >= 160 then
             let vHi : int array = Array.zeroCreate 16
             let vLo : int array = Array.zeroCreate 16
             let mHi : int array = Array.zeroCreate 16
@@ -389,8 +399,8 @@ module Blake2b : gradeZero =
             while i < 8 do
                 vHi.[i] <- ws.[i]
                 vLo.[i] <- ws.[8 + i]
-                vHi.[8 + i] <- ivHi.[i]
-                vLo.[8 + i] <- ivLo.[i]
+                vHi.[8 + i] <- ivH.[i]
+                vLo.[8 + i] <- ivL.[i]
                 i <- i + 1
             vHi.[12] <- vHi.[12] ^^^ ws.[147]
             vLo.[12] <- vLo.[12] ^^^ ws.[146]
@@ -407,24 +417,25 @@ module Blake2b : gradeZero =
                 i <- i + 1
             let mutable r = 0
             while r < 12 do
+                invariant (0 <= r && r <= 12)
                 let row = if r < 10 then r else r - 10
                 let sOff = row <<< 4
-                let s0 = sigmaTable.[sOff] &&& 15
-                let s1 = sigmaTable.[sOff + 1] &&& 15
-                let s2 = sigmaTable.[sOff + 2] &&& 15
-                let s3 = sigmaTable.[sOff + 3] &&& 15
-                let s4 = sigmaTable.[sOff + 4] &&& 15
-                let s5 = sigmaTable.[sOff + 5] &&& 15
-                let s6 = sigmaTable.[sOff + 6] &&& 15
-                let s7 = sigmaTable.[sOff + 7] &&& 15
-                let s8 = sigmaTable.[sOff + 8] &&& 15
-                let s9 = sigmaTable.[sOff + 9] &&& 15
-                let s10 = sigmaTable.[sOff + 10] &&& 15
-                let s11 = sigmaTable.[sOff + 11] &&& 15
-                let s12 = sigmaTable.[sOff + 12] &&& 15
-                let s13 = sigmaTable.[sOff + 13] &&& 15
-                let s14 = sigmaTable.[sOff + 14] &&& 15
-                let s15 = sigmaTable.[sOff + 15] &&& 15
+                let s0 = sigma.[sOff] &&& 15
+                let s1 = sigma.[sOff + 1] &&& 15
+                let s2 = sigma.[sOff + 2] &&& 15
+                let s3 = sigma.[sOff + 3] &&& 15
+                let s4 = sigma.[sOff + 4] &&& 15
+                let s5 = sigma.[sOff + 5] &&& 15
+                let s6 = sigma.[sOff + 6] &&& 15
+                let s7 = sigma.[sOff + 7] &&& 15
+                let s8 = sigma.[sOff + 8] &&& 15
+                let s9 = sigma.[sOff + 9] &&& 15
+                let s10 = sigma.[sOff + 10] &&& 15
+                let s11 = sigma.[sOff + 11] &&& 15
+                let s12 = sigma.[sOff + 12] &&& 15
+                let s13 = sigma.[sOff + 13] &&& 15
+                let s14 = sigma.[sOff + 14] &&& 15
+                let s15 = sigma.[sOff + 15] &&& 15
                 mixG vHi vLo 0 4 8 12 mHi.[s0] mLo.[s0] mHi.[s1] mLo.[s1]
                 mixG vHi vLo 1 5 9 13 mHi.[s2] mLo.[s2] mHi.[s3] mLo.[s3]
                 mixG vHi vLo 2 6 10 14 mHi.[s4] mLo.[s4] mHi.[s5] mLo.[s5]
@@ -453,11 +464,14 @@ module Blake2b : gradeZero =
             Error InvalidLength
         else
             Octets.zeroize ws152
-            let mutable i = 0
-            while i < 8 do
-                ws152.[i] <- ivHi.[i]
-                ws152.[8 + i] <- ivLo.[i]
-                i <- i + 1
+            let ivH = ivHi
+            let ivL = ivLo
+            if ivH.Length >= 8 && ivL.Length >= 8 then
+                let mutable i = 0
+                while i < 8 do
+                    ws152.[i] <- ivH.[i]
+                    ws152.[8 + i] <- ivL.[i]
+                    i <- i + 1
             ws152.[8] <- ws152.[8] ^^^ (16842752 ||| digestLen)
             ws152.[144] <- digestLen
             ws152.[150] <- WS_ACTIVE_SENTINEL

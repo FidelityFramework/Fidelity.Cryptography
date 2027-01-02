@@ -23,15 +23,18 @@ let hexNibble (c: int) : int =
     else -1
 
 let hexSliceToBytes (raw: int array) (startIdx: int) (endExclusive: int) : int array =
-    let len = (endExclusive - startIdx) >>> 1
-    let out : int array = Array.zeroCreate len
-    let mutable i = 0
-    while i < len do
-        let hi = hexNibble raw.[startIdx + (i <<< 1)]
-        let lo = hexNibble raw.[startIdx + (i <<< 1) + 1]
-        out.[i] <- (hi <<< 4) ||| lo
-        i <- i + 1
-    out
+    let diff = endExclusive - startIdx
+    if startIdx < 0 || diff <= 0 || endExclusive > raw.Length then Array.zeroCreate 0
+    else
+        let len = diff >>> 1
+        let out : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            let hi = hexNibble raw.[startIdx + (i <<< 1)]
+            let lo = hexNibble raw.[startIdx + (i <<< 1) + 1]
+            out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        out
 
 let hexSliceToPoly16 (raw: int array) (startIdx: int) (endExclusive: int) : int array =
     let bs = hexSliceToBytes raw startIdx endExclusive
@@ -379,10 +382,18 @@ let evalSpec (spec: string) : int =
                 Console.writeln $"ERR:expand:{rtag}"
                 0
             | Ok ek ->
+                let nLen = p.N
+                let sigLen = p.SignatureBytes
+                let pkLen = p.PublicKeyBytes
+                if nLen <= 0 || sigLen <= 0 || pkLen <= 0 then
+                    FnDsaFixedPoint.zeroizeExpandedKey ek
+                    Console.writeln "ERR:params"
+                    0
+                else
                 let scratch = FnDsaFixedPoint.createSignScratch param
-                let s2Out : int array = Array.zeroCreate p.N
-                let sigOut : int array = Array.zeroCreate p.SignatureBytes
-                let pkOut : int array = Array.zeroCreate p.PublicKeyBytes
+                let s2Out : int array = Array.zeroCreate nLen
+                let sigOut : int array = Array.zeroCreate sigLen
+                let pkOut : int array = Array.zeroCreate pkLen
                 let ctxEmpty : int array = Array.zeroCreate 0
                 let _ = FnDsaFixedPoint.exportPublicKeyInto ek profile (View.ofArray pkOut)
                 let signRes =
@@ -440,6 +451,13 @@ let evalSpec (spec: string) : int =
                     iv12.[vi] <- (vi * 13 + 7) &&& 255
                     vi <- vi + 1
                 let sealedLen = FnDsaFixedPoint.sealedExpandedKeyLength param
+                let pkLen = p.PublicKeyBytes
+                let sigLen = p.SignatureBytes
+                if sealedLen <= 60 || pkLen <= 0 || sigLen <= 0 then
+                    FnDsaFixedPoint.zeroizeExpandedKey ek
+                    Console.writeln "ERR:params"
+                    0
+                else
                 let sealedBuf : int array = Array.zeroCreate sealedLen
                 let sealOk =
                     match FnDsaFixedPoint.sealExpandedKeyInto ek (View.asReadOnly (View.ofArray wrapKey)) (View.asReadOnly (View.ofArray iv12)) (View.asReadOnly (View.ofArray aad)) (View.ofArray sealedBuf) with
@@ -544,10 +562,10 @@ let evalSpec (spec: string) : int =
                         let msg : int array = [ 70; 105; 100; 101; 108; 105; 116; 121; 45; 70; 78; 68; 83; 65 ]
                         let ctxIpd : int array = [ 108; 97; 114; 112; 45; 118; 49 ]
                         let ctxEmpty : int array = Array.zeroCreate 0
-                        let pkIpd : int array = Array.zeroCreate p.PublicKeyBytes
-                        let pkR3 : int array = Array.zeroCreate p.PublicKeyBytes
-                        let sigIpd : int array = Array.zeroCreate p.SignatureBytes
-                        let sigR3 : int array = Array.zeroCreate p.SignatureBytes
+                        let pkIpd : int array = Array.zeroCreate pkLen
+                        let pkR3 : int array = Array.zeroCreate pkLen
+                        let sigIpd : int array = Array.zeroCreate sigLen
+                        let sigR3 : int array = Array.zeroCreate sigLen
                         let _ = FnDsaFixedPoint.exportPublicKeyInto ekOpened FnDsaIpdV1 (View.ofArray pkIpd)
                         let _ = FnDsaFixedPoint.exportPublicKeyInto ekOpened FalconRound3 (View.ofArray pkR3)
 
@@ -598,7 +616,7 @@ let evalSpec (spec: string) : int =
                         let unfiltSignRej =
                             match FnDsaFixedPoint.expandKatSecretKeyUnfiltered param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG)) with
                             | Ok ekUnfilt ->
-                                let tmpSigU : int array = Array.zeroCreate p.SignatureBytes
+                                let tmpSigU : int array = Array.zeroCreate sigLen
                                 let rU =
                                     match FnDsaFixedPoint.signWithDrbgInto ekUnfilt FnDsaIpdV1 drbg (View.asReadOnly (View.ofArray msg)) (View.asReadOnly (View.ofArray ctxIpd)) sc (View.ofArray tmpSigU) with
                                     | Error MalformedSecretKey -> true

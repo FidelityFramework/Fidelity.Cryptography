@@ -136,82 +136,88 @@ module Aes256Gcm : gradeZero =
     let scAad34 : int array = Array.zeroCreate MBS_AAD_LEN
     let scNonce12 : int array = Array.zeroCreate MBS_NONCE_LEN
 
+    let arrGet (a: int array) (i: int) : int =
+        if i >= 0 && i < a.Length then a.[i] else 0
+
+    let arrSet (a: int array) (i: int) (v: int) : unit =
+        if i >= 0 && i < a.Length then a.[i] <- v
+
     let budgetSlotOf (budget: MbsEpochNonceBudget) : int =
         let s = budget &&& 255
         let g = budget >>> 8
-        if s >= 0 && s < MBS_BUDGET_POOL && mbsBudgetInUse.[s] <> 0 && mbsBudgetGen.[s] = g then s
+        if s >= 0 && s < MBS_BUDGET_POOL && arrGet mbsBudgetInUse s <> 0 && arrGet mbsBudgetGen s = g then s
         else -1
 
     let rangeSlotOf (range: MbsNonceRange) : int =
         let s = range &&& 255
         let g = range >>> 8
-        if s >= 0 && s < MBS_RANGE_POOL && mbsRangeInUse.[s] <> 0 && mbsRangeGen.[s] = g then s
+        if s >= 0 && s < MBS_RANGE_POOL && arrGet mbsRangeInUse s <> 0 && arrGet mbsRangeGen s = g then s
         else -1
 
     let allocBudgetSlot (keyEpoch: int) (maxInvocations: int) (issued: int) : Result<MbsEpochNonceBudget, CryptoError> =
         let mutable found = -1
-        let start = mbsBudgetCursor.[0]
+        let start = arrGet mbsBudgetCursor 0
         let mutable i = 0
         while i < MBS_BUDGET_POOL && found = -1 do
             let idx = (start + i) &&& 255
-            if mbsBudgetInUse.[idx] = 0 then found <- idx
+            if arrGet mbsBudgetInUse idx = 0 then found <- idx
             i <- i + 1
-        if found = -1 || mbsBudgetCursor.[1] >= MBS_MAX_GEN then
+        if found = -1 || arrGet mbsBudgetCursor 1 >= MBS_MAX_GEN then
             Error ResourceExhausted
         else
-            let effGen = mbsBudgetCursor.[1] + 1
-            mbsBudgetCursor.[0] <- (found + 1) &&& 255
-            mbsBudgetCursor.[1] <- effGen
-            mbsBudgetInUse.[found] <- 1
-            mbsBudgetGen.[found] <- effGen
-            mbsBudgetEpoch.[found] <- keyEpoch
-            mbsBudgetMax.[found] <- maxInvocations
-            mbsBudgetIssued.[found] <- issued
+            let effGen = arrGet mbsBudgetCursor 1 + 1
+            arrSet mbsBudgetCursor 0 ((found + 1) &&& 255)
+            arrSet mbsBudgetCursor 1 effGen
+            arrSet mbsBudgetInUse found 1
+            arrSet mbsBudgetGen found effGen
+            arrSet mbsBudgetEpoch found keyEpoch
+            arrSet mbsBudgetMax found maxInvocations
+            arrSet mbsBudgetIssued found issued
             Ok ((effGen <<< 8) ||| found)
 
     let allocRangeSlot (keyEpoch: int) (startCtr: int) (endExcl: int) : Result<MbsNonceRange, CryptoError> =
         let mutable found = -1
-        let start = mbsRangeCursor.[0]
+        let start = arrGet mbsRangeCursor 0
         let mutable i = 0
         while i < MBS_RANGE_POOL && found = -1 do
             let idx = (start + i) &&& 255
-            if mbsRangeInUse.[idx] = 0 then found <- idx
+            if arrGet mbsRangeInUse idx = 0 then found <- idx
             i <- i + 1
-        if found = -1 || mbsRangeCursor.[1] >= MBS_MAX_GEN then
+        if found = -1 || arrGet mbsRangeCursor 1 >= MBS_MAX_GEN then
             Error ResourceExhausted
         else
-            let effGen = mbsRangeCursor.[1] + 1
-            mbsRangeCursor.[0] <- (found + 1) &&& 255
-            mbsRangeCursor.[1] <- effGen
-            mbsRangeInUse.[found] <- 1
-            mbsRangeGen.[found] <- effGen
-            mbsRangeEpoch.[found] <- keyEpoch
-            mbsRangeStart.[found] <- startCtr
-            mbsRangeEnd.[found] <- endExcl
-            mbsRangeNext.[found] <- startCtr
+            let effGen = arrGet mbsRangeCursor 1 + 1
+            arrSet mbsRangeCursor 0 ((found + 1) &&& 255)
+            arrSet mbsRangeCursor 1 effGen
+            arrSet mbsRangeInUse found 1
+            arrSet mbsRangeGen found effGen
+            arrSet mbsRangeEpoch found keyEpoch
+            arrSet mbsRangeStart found startCtr
+            arrSet mbsRangeEnd found endExcl
+            arrSet mbsRangeNext found startCtr
             Ok ((effGen <<< 8) ||| found)
 
     let budgetTableIdxOf (tbl: MbsBudgetTable) : int =
         let idx = tbl &&& 15
         let g = tbl >>> 4
-        if tbl > 0 && idx >= 0 && idx < mbsBudgetTblMeta.[0] && idx < MBS_MAX_TABLES && mbsBudgetTblGen.[idx] = g then idx
+        if tbl > 0 && idx >= 0 && idx < arrGet mbsBudgetTblMeta 0 && idx < MBS_MAX_TABLES && arrGet mbsBudgetTblGen idx = g then idx
         else -1
 
     let rangeTableIdxOf (tbl: MbsRangeTable) : int =
         let idx = tbl &&& 15
         let g = tbl >>> 4
-        if tbl > 0 && idx >= 0 && idx < mbsRangeTblMeta.[0] && idx < MBS_MAX_TABLES && mbsRangeTblGen.[idx] = g then idx
+        if tbl > 0 && idx >= 0 && idx < arrGet mbsRangeTblMeta 0 && idx < MBS_MAX_TABLES && arrGet mbsRangeTblGen idx = g then idx
         else -1
 
     let createMbsBudgetTable () : Result<MbsBudgetTable, CryptoError> =
-        let idx = mbsBudgetTblMeta.[0]
-        if idx >= MBS_MAX_TABLES || mbsBudgetTblMeta.[1] >= MBS_MAX_GEN then
+        let idx = arrGet mbsBudgetTblMeta 0
+        if idx >= MBS_MAX_TABLES || arrGet mbsBudgetTblMeta 1 >= MBS_MAX_GEN then
             Error ResourceExhausted
         else
-            let g = mbsBudgetTblMeta.[1] + 1
-            mbsBudgetTblMeta.[0] <- idx + 1
-            mbsBudgetTblMeta.[1] <- g
-            mbsBudgetTblGen.[idx] <- g
+            let g = arrGet mbsBudgetTblMeta 1 + 1
+            arrSet mbsBudgetTblMeta 0 (idx + 1)
+            arrSet mbsBudgetTblMeta 1 g
+            arrSet mbsBudgetTblGen idx g
             Ok ((g <<< 4) ||| idx)
 
     let tryAllocMbsBudgetTable () : MbsBudgetTable =
@@ -223,14 +229,14 @@ module Aes256Gcm : gradeZero =
         budgetTableIdxOf tbl >= 0
 
     let createMbsRangeTable () : Result<MbsRangeTable, CryptoError> =
-        let idx = mbsRangeTblMeta.[0]
-        if idx >= MBS_MAX_TABLES || mbsRangeTblMeta.[1] >= MBS_MAX_GEN then
+        let idx = arrGet mbsRangeTblMeta 0
+        if idx >= MBS_MAX_TABLES || arrGet mbsRangeTblMeta 1 >= MBS_MAX_GEN then
             Error ResourceExhausted
         else
-            let g = mbsRangeTblMeta.[1] + 1
-            mbsRangeTblMeta.[0] <- idx + 1
-            mbsRangeTblMeta.[1] <- g
-            mbsRangeTblGen.[idx] <- g
+            let g = arrGet mbsRangeTblMeta 1 + 1
+            arrSet mbsRangeTblMeta 0 (idx + 1)
+            arrSet mbsRangeTblMeta 1 g
+            arrSet mbsRangeTblGen idx g
             Ok ((g <<< 4) ||| idx)
 
     let tryAllocMbsRangeTable () : MbsRangeTable =
@@ -268,6 +274,7 @@ module Aes256Gcm : gradeZero =
     // Constant-time Boyar-Peralta (2012) 16-lane bitsliced AES S-box over q[0..7] (q[0]=LSB .. q[7]=MSB).
     // ZERO lookup tables, ZERO secret-indexed loads, ZERO branches.
     let bitsliceSboxInPlace (q: int array) : unit =
+        require (q.Length >= 8)
         let u0 = q.[7]
         let u1 = q.[6]
         let u2 = q.[5]
@@ -409,6 +416,7 @@ module Aes256Gcm : gradeZero =
 
     // Pack 16 bytes into 8 bit-planes q[0..7] (each 16-bit lane mask).
     let pack16Bytes (src: int array) (off: int) (q: int array) : unit =
+        require (q.Length >= 8 && off >= 0 && src.Length >= 16 && off <= src.Length - 16)
         let mutable b = 0
         while b < 8 do
             q.[b] <- 0
@@ -428,6 +436,7 @@ module Aes256Gcm : gradeZero =
             i <- i + 1
 
     let unpack16Bytes (q: int array) (dst: int array) : unit =
+        require (q.Length >= 8 && dst.Length >= 16)
         let mutable i = 0
         while i < 16 do
             let b0 = (q.[0] >>> i) &&& 1
@@ -443,6 +452,7 @@ module Aes256Gcm : gradeZero =
 
     // Constant-time SubWord over 4 bytes using the same bitsliced Boyar-Peralta S-box (zero lookup tables).
     let subWord4InPlace (tmp4: int array) (qTmp: int array) : unit =
+        require (tmp4.Length >= 4 && qTmp.Length >= 8)
         let mutable b = 0
         while b < 8 do
             qTmp.[b] <- 0
@@ -475,27 +485,37 @@ module Aes256Gcm : gradeZero =
             i <- i + 1
 
     let copyRoRangeToArr (src: ReadOnlyView<int>) (off: int) (dst: int array) (len: int) : unit =
-        if off >= 0 && len > 0 && len <= dst.Length && off + len <= View.length src then
+        let srcLen = View.length src
+        if off >= 0 && len > 0 && len <= dst.Length && len <= srcLen && off <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[i] <- src.[off + i]
+                let idx = off + i
+                if idx >= 0 && idx < srcLen then
+                    dst.[i] <- src.[idx]
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if len > 0 && len <= src.Length && dstOff >= 0 && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[i]
+                let idx = dstOff + i
+                if idx >= 0 && idx < dstLen then
+                    dst.[idx] <- src.[i]
                 i <- i + 1
 
     let xorRoWithKs (input: ReadOnlyView<int>) (ks16: int array) (output: View<int>) (off: int) (take: int) : unit =
-        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= View.length input && off + take <= View.length output then
+        let inLen = View.length input
+        let outLen = View.length output
+        if off >= 0 && take > 0 && take <= ks16.Length && take <= inLen && off <= inLen - take && take <= outLen && off <= outLen - take then
             let mutable k = 0
             while k < take do
                 invariant (0 <= k && k <= take)
-                output.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                let idx = off + k
+                if idx >= 0 && idx < inLen && idx < outLen then
+                    output.[idx] <- input.[idx] ^^^ ks16.[k]
                 k <- k + 1
 
     // Zero-allocation AES-256 key expansion into pre-provisioned static `.bss` scratch workspace (#62, #71).
@@ -505,90 +525,104 @@ module Aes256Gcm : gradeZero =
         let tmp4 = scTmp4
         let qTmp = scQTmp8
         let rks = scRks120
-        copyRoRangeToArr key32 0 wBytes 32
-        let mutable wordIdx = 8
-        while wordIdx < 60 do
-            let prevOff = (wordIdx - 1) * 4
-            tmp4.[0] <- wBytes.[prevOff]
-            tmp4.[1] <- wBytes.[prevOff + 1]
-            tmp4.[2] <- wBytes.[prevOff + 2]
-            tmp4.[3] <- wBytes.[prevOff + 3]
-            let mod8 = wordIdx &&& 7
-            if mod8 = 0 then
-                let t0 = tmp4.[0]
-                tmp4.[0] <- tmp4.[1]
-                tmp4.[1] <- tmp4.[2]
-                tmp4.[2] <- tmp4.[3]
-                tmp4.[3] <- t0
-                subWord4InPlace tmp4 qTmp
-                tmp4.[0] <- tmp4.[0] ^^^ rconTable.[(wordIdx >>> 3) - 1]
-            elif mod8 = 4 then
-                subWord4InPlace tmp4 qTmp
-            let curOff = wordIdx * 4
-            let backOff = (wordIdx - 8) * 4
-            wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
-            wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
-            wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
-            wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
-            wordIdx <- wordIdx + 1
-        let mutable r = 0
-        while r < 15 do
-            pack16Bytes wBytes (r * 16) qTmp
-            let rkOff = r * 8
-            let mutable b = 0
-            while b < 8 do
-                rks.[rkOff + b] <- qTmp.[b]
-                b <- b + 1
-            r <- r + 1
-        Octets.zeroize (View.ofArray wBytes)
-        Octets.zeroize (View.ofArray tmp4)
-        Octets.zeroize (View.ofArray qTmp)
+        let rcon = rconTable
+        if wBytes.Length >= 240 && tmp4.Length >= 4 && qTmp.Length >= 8 && rks.Length >= 120 && rcon.Length >= 7 then
+            copyRoRangeToArr key32 0 wBytes 32
+            let mutable wordIdx = 8
+            while wordIdx < 60 do
+                invariant (8 <= wordIdx && wordIdx <= 60)
+                let prevOff = (wordIdx - 1) * 4
+                tmp4.[0] <- wBytes.[prevOff]
+                tmp4.[1] <- wBytes.[prevOff + 1]
+                tmp4.[2] <- wBytes.[prevOff + 2]
+                tmp4.[3] <- wBytes.[prevOff + 3]
+                let mod8 = wordIdx &&& 7
+                if mod8 = 0 then
+                    let t0 = tmp4.[0]
+                    tmp4.[0] <- tmp4.[1]
+                    tmp4.[1] <- tmp4.[2]
+                    tmp4.[2] <- tmp4.[3]
+                    tmp4.[3] <- t0
+                    subWord4InPlace tmp4 qTmp
+                    let rIdx = (wordIdx >>> 3) - 1
+                    if rIdx >= 0 && rIdx < 7 then
+                        tmp4.[0] <- tmp4.[0] ^^^ rcon.[rIdx]
+                elif mod8 = 4 then
+                    subWord4InPlace tmp4 qTmp
+                let curOff = wordIdx * 4
+                let backOff = (wordIdx - 8) * 4
+                wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
+                wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
+                wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
+                wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
+                wordIdx <- wordIdx + 1
+            let mutable r = 0
+            while r < 15 do
+                invariant (0 <= r && r <= 15)
+                pack16Bytes wBytes (r * 16) qTmp
+                let rkOff = r * 8
+                let mutable b = 0
+                while b < 8 do
+                    rks.[rkOff + b] <- qTmp.[b]
+                    b <- b + 1
+                r <- r + 1
+            Octets.zeroize (View.ofArray wBytes)
+            Octets.zeroize (View.ofArray tmp4)
+            Octets.zeroize (View.ofArray qTmp)
 
     // Expand 32-byte AES-256 key into 15 bitsliced round keys (15 * 8 = 120 ints in rks).
     let expandAes256Bitsliced (key32: ReadOnlyView<int>) (rks: int array) : unit =
+        require (rks.Length >= 120)
         let wBytes : int array = Array.zeroCreate 240
         let tmp4 : int array = Array.zeroCreate 4
         let qTmp : int array = Array.zeroCreate 8
-        copyRoRangeToArr key32 0 wBytes 32
-        let mutable wordIdx = 8
-        while wordIdx < 60 do
-            let prevOff = (wordIdx - 1) * 4
-            tmp4.[0] <- wBytes.[prevOff]
-            tmp4.[1] <- wBytes.[prevOff + 1]
-            tmp4.[2] <- wBytes.[prevOff + 2]
-            tmp4.[3] <- wBytes.[prevOff + 3]
-            let mod8 = wordIdx &&& 7
-            if mod8 = 0 then
-                let t0 = tmp4.[0]
-                tmp4.[0] <- tmp4.[1]
-                tmp4.[1] <- tmp4.[2]
-                tmp4.[2] <- tmp4.[3]
-                tmp4.[3] <- t0
-                subWord4InPlace tmp4 qTmp
-                tmp4.[0] <- tmp4.[0] ^^^ rconTable.[(wordIdx >>> 3) - 1]
-            elif mod8 = 4 then
-                subWord4InPlace tmp4 qTmp
-            let curOff = wordIdx * 4
-            let backOff = (wordIdx - 8) * 4
-            wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
-            wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
-            wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
-            wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
-            wordIdx <- wordIdx + 1
-        let mutable r = 0
-        while r < 15 do
-            pack16Bytes wBytes (r * 16) qTmp
-            let rkOff = r * 8
-            let mutable b = 0
-            while b < 8 do
-                rks.[rkOff + b] <- qTmp.[b]
-                b <- b + 1
-            r <- r + 1
-        Octets.zeroize (View.ofArray wBytes)
-        Octets.zeroize (View.ofArray tmp4)
-        Octets.zeroize (View.ofArray qTmp)
+        let rcon = rconTable
+        if rcon.Length >= 7 then
+            copyRoRangeToArr key32 0 wBytes 32
+            let mutable wordIdx = 8
+            while wordIdx < 60 do
+                invariant (8 <= wordIdx && wordIdx <= 60)
+                let prevOff = (wordIdx - 1) * 4
+                tmp4.[0] <- wBytes.[prevOff]
+                tmp4.[1] <- wBytes.[prevOff + 1]
+                tmp4.[2] <- wBytes.[prevOff + 2]
+                tmp4.[3] <- wBytes.[prevOff + 3]
+                let mod8 = wordIdx &&& 7
+                if mod8 = 0 then
+                    let t0 = tmp4.[0]
+                    tmp4.[0] <- tmp4.[1]
+                    tmp4.[1] <- tmp4.[2]
+                    tmp4.[2] <- tmp4.[3]
+                    tmp4.[3] <- t0
+                    subWord4InPlace tmp4 qTmp
+                    let rIdx = (wordIdx >>> 3) - 1
+                    if rIdx >= 0 && rIdx < 7 then
+                        tmp4.[0] <- tmp4.[0] ^^^ rcon.[rIdx]
+                elif mod8 = 4 then
+                    subWord4InPlace tmp4 qTmp
+                let curOff = wordIdx * 4
+                let backOff = (wordIdx - 8) * 4
+                wBytes.[curOff] <- wBytes.[backOff] ^^^ tmp4.[0]
+                wBytes.[curOff + 1] <- wBytes.[backOff + 1] ^^^ tmp4.[1]
+                wBytes.[curOff + 2] <- wBytes.[backOff + 2] ^^^ tmp4.[2]
+                wBytes.[curOff + 3] <- wBytes.[backOff + 3] ^^^ tmp4.[3]
+                wordIdx <- wordIdx + 1
+            let mutable r = 0
+            while r < 15 do
+                invariant (0 <= r && r <= 15)
+                pack16Bytes wBytes (r * 16) qTmp
+                let rkOff = r * 8
+                let mutable b = 0
+                while b < 8 do
+                    rks.[rkOff + b] <- qTmp.[b]
+                    b <- b + 1
+                r <- r + 1
+            Octets.zeroize (View.ofArray wBytes)
+            Octets.zeroize (View.ofArray tmp4)
+            Octets.zeroize (View.ofArray qTmp)
 
     let shiftRowsInPlace (q: int array) : unit =
+        require (q.Length >= 8)
         let mutable b = 0
         while b < 8 do
             let x = q.[b]
@@ -600,6 +634,7 @@ module Aes256Gcm : gradeZero =
             b <- b + 1
 
     let mixColumnsInPlace (q: int array) : unit =
+        require (q.Length >= 8)
         let q0 = q.[0]
         let q1 = q.[1]
         let q2 = q.[2]
@@ -655,6 +690,7 @@ module Aes256Gcm : gradeZero =
         q.[7] <- d6 ^^^ r1_7 ^^^ r2_7 ^^^ r3_7
 
     let addRoundKeyInPlace (q: int array) (rks: int array) (round: int) : unit =
+        require (q.Length >= 8 && round >= 0 && round <= 14 && rks.Length >= 120)
         let off = round * 8
         q.[0] <- q.[0] ^^^ rks.[off]
         q.[1] <- q.[1] ^^^ rks.[off + 1]
@@ -666,10 +702,12 @@ module Aes256Gcm : gradeZero =
         q.[7] <- q.[7] ^^^ rks.[off + 7]
 
     let aes256EncryptBlockWithRks (rks: int array) (q: int array) (inBlock16: int array) (outBlock16: int array) : unit =
+        require (rks.Length >= 120 && q.Length >= 8 && inBlock16.Length >= 16 && outBlock16.Length >= 16)
         pack16Bytes inBlock16 0 q
         addRoundKeyInPlace q rks 0
         let mutable r = 1
         while r < 14 do
+            invariant (1 <= r && r <= 14)
             bitsliceSboxInPlace q
             shiftRowsInPlace q
             mixColumnsInPlace q
@@ -711,15 +749,18 @@ module Aes256Gcm : gradeZero =
     // X = (x0, x1, x2, x3) big-endian; polynomial R = 0xE1000000 in top word.
     // ZERO branches on secret bits, ZERO table lookups, 32-bit/64-bit safe.
     let loadU32BeArray (src: int array) (off: int) : int =
+        require (off >= 0 && src.Length >= 4 && off <= src.Length - 4)
         (src.[off] <<< 24) ||| (src.[off + 1] <<< 16) ||| (src.[off + 2] <<< 8) ||| src.[off + 3]
 
     let storeU32BeArray (dst: int array) (off: int) (w: int) : unit =
+        require (off >= 0 && dst.Length >= 4 && off <= dst.Length - 4)
         dst.[off] <- (w >>> 24) &&& 255
         dst.[off + 1] <- (w >>> 16) &&& 255
         dst.[off + 2] <- (w >>> 8) &&& 255
         dst.[off + 3] <- w &&& 255
 
     let storeU64BeArray (dst: int array) (off: int) (v: int) : unit =
+        require (off >= 0 && dst.Length >= 8 && off <= dst.Length - 8)
         dst.[off] <- (v >>> 56) &&& 255
         dst.[off + 1] <- (v >>> 48) &&& 255
         dst.[off + 2] <- (v >>> 40) &&& 255
@@ -730,6 +771,7 @@ module Aes256Gcm : gradeZero =
         dst.[off + 7] <- v &&& 255
 
     let ghashMulInPlace (yW: int array) (hW: int array) : unit =
+        require (yW.Length >= 4 && hW.Length >= 4)
         let mutable z0 = 0
         let mutable z1 = 0
         let mutable z2 = 0
@@ -764,6 +806,7 @@ module Aes256Gcm : gradeZero =
         yW.[3] <- z3
 
     let ghashBlockBytes (yW: int array) (hW: int array) (blk16: int array) : unit =
+        require (yW.Length >= 4 && hW.Length >= 4 && blk16.Length >= 16)
         yW.[0] <- yW.[0] ^^^ loadU32BeArray blk16 0
         yW.[1] <- yW.[1] ^^^ loadU32BeArray blk16 4
         yW.[2] <- yW.[2] ^^^ loadU32BeArray blk16 8
@@ -771,6 +814,7 @@ module Aes256Gcm : gradeZero =
         ghashMulInPlace yW hW
 
     let ghashUpdateView (yW: int array) (hW: int array) (blk16: int array) (src: ReadOnlyView<int>) : unit =
+        require (yW.Length >= 4 && hW.Length >= 4 && blk16.Length >= 16)
         let len = View.length src
         let mutable off = 0
         while len - off >= 16 do
@@ -788,11 +832,13 @@ module Aes256Gcm : gradeZero =
 
     // Increment low 32-bit big-endian counter (SP 800-38D inc_32).
     let inc32InPlace (cb16: int array) : unit =
+        require (cb16.Length >= 16)
         let w = (loadU32BeArray cb16 12 + 1) &&& W32
         storeU32BeArray cb16 12 w
 
     // Compute J0 per SP 800-38D §7.1 (supports standard 96-bit IV fast path and general non-empty IV).
     let computeJ0 (hW: int array) (iv: ReadOnlyView<int>) (j0Out16: int array) : unit =
+        require (hW.Length >= 4 && j0Out16.Length >= 16)
         let ivLen = View.length iv
         if ivLen = 12 then
             let mutable i = 0
@@ -822,6 +868,7 @@ module Aes256Gcm : gradeZero =
 
     // GCTR encryption/decryption starting at inc_32(J0).
     let gctrXorInto (rks: int array) (q: int array) (j0: int array) (input: ReadOnlyView<int>) (output: View<int>) : unit =
+        require (rks.Length >= 120 && q.Length >= 8 && j0.Length >= 16)
         let len = View.length input
         let ctr : int array = Array.zeroCreate 16
         let ks : int array = Array.zeroCreate 16
@@ -841,6 +888,7 @@ module Aes256Gcm : gradeZero =
         Octets.zeroize (View.ofArray ks)
 
     let computeGcmTagIntoArray (rks: int array) (q: int array) (hW: int array) (j0: int array) (aad: ReadOnlyView<int>) (ct: ReadOnlyView<int>) (tagOut16: int array) : unit =
+        require (rks.Length >= 120 && q.Length >= 8 && hW.Length >= 4 && j0.Length >= 16 && tagOut16.Length >= 16)
         let yW : int array = Array.zeroCreate 4
         let blk16 : int array = Array.zeroCreate 16
         let eJ0 : int array = Array.zeroCreate 16
@@ -863,6 +911,7 @@ module Aes256Gcm : gradeZero =
         Octets.zeroize (View.ofArray eJ0)
 
     let initGcmSubkey (rks: int array) (q: int array) (hW: int array) : unit =
+        require (rks.Length >= 120 && q.Length >= 8 && hW.Length >= 4)
         let zero16 : int array = Array.zeroCreate 16
         let hBytes : int array = Array.zeroCreate 16
         aes256EncryptBlockWithRks rks q zero16 hBytes
@@ -945,89 +994,115 @@ module Aes256Gcm : gradeZero =
     // Zero-allocation scratch-backed AES-256-GCM helpers for MBS seal/open paths (spec §6/§9.5, #62, #71).
     let initGcmSubkeyWithScratch (sc: Aes256GcmMbsScratch) : unit =
         let _ = sc
-        let mutable i = 0
-        while i < 16 do
-            scZero16.[i] <- 0
-            i <- i + 1
-        aes256EncryptBlockWithRks scRks120 scQ8 scZero16 scHBytes16
-        scHw4.[0] <- loadU32BeArray scHBytes16 0
-        scHw4.[1] <- loadU32BeArray scHBytes16 4
-        scHw4.[2] <- loadU32BeArray scHBytes16 8
-        scHw4.[3] <- loadU32BeArray scHBytes16 12
-        Octets.zeroize (View.ofArray scHBytes16)
+        let rks = scRks120
+        let q = scQ8
+        let zero16 = scZero16
+        let hBytes = scHBytes16
+        let hw = scHw4
+        if rks.Length >= 120 && q.Length >= 8 && zero16.Length >= 16 && hBytes.Length >= 16 && hw.Length >= 4 then
+            let mutable i = 0
+            while i < 16 do
+                zero16.[i] <- 0
+                i <- i + 1
+            aes256EncryptBlockWithRks rks q zero16 hBytes
+            hw.[0] <- loadU32BeArray hBytes 0
+            hw.[1] <- loadU32BeArray hBytes 4
+            hw.[2] <- loadU32BeArray hBytes 8
+            hw.[3] <- loadU32BeArray hBytes 12
+            Octets.zeroize (View.ofArray hBytes)
 
     let computeJ0WithScratch (sc: Aes256GcmMbsScratch) (iv: ReadOnlyView<int>) : unit =
         let _ = sc
-        let ivLen = View.length iv
-        if ivLen = 12 then
-            let mutable i = 0
-            while i < 12 do
-                scJ0_16.[i] <- iv.[i]
-                i <- i + 1
-            scJ0_16.[12] <- 0
-            scJ0_16.[13] <- 0
-            scJ0_16.[14] <- 0
-            scJ0_16.[15] <- 1
-        else
-            let mutable i = 0
-            while i < 4 do
-                scYw4.[i] <- 0
-                i <- i + 1
-            ghashUpdateView scYw4 scHw4 scBlk16 iv
-            i <- 0
-            while i < 8 do
-                scBlk16.[i] <- 0
-                i <- i + 1
-            storeU64BeArray scBlk16 8 (ivLen <<< 3)
-            ghashBlockBytes scYw4 scHw4 scBlk16
-            storeU32BeArray scJ0_16 0 scYw4.[0]
-            storeU32BeArray scJ0_16 4 scYw4.[1]
-            storeU32BeArray scJ0_16 8 scYw4.[2]
-            storeU32BeArray scJ0_16 12 scYw4.[3]
-            Octets.zeroize (View.ofArray scYw4)
-            Octets.zeroize (View.ofArray scBlk16)
+        let j0 = scJ0_16
+        let yw = scYw4
+        let hw = scHw4
+        let blk = scBlk16
+        if j0.Length >= 16 && yw.Length >= 4 && hw.Length >= 4 && blk.Length >= 16 then
+            let ivLen = View.length iv
+            if ivLen = 12 then
+                let mutable i = 0
+                while i < 12 do
+                    j0.[i] <- iv.[i]
+                    i <- i + 1
+                j0.[12] <- 0
+                j0.[13] <- 0
+                j0.[14] <- 0
+                j0.[15] <- 1
+            else
+                let mutable i = 0
+                while i < 4 do
+                    yw.[i] <- 0
+                    i <- i + 1
+                ghashUpdateView yw hw blk iv
+                i <- 0
+                while i < 8 do
+                    blk.[i] <- 0
+                    i <- i + 1
+                storeU64BeArray blk 8 (ivLen <<< 3)
+                ghashBlockBytes yw hw blk
+                storeU32BeArray j0 0 yw.[0]
+                storeU32BeArray j0 4 yw.[1]
+                storeU32BeArray j0 8 yw.[2]
+                storeU32BeArray j0 12 yw.[3]
+                Octets.zeroize (View.ofArray yw)
+                Octets.zeroize (View.ofArray blk)
 
     let gctrXorWithScratchInto (sc: Aes256GcmMbsScratch) (input: ReadOnlyView<int>) (output: View<int>) : unit =
         let _ = sc
-        let len = View.length input
-        let mutable i = 0
-        while i < 16 do
-            scCtr16.[i] <- scJ0_16.[i]
-            i <- i + 1
-        let mutable off = 0
-        while off < len do
-            inc32InPlace scCtr16
-            aes256EncryptBlockWithRks scRks120 scQ8 scCtr16 scKs16
-            let rem = len - off
-            let take = if rem < 16 then rem else 16
-            xorRoWithKs input scKs16 output off take
-            off <- off + take
-        Octets.zeroize (View.ofArray scCtr16)
-        Octets.zeroize (View.ofArray scKs16)
+        let rks = scRks120
+        let q = scQ8
+        let j0 = scJ0_16
+        let ctr = scCtr16
+        let ks = scKs16
+        if rks.Length >= 120 && q.Length >= 8 && j0.Length >= 16 && ctr.Length >= 16 && ks.Length >= 16 then
+            let len = View.length input
+            let mutable i = 0
+            while i < 16 do
+                ctr.[i] <- j0.[i]
+                i <- i + 1
+            let mutable off = 0
+            while off < len do
+                inc32InPlace ctr
+                aes256EncryptBlockWithRks rks q ctr ks
+                let rem = len - off
+                let take = if rem < 16 then rem else 16
+                xorRoWithKs input ks output off take
+                off <- off + take
+            Octets.zeroize (View.ofArray ctr)
+            Octets.zeroize (View.ofArray ks)
 
     let computeGcmTagWithScratchInto (sc: Aes256GcmMbsScratch) (aad: ReadOnlyView<int>) (ct: ReadOnlyView<int>) : unit =
         let _ = sc
-        let mutable i = 0
-        while i < 4 do
-            scYw4.[i] <- 0
-            i <- i + 1
-        ghashUpdateView scYw4 scHw4 scBlk16 aad
-        ghashUpdateView scYw4 scHw4 scBlk16 ct
-        storeU64BeArray scBlk16 0 ((View.length aad) <<< 3)
-        storeU64BeArray scBlk16 8 ((View.length ct) <<< 3)
-        ghashBlockBytes scYw4 scHw4 scBlk16
-        aes256EncryptBlockWithRks scRks120 scQ8 scJ0_16 scEJ0_16
-        storeU32BeArray scBlk16 0 scYw4.[0]
-        storeU32BeArray scBlk16 4 scYw4.[1]
-        storeU32BeArray scBlk16 8 scYw4.[2]
-        storeU32BeArray scBlk16 12 scYw4.[3]
-        i <- 0
-        while i < 16 do
-            scTag16.[i] <- scBlk16.[i] ^^^ scEJ0_16.[i]
-            i <- i + 1
-        Octets.zeroize (View.ofArray scYw4)
-        Octets.zeroize (View.ofArray scBlk16)
-        Octets.zeroize (View.ofArray scEJ0_16)
+        let rks = scRks120
+        let q = scQ8
+        let hw = scHw4
+        let j0 = scJ0_16
+        let yw = scYw4
+        let blk = scBlk16
+        let ej0 = scEJ0_16
+        let tag = scTag16
+        if rks.Length >= 120 && q.Length >= 8 && hw.Length >= 4 && j0.Length >= 16 && yw.Length >= 4 && blk.Length >= 16 && ej0.Length >= 16 && tag.Length >= 16 then
+            let mutable i = 0
+            while i < 4 do
+                yw.[i] <- 0
+                i <- i + 1
+            ghashUpdateView yw hw blk aad
+            ghashUpdateView yw hw blk ct
+            storeU64BeArray blk 0 ((View.length aad) <<< 3)
+            storeU64BeArray blk 8 ((View.length ct) <<< 3)
+            ghashBlockBytes yw hw blk
+            aes256EncryptBlockWithRks rks q j0 ej0
+            storeU32BeArray blk 0 yw.[0]
+            storeU32BeArray blk 4 yw.[1]
+            storeU32BeArray blk 8 yw.[2]
+            storeU32BeArray blk 12 yw.[3]
+            i <- 0
+            while i < 16 do
+                tag.[i] <- blk.[i] ^^^ ej0.[i]
+                i <- i + 1
+            Octets.zeroize (View.ofArray yw)
+            Octets.zeroize (View.ofArray blk)
+            Octets.zeroize (View.ofArray ej0)
 
     let decodeMbsCoreStatus (code: int) : Result<unit, CryptoError> =
         if code = 0 then Ok ()
@@ -1064,10 +1139,12 @@ module Aes256Gcm : gradeZero =
                 computeJ0WithScratch sc iv
                 gctrXorWithScratchInto sc plaintext outCiphertext
                 computeGcmTagWithScratchInto sc aad (View.asReadOnly outCiphertext)
-                let mutable i = 0
-                while i < 16 do
-                    outTag16.[i] <- scTag16.[i]
-                    i <- i + 1
+                let tag = scTag16
+                if tag.Length >= 16 then
+                    let mutable i = 0
+                    while i < 16 do
+                        outTag16.[i] <- tag.[i]
+                        i <- i + 1
                 zeroizeMbsScratch sc
                 0
 
@@ -1127,50 +1204,50 @@ module Aes256Gcm : gradeZero =
 
     let currentMbsEpoch (budget: MbsEpochNonceBudget) : int =
         let s = budgetSlotOf budget
-        if s >= 0 then mbsBudgetEpoch.[s] else -1
+        if s >= 0 then arrGet mbsBudgetEpoch s else -1
 
     let currentMbsHighWaterMark (budget: MbsEpochNonceBudget) : int =
         let s = budgetSlotOf budget
-        if s >= 0 then mbsBudgetIssued.[s] else 0
+        if s >= 0 then arrGet mbsBudgetIssued s else 0
 
     let remainingMbsNonces (budget: MbsEpochNonceBudget) : int =
         let s = budgetSlotOf budget
         if s < 0 then 0
-        elif mbsBudgetIssued.[s] >= mbsBudgetMax.[s] then 0
-        else mbsBudgetMax.[s] - mbsBudgetIssued.[s]
+        elif arrGet mbsBudgetIssued s >= arrGet mbsBudgetMax s then 0
+        else arrGet mbsBudgetMax s - arrGet mbsBudgetIssued s
 
     // Internal pool reclamation — only reachable through owning capability-sealed MbsBudgetTable/MbsRangeTable (#71 B1).
     let releaseMbsBudgetInternal (budget: MbsEpochNonceBudget) : unit =
         let s = budgetSlotOf budget
         if s >= 0 then
-            mbsBudgetInUse.[s] <- 0
-            mbsBudgetEpoch.[s] <- 0
-            mbsBudgetMax.[s] <- 0
-            mbsBudgetIssued.[s] <- 0
+            arrSet mbsBudgetInUse s 0
+            arrSet mbsBudgetEpoch s 0
+            arrSet mbsBudgetMax s 0
+            arrSet mbsBudgetIssued s 0
 
     let setMbsBudgetTableSlot (tbl: MbsBudgetTable) (slot: int) (budget: MbsEpochNonceBudget) : unit =
         let ti = budgetTableIdxOf tbl
         if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then
-            mbsBudgetTblSlots.[ti * MBS_TABLE_SLOTS + slot] <- budget
+            arrSet mbsBudgetTblSlots (ti * MBS_TABLE_SLOTS + slot) budget
 
     let getMbsBudgetTableSlot (tbl: MbsBudgetTable) (slot: int) : MbsEpochNonceBudget =
         let ti = budgetTableIdxOf tbl
-        if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then mbsBudgetTblSlots.[ti * MBS_TABLE_SLOTS + slot]
+        if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then arrGet mbsBudgetTblSlots (ti * MBS_TABLE_SLOTS + slot)
         else 0
 
     let detachMbsBudgetTableSlot (tbl: MbsBudgetTable) (slot: int) : unit =
         let ti = budgetTableIdxOf tbl
         if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then
-            mbsBudgetTblSlots.[ti * MBS_TABLE_SLOTS + slot] <- 0
+            arrSet mbsBudgetTblSlots (ti * MBS_TABLE_SLOTS + slot) 0
 
     let clearMbsBudgetTableSlot (tbl: MbsBudgetTable) (slot: int) : unit =
         let ti = budgetTableIdxOf tbl
         if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then
             let idx = ti * MBS_TABLE_SLOTS + slot
-            let prev = mbsBudgetTblSlots.[idx]
+            let prev = arrGet mbsBudgetTblSlots idx
             if prev <> 0 then
                 releaseMbsBudgetInternal prev
-                mbsBudgetTblSlots.[idx] <- 0
+                arrSet mbsBudgetTblSlots idx 0
 
     let reserveMbsNonceRange (budget: MbsEpochNonceBudget) (count: int) : Result<MbsNonceRange, CryptoError> =
         let s = budgetSlotOf budget
@@ -1178,72 +1255,74 @@ module Aes256Gcm : gradeZero =
             Error StaleKeyReference
         elif count <= 0 || count > MAX_MBS_INVOCATIONS then
             Error InvalidPublicInput
-        elif mbsBudgetIssued.[s] < 0 || mbsBudgetIssued.[s] > mbsBudgetMax.[s] - count then
+        elif arrGet mbsBudgetIssued s < 0 || arrGet mbsBudgetIssued s > arrGet mbsBudgetMax s - count then
             Error ExhaustedRandomness
         else
-            let startCtr = mbsBudgetIssued.[s]
+            let startCtr = arrGet mbsBudgetIssued s
             let endExcl = startCtr + count
-            match allocRangeSlot mbsBudgetEpoch.[s] startCtr endExcl with
+            match allocRangeSlot (arrGet mbsBudgetEpoch s) startCtr endExcl with
             | Error e -> Error e
             | Ok rng ->
-                mbsBudgetIssued.[s] <- endExcl
+                arrSet mbsBudgetIssued s endExcl
                 Ok rng
 
     let releaseMbsRangeInternal (range: MbsNonceRange) : unit =
         let s = rangeSlotOf range
         if s >= 0 then
-            mbsRangeInUse.[s] <- 0
-            mbsRangeEpoch.[s] <- 0
-            mbsRangeStart.[s] <- 0
-            mbsRangeEnd.[s] <- 0
-            mbsRangeNext.[s] <- 0
+            arrSet mbsRangeInUse s 0
+            arrSet mbsRangeEpoch s 0
+            arrSet mbsRangeStart s 0
+            arrSet mbsRangeEnd s 0
+            arrSet mbsRangeNext s 0
 
     let setMbsRangeTableSlot (tbl: MbsRangeTable) (slot: int) (range: MbsNonceRange) : unit =
         let ti = rangeTableIdxOf tbl
         if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then
-            mbsRangeTblSlots.[ti * MBS_TABLE_SLOTS + slot] <- range
+            arrSet mbsRangeTblSlots (ti * MBS_TABLE_SLOTS + slot) range
 
     let getMbsRangeTableSlot (tbl: MbsRangeTable) (slot: int) : MbsNonceRange =
         let ti = rangeTableIdxOf tbl
-        if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then mbsRangeTblSlots.[ti * MBS_TABLE_SLOTS + slot]
+        if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then arrGet mbsRangeTblSlots (ti * MBS_TABLE_SLOTS + slot)
         else 0
 
     let clearMbsRangeTableSlot (tbl: MbsRangeTable) (slot: int) : unit =
         let ti = rangeTableIdxOf tbl
         if ti >= 0 && slot >= 0 && slot < MBS_TABLE_SLOTS then
             let idx = ti * MBS_TABLE_SLOTS + slot
-            let prev = mbsRangeTblSlots.[idx]
+            let prev = arrGet mbsRangeTblSlots idx
             if prev <> 0 then
                 releaseMbsRangeInternal prev
-                mbsRangeTblSlots.[idx] <- 0
+                arrSet mbsRangeTblSlots idx 0
 
     let mbsNonceRangeEpoch (range: MbsNonceRange) : int =
         let s = rangeSlotOf range
-        if s >= 0 then mbsRangeEpoch.[s] else -1
+        if s >= 0 then arrGet mbsRangeEpoch s else -1
 
     let mbsNonceRangeStart (range: MbsNonceRange) : int =
         let s = rangeSlotOf range
-        if s >= 0 then mbsRangeStart.[s] else 0
+        if s >= 0 then arrGet mbsRangeStart s else 0
 
     let mbsNonceRangeEndExclusive (range: MbsNonceRange) : int =
         let s = rangeSlotOf range
-        if s >= 0 then mbsRangeEnd.[s] else 0
+        if s >= 0 then arrGet mbsRangeEnd s else 0
 
     let mbsNonceRangeRemaining (range: MbsNonceRange) : int =
         let s = rangeSlotOf range
         if s < 0 then 0
-        elif mbsRangeNext.[s] >= mbsRangeEnd.[s] then 0
-        else mbsRangeEnd.[s] - mbsRangeNext.[s]
+        elif arrGet mbsRangeNext s >= arrGet mbsRangeEnd s then 0
+        else arrGet mbsRangeEnd s - arrGet mbsRangeNext s
 
     let storeU32BeView (dst: View<int>) (off: int) (v: int) : unit =
-        if off >= 0 && off + 4 <= View.length dst then
+        let dstLen = View.length dst
+        if off >= 0 && dstLen >= 4 && off <= dstLen - 4 then
             dst.[off] <- (v >>> 24) &&& 255
             dst.[off + 1] <- (v >>> 16) &&& 255
             dst.[off + 2] <- (v >>> 8) &&& 255
             dst.[off + 3] <- v &&& 255
 
     let storeU64BeView (dst: View<int>) (off: int) (v: int) : unit =
-        if off >= 0 && off + 8 <= View.length dst then
+        let dstLen = View.length dst
+        if off >= 0 && dstLen >= 8 && off <= dstLen - 8 then
             dst.[off] <- (v >>> 56) &&& 255
             dst.[off + 1] <- (v >>> 48) &&& 255
             dst.[off + 2] <- (v >>> 40) &&& 255
@@ -1258,13 +1337,13 @@ module Aes256Gcm : gradeZero =
         let s = rangeSlotOf range
         if View.length outNonce12 <> MBS_NONCE_LEN then
             Error InvalidLength
-        elif s < 0 || mbsRangeNext.[s] < mbsRangeStart.[s] || mbsRangeNext.[s] >= mbsRangeEnd.[s] then
+        elif s < 0 || arrGet mbsRangeNext s < arrGet mbsRangeStart s || arrGet mbsRangeNext s >= arrGet mbsRangeEnd s then
             Octets.zeroize outNonce12
             Error ExhaustedRandomness
         else
-            let ctr = mbsRangeNext.[s]
-            mbsRangeNext.[s] <- ctr + 1
-            storeU32BeView outNonce12 0 mbsRangeEpoch.[s]
+            let ctr = arrGet mbsRangeNext s
+            arrSet mbsRangeNext s (ctr + 1)
+            storeU32BeView outNonce12 0 (arrGet mbsRangeEpoch s)
             storeU64BeView outNonce12 4 ctr
             Ok ()
 
@@ -1273,13 +1352,13 @@ module Aes256Gcm : gradeZero =
         let s = budgetSlotOf budget
         if View.length outNonce12 <> MBS_NONCE_LEN then
             Error InvalidLength
-        elif s < 0 || mbsBudgetIssued.[s] < 0 || mbsBudgetIssued.[s] >= mbsBudgetMax.[s] then
+        elif s < 0 || arrGet mbsBudgetIssued s < 0 || arrGet mbsBudgetIssued s >= arrGet mbsBudgetMax s then
             Octets.zeroize outNonce12
             Error ExhaustedRandomness
         else
-            let ctr = mbsBudgetIssued.[s]
-            mbsBudgetIssued.[s] <- ctr + 1
-            storeU32BeView outNonce12 0 mbsBudgetEpoch.[s]
+            let ctr = arrGet mbsBudgetIssued s
+            arrSet mbsBudgetIssued s (ctr + 1)
+            storeU32BeView outNonce12 0 (arrGet mbsBudgetEpoch s)
             storeU64BeView outNonce12 4 ctr
             Ok ()
 
@@ -1307,36 +1386,43 @@ module Aes256Gcm : gradeZero =
         (plaintext: ReadOnlyView<int>)
         (outEnvelope: View<int>) : int =
         let ptLen = View.length plaintext
+        let envLen = View.length outEnvelope
         let rs = rangeSlotOf range
-        if View.length outEnvelope <> ptLen + MBS_OVERHEAD then
+        if ptLen > MAX_GCM_PLAINTEXT_BYTES || envLen < MBS_OVERHEAD || envLen - MBS_OVERHEAD <> ptLen then
             -1
         elif rs < 0 then
             Octets.zeroize outEnvelope
             -5
-        elif mbsRangeEpoch.[rs] <> id.KeyEpoch then
+        elif arrGet mbsRangeEpoch rs <> id.KeyEpoch then
             -3
         elif id.StoreId < 0 || id.RecordId < 0 || id.Generation < 0 || id.KeyEpoch < 0 || id.KeyEpoch > W32 then
             -4
-        elif mbsRangeNext.[rs] < mbsRangeStart.[rs] || mbsRangeNext.[rs] >= mbsRangeEnd.[rs] then
+        elif arrGet mbsRangeNext rs < arrGet mbsRangeStart rs || arrGet mbsRangeNext rs >= arrGet mbsRangeEnd rs then
             Octets.zeroize outEnvelope
             -5
         else
-            let ctr = mbsRangeNext.[rs]
-            mbsRangeNext.[rs] <- ctr + 1
-            scAad34.[0] <- MBS_VERSION
-            scAad34.[1] <- MBS_SUITE_AES256_GCM
-            storeU64BeArray scAad34 2 id.StoreId
-            storeU64BeArray scAad34 10 id.RecordId
-            storeU64BeArray scAad34 18 id.Generation
-            storeU64BeArray scAad34 26 id.KeyEpoch
-            storeU32BeArray scNonce12 0 mbsRangeEpoch.[rs]
-            storeU64BeArray scNonce12 4 ctr
+            let aadArr = scAad34
+            let nonceArr = scNonce12
+            let tagArr = scTag16
+            if aadArr.Length < MBS_AAD_LEN || nonceArr.Length < MBS_NONCE_LEN || tagArr.Length < TAG_LEN then
+                -1
+            else
+            let ctr = arrGet mbsRangeNext rs
+            arrSet mbsRangeNext rs (ctr + 1)
+            aadArr.[0] <- MBS_VERSION
+            aadArr.[1] <- MBS_SUITE_AES256_GCM
+            storeU64BeArray aadArr 2 id.StoreId
+            storeU64BeArray aadArr 10 id.RecordId
+            storeU64BeArray aadArr 18 id.Generation
+            storeU64BeArray aadArr 26 id.KeyEpoch
+            storeU32BeArray nonceArr 0 (arrGet mbsRangeEpoch rs)
+            storeU64BeArray nonceArr 4 ctr
             outEnvelope.[0] <- MBS_VERSION
             outEnvelope.[1] <- MBS_SUITE_AES256_GCM
             storeU32BeView outEnvelope 2 id.KeyEpoch
             let mutable i = 0
             while i < MBS_NONCE_LEN do
-                outEnvelope.[6 + i] <- scNonce12.[i]
+                outEnvelope.[6 + i] <- nonceArr.[i]
                 i <- i + 1
             let tagView = View.slice (MBS_HEADER_LEN + ptLen) (MBS_HEADER_LEN + ptLen + TAG_LEN - 1) outEnvelope
             let rc =
@@ -1348,17 +1434,17 @@ module Aes256Gcm : gradeZero =
                         else
                             expandAes256BitslicedWithScratch key32 sc
                             initGcmSubkeyWithScratch sc
-                            computeJ0WithScratch sc (View.asReadOnly (View.ofArray scNonce12))
-                            computeGcmTagWithScratchInto sc (View.asReadOnly (View.ofArray scAad34)) plaintext
+                            computeJ0WithScratch sc (View.asReadOnly (View.ofArray nonceArr))
+                            computeGcmTagWithScratchInto sc (View.asReadOnly (View.ofArray aadArr)) plaintext
                             let mutable ti = 0
                             while ti < 16 do
-                                tagView.[ti] <- scTag16.[ti]
+                                tagView.[ti] <- tagArr.[ti]
                                 ti <- ti + 1
                             zeroizeMbsScratch sc
                             0
                 else
                     let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
-                    sealCoreWithScratch sc key32 (View.asReadOnly (View.ofArray scNonce12)) (View.asReadOnly (View.ofArray scAad34)) plaintext ctView tagView
+                    sealCoreWithScratch sc key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext ctView tagView
             if rc <> 0 then
                 Octets.zeroize outEnvelope
             rc
@@ -1388,12 +1474,15 @@ module Aes256Gcm : gradeZero =
                 if envEpoch <> id.KeyEpoch then
                     -3
                 else
-                    scAad34.[0] <- MBS_VERSION
-                    scAad34.[1] <- MBS_SUITE_AES256_GCM
-                    storeU64BeArray scAad34 2 id.StoreId
-                    storeU64BeArray scAad34 10 id.RecordId
-                    storeU64BeArray scAad34 18 id.Generation
-                    storeU64BeArray scAad34 26 id.KeyEpoch
+                    let aadArr = scAad34
+                    if aadArr.Length < MBS_AAD_LEN then -1
+                    else
+                    aadArr.[0] <- MBS_VERSION
+                    aadArr.[1] <- MBS_SUITE_AES256_GCM
+                    storeU64BeArray aadArr 2 id.StoreId
+                    storeU64BeArray aadArr 10 id.RecordId
+                    storeU64BeArray aadArr 18 id.Generation
+                    storeU64BeArray aadArr 26 id.KeyEpoch
                     let nonceView = View.slice 6 (6 + MBS_NONCE_LEN - 1) envelope
                     let tagLo = MBS_HEADER_LEN + ptLen
                     let tagHi = tagLo + TAG_LEN - 1
@@ -1401,10 +1490,10 @@ module Aes256Gcm : gradeZero =
                         let tagView = View.slice tagLo tagHi envelope
                         let emptyArr : int array = [ ]
                         if ptLen = 0 then
-                            openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray scAad34)) (View.asReadOnly (View.ofArray emptyArr)) tagView outPlaintext
+                            openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray aadArr)) (View.asReadOnly (View.ofArray emptyArr)) tagView outPlaintext
                         elif MBS_HEADER_LEN + ptLen - 1 < envLen then
                             let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) envelope
-                            openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray scAad34)) ctView tagView outPlaintext
+                            openCoreWithScratch sc key32 nonceView (View.asReadOnly (View.ofArray aadArr)) ctView tagView outPlaintext
                         else -1
                     else -1
 
@@ -1448,19 +1537,22 @@ module Aes256Gcm : gradeZero =
                         (envelope.[2] <<< 24) ||| (envelope.[3] <<< 16) ||| (envelope.[4] <<< 8) ||| envelope.[5]
                     if envEpoch <> id.KeyEpoch then -3
                     else
-                        scAad34.[0] <- MBS_VERSION
-                        scAad34.[1] <- MBS_SUITE_AES256_GCM
-                        storeU64BeArray scAad34 2 id.StoreId
-                        storeU64BeArray scAad34 10 id.RecordId
-                        storeU64BeArray scAad34 18 id.Generation
-                        storeU64BeArray scAad34 26 id.KeyEpoch
+                        let aadArr = scAad34
+                        if aadArr.Length < MBS_AAD_LEN then -1
+                        else
+                        aadArr.[0] <- MBS_VERSION
+                        aadArr.[1] <- MBS_SUITE_AES256_GCM
+                        storeU64BeArray aadArr 2 id.StoreId
+                        storeU64BeArray aadArr 10 id.RecordId
+                        storeU64BeArray aadArr 18 id.Generation
+                        storeU64BeArray aadArr 26 id.KeyEpoch
                         let nonceView = View.slice 6 (6 + MBS_NONCE_LEN - 1) envelope
                         let tagView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + TAG_LEN - 1) envelope
                         let emptyArr : int array = [ ]
                         expandAes256BitslicedWithScratch key32 sc
                         initGcmSubkeyWithScratch sc
                         computeJ0WithScratch sc nonceView
-                        computeGcmTagWithScratchInto sc (View.asReadOnly (View.ofArray scAad34)) (View.asReadOnly (View.ofArray emptyArr))
+                        computeGcmTagWithScratchInto sc (View.asReadOnly (View.ofArray aadArr)) (View.asReadOnly (View.ofArray emptyArr))
                         let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray scTag16)) tagView
                         zeroizeMbsScratch sc
                         if tagOk then 0 else -2
@@ -1470,22 +1562,20 @@ module Aes256Gcm : gradeZero =
     let sealMbsEnvelopeWithNonceInto (key32: ReadOnlyView<int>) (nonceArr: int array) (id: MbsRecordIdentity) (aadArr: int array) (plaintext: ReadOnlyView<int>) (outEnvelope: View<int>) : Result<unit, CryptoError> =
         let ptLen = View.length plaintext
         let envLen = View.length outEnvelope
-        let tagLo = MBS_HEADER_LEN + ptLen
-        let tagHi = tagLo + TAG_LEN - 1
-        if ptLen < 0 || envLen < MBS_OVERHEAD || tagLo < 0 || tagHi < tagLo || tagHi >= envLen then
+        if ptLen < 0 || envLen < MBS_OVERHEAD || ptLen > envLen - MBS_OVERHEAD then
             Octets.zeroize outEnvelope
             Error InvalidLength
         else
+        let tagLo = MBS_HEADER_LEN + ptLen
+        let tagHi = tagLo + TAG_LEN - 1
         let tagView = View.slice tagLo tagHi outEnvelope
         let sealRes =
             if ptLen = 0 then
                 let emptyCt : int array = Array.zeroCreate 0
                 sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext (View.ofArray emptyCt) tagView
-            elif MBS_HEADER_LEN + ptLen - 1 < envLen then
+            else
                 let ctView = View.slice MBS_HEADER_LEN (MBS_HEADER_LEN + ptLen - 1) outEnvelope
                 sealInto key32 (View.asReadOnly (View.ofArray nonceArr)) (View.asReadOnly (View.ofArray aadArr)) plaintext ctView tagView
-            else
-                Error InvalidLength
         match sealRes with
         | Error err ->
             Octets.zeroize outEnvelope

@@ -43,14 +43,15 @@ module Tls13Hkdf : gradeZero =
             else
                 let fullLabelLen = PREFIX_LEN + labelLen
                 let totalLen = 2 + 1 + fullLabelLen + 1 + ctxLen
-                if totalLen <= buf.Length then
+                let pfx = tls13Prefix
+                if totalLen <= buf.Length && pfx.Length >= PREFIX_LEN then
                     buf.[0] <- (okmLen >>> 8) &&& 255
                     buf.[1] <- okmLen &&& 255
                     buf.[2] <- fullLabelLen &&& 255
                     let mutable i1 = 0
                     while i1 < PREFIX_LEN do
                         invariant (0 <= i1 && i1 <= PREFIX_LEN)
-                        buf.[3 + i1] <- tls13Prefix.[i1]
+                        buf.[3 + i1] <- pfx.[i1]
                         i1 <- i1 + 1
                     let mutable i2 = 0
                     while i2 < labelLen do

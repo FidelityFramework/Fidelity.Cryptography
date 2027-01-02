@@ -54,13 +54,14 @@ module MlDsaVerify : gradeZero =
         else -1
 
     let validateNistPreHashOid (oid11: ReadOnlyView<int>) (digestLen: int) : bool =
-        if View.length oid11 <> 11 then
+        let pfx = nistOidPrefix
+        if View.length oid11 <> 11 || pfx.Length < 10 then
             false
         else
             let mutable prefixOk = true
             let mutable i = 0
             while i < 10 && prefixOk do
-                if oid11.[i] <> nistOidPrefix.[i] then prefixOk <- false
+                if oid11.[i] <> pfx.[i] then prefixOk <- false
                 i <- i + 1
             if not prefixOk then
                 false
@@ -69,15 +70,18 @@ module MlDsaVerify : gradeZero =
                 expected > 0 && digestLen = expected
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToArrAt (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= dst.Length then
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -85,11 +89,12 @@ module MlDsaVerify : gradeZero =
                 i <- i + 1
 
     let writeOidWithLeaf (leaf: int) (oidOut11: View<int>) : unit =
-        if View.length oidOut11 >= 11 then
+        let pfx = nistOidPrefix
+        if View.length oidOut11 >= 11 && pfx.Length >= 10 then
             let mutable i = 0
             while i < 10 do
                 invariant (0 <= i && i <= 10)
-                oidOut11.[i] <- nistOidPrefix.[i]
+                oidOut11.[i] <- pfx.[i]
                 i <- i + 1
             oidOut11.[10] <- leaf
 
@@ -218,10 +223,12 @@ module MlDsaVerify : gradeZero =
             else
                 let zHat : int array = Array.zeroCreate (p.L * N)
                 let mutable zOk = true
+                let sigLen = View.length sig
                 let mutable li = 0
                 while li < p.L && zOk do
+                    invariant (0 <= li && li <= p.L)
                     let zStart = p.CTildeBytes + li * p.ZPolyBytes
-                    if zStart < 0 || p.ZPolyBytes <= 0 || zStart + p.ZPolyBytes > View.length sig then
+                    if zStart < 0 || p.ZPolyBytes <= 0 || p.ZPolyBytes > sigLen || zStart > sigLen - p.ZPolyBytes then
                         zOk <- false
                     else
                         let zSlice = View.slice zStart (zStart + p.ZPolyBytes - 1) sig
@@ -309,10 +316,12 @@ module MlDsaVerify : gradeZero =
                                                     MlDsaRing.useHint88 hBit wApprox.[c]
                                             c <- c + 1
                                         let w1PackOff = p.CrhBytes + i * p.W1PolyBytes
-                                        if w1PackOff < 0 || p.W1PolyBytes <= 0 || w1PackOff + p.W1PolyBytes > c2In.Length then
+                                        let c2InLen = c2In.Length
+                                        if w1PackOff < 0 || p.W1PolyBytes <= 0 || p.W1PolyBytes > c2InLen || w1PackOff > c2InLen - p.W1PolyBytes then
                                             loopOk <- false
                                         else
-                                            let w1Dest = View.slice w1PackOff (w1PackOff + p.W1PolyBytes - 1) (View.ofArray c2In)
+                                            let c2InV = View.ofArray c2In
+                                            let w1Dest = View.slice w1PackOff (w1PackOff + p.W1PolyBytes - 1) c2InV
                                             if not (isRingOk (MlDsaRing.packW1 p.Gamma2 w1Row 0 w1Dest)) then
                                                 loopOk <- false
                                 i <- i + 1

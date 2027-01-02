@@ -47,17 +47,19 @@ let fromHex (s: string) : Option<int array> =
         if ok then Some out else None
 
 let makePattern (len: int) : int array =
-    let a : int array = Array.zeroCreate len
+    let n = if len < 0 then 0 else len
+    let a : int array = Array.zeroCreate n
     let mutable i = 0
-    while i < len do
+    while i < n do
         a.[i] <- i % 251
         i <- i + 1
     a
 
 let makeLinear (len: int) (mul: int) (add: int) : int array =
-    let a : int array = Array.zeroCreate len
+    let n = if len < 0 then 0 else len
+    let a : int array = Array.zeroCreate n
     let mutable i = 0
-    while i < len do
+    while i < n do
         a.[i] <- (i * mul + add) &&& 255
         i <- i + 1
     a
@@ -144,15 +146,20 @@ let checkB3Case
             let mutable pos = 0
             let mutable si = 0
             let mutable uOk = true
-            while pos < len && uOk do
-                let step = steps.[si % steps.Length]
-                let rem = len - pos
-                let take = if step < rem then step else rem
-                let sub = View.slice pos (pos + take - 1) msgV
-                match Blake3.updateView stK sub with
-                | Ok () -> ()
-                | Error _ -> uOk <- false
-                pos <- pos + take
+            let msgLen = msg.Length
+            while pos < msgLen && uOk do
+                let sIdx = si % steps.Length
+                let step = if sIdx >= 0 && sIdx < steps.Length then steps.[sIdx] else 1
+                let rem = msgLen - pos
+                let take = if step > 0 && step < rem then step else rem
+                if pos >= 0 && take > 0 && pos <= msgLen - take then
+                    let sub = View.slice pos (pos + take - 1) msgV
+                    match Blake3.updateView stK sub with
+                    | Ok () -> ()
+                    | Error _ -> uOk <- false
+                    pos <- pos + take
+                else
+                    pos <- msgLen
                 si <- si + 1
             let sOut : int array = Array.zeroCreate 131
             let seekOut : int array = Array.zeroCreate 67
@@ -457,17 +464,22 @@ let runSelfContainedSuite () : int =
         | Ok st ->
             let steps : int array = [ 1; 7; 13; 63; 127; 128; 129 ]
             let patV = View.asReadOnly (View.ofArray pat257)
+            let patLen = pat257.Length
             let mutable pos = 0
             let mutable si = 0
             let mutable ok = true
-            while pos < pat257.Length && ok do
-                let step = steps.[si % steps.Length]
-                let rem = pat257.Length - pos
-                let take = if step < rem then step else rem
-                match Blake2b.update st (View.slice pos (pos + take - 1) patV) with
-                | Ok () -> ()
-                | Error _ -> ok <- false
-                pos <- pos + take
+            while pos < patLen && ok do
+                let sIdx = si % steps.Length
+                let step = if sIdx >= 0 && sIdx < steps.Length then steps.[sIdx] else 1
+                let rem = patLen - pos
+                let take = if step > 0 && step < rem then step else rem
+                if pos >= 0 && take > 0 && pos <= patLen - take then
+                    match Blake2b.update st (View.slice pos (pos + take - 1) patV) with
+                    | Ok () -> ()
+                    | Error _ -> ok <- false
+                    pos <- pos + take
+                else
+                    pos <- patLen
                 si <- si + 1
             let outS : int array = Array.zeroCreate 32
             let rF = if ok then Blake2b.finalizeInto st (View.ofArray outS) else Error InvalidPublicInput
@@ -485,6 +497,8 @@ let runSelfContainedSuite () : int =
         match Blake2b.create 32 (View.asReadOnly (View.ofArray key32)) with
         | Error _ -> false
         | Ok st ->
+            if pat257.Length < 257 then false
+            else
             let patV = View.asReadOnly (View.ofArray pat257)
             let r1 = Blake2b.update st (View.slice 0 127 patV)
             let r2 = Blake2b.update st (View.slice 128 256 patV)
@@ -714,6 +728,8 @@ let runSelfContainedSuite () : int =
         match Kmac.createKmacXof256 (View.asReadOnly (View.ofArray key200)) (View.asReadOnly (View.ofArray mbCustom)) with
         | Error _ -> false
         | Ok st ->
+            if msg300.Length < 300 then false
+            else
             let msgV = View.asReadOnly (View.ofArray msg300)
             let u1 = Kmac.updateKmac st (View.slice 0 135 msgV)
             let u2 = Kmac.updateKmac st (View.slice 136 299 msgV)

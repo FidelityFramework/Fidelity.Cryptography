@@ -1,6 +1,6 @@
 # Bounded Posit/Quire Exact-Accumulation vs. Fixed-Point Falcon Comparative Dossier (`#23`, `CRYPTO-ADL-09`)
 
-> Governing references: `clef-lang-spec/spec/numeric-selection.md` §8, §10.2.1 (Quire adequacy), §10.3.2 (Exact accumulation & merge), §10.5.1 (Obligations by arithmetic family); `Fidelity.Cryptography` wiki `Numeric-Selection-and-Fixed-Point-Falcon` (`CRYPTO-ADL-09`).
+> Governing references: `clef-lang-spec/spec/numeric-selection.md` §8, §10.2.1 (Quire adequacy), §10.3.2 (Exact accumulation & merge), §10.5.1 (Obligations by arithmetic family); `Cryptography` wiki `Numeric-Selection-and-Fixed-Point-Falcon` (`CRYPTO-ADL-09`).
 
 ## 1. Machine-Checked Zero-Axiom Rocq Theorems (`FnDsaProofs.FnDsaQuireComparison`)
 
@@ -44,9 +44,9 @@ Observer model: timing / control-flow leakage under secret operand inputs (`llvm
 | `clef_m1_add256InPlace` | 66 | 0 | 0 | 0 |
 | `clef_m1_condNeg256` | 45 | 0 | 0 | 0 |
 | `clef_m1_abs128Into` | 25 | 0 | 0 | 0 |
-| `clef_m1_quireAccumulateProduct` | 194 | 0 | 0 | 0 |
-| `clef_m1_quireMerge` | 41 | 0 | 0 | 0 |
-| `clef_m1_quireFinalizeTrunc64_64` | 39 | 0 | 0 | 0 |
-| `clef_m1_quireFinalizeRoundNearest64_64` | 71 | 0 | 0 | 0 |
+| `clef_m1_quireAccumulateProduct` | 219 | 0 | 0 | 0 |
+| `clef_m1_quireMerge` | 18 | 0 | 0 | 0 |
+| `clef_m1_quireFinalizeTrunc64_64` | 37 | 0 | 0 | 0 |
+| `clef_m1_quireFinalizeRoundNearest64_64` | 67 | 0 | 0 | 0 |
 | `clef_m1_dotStepwise64_64Into` | 325 | 1 | 0 | 0 |
 | `clef_m1_dotQuireRangeInto` | 111 | 1 | 0 | 0 |

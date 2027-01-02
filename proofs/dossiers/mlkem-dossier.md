@@ -1,22 +1,22 @@
 # ML-KEM 512 / 768 / 1024 (FIPS 203) Tier 2-4 Substantiation Dossier
 
-- **Dossier ID:** `mlkem` (Fidelity.Cryptography#12, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
-- **Clef ProofKernel (`clef.dossier.v1`):** `Fidelity.Cryptography.Kem@0.2.0` (`callableInterfaceDigest=fb57f1fb1e537a28`, `fnCount=163`)
-  - **Obligations:** `251/251` static, `0` pending, `0` violated (`admissionVerdict=admitted`)
-  - **Contracts:** `257/257` proved (`T2=229`, `T3=0`, `T4=28`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
+- **Dossier ID:** `mlkem` (Cryptography#12, CRYPTO-ADL-01, CRYPTO-ADL-02, CRYPTO-ADL-04, CRYPTO-ADL-05, CRYPTO-ADL-10, CRYPTO-ADL-12)
+- **Clef ProofKernel (`clef.dossier.v1`):** `Cryptography.Kem@0.2.0` (`callableInterfaceDigest=203a756a27b9ad2c`, `fnCount=165`)
+  - **Obligations:** `385/385` static, `0` pending, `0` violated (`admissionVerdict=admitted`)
+  - **Contracts:** `283/283` proved (`T2=255`, `T3=0`, `T4=28`, `refuted=0`, `unsettled=0`, `externAssumptions=0`)
 - **Independent Rocq Auditor:** `MlKemProofs.MlKemDossier` (`proofs/rocq/mlkem/MlKemDossier.v`) — `8/8` theorems `Closed under the global context`, `0` axioms, `0` `Admitted`, `rocqchk=True`, `fsharpDataRocq=True`, `1` Clef/Rocq lookup tables cross-checked bit-for-bit.
 
 ## SourceProofReceipt
 
 | Field | Digest |
 | --- | --- |
-| `sourceKemContractsSha256` | `df733687fb6ff4a06a7c7d770553e191a66faa1f88d1eafd82c08ebc2a1c3a8c` |
-| `sourceMlKemRingSha256` | `e6e1395b3d59d8e5e7a84adad1bffc69839e41f037a997a62433d59223c786f6` |
-| `sourceMlKemSha256` | `d3f32a8abf262427352b35c4a3e96f50aa7622374999ed4345ec0ecb78324c47` |
-| `libraryCallableInterfaceDigest` | `fb57f1fb1e537a28` |
-| `libraryMlirSha256` | `00af7964d0112f93a007a2ea893d4dcd5a7a592d1e4311b84b1a89eda91d5c93` |
-| `executableCallableInterfaceDigest` | `ea2227334685a0c9` |
-| `executableBinarySha256` | `7d8d1244074c734304ce4ceb7fce0e79ad4a0efd810300f6d4e1ab01da4ff4fc` |
+| `sourceKemContractsSha256` | `57aa45291dd34f56772b5b8abecb8b3e1ae8d0e68881ffbd46d7746211661e30` |
+| `sourceMlKemRingSha256` | `1f9b361f5593c02278a29a3c7e4f8c042e181dea25e91837dfd143b1b0a62ca4` |
+| `sourceMlKemSha256` | `c5545db6554d7465aeea078f273f2b49b16ea7e5ef2cea5ff088102c03e4a6c3` |
+| `libraryCallableInterfaceDigest` | `203a756a27b9ad2c` |
+| `libraryMlirSha256` | `c6eddd500fb9038c052659cecb743786ca570e0ac7bf0bdb543eb811f2c4379b` |
+| `executableCallableInterfaceDigest` | `463556e4fab946f5` |
+| `executableBinarySha256` | `978b6bf8c948dffd49caa8411de4ede61e87455ca2bddefd47dad713bdf1b135` |
 | `rocqSourceMd5` | `65122947b5699bc70fe3ba5d51d71bfe` |
 | `rocqGlobMd5` | `77c2e48187eebfa847158ac47dab68ec` |
 

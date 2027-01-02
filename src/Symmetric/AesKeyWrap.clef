@@ -28,19 +28,25 @@ module AesKeyWrap : gradeZero =
     let kwpAivPrefix : int array = [ 0xA6; 0x59; 0x59; 0xA6 ]
 
     let copyRoAtToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (len: int) : unit =
-        if srcOff >= 0 && len > 0 && len <= dst.Length && srcOff + len <= View.length src then
+        let srcLen = View.length src
+        if srcOff >= 0 && len > 0 && len <= dst.Length && len <= srcLen && srcOff <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[i] <- src.[srcOff + i]
+                let idx = srcOff + i
+                if idx >= 0 && idx < srcLen then
+                    dst.[i] <- src.[idx]
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if len > 0 && len <= src.Length && dstOff >= 0 && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if len > 0 && len <= src.Length && dstOff >= 0 && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[i]
+                let idx = dstOff + i
+                if idx >= 0 && idx < dstLen then
+                    dst.[idx] <- src.[i]
                 i <- i + 1
 
     let zeroViewTail (dst: View<int>) (startIdx: int) : unit =
@@ -71,7 +77,7 @@ module AesKeyWrap : gradeZero =
                 let mutable i = 1
                 while i <= n do
                     let rOff = (i - 1) * 8
-                    if rOff >= 0 && rOff + 8 <= rBuf.Length then
+                    if rOff >= 0 && rBuf.Length >= 8 && rOff <= rBuf.Length - 8 then
                         let mutable k1 = 0
                         while k1 < 8 do
                             inBlk16.[k1] <- a8.[k1]
@@ -98,7 +104,7 @@ module AesKeyWrap : gradeZero =
                 let mutable i = n
                 while i >= 1 do
                     let rOff = (i - 1) * 8
-                    if rOff >= 0 && rOff + 8 <= rBuf.Length then
+                    if rOff >= 0 && rBuf.Length >= 8 && rOff <= rBuf.Length - 8 then
                         let t = n * j + i
                         xorU64BeIntoA8 a8 t
                         let mutable k1 = 0
@@ -141,10 +147,12 @@ module AesKeyWrap : gradeZero =
                     let rBuf : int array = Array.zeroCreate ptLen
                     let inBlk16 : int array = Array.zeroCreate 16
                     let outBlk16 : int array = Array.zeroCreate 16
-                    let mutable i = 0
-                    while i < 8 do
-                        a8.[i] <- kwDefaultIv.[i]
-                        i <- i + 1
+                    let iv = kwDefaultIv
+                    if iv.Length >= 8 then
+                        let mutable i = 0
+                        while i < 8 do
+                            a8.[i] <- iv.[i]
+                            i <- i + 1
                     copyRoAtToArr plaintext 0 rBuf ptLen
                     kwWrapLoop sc n a8 rBuf inBlk16 outBlk16
                     copyArrToViewAt a8 outCiphertext 0 8
@@ -224,10 +232,12 @@ module AesKeyWrap : gradeZero =
                     | Ok () ->
                         let n = paddedLen >>> 3
                         let a8 : int array = Array.zeroCreate 8
-                        a8.[0] <- kwpAivPrefix.[0]
-                        a8.[1] <- kwpAivPrefix.[1]
-                        a8.[2] <- kwpAivPrefix.[2]
-                        a8.[3] <- kwpAivPrefix.[3]
+                        let pfx = kwpAivPrefix
+                        if pfx.Length >= 4 then
+                            a8.[0] <- pfx.[0]
+                            a8.[1] <- pfx.[1]
+                            a8.[2] <- pfx.[2]
+                            a8.[3] <- pfx.[3]
                         AesCore.storeU32BeArray a8 4 ptLen
                         let inBlk16 : int array = Array.zeroCreate 16
                         let outBlk16 : int array = Array.zeroCreate 16
@@ -300,10 +310,14 @@ module AesKeyWrap : gradeZero =
                     // Branchless constant-time RFC 5649 §3 verification:
                     // prefix == 0xA65959A6, 8*(n-1) < MLI <= 8*n, trailing pad bytes == 0x00.
                     let mutable prefixDiff = 0
-                    prefixDiff <- prefixDiff ||| (a8.[0] ^^^ kwpAivPrefix.[0])
-                    prefixDiff <- prefixDiff ||| (a8.[1] ^^^ kwpAivPrefix.[1])
-                    prefixDiff <- prefixDiff ||| (a8.[2] ^^^ kwpAivPrefix.[2])
-                    prefixDiff <- prefixDiff ||| (a8.[3] ^^^ kwpAivPrefix.[3])
+                    let pfx = kwpAivPrefix
+                    if pfx.Length >= 4 then
+                        prefixDiff <- prefixDiff ||| (a8.[0] ^^^ pfx.[0])
+                        prefixDiff <- prefixDiff ||| (a8.[1] ^^^ pfx.[1])
+                        prefixDiff <- prefixDiff ||| (a8.[2] ^^^ pfx.[2])
+                        prefixDiff <- prefixDiff ||| (a8.[3] ^^^ pfx.[3])
+                    else
+                        prefixDiff <- 1
                     let mli = AesCore.loadU32BeArray a8 4
                     let minMli = paddedLen - 7
                     let geMin = ((mli - minMli) >>> 63) &&& 1

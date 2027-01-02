@@ -127,9 +127,13 @@ module HardwareProviders : gradeZero =
     let devInstanceCounter : int array = Array.zeroCreate 2
 
     let nextDeviceInstanceId () : int =
-        let nextId = devInstanceCounter.[0] + 1
-        devInstanceCounter.[0] <- nextId
-        nextId
+        let ctr = devInstanceCounter
+        if ctr.Length >= 1 then
+            let nextId = ctr.[0] + 1
+            ctr.[0] <- nextId
+            nextId
+        else
+            1
 
     let packProviderGen (instId: int) (gen: int) : int =
         (instId <<< 20) ||| (gen &&& 1048575)
@@ -320,23 +324,29 @@ module HardwareProviders : gradeZero =
             i <- i + 1
 
     let zeroizeArrSlice (arr: int array) (offset: int) (len: int) : unit =
-        if offset >= 0 && len > 0 && offset + len <= arr.Length then
+        if offset >= 0 && len > 0 && len <= arr.Length && offset <= arr.Length - len then
             Octets.zeroize (View.slice offset (offset + len - 1) (View.ofArray arr))
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if dstOff >= 0 && len > 0 && len <= src.Length && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if dstOff >= 0 && len > 0 && len <= src.Length && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[i]
                 i <- i + 1
 
     let ghashUpdateBytes (h16: int array) (y16: int array) (data: ReadOnlyView<int>) (len: int) : unit =
@@ -955,21 +965,26 @@ module HardwareProviders : gradeZero =
     // Produces byte-for-byte AND error-for-error parity with Aes256Gcm.sealMbsEnvelopeWithRangeInto.
     // ═══════════════════════════════════════════════════════════════════════════
     let writeBe32 (dst: int array) (off: int) (v: int) : unit =
-        if off >= 0 && off + 4 <= dst.Length then
+        if off >= 0 && dst.Length >= 4 && off <= dst.Length - 4 then
             dst.[off] <- (v >>> 24) &&& 255
             dst.[off + 1] <- (v >>> 16) &&& 255
             dst.[off + 2] <- (v >>> 8) &&& 255
             dst.[off + 3] <- v &&& 255
 
     let xorCtrBlock (input: ReadOnlyView<int>) (ksBlk: int array) (outBuf: View<int>) (ctBlk: int array) (pos: int) (outOff: int) (take: int) (isEncrypt: bool) : unit =
-        if pos >= 0 && outOff >= 0 && take > 0 && take <= ksBlk.Length && take <= ctBlk.Length && pos + take <= View.length input && outOff + pos + take <= View.length outBuf then
+        let inLen = View.length input
+        let outLen = View.length outBuf
+        if pos >= 0 && outOff >= 0 && take > 0 && take <= ksBlk.Length && take <= ctBlk.Length && take <= inLen && pos <= inLen - take && take <= outLen && outOff <= outLen - take && pos <= outLen - take - outOff then
             let mutable b = 0
             while b < take do
                 invariant (0 <= b && b <= take)
-                let inp = input.[pos + b]
-                let outByte = inp ^^^ (ksBlk.[b] &&& 255)
-                outBuf.[outOff + pos + b] <- outByte
-                ctBlk.[b] <- if isEncrypt then outByte else inp
+                let inIdx = pos + b
+                let outIdx = outOff + pos + b
+                if inIdx >= 0 && inIdx < inLen && outIdx >= 0 && outIdx < outLen then
+                    let inp = input.[inIdx]
+                    let outByte = inp ^^^ (ksBlk.[b] &&& 255)
+                    outBuf.[outIdx] <- outByte
+                    ctBlk.[b] <- if isEncrypt then outByte else inp
                 b <- b + 1
 
     let writeMbsHeaderView (outEnvelope: View<int>) (keyEpoch: int) (nonce12: int array) : unit =
@@ -1100,10 +1115,12 @@ module HardwareProviders : gradeZero =
                                 | Ok () ->
                                     // Header: version(1) + suite(1) + epoch(4 BE) + nonce(12)
                                     writeMbsHeaderView outEnvelope id.KeyEpoch nonce12
-                                    if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                                    let slotKeys = dev.SlotKeys
+                                    let keyOff = slot * KEY_LEN
+                                    if slot < 0 || keyOff < 0 || KEY_LEN > slotKeys.Length || keyOff > slotKeys.Length - KEY_LEN then
                                         Error StaleKeyReference
                                     else
-                                        let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                        let slotKeyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray slotKeys))
                                         match sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) plaintext ptLen true outEnvelope 18 tag16 with
                                         | Error e -> Error e
                                         | Ok () ->
@@ -1157,12 +1174,16 @@ module HardwareProviders : gradeZero =
                                 match Aes256Gcm.buildMbsTrustedAadInto id (View.ofArray aad34) with
                                 | Error e -> Error e
                                 | Ok () ->
-                                    if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                                    let slotKeys = dev.SlotKeys
+                                    let keyOff = slot * KEY_LEN
+                                    let envLen = View.length envelope
+                                    let tagOff = 18 + ptLen
+                                    if slot < 0 || keyOff < 0 || KEY_LEN > slotKeys.Length || keyOff > slotKeys.Length - KEY_LEN then
                                         Error StaleKeyReference
-                                    elif ptLen < 0 || 18 + ptLen + TAG_LEN > View.length envelope then
+                                    elif ptLen < 0 || envLen < 18 + TAG_LEN || ptLen > envLen - 18 - TAG_LEN || tagOff < 18 || tagOff > envLen - TAG_LEN then
                                         Error InvalidLength
                                     else
-                                        let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                                        let slotKeyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray slotKeys))
                                         let gcmRes =
                                             if ptLen = 0 then
                                                 sce9HybridGcmCore slotKeyRo (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray aad34)) (View.asReadOnly (View.ofArray stagePt)) 0 false (View.ofArray stagePt) 0 compTag16
@@ -1172,7 +1193,7 @@ module HardwareProviders : gradeZero =
                                         match gcmRes with
                                         | Error e -> Error e
                                         | Ok () ->
-                                            let expectedTag = View.slice (18 + ptLen) (18 + ptLen + TAG_LEN - 1) envelope
+                                            let expectedTag = View.slice tagOff (tagOff + TAG_LEN - 1) envelope
                                             let tagOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTag16)) expectedTag
                                             if not tagOk then
                                                 // Authentication-before-release: unauthenticated staging erased, caller outPlaintext untouched!
@@ -1332,10 +1353,12 @@ module HardwareProviders : gradeZero =
             match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
             | Error e -> Error e
             | Ok slot ->
-                if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                let slotKeys = dev.SlotKeys
+                let keyOff = slot * KEY_LEN
+                if slot < 0 || keyOff < 0 || KEY_LEN > slotKeys.Length || keyOff > slotKeys.Length - KEY_LEN then
                     Error StaleKeyReference
                 else
-                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                    let slotKeyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray slotKeys))
                     Aes256Gcm.sealMbsEnvelopeWithRangeInto slotKeyRo range id plaintext outEnvelope
 
     let sweetPotatoOpenMbsInto
@@ -1351,8 +1374,10 @@ module HardwareProviders : gradeZero =
             match validateSweetPotatoKeyRef dev keyRef AeadSymmetricKey with
             | Error e -> Error e
             | Ok slot ->
-                if slot < 0 || slot * KEY_LEN + KEY_LEN > dev.SlotKeys.Length then
+                let slotKeys = dev.SlotKeys
+                let keyOff = slot * KEY_LEN
+                if slot < 0 || keyOff < 0 || KEY_LEN > slotKeys.Length || keyOff > slotKeys.Length - KEY_LEN then
                     Error StaleKeyReference
                 else
-                    let slotKeyRo = View.asReadOnly (View.slice (slot * KEY_LEN) (slot * KEY_LEN + KEY_LEN - 1) (View.ofArray dev.SlotKeys))
+                    let slotKeyRo = View.asReadOnly (View.slice keyOff (keyOff + KEY_LEN - 1) (View.ofArray slotKeys))
                     Aes256Gcm.openMbsEnvelopeInto slotKeyRo id envelope outPlaintext

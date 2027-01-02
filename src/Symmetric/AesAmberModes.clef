@@ -32,31 +32,40 @@ module AesAmberModes : gradeZero =
     let literal MAX_XTS_DATA_UNIT_BYTES = 16777216
 
     let copyRoAtToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (len: int) : unit =
-        if srcOff >= 0 && len > 0 && len <= dst.Length && srcOff + len <= View.length src then
+        let srcLen = View.length src
+        if srcOff >= 0 && len > 0 && len <= dst.Length && len <= srcLen && srcOff <= srcLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[i] <- src.[srcOff + i]
+                let idx = srcOff + i
+                if idx >= 0 && idx < srcLen then
+                    dst.[i] <- src.[idx]
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let xorRoWithKsIntoArr (input: ReadOnlyView<int>) (ks16: int array) (tmpOut: int array) (off: int) (take: int) : unit =
-        if off >= 0 && take > 0 && take <= ks16.Length && off + take <= View.length input && off + take <= tmpOut.Length then
+        let inLen = View.length input
+        if off >= 0 && take > 0 && take <= ks16.Length && take <= inLen && off <= inLen - take && take <= tmpOut.Length && off <= tmpOut.Length - take then
             let mutable k = 0
             while k < take do
                 invariant (0 <= k && k <= take)
-                tmpOut.[off + k] <- input.[off + k] ^^^ ks16.[k]
+                let idx = off + k
+                if idx >= 0 && idx < inLen then
+                    tmpOut.[off + k] <- input.[idx] ^^^ ks16.[k]
                 k <- k + 1
 
     let copyArrToArrAt (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= dst.Length then
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -530,16 +539,20 @@ module AesAmberModes : gradeZero =
     // =========================================================================
 
     let xorCbcBlockToView (dec: int array) (prev: int array) (cur: int array) (outPlaintext: View<int>) (off: int) : unit =
-        if dec.Length >= 16 && prev.Length >= 16 && cur.Length >= 16 && off >= 0 && off + 16 <= View.length outPlaintext then
+        let outLen = View.length outPlaintext
+        if dec.Length >= 16 && prev.Length >= 16 && cur.Length >= 16 && off >= 0 && outLen >= 16 && off <= outLen - 16 then
             let mutable i = 0
             while i < 16 do
                 invariant (0 <= i && i <= 16)
-                outPlaintext.[off + i] <- dec.[i] ^^^ prev.[i]
+                let idx = off + i
+                if idx >= 0 && idx < outLen then
+                    outPlaintext.[idx] <- dec.[i] ^^^ prev.[i]
                 prev.[i] <- cur.[i]
                 i <- i + 1
 
     let writeMaskedFinalBlock (tmpPt: int array) (baseOff: int) (keepInLast: int) (outPlaintext: View<int>) : unit =
-        if baseOff >= 0 && baseOff + 16 <= tmpPt.Length && baseOff + 16 <= View.length outPlaintext then
+        let outLen = View.length outPlaintext
+        if baseOff >= 0 && tmpPt.Length >= 16 && baseOff <= tmpPt.Length - 16 && outLen >= 16 && baseOff <= outLen - 16 then
             let mutable fk = 0
             while fk < 16 do
                 invariant (0 <= fk && fk <= 16)
@@ -639,7 +652,7 @@ module AesAmberModes : gradeZero =
                     let gt16 = ((16 - padLen) >>> 63) &&& 1
                     let rangeFail = lt1 ||| gt16
                     let mutable badAcc = 0
-                    if baseOff >= 0 && baseOff + 16 <= tmpPt.Length then
+                    if baseOff >= 0 && tmpPt.Length >= 16 && baseOff <= tmpPt.Length - 16 then
                         let mutable k = 0
                         while k < 16 do
                             let distFromEnd = 15 - k

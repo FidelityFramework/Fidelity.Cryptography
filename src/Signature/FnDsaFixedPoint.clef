@@ -409,31 +409,42 @@ module FnDsaFixedPoint : gradeZero =
         v
 
     let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+        let srcLen = View.length src
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                if sIdx >= 0 && sIdx < srcLen then
+                    dst.[dstOff + i] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToViewAt (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= View.length dst then
+        let dstLen = View.length dst
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let dIdx = dstOff + i
+                if dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[srcOff + i]
                 i <- i + 1
 
     let copyRoToViewAt (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= View.length src && dstOff + len <= View.length dst then
+        let srcLen = View.length src
+        let dstLen = View.length dst
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= srcLen && srcOff <= srcLen - len && len <= dstLen && dstOff <= dstLen - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
-                dst.[dstOff + i] <- src.[srcOff + i]
+                let sIdx = srcOff + i
+                let dIdx = dstOff + i
+                if sIdx >= 0 && sIdx < srcLen && dIdx >= 0 && dIdx < dstLen then
+                    dst.[dIdx] <- src.[sIdx]
                 i <- i + 1
 
     let copyArrToArrAt (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
-        if srcOff >= 0 && dstOff >= 0 && len > 0 && srcOff + len <= src.Length && dstOff + len <= dst.Length then
+        if srcOff >= 0 && dstOff >= 0 && len > 0 && len <= src.Length && srcOff <= src.Length - len && len <= dst.Length && dstOff <= dst.Length - len then
             let mutable i = 0
             while i < len do
                 invariant (0 <= i && i <= len)
@@ -478,14 +489,14 @@ module FnDsaFixedPoint : gradeZero =
 
     let encodePublicKeyFromArray (p: FnDsaParams) (profile: FnDsaWireProfile) (hArr: int array) (outPk: View<int>) : unit =
         let pkLen = View.length outPk
-        if pkLen >= 1 then
+        if pkLen >= 1 && pkLen <= 4096 then
             outPk.[0] <- p.LogN
             let mutable i = 0
             let mutable j = 1
             match profile with
             | FnDsaIpdV1 ->
                 while i < p.N do
-                    if i >= 0 && i + 3 < hArr.Length && j >= 0 && j + 6 < pkLen then
+                    if i >= 0 && hArr.Length >= 4 && i <= hArr.Length - 4 && j >= 0 && pkLen >= 7 && j <= pkLen - 7 then
                         let h0 = hArr.[i]
                         let h1 = hArr.[i + 1]
                         let h2 = hArr.[i + 2]
@@ -501,7 +512,7 @@ module FnDsaFixedPoint : gradeZero =
                     j <- j + 7
             | FalconRound3 ->
                 while i < p.N do
-                    if i >= 0 && i + 3 < hArr.Length && j >= 0 && j + 6 < pkLen then
+                    if i >= 0 && hArr.Length >= 4 && i <= hArr.Length - 4 && j >= 0 && pkLen >= 7 && j <= pkLen - 7 then
                         let h0 = hArr.[i]
                         let h1 = hArr.[i + 1]
                         let h2 = hArr.[i + 2]
@@ -1138,9 +1149,14 @@ module FnDsaFixedPoint : gradeZero =
             Error (InvalidOctet 0)
         else
             let hdr : int array = Array.zeroCreate SEAL_HEADER_LEN
+            let sMagic = sealMagic
+            let eMagic = expMagic
+            if sMagic.Length < 8 || eMagic.Length < 8 then
+                Error DeviceFault
+            else
             let mutable m = 0
             while m < 8 do
-                hdr.[m] <- sealMagic.[m]
+                hdr.[m] <- sMagic.[m]
                 m <- m + 1
             hdr.[8] <- SEAL_VERSION
             hdr.[9] <- p.LogN
@@ -1151,7 +1167,7 @@ module FnDsaFixedPoint : gradeZero =
             let plain : int array = Array.zeroCreate plainLen
             let mutable e = 0
             while e < 8 do
-                plain.[e] <- expMagic.[e]
+                plain.[e] <- eMagic.[e]
                 e <- e + 1
             plain.[8] <- SEAL_VERSION
             plain.[9] <- p.LogN
@@ -1211,11 +1227,16 @@ module FnDsaFixedPoint : gradeZero =
         elif not (Octets.allOctetsValid wrappingKey32 && Octets.allOctetsValid keyIdAad && Octets.allOctetsValid sealedBlob) then
             Error (InvalidOctet 0)
         else
+            let sMagic = sealMagic
+            let eMagic = expMagic
+            if sMagic.Length < 8 || eMagic.Length < 8 then
+                Error AuthenticationFailed
+            else
             let mutable hdrOk = true
             let mutable m = 0
             while m < 8 && hdrOk do
                 invariant (0 <= m && m <= 8)
-                if sealedBlob.[m] <> sealMagic.[m] then hdrOk <- false
+                if sealedBlob.[m] <> sMagic.[m] then hdrOk <- false
                 m <- m + 1
             if (not hdrOk)
                || sealedBlob.[8] <> SEAL_VERSION
@@ -1254,7 +1275,7 @@ module FnDsaFixedPoint : gradeZero =
                             let mutable pHdrOk = true
                             let mutable e = 0
                             while e < 8 && pHdrOk do
-                                if plain.[e] <> expMagic.[e] then pHdrOk <- false
+                                if plain.[e] <> eMagic.[e] then pHdrOk <- false
                                 e <- e + 1
                             if (not pHdrOk) || plain.[8] <> SEAL_VERSION || plain.[9] <> p.LogN || plain.[10] <> FILTER_ID_ADMITTED then
                                 Error AuthenticationFailed

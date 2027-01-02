@@ -59,11 +59,14 @@ module Sha384 : gradeZero =
             Octets.zeroize (View.ofArray hLo)
             Error InvalidDigestLength
         else
-            let mutable i = 0
-            while i < 8 do
-                hHi.[i] <- ivHi.[i]
-                hLo.[i] <- ivLo.[i]
-                i <- i + 1
+            let ivH = ivHi
+            let ivL = ivLo
+            if ivH.Length >= 8 && ivL.Length >= 8 then
+                let mutable i = 0
+                while i < 8 do
+                    hHi.[i] <- ivH.[i]
+                    hLo.[i] <- ivL.[i]
+                    i <- i + 1
             Ok ()
 
     let writeWordBE (dst: int array) (off: int) (w: int) : unit =
